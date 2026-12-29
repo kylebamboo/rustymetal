@@ -1322,15 +1322,12 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   packs `route_score_key(score, logical) = (qsc << 16) | (logical & 0xffff)` where
   `qsc = clamp(rint(fma(1.0, score, 24.0) * 512.0), 0, 65535)` (`blocks <= 65536`, ties broken by larger
   logical index). The routing telemetry retains the uncapped physical cold-fault union
-  `U = M_union = |B_{t,l} \ R_{t,l}|`. For nonempty routes, the controller models cold demand from
-  the admitted count `N = cold_faults.len()` plus a single binary32 overflow surcharge
-  `w = 0.25f32` (`0x3e80_0000`) iff integer `U > N` (otherwise `+0.0f32`), updating `pi` via
+  `M_union = |B_{t,l} \ R_{t,l}|`. For nonempty routes, the controller feeds only the capped
+  admitted cold count `M_admitted = cold_faults.len()` into `next_pi`, updating `pi` via
   `reference::ops::{add, sub, mul}` (each primitive rounding separately, nearest-even with signed
   DAZ/FTZ, preserving `max`/`clamp` comparison and signed-zero behavior) in exact binary32 order
   identically across `select_step`, `select_step_multihead`, and `decision_from_gpu`:
-  `w = if U > N { 0.25f32 } else { +0.0f32 }`,
-  `m = add(N as f32, w)`,
-  `raw_delta = mul(eta, sub(m, kappa as f32))`,
+  `raw_delta = mul(eta, sub(M_admitted as f32, kappa as f32))`,
   `cap = max(mul(eta, kappa as f32), DELTA_PI_MAX)`,
   `pi_{t+1,l} = clamp(add(pi_{t,l}, clamp(raw_delta, -cap, cap)), +0.0f32, pi_max)`,
   `lambda_used = add(beta, pi_{t,l})`.
@@ -1359,7 +1356,7 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   `DEFAULT_COLD_ADMISSION_CAP = 5`. Attention uses the full selection, and the LRU retains every
   selected block's vote count. The full cold union is excluded from deferred candidates. At the
   default cap (`A = 5`) and controller settings (`kappa = 2`, `eta = 0.25`), the max raw positive
-  delta when `A = 5` binds (`U > 5`) is `0.8125` (binary32 `0x3f50_0000`) per step.
+  delta is `0.75` (binary32 `0x3f40_0000`) per step.
   Capped routing requires full in-place sealed GPU backing. Every referenced page of the live
   generation retains valid K/V payloads and matching V-width flags through GPU completion.
   A reclaiming pool must materialize all selected pages before attention or refuse capped routing.
@@ -1375,8 +1372,9 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   `min(kappa, gpu_pages).saturating_sub(cold_faults.len())`. A selected cold-fault count at
   or above that minimum leaves zero deferred admissions. The total planned routed reads are at most
   `A`, and equal `max(min(M_union, A), min(kappa, gpu_pages))` when deferred candidates fill the budget.
-  Only the modeled cold count `m = add(N as f32, w)` drives `next_pi` and ignores deferred prefetch,
-  so the price can decrease when `m < kappa` even if deferred prefetch fills the remaining budget.
+  Only `M_admitted = cold_faults.len()` drives `next_pi` and ignores deferred prefetch,
+  so the price can decrease when `M_admitted < kappa` even if deferred prefetch fills the remaining
+  budget or `M_union > kappa`.
   For identical page mapping, residency bits, `pi`/config, sketches, head layout, step schedule, and
   `top_k`, CPU `select_step_multihead` matches actual Metal routing passed into `decision_from_gpu`
   exactly on ordered `selected`, `selected_votes`, `cold_faults`, `deferred_prefetch`, and `misses`,
@@ -1396,14 +1394,18 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   `committed_prefetch` in deterministic mode so rank-1 deferred sits at MRU and survives `evict_excess()`,
   and remaining `committed_prefetch` last in non-deterministic mode). `LRU_C` starts from the existing
   LRU order, so untouched residents remain eligible for eviction in that order. Page-ins count only
-  successful generation-validated uploads. Skipping an upload leaves native V4 bytes and its flag
-  intact in the GPU cell when the arena holds a transcoded V2 copy. Outstanding slot prefetch work
+  successful generation-validated uploads. Skipping an upload preserves the existing GPU payload
+  and V-width flag, including native V4 if the page has yet to be uploaded from its transcoded V2
+  copy. Outstanding slot prefetch work
   retires when requests finish or cancel, when a cached sequence continues or truncates, and at
   prefill. This guarantees `0-ULP` bit-identical GPU
   attention outputs, `\pi_{t,l}`, and
   `\mathcal{R}_{t,l}` across `128` decode steps under injected `0..3 ms` read jitter. Under `C_gpu = 25%`
-  of middle pages, the steady-state targets are `E[M_union] <= kappa + 0.15` and
-  `E[cold_faults.len() + deferred_prefetch.len()] <= kappa + 0.65`.
+  of middle pages, per-step admitted cold faults and total planned routed reads respect the hard
+  admission cap `A = min(gpu_pages, max(kappa, DEFAULT_COLD_ADMISSION_CAP))`, regulated steady-state
+  admissions and planned routed reads satisfy `E[M_admitted] <= kappa + 0.15` and
+  `E[cold_faults.len() + deferred_prefetch.len()] <= kappa + 0.15`, and uncapped union demand
+  satisfies `E[M_union] <= kappa + 0.25`.
   Planned admissions can average above `kappa` even when the mean cold-fault count is at `kappa`.
   In the seeded Step-1 sweep across all 15 head-dimension and KV-head-count combinations,
   all 130 synthetic `+3.5 sigma` and `+5 sigma` cold needles pass immediately at `DEFAULT_PI_INIT`.

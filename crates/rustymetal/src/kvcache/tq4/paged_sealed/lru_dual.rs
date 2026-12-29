@@ -281,7 +281,7 @@ impl LayerDualLru {
                 }
             }
         }
-        let next_pi = self.next_pi(misses, cold_faults.len());
+        let next_pi = self.next_pi(cold_faults.len());
         Ok(DualStepDecision { selected, selected_votes, cold_faults, deferred_prefetch, misses, next_pi, lambda_used: lambda })
     }
 
@@ -367,7 +367,7 @@ impl LayerDualLru {
                 }
             }
         }
-        let next_pi = self.next_pi(misses, cold_faults.len());
+        let next_pi = self.next_pi(cold_faults.len());
         Ok(DualStepDecision { selected, selected_votes, cold_faults, deferred_prefetch, misses, next_pi, lambda_used: lambda })
     }
 
@@ -375,10 +375,8 @@ impl LayerDualLru {
         self.cfg.kappa.saturating_sub(cold_faults).min(self.cfg.gpu_pages.saturating_sub(cold_faults))
     }
 
-    fn next_pi(&self, misses: u32, admitted_cold: usize) -> f32 {
-        let surcharge = if (misses as usize) > admitted_cold { 0.25f32 } else { 0.0f32 };
-        let modeled_cold = add(admitted_cold as f32, surcharge);
-        let raw_delta = mul(self.cfg.eta, sub(modeled_cold, self.cfg.kappa as f32));
+    fn next_pi(&self, admitted_cold: usize) -> f32 {
+        let raw_delta = mul(self.cfg.eta, sub(admitted_cold as f32, self.cfg.kappa as f32));
         let cap = mul(self.cfg.eta, self.cfg.kappa as f32).max(DELTA_PI_MAX);
         add(self.pi, raw_delta.clamp(-cap, cap)).clamp(0.0, self.cfg.pi_max)
     }

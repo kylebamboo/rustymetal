@@ -107,13 +107,12 @@ fn kv_spill_multihead_5sigma_needle_recall_and_no_pi_lockout() {
     assert_eq!(dec.misses, 16, "misses must record uncapped physical union M_union");
     assert_eq!(dec.cold_faults.len(), 4, "admitted cold_faults must cap to gpu_pages");
     assert!(dec.deferred_prefetch.is_empty(), "no deferred budget remains when cold_faults == gpu_pages");
-    let modeled_cold = add(4.0, 0.25);
-    let expected_raw = mul(DEFAULT_ETA, sub(modeled_cold, 2.0));
+    let expected_raw = mul(DEFAULT_ETA, sub(4.0, 2.0));
     let cap = mul(DEFAULT_ETA, 2.0).max(DELTA_PI_MAX);
     let expected_pi = add(0.0, expected_raw.clamp(-cap, cap)).clamp(0.0, PI_MAX);
     assert_eq!(dec.lambda_used.to_bits(), 0x3e19_999a);
     assert_eq!(dec.next_pi.to_bits(), expected_pi.to_bits());
-    assert_eq!(dec.next_pi.to_bits(), 0x3f10_0000);
+    assert_eq!(dec.next_pi.to_bits(), 0x3f00_0000);
 
     // Verify negative clamp symmetry with large eta/kappa (cap = max(eta * kappa, DELTA_PI_MAX)).
     let mut lru_decay = LayerDualLru::new(
@@ -546,8 +545,9 @@ fn kv_spill_deferred_budget_caps_total_page_ins_without_pi_ratchet() -> rustymet
     // Measure steady state after each topic has had time to populate the resident set.
     let mut rng = Rng::new(9001);
     let (topic_steps, warmup) = (96, 32);
+    let admission_cap = cfg.gpu_pages.min(cfg.kappa.max(DEFAULT_COLD_ADMISSION_CAP));
     let mut samples = 0usize;
-    let (mut misses, mut page_ins) = (0, 0);
+    let (mut admitted_cold, mut misses, mut page_ins) = (0usize, 0u32, 0usize);
     for step in 0..6 * topic_steps {
         let topic = (step / topic_steps % 3) * 79;
         let first_needle = 40 + (2 * step) % (pages - 41);
@@ -576,22 +576,38 @@ fn kv_spill_deferred_budget_caps_total_page_ins_without_pi_ratchet() -> rustymet
             .chain(&decision.deferred_prefetch)
             .copied()
             .collect();
+        assert!(
+            decision.cold_faults.len() <= admission_cap,
+            "step {step}: cold_faults {} > admission_cap {admission_cap}",
+            decision.cold_faults.len()
+        );
+        assert!(
+            admitted.len() <= admission_cap,
+            "step {step}: admitted {} > admission_cap {admission_cap}",
+            admitted.len()
+        );
         lru.commit_step_barrier(&page_ids, &decision, &admitted);
         if step % topic_steps >= warmup {
             samples += 1;
+            admitted_cold += decision.cold_faults.len();
             misses += decision.misses;
             page_ins += admitted.len();
         }
     }
+    let mean_admitted_cold = admitted_cold as f64 / samples as f64;
     let mean_misses = f64::from(misses) / samples as f64;
     let mean_page_ins = page_ins as f64 / samples as f64;
     assert!(
-        mean_misses <= cfg.kappa as f64 + 0.15,
-        "mean M_union: {mean_misses:.3}"
+        mean_admitted_cold <= cfg.kappa as f64 + 0.15,
+        "mean M_admitted: {mean_admitted_cold:.4}"
     );
     assert!(
-        mean_page_ins <= cfg.kappa as f64 + 0.65,
-        "mean page-ins: {mean_page_ins:.3}"
+        mean_page_ins <= cfg.kappa as f64 + 0.15,
+        "mean page-ins: {mean_page_ins:.4}"
+    );
+    assert!(
+        mean_misses <= cfg.kappa as f64 + 0.25,
+        "mean M_union: {mean_misses:.4}"
     );
     Ok(())
 }
@@ -650,8 +666,8 @@ fn kv_spill_zero_price_feedback_uses_capped_admissions() -> rustymetal::Result<(
         (3, 0x3e80_0000),
         (4, 0x3f00_0000),
         (5, 0x3f40_0000),
-        (6, 0x3f50_0000),
-        (11, 0x3f50_0000),
+        (6, 0x3f40_0000),
+        (11, 0x3f40_0000),
     ] {
         let mut scores = vec![0.0f32; pages.len()];
         scores[..misses].fill(4.0);
@@ -687,9 +703,9 @@ fn kv_spill_cold_admission_cap_preserves_selection_and_vote_order() -> rustymeta
     let head0 = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
     let head1 = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
     for (gpu_pages, kappa, faults, expected_pi_bits) in [
-        (60, 2, &[2, 1, 8, 7, 6][..], 0x3f50_0000u32),
-        (3, 2, &[2, 1, 8][..], 0x3ea0_0000u32),
-        (60, 7, &[2, 1, 8, 7, 6, 5, 4][..], 0x3d80_0000u32),
+        (60, 2, &[2, 1, 8, 7, 6][..], 0x3f40_0000u32),
+        (3, 2, &[2, 1, 8][..], 0x3e80_0000u32),
+        (60, 7, &[2, 1, 8, 7, 6, 5, 4][..], 0x0000_0000u32),
         (6, 7, &[2, 1, 8, 7, 6, 5][..], 0x0000_0000u32),
     ] {
         let cfg = DualLruConfig { gpu_pages, kappa, ..DualLruConfig::default() };
@@ -711,7 +727,7 @@ fn kv_spill_cold_admission_cap_preserves_selection_and_vote_order() -> rustymeta
         lru.commit_step_barrier(&pages, &gpu, &[2, 3]);
         assert_eq!(lru.resident_pages(), &[0, 2]);
     }
-    // Verify decay uses the modeled count (N + 0.25 < kappa) when U > N at positive pi.
+    // Verify decay uses pure M_admitted < kappa (-0.25) even when uncapped U > kappa at positive pi.
     let cfg = DualLruConfig { gpu_pages: 6, kappa: 7, ..DualLruConfig::default() };
     let mut decay = LayerDualLru::new(0, cfg, PagePinTable::default()).try_with_pi_init(1.0)?;
     decay.insert_resident(0);
@@ -722,8 +738,8 @@ fn kv_spill_cold_admission_cap_preserves_selection_and_vote_order() -> rustymeta
     assert_eq!(gpu.cold_faults, &[2, 1, 8, 7, 6, 5][..]);
     assert_eq!(cpu.lambda_used.to_bits(), add(DEFAULT_BETA, 1.0).to_bits());
     assert_eq!(gpu.lambda_used.to_bits(), cpu.lambda_used.to_bits());
-    assert_eq!(cpu.next_pi.to_bits(), 0x3f50_0000);
-    assert_eq!(gpu.next_pi.to_bits(), 0x3f50_0000);
+    assert_eq!(cpu.next_pi.to_bits(), 0x3f40_0000);
+    assert_eq!(gpu.next_pi.to_bits(), 0x3f40_0000);
     Ok(())
 }
 
