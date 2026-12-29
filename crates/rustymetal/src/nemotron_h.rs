@@ -22,7 +22,7 @@ use crate::{BinaryOp, Result};
 mod forward;
 mod paged_forward;
 pub(crate) use forward::{NhUncachedEnv, forward_hidden, prepare_uncached_env, run_uncached_block};
-pub(crate) use paged_forward::forward_batch_tokens_paged_lfm2;
+pub(crate) use paged_forward::forward_batch_tokens_paged_nh;
 
 /// The token mixer of a block.
 #[derive(Clone)]
@@ -147,13 +147,20 @@ impl NemotronHExtra {
         self.layers.iter().filter(|b| matches!(b.mixer, NhMixer::Conv(_))).count()
     }
 
-    /// Block indices of LFM2 gated short-convolution layers in this stack.
-    pub(crate) fn conv_layer_indices(&self) -> Vec<usize> {
+    /// Physical block indices with recurrent Mamba2 or short-convolution state.
+    pub(crate) fn recurrent_layer_indices(&self) -> Vec<usize> {
         self.layers
             .iter()
             .enumerate()
-            .filter_map(|(i, b)| matches!(b.mixer, NhMixer::Conv(_)).then_some(i))
+            .filter_map(|(i, b)| matches!(b.mixer, NhMixer::Mamba(_) | NhMixer::Conv(_)).then_some(i))
             .collect()
+    }
+
+    pub(crate) fn paged_mamba_bytes(&self, chunk: usize) -> Result<crate::mamba2::MambaPagedBytes> {
+        crate::mamba2::MambaPagedBytes::for_layers(self.layers.iter().filter_map(|b| match &b.mixer {
+            NhMixer::Mamba(mamba) => Some(&mamba.cfg),
+            _ => None,
+        }), chunk)
     }
 
     /// Per-slot stored recurrent bytes for LFM2 short-convolution states (`0` when no conv layers).

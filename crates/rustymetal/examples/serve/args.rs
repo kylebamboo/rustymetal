@@ -300,12 +300,21 @@ pub(super) fn apply_low_mem_defaults(
     }
 }
 
-pub fn validate_path_paged_kv_gemma4_cli(path: &std::path::Path, cfg: &mut rustymetal::serve::ServeConfig) {
-    if let Err(rustymetal::Error::Unsupported(msg) | rustymetal::Error::InvalidArgument(msg)) =
-        rustymetal::serve::paged::validate_and_resolve_path_paged_kv_gemma4(path, cfg)
-    {
-        eprintln!("{msg}");
-        std::process::exit(2);
+pub fn validate_path_paged_kv_cli(
+    path: &std::path::Path, cfg: &mut rustymetal::serve::ServeConfig, mode: rustymetal::ExecMode,
+) {
+    let result = rustymetal::serve::paged::validate_and_resolve_path_paged_kv_gemma4(path, cfg)
+        .and_then(|_| rustymetal::serve::paged::validate_path_paged_kv_nemotron_h(path, cfg, mode));
+    match result {
+        Ok(()) => {}
+        Err(rustymetal::Error::Unsupported(msg) | rustymetal::Error::InvalidArgument(msg)) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
     }
 }
 
@@ -322,9 +331,10 @@ pub fn validate_paged_kv_startup_cli(
     has_mmproj: bool,
     tq4_protect_explicit: bool,
 ) {
+    let mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
     if multi_models.is_empty() {
         if let Some(m) = model_opt {
-            validate_path_paged_kv_gemma4_cli(std::path::Path::new(m), cfg);
+            validate_path_paged_kv_cli(std::path::Path::new(m), cfg, mode);
         }
         super::cli::validate_paged_kv_cli(cfg, attn, cpu, exact_t2, has_draft, low_mem, has_mmproj);
         super::cli::validate_kv_flags(cfg, tq4_protect_explicit, cpu || exact_t2);
@@ -332,7 +342,7 @@ pub fn validate_paged_kv_startup_cli(
         for spec in multi_models.iter().map(String::as_str).chain(model_opt) {
             let (_, path_str, model_mmproj) = rustymetal::serve::parse_model_spec(spec);
             let mut probe = cfg.clone();
-            validate_path_paged_kv_gemma4_cli(std::path::Path::new(&path_str), &mut probe);
+            validate_path_paged_kv_cli(std::path::Path::new(&path_str), &mut probe, mode);
             super::cli::validate_paged_kv_cli(
                 &probe, attn, cpu, exact_t2, has_draft, low_mem,
                 has_mmproj || !model_mmproj.is_empty(),

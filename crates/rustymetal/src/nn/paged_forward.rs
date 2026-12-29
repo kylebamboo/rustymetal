@@ -120,7 +120,10 @@ impl LlamaModel {
                 geom.head_dim
             )));
         }
-        if geom.has_recurrent && !pool.has_recurrent_geometry() {
+        if geom.has_recurrent != pool.has_recurrent_geometry()
+            || (geom.has_recurrent && (geom.recurrent_layers != pool.geometry().recurrent_layers
+                || geom.layer_to_pool != pool.geometry().layer_to_pool))
+        {
             return Err(Error::InvalidArgument(
                 "forward_batch_tokens_paged: recurrent model requires a pool constructed via PagedKvPool::for_model".into(),
             ));
@@ -179,11 +182,11 @@ impl LlamaModel {
                     self, &geom, pool, seqs, slot_tokens, all_rows_per_slot, bypass_sparse, spill_routes,
                 );
             }
-            ArchId::Lfm2 => {
+            ArchId::Lfm2 | ArchId::NemotronH => {
                 let Some(nh) = self.nemotron_h.as_deref() else {
-                    return Err(Error::Internal("Lfm2 model missing nemotron_h extra".into()));
+                    return Err(Error::Internal("single-mixer model missing nemotron_h extra".into()));
                 };
-                return crate::nemotron_h::forward_batch_tokens_paged_lfm2(
+                return crate::nemotron_h::forward_batch_tokens_paged_nh(
                     self, nh, &geom, pool, seqs, slot_tokens, all_rows_per_slot, bypass_sparse, spill_routes,
                 );
             }

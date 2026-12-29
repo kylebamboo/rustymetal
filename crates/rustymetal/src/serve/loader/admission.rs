@@ -23,6 +23,7 @@ pub(crate) fn estimate_model_bytes(
     };
     crate::serve::fuse_adapter::precheck_entry_fuse(cfg, path)?;
     crate::serve::paged::validate_path_paged_kv_gemma4(path, &cfg.serve)?;
+    crate::serve::paged::validate_path_paged_kv_nemotron_h(path, &cfg.serve, cfg.exec_mode)?;
     let tune = resolve_checkpoint_tune_profile(
         profile_path, path, cfg.serve.profile, cfg.exec_mode,
         cfg.device == crate::Device::Cpu, cfg.serve.no_tune_profile,

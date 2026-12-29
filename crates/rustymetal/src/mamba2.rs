@@ -56,6 +56,60 @@ impl Mamba2Config {
     }
 }
 
+/// Paged reservation for all persistent states and a staged replacement plus one block's work.
+#[derive(Default)]
+pub(crate) struct MambaPagedBytes {
+    state: usize,
+    workspace: usize,
+}
+
+fn paged_size_overflow() -> Error {
+    Error::Format("Nemotron-H paged Mamba2 memory size overflows".into())
+}
+
+impl MambaPagedBytes {
+    pub(crate) fn for_layers<'a>(layers: impl Iterator<Item = &'a Mamba2Config>, chunk: usize) -> Result<Self> {
+        fn one(c: &Mamba2Config, t: usize) -> Option<(usize, usize)> {
+            let align = |bytes: usize| {
+                bytes.checked_add(kernels::metal::PAGE_SIZE - 1).map(|_| crate::alloc::bucket(bytes))
+            };
+            let inner = c.heads.checked_mul(c.head_dim)?;
+            let conv_channels = c.groups.checked_mul(c.state)?.checked_mul(2)?.checked_add(inner)?;
+            let bytes = |words: usize| words.checked_mul(4);
+            let scan = bytes(inner.checked_mul(c.state)?)?;
+            let conv = bytes(c.conv_kernel.checked_sub(1)?.checked_mul(conv_channels)?)?;
+            let state = align(scan)?.checked_add(align(conv)?)?;
+            let rows = |width: usize| width.checked_mul(t).and_then(bytes).and_then(align);
+            let projection = rows(inner.checked_add(conv_channels)?.checked_add(c.heads)?)?;
+            let convolution = rows(conv_channels)?.checked_mul(6)?;
+            let pointwise = rows(inner)?.checked_mul(4)?;
+            let dt = rows(c.heads)?.checked_mul(3)?;
+            let packed_scan = align(scan.checked_add(bytes(t.checked_mul(inner)?)?)?)?;
+            let workspace = projection.checked_add(convolution)?.checked_add(pointwise)?
+                .checked_add(dt)?.checked_add(packed_scan)?;
+            Some((state, workspace))
+        }
+        let mut out = Self::default();
+        for layer in layers {
+            let (state, workspace) = one(layer, chunk.max(1)).ok_or_else(paged_size_overflow)?;
+            out.state = out.state.checked_add(state).ok_or_else(paged_size_overflow)?;
+            out.workspace = out.workspace.max(workspace);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn state_bytes(&self) -> usize { self.state }
+
+    pub(crate) fn budget(&self, slots: usize, radix: usize) -> Result<usize> {
+        let total = slots.checked_add(radix)
+            .and_then(|n| n.checked_mul(self.state))
+            .and_then(|persistent| self.state.checked_add(self.workspace)
+                .and_then(|per_slot| per_slot.checked_mul(slots))
+                .and_then(|transient| persistent.checked_add(transient)));
+        total.ok_or_else(paged_size_overflow)
+    }
+}
+
 /// One Mamba2 mixer.
 #[derive(Clone)]
 pub struct Mamba2Layer {

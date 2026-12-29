@@ -12,7 +12,7 @@ pub(crate) use self::estimate::estimate_path_paged_kv_bytes;
 pub(crate) use self::estimate::estimate_path_paged_kv_bytes_checked;
 pub use self::estimate::{
     resolve_path_paged_kv_auto, validate_and_resolve_path_paged_kv_gemma4,
-    validate_path_paged_kv_gemma4,
+    validate_path_paged_kv_gemma4, validate_path_paged_kv_nemotron_h,
 };
 use self::radix::PagedRadixCache;
 use super::ServeConfig;
@@ -222,6 +222,12 @@ pub fn paged_raw_bytes(model: &LlamaModel, kv: &KvCacheConfig, slots: usize, rad
     } else {
         0
     };
+    if let Some(nh) = &model.nemotron_h
+        && nh.is_mamba_stack()
+    {
+        return nh.paged_mamba_bytes(kv.prefill_chunk.unwrap_or_default().max(1))
+            .and_then(|mamba| mamba.budget(slots, radix)).unwrap_or(usize::MAX);
+    }
     let per_slot_extra = PagedPoolGeometry::recurrent_slot_bytes(model)
         .saturating_add(PagedPoolGeometry::swa_slot_bytes(model, kv));
     let extra = per_slot_extra.saturating_mul(slots.saturating_add(radix));
@@ -306,6 +312,13 @@ pub(crate) fn precheck_loaded_paged_kv_model(
 ) -> Result<KvCacheConfig> {
     if !cfg.paged_kv {
         return Ok(cfg.kv_config);
+    }
+    if let Some(nh) = &model.nemotron_h
+        && nh.is_mamba_stack()
+    {
+        crate::kvcache::pool::check_nemotron_h_paged_mode(
+            nh.layers.iter().any(|b| b.attn_ref().is_some()), model.exec_mode, &cfg.kv_config,
+        )?;
     }
     let Some(g4) = &model.gemma4 else {
         return Ok(cfg.kv_config);

@@ -168,9 +168,8 @@ pub(super) fn write_tiny_lfm2_gguf(path: &Path, moe: bool) -> Result<()> {
 
 /// Write a tiny synthetic `nemotron_h` (Mamba2) GGUF to confirm it remains refused.
 pub(super) fn write_tiny_nemotron_h_mamba_gguf(path: &Path) -> Result<()> {
-    let (d, h, ps, g, n, k, nh, nkv, hd, v) = (32, 4, 8, 2, 16, 4, 4, 2, 8, 48);
+    let (d, h, ps, g, n, k, nh, hd, v) = (32, 4, 8, 2, 16, 4, 4, 8, 48);
     let (di, cd) = (h * ps, h * ps + 2 * g * n);
-    let pat = "MA";
     let md = vec![
         ("general.architecture".into(), Value::String("nemotron_h".into())),
         ("nemotron_h.block_count".into(), Value::U32(2)),
@@ -178,7 +177,7 @@ pub(super) fn write_tiny_nemotron_h_mamba_gguf(path: &Path) -> Result<()> {
         ("nemotron_h.embedding_length".into(), Value::U32(d as u32)),
         ("nemotron_h.feed_forward_length".into(), Value::Array(ArrayValue::U32(vec![0, 0]))),
         ("nemotron_h.attention.head_count".into(), Value::U32(nh as u32)),
-        ("nemotron_h.attention.head_count_kv".into(), Value::Array(ArrayValue::U32(vec![0, nkv as u32]))),
+        ("nemotron_h.attention.head_count_kv".into(), Value::Array(ArrayValue::U32(vec![0, 0]))),
         ("nemotron_h.attention.key_length".into(), Value::U32(hd as u32)),
         ("nemotron_h.attention.value_length".into(), Value::U32(hd as u32)),
         ("nemotron_h.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-5)),
@@ -202,24 +201,17 @@ pub(super) fn write_tiny_nemotron_h_mamba_gguf(path: &Path) -> Result<()> {
     add("token_embd.weight".into(), &[v, d], 0.0);
     add("output_norm.weight".into(), &[d], 1.0);
     add("output.weight".into(), &[v, d], 0.0);
-    for (i, ch) in pat.chars().enumerate() {
+    for i in 0..2 {
         let nm = |s: &str| format!("blk.{i}.{s}");
         add(nm("attn_norm.weight"), &[d], 1.0);
-        if ch == 'M' {
-            add(nm("ssm_in.weight"), &[di + cd + h, d], 0.0);
-            add(nm("ssm_conv1d.weight"), &[cd, k], 0.0);
-            add(nm("ssm_conv1d.bias"), &[cd], 0.0);
-            add(nm("ssm_dt.bias"), &[h], -0.5);
-            add(nm("ssm_a"), &[h, 1], -1.0);
-            add(nm("ssm_d"), &[h, 1], 1.0);
-            add(nm("ssm_norm.weight"), &[g, di / g], 1.0);
-            add(nm("ssm_out.weight"), &[d, di], 0.0);
-        } else {
-            add(nm("attn_q.weight"), &[nh * hd, d], 0.0);
-            add(nm("attn_k.weight"), &[nkv * hd, d], 0.0);
-            add(nm("attn_v.weight"), &[nkv * hd, d], 0.0);
-            add(nm("attn_output.weight"), &[d, nh * hd], 0.0);
-        }
+        add(nm("ssm_in.weight"), &[di + cd + h, d], 0.0);
+        add(nm("ssm_conv1d.weight"), &[cd, k], 0.0);
+        add(nm("ssm_conv1d.bias"), &[cd], 0.0);
+        add(nm("ssm_dt.bias"), &[h], -0.5);
+        add(nm("ssm_a"), &[h, 1], -1.0);
+        add(nm("ssm_d"), &[h, 1], 1.0);
+        add(nm("ssm_norm.weight"), &[g, di / g], 1.0);
+        add(nm("ssm_out.weight"), &[d, di], 0.0);
     }
     let mut w = GgufWriter::new(File::create(path).map_err(|e| Error::Io(e.to_string()))?, &md, specs)?;
     for b in &blobs {

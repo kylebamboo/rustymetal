@@ -14,8 +14,10 @@ pub const SEALED_BLOCK_ROWS: usize = reference::tq4::SEAL_ROWS;
 /// Attention / state memory span of one logical decoder cache slot.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum KvSpanKind {
-    /// Constant-size recurrent / SSM / shortconv / non-KV layer (zero KV rows).
+    /// Constant-size recurrent / SSM / shortconv layer (zero KV rows).
     RecurrentState,
+    /// Stateless feed-forward layer (zero KV rows).
+    Stateless,
     /// Bounded causal sliding-window (or disjoint local chunk) attention of width `W` tokens.
     SlidingWindow(usize),
     /// Unbounded causal full-context global attention.
@@ -61,7 +63,7 @@ impl KvLayerTopology {
     /// - `SlidingWindow(W)` bypasses sparse routing when `W / 64 <= top_k + sinks + tail`.
     pub const fn bypasses_sparse_routing(self, top_k: usize, sinks: usize, tail: usize) -> bool {
         match self.span {
-            KvSpanKind::RecurrentState => true,
+            KvSpanKind::RecurrentState | KvSpanKind::Stateless => true,
             KvSpanKind::SlidingWindow(w) => {
                 (w / SEALED_BLOCK_ROWS) <= top_k.saturating_add(sinks).saturating_add(tail)
             }
@@ -306,7 +308,10 @@ fn derive_layers(model: &LlamaModel) -> Vec<KvLayerTopology> {
                     head_dim: model.config.head_dim,
                     rotary_dim,
                 },
-                None => recurrent_layer(),
+                None if matches!(blk.mixer, crate::nemotron_h::NhMixer::Mamba(_) | crate::nemotron_h::NhMixer::Conv(_)) => {
+                    recurrent_layer()
+                }
+                None => KvLayerTopology { span: KvSpanKind::Stateless, ..recurrent_layer() },
             })
             .collect();
     }

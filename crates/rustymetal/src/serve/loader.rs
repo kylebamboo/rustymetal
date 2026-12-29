@@ -232,7 +232,10 @@ impl ModelEntryConfig {
     #[doc(hidden)]
     pub fn validate_paged_kv_startup(&self) -> Result<()> {
         match self.path.as_deref() {
-            Some(path) => super::paged::validate_path_paged_kv_gemma4(path, &self.serve),
+            Some(path) => {
+                super::paged::validate_path_paged_kv_gemma4(path, &self.serve)?;
+                super::paged::validate_path_paged_kv_nemotron_h(path, &self.serve, self.exec_mode)
+            }
             None => Ok(()),
         }
     }

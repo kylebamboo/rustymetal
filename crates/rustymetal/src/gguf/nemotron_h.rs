@@ -140,6 +140,98 @@ impl<'a> TensorReader<'a> {
     }
 }
 
+fn mamba_config(name: &str, need: &impl Fn(&str) -> Result<usize>, eps: f32) -> Result<Mamba2Config> {
+    let inner = need("ssm.inner_size")?;
+    let heads = need("ssm.time_step_rank")?;
+    if heads == 0 || !inner.is_multiple_of(heads) {
+        return Err(md_err(format!("{name}.ssm.inner_size {inner} is not a multiple of ssm.time_step_rank {heads}")));
+    }
+    let cfg = Mamba2Config {
+        heads, head_dim: inner / heads, state: need("ssm.state_size")?, groups: need("ssm.group_count")?,
+        conv_kernel: need("ssm.conv_kernel")?, eps,
+    };
+    cfg.validate()?;
+    // Validate widths before the GGUF loader uses them for count-dependent tensors and taps.
+    crate::mamba2::MambaPagedBytes::for_layers(std::iter::once(&cfg), 1)?;
+    Ok(cfg)
+}
+
+fn block_kind(kv_heads: usize, ff: usize, moe: bool) -> NhKind {
+    match (kv_heads, ff) {
+        (0, 0) => NhKind::Mamba,
+        (0, _) if moe => NhKind::Moe,
+        (0, _) => NhKind::Mlp,
+        _ => NhKind::Attention, // A mixed attention plus FFN block is refused by both callers.
+    }
+}
+
+/// Bounded decoder-body geometry for the Nemotron-H paged header estimate.
+pub(crate) struct NemotronHPagedHeader {
+    pub(crate) attention_layers: usize,
+    pub(crate) kv_heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) mamba_layers: usize,
+    pub(crate) mamba: Mamba2Config,
+}
+
+pub(crate) fn nemotron_h_paged_header(h: &super::Header, arch: &str) -> Result<NemotronHPagedHeader> {
+    const MAX_LAYERS: usize = 4096;
+    let get = |name: &str| {
+        let key = format!("{arch}.{name}");
+        h.metadata.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+    };
+    let usize_value = |name: &str| get(name).and_then(super::Value::as_u64).and_then(|n| usize::try_from(n).ok());
+    let need = |name: &str| usize_value(name).ok_or_else(|| md_err(format!("missing or invalid {arch}.{name}")));
+    let raw_layers = need("block_count")?;
+    if raw_layers > MAX_LAYERS {
+        return Err(md_err(format!("Nemotron-H paged KV block_count {raw_layers} exceeds {MAX_LAYERS}")));
+    }
+    let layers = raw_layers.checked_sub(usize_value("nextn_predict_layers").unwrap_or(0))
+        .filter(|&n| n > 0).ok_or_else(|| md_err("block_count must exceed nextn_predict_layers"))?;
+    let per_layer = |name: &str| -> Result<Vec<usize>> {
+        if let Some(n) = usize_value(name) {
+            return Ok(vec![n; layers]);
+        }
+        let a = get(name).and_then(super::Value::as_array)
+            .ok_or_else(|| md_err(format!("{arch}.{name} must be an integer or integer array")))?;
+        (0..layers).map(|i| {
+            a.u64_at(i).and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| md_err(format!("{arch}.{name}[{i}] is missing, invalid or overflows")))
+        }).collect()
+    };
+    let heads = per_layer("attention.head_count")?;
+    let kv = per_layer("attention.head_count_kv")?;
+    let ff = per_layer("feed_forward_length")?;
+    let mut attention_layers = 0;
+    let mut mamba_layers = 0;
+    let mut geometry = None;
+    for ((h, kv), ff) in heads.into_iter().zip(kv).zip(ff) {
+        if kv > 0 && ff > 0 {
+            return Err(Error::Unsupported(format!("{arch}: a block with both attention heads and a feed-forward size")));
+        }
+        match block_kind(kv, ff, arch == "nemotron_h_moe") {
+            NhKind::Attention => {
+                if h == 0 || !h.is_multiple_of(kv) || geometry.is_some_and(|g| g != (h, kv)) {
+                    return Err(Error::Unsupported(format!("{arch}: paged KV requires uniform GQA attention heads")));
+                }
+                geometry = Some((h, kv));
+                attention_layers += 1;
+            }
+            NhKind::Mamba => mamba_layers += 1,
+            _ => {}
+        }
+    }
+    let (heads, kv_heads) = geometry.unwrap_or((1, 1));
+    let head_dim = usize_value("attention.key_length")
+        .or_else(|| usize_value("embedding_length").map(|d| d / heads))
+        .filter(|&d| d > 0).ok_or_else(|| md_err("cannot tell the attention head size"))?;
+    if usize_value("attention.value_length").is_some_and(|v| v != head_dim) {
+        return Err(Error::Unsupported("Nemotron-H value head size != key head size".into()));
+    }
+    let mamba = mamba_config(arch, &need, 0.0)?;
+    Ok(NemotronHPagedHeader { attention_layers, kv_heads, head_dim, mamba_layers, mamba })
+}
+
 impl Gguf {
     /// Per-layer integers: a scalar repeated, or an array of `layers` entries.
     pub(super) fn per_layer(&self, key: &str, layers: usize) -> Result<Option<Vec<usize>>> {
@@ -169,13 +261,7 @@ impl Gguf {
             return Err(md_err(format!("{name}: expert_count {experts} does not match the architecture")));
         }
         let kinds: Vec<NhKind> = (0..layers)
-            .map(|i| match (kv[i], ff[i]) {
-                (0, 0) => NhKind::Mamba,
-                (_, 0) => NhKind::Attention,
-                (0, _) if experts > 0 => NhKind::Moe,
-                (0, _) => NhKind::Mlp,
-                _ => NhKind::Attention, // refused below: a block is one mixer
-            })
+            .map(|i| block_kind(kv[i], ff[i], experts > 0))
             .collect();
         if (0..layers).any(|i| kv[i] > 0 && ff[i] > 0) {
             return Err(Error::Unsupported(format!("{name}: a block with both attention heads and a feed-forward size")));
@@ -188,14 +274,8 @@ impl Gguf {
         if self.usize_key(&k("attention.value_length"))?.is_some_and(|v| v != head_dim) {
             return Err(Error::Unsupported("Nemotron-H value head size != key head size".into()));
         }
-        let inner = need("ssm.inner_size")?;
-        let mamba_heads = need("ssm.time_step_rank")?;
-        if mamba_heads == 0 || !inner.is_multiple_of(mamba_heads) {
-            return Err(md_err(format!("{} {inner} is not a multiple of ssm.time_step_rank {mamba_heads}", k("ssm.inner_size"))));
-        }
         let eps = self.f64_key(&k("attention.layer_norm_rms_epsilon"))?.or(self.f64_key(&k("attention.layer_norm_epsilon"))?).ok_or_else(|| md_err(format!("missing {}", k("attention.layer_norm_rms_epsilon"))))? as f32;
-        let mamba = Mamba2Config { heads: mamba_heads, head_dim: inner / mamba_heads, state: need("ssm.state_size")?, groups: need("ssm.group_count")?, conv_kernel: need("ssm.conv_kernel")?, eps };
-        mamba.validate()?;
+        let mamba = mamba_config(name, &need, eps)?;
         let top_k = if experts > 0 { self.per_layer(&k("expert_used_count"), layers)?.map(|v| v[0]).ok_or_else(|| md_err(format!("missing {}", k("expert_used_count"))))? } else { 0 };
         if experts > 0 && (top_k == 0 || top_k > experts) {
             return Err(md_err(format!("expert_used_count {top_k} for {experts} experts")));

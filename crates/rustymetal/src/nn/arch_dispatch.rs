@@ -76,6 +76,9 @@ impl LlamaModel {
             caps.depth.native_batch_decode = NativeBatchKind::FallbackPerSlot;
         }
         if self.gemma4.as_ref().is_some_and(|g4| !g4.config.is_swa.iter().any(|&s| !s)) { caps.kv.supports_paged_kv = false; }
+        if self.nemotron_h.as_ref().is_some_and(|nh| nh.config.lfm2.is_none() && nh.config.attn_layer_count() == 0) {
+            caps.kv.supports_paged_kv = false;
+        }
         if let Some(g5) = &self.glm5 {
             if g5.config.loop_cfg.is_some() {
                 caps.depth.depth_kind = DepthKind::LoopedCore;

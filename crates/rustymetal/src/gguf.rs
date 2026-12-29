@@ -46,6 +46,16 @@ mod lfm2;
 mod nemochonk;
 pub(crate) mod nemochonk_sidecar;
 mod nemotron_h;
+pub(crate) use nemotron_h::nemotron_h_paged_header;
+
+/// Validate header-only entry to a single-file model or the first shard of a split model.
+pub(crate) fn validate_primary_header(path: &std::path::Path, h: &Header) -> Result<()> {
+    let (count, _) = split::primary_split_meta(path, h)?;
+    if let Some(count) = count.filter(|&count| count > 1) {
+        split::split_shard1_parts(path, count)?;
+    }
+    Ok(())
+}
 mod gpt_oss;
 mod hybrid;
 mod inkling2;
@@ -350,6 +360,21 @@ impl ArrayValue {
     pub fn as_bools(&self) -> Option<&[bool]> {
         match self {
             ArrayValue::Bool(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Read one non-negative integer without widening or cloning the full array.
+    pub(crate) fn u64_at(&self, i: usize) -> Option<u64> {
+        match self {
+            Self::U8(v) => v.get(i).map(|&n| u64::from(n)),
+            Self::U16(v) => v.get(i).map(|&n| u64::from(n)),
+            Self::U32(v) => v.get(i).map(|&n| u64::from(n)),
+            Self::U64(v) => v.get(i).copied(),
+            Self::I8(v) => u64::try_from(*v.get(i)?).ok(),
+            Self::I16(v) => u64::try_from(*v.get(i)?).ok(),
+            Self::I32(v) => u64::try_from(*v.get(i)?).ok(),
+            Self::I64(v) => u64::try_from(*v.get(i)?).ok(),
             _ => None,
         }
     }

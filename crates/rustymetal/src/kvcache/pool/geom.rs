@@ -13,6 +13,20 @@ use crate::{Device, Dtype, Error, ExecMode, Result};
 /// Pinned refusal string for non-eligible recurrent architectures (e.g. Nemotron-H Mamba2, Qwen4).
 pub(crate) const ERR_RECURRENT_UNSUPPORTED: &str =
     "paged_kv: model has recurrent state; paged KV is not supported";
+/// Pinned refusal string for Nemotron-H paged modes outside this Exact slice.
+pub(crate) const ERR_NEMOTRON_H_DENSE_EXACT: &str =
+    "--paged-kv: Nemotron-H requires Exact execution and dense unquantised KV";
+
+pub(crate) fn check_nemotron_h_paged_mode(has_attention: bool, mode: ExecMode, kv: &KvCacheConfig) -> Result<()> {
+    if !has_attention {
+        return Err(Error::Unsupported(ERR_RECURRENT_UNSUPPORTED.into()));
+    }
+    if mode != ExecMode::Exact || kv.quant.is_some() || kv.dyadic_sparse.is_some() {
+        return Err(Error::Unsupported(ERR_NEMOTRON_H_DENSE_EXACT.into()));
+    }
+    Ok(())
+}
+
 /// Pinned refusal string for Gemma 4 PLE / KV-sharing models (`E2B` / `E4B`).
 pub(crate) const ERR_GEMMA4_PLE_OR_KV_SHARING: &str =
     "--paged-kv: Gemma 4 PLE / KV-sharing models are not supported in paged serve yet";
@@ -98,7 +112,6 @@ impl PagedPoolGeometry {
             || model.glm5.is_some()
             || model.nemochonk.is_some()
             || model.deepseek41.is_some()
-            || model.nemotron_h.as_ref().is_some_and(|nh| nh.is_mamba_stack())
             || model.layers.iter().any(|l| !matches!(l.mixer, Mixer::Attention(_) | Mixer::Linear(_)));
         if unsupported_recurrent {
             return Err(Error::Unsupported(ERR_RECURRENT_UNSUPPORTED.into()));
@@ -116,6 +129,11 @@ impl PagedPoolGeometry {
             if cfg.window.is_some() || cfg.sinks > 0 || model.config.sliding_window.is_some() {
                 return Err(Error::Unsupported("paged_kv: only full-mode non-quantised KV is supported".into()));
             }
+        }
+        if let Some(nh) = &model.nemotron_h
+            && nh.is_mamba_stack()
+        {
+            check_nemotron_h_paged_mode(nh.layers.iter().any(|b| b.attn_ref().is_some()), model.exec_mode, cfg)?;
         }
         let is_gemma4 = model.gemma4.is_some();
         let non_full_model = !is_gemma4
@@ -167,7 +185,7 @@ impl PagedPoolGeometry {
                     layer_to_swa.push(None);
                     paged_layers += 1;
                 }
-                KvSpanKind::RecurrentState => {
+                KvSpanKind::RecurrentState | KvSpanKind::Stateless => {
                     layer_to_pool.push(None);
                     layer_to_swa.push(None);
                 }
@@ -186,7 +204,7 @@ impl PagedPoolGeometry {
             }
         }
         let recurrent_layers: Vec<usize> = if let Some(nh) = &model.nemotron_h {
-            nh.conv_layer_indices()
+            nh.recurrent_layer_indices()
         } else {
             model
                 .layers
@@ -245,7 +263,11 @@ impl PagedPoolGeometry {
     /// stateless models). Mirrors `linear::state_estimate` and `nemotron_h::state_estimate`.
     pub fn recurrent_slot_bytes(model: &LlamaModel) -> usize {
         if let Some(nh) = &model.nemotron_h {
-            return nh.lfm2_recurrent_slot_bytes(model.config.hidden_size);
+            return if nh.is_mamba_stack() {
+                nh.paged_mamba_bytes(1).map_or(usize::MAX, |b| b.state_bytes())
+            } else {
+                nh.lfm2_recurrent_slot_bytes(model.config.hidden_size)
+            };
         }
         let dt = model.activation_dtype();
         model.layers.iter().fold(0usize, |acc, l| match &l.mixer {

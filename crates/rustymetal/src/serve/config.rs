@@ -255,6 +255,7 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         }
         if let Some(path) = entry.path.as_deref() {
             super::paged::validate_and_resolve_path_paged_kv_gemma4(path, &mut entry.serve)?;
+            super::paged::validate_path_paged_kv_nemotron_h(path, &entry.serve, entry.exec_mode)?;
         }
         validate_paged_kv_config(
             &entry.serve,

@@ -7,13 +7,13 @@ use super::configured_pool_blocks;
 use crate::gguf::{Header, Value};
 use crate::json::Json;
 use crate::kvcache::pool::{
-    ERR_GEMMA4_DENSE_ONLY, ERR_GEMMA4_PLE_OR_KV_SHARING, gdn_recurrent_bytes,
+    ERR_GEMMA4_DENSE_ONLY, ERR_GEMMA4_PLE_OR_KV_SHARING, check_nemotron_h_paged_mode, gdn_recurrent_bytes,
     shortconv_recurrent_bytes, swa_ring_layer_bytes,
 };
 use crate::kvcache::tq4::paged_sealed;
 use crate::kvcache::{KV_BLOCK_SIZE, KvCacheConfig, KvQuant, PagedKvPool, paged_swa_ring_rows};
 use crate::nn::{Config, is_gemma4_hf_config};
-use crate::{Device, Dtype, Error, Result};
+use crate::{Device, Dtype, Error, ExecMode, Result};
 use std::path::Path;
 
 /// Upper bound on GGUF `block_count` before calling allocating `Gguf::model_config()` for
@@ -206,6 +206,29 @@ pub fn validate_and_resolve_path_paged_kv_gemma4(path: &Path, cfg: &mut super::S
     check_gemma4_paged_kv_rules(has_ple_or_kv_sharing, shared_k_eq_v, &cfg.kv_config)?;
     if cfg.kv_config.quant == Some(KvQuant::Auto) {
         cfg.kv_config.quant = None;
+    }
+    Ok(())
+}
+
+/// Header-only Nemotron-H paged eligibility before generic quantized-mode checks.
+#[doc(hidden)]
+pub fn validate_path_paged_kv_nemotron_h(path: &Path, cfg: &super::ServeConfig, mode: ExecMode) -> Result<()> {
+    if !cfg.paged_kv || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) {
+        return Ok(());
+    }
+    let Ok(h) = crate::gguf::parse_header_from_file(path) else {
+        return Ok(());
+    };
+    if let Some(arch @ ("nemotron_h" | "nemotron_h_moe")) =
+        hdr_get(&h, "general.architecture").and_then(Value::as_str)
+    {
+        let info = crate::gguf::validate_primary_header(path, &h)
+            .and_then(|()| crate::gguf::nemotron_h_paged_header(&h, arch))
+            .map_err(|err| match err {
+            Error::Format(msg) => Error::InvalidArgument(msg),
+            other => other,
+        })?;
+        check_nemotron_h_paged_mode(info.attention_layers > 0, mode, &cfg.kv_config)?;
     }
     Ok(())
 }
@@ -484,6 +507,23 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
         let dt = g4_kv.store_dt(hdr_emb_dt(&h, path));
         let (n_glo, hkv_glo, hd_glo, swa_per_slot) = gemma4_gguf_header_paged_dims(&h, &g4_kv, dt)?;
         return Ok(Some(estimate_pool_bytes(n_glo, hkv_glo, hd_glo, dt, swa_per_slot, ctx_size, slots, &g4_kv, fast_gpu)));
+    }
+    if let Some(arch @ ("nemotron_h" | "nemotron_h_moe")) = arch {
+        crate::gguf::validate_primary_header(path, &h)?;
+        let info = crate::gguf::nemotron_h_paged_header(&h, arch)?;
+        let mode = if fast_gpu { ExecMode::Fast } else { ExecMode::Exact };
+        check_nemotron_h_paged_mode(info.attention_layers > 0, mode, kv_cfg)?;
+        let dt = kv_cfg.store_dt(hdr_emb_dt(&h, path));
+        let chunk = kv_cfg.prefill_chunk.unwrap_or_default().max(1);
+        let mamba = crate::mamba2::MambaPagedBytes::for_layers(
+            std::iter::repeat_n(&info.mamba, info.mamba_layers), chunk,
+        )?;
+        let radix = slots.saturating_mul(6).clamp(6, 16);
+        let bytes = estimate_pool_bytes(
+            info.attention_layers, info.kv_heads, info.head_dim, dt, 0, ctx_size, slots, kv_cfg, false,
+        );
+        return bytes.checked_add(mamba.budget(slots, radix)? as u64).map(Some)
+            .ok_or_else(|| Error::Format("Nemotron-H paged memory budget overflows".into()));
     }
     let block_count_ok = arch
         .and_then(|a| hdr_get(&h, &format!("{a}.block_count")))

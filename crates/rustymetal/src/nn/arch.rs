@@ -171,7 +171,7 @@ impl ArchId {
             honors_kv_reserve: !matches!(self, Self::Qwen4 | Self::NemoChonk | Self::DeepSeek41),
             supports_shared_kv_trunk: matches!(self, Self::Standard | Self::MiniCpm5),
             supports_context_shift: matches!(self, Self::Standard | Self::MiniCpm5 | Self::Nanbeige),
-            supports_paged_kv: matches!(self, Self::Standard | Self::MiniCpm5 | Self::Qwen35Hybrid | Self::Lfm2 | Self::Gemma4),
+            supports_paged_kv: matches!(self, Self::Standard | Self::MiniCpm5 | Self::Qwen35Hybrid | Self::Lfm2 | Self::Gemma4 | Self::NemotronH),
             forces_f32_residual: nh,
         };
         let ffn = FfnAxis {
@@ -254,7 +254,7 @@ mod tests {
             assert!(!id.canonical_label().is_empty(), "{id:?} empty label");
             if c.kv.has_recurrent_state {
                 assert!(!c.spec.supports_draft_model && !c.kv.supports_shared_kv_trunk && !c.kv.supports_context_shift, "{id:?}: recurrent invariant");
-                assert_eq!(c.kv.supports_paged_kv, matches!(id, ArchId::Qwen35Hybrid | ArchId::Lfm2), "{id:?}: recurrent paged_kv invariant");
+                assert_eq!(c.kv.supports_paged_kv, matches!(id, ArchId::Qwen35Hybrid | ArchId::Lfm2 | ArchId::NemotronH), "{id:?}: recurrent paged_kv invariant");
             }
             if c.kv.bypass_tq4_to_latent {
                 assert!(!c.kv.supports_kv_window_and_quant && matches!(c.kv.cache_kind, KvCacheKind::MlaLatent | KvCacheKind::HybridMlaRecurrent), "{id:?}: MLA invariant");

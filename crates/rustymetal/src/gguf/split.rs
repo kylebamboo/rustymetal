@@ -245,7 +245,7 @@ fn insert_split_name(names: &mut HashSet<String>, index_bytes: &mut usize, name:
     Ok(())
 }
 
-fn primary_split_meta(path: &Path, header: &Header) -> Result<(Option<usize>, Option<usize>)> {
+pub(super) fn primary_split_meta(path: &Path, header: &Header) -> Result<(Option<usize>, Option<usize>)> {
     let split_no = header_usize(header, "split.no")?;
     let mut split_count = header_usize(header, "split.count")?;
     let split_total = header_usize(header, "split.tensors.count")?;

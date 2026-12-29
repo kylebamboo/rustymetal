@@ -15,6 +15,9 @@ mod paged_hybrid_fixtures;
 mod paged_hybrid_recurrent;
 mod paged_kv_core;
 
+#[path = "../../support/paged_nemotron_h.rs"]
+mod paged_nemotron_h_fixture;
+
 use reference::rng::Rng;
 use rustymetal::kvcache::{BlockAllocator, PagedKvPool};
 use rustymetal::nn::LlamaModel;

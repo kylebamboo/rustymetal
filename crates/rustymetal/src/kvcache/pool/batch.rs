@@ -403,7 +403,14 @@ impl<'a> PagedBatchWriteTx<'a> {
 
     /// Verify in-place pool donation, evaluate `roots` + all pending pool planes in one `eval`,
     /// commit pool + all `seq.blocks`/`seq.len`, and only then release superseded CoW blocks.
-    pub fn commit_with_roots(mut self, roots: &[&Array]) -> Result<()> {
+    pub fn commit_with_roots(self, roots: &[&Array]) -> Result<()> {
+        self.commit_with_block_roots(roots, Vec::new())
+    }
+
+    /// Materialize block groups inside the dense transaction, after commit validation.
+    /// Pending writes target invisible append rows or reserved CoW blocks. An error discards
+    /// their logical publication along with every staged recurrent state.
+    pub(crate) fn commit_with_block_roots(mut self, roots: &[&Array], blocks: Vec<Vec<Array>>) -> Result<()> {
         let any_writes = self.slots.iter().any(|s| s.t > 0);
         if any_writes && !self.written_layers.iter().all(|&w| w) {
             return Err(Error::InvalidArgument(
@@ -464,6 +471,9 @@ impl<'a> PagedBatchWriteTx<'a> {
                 if !self.pool.k_pool[l].paged_donatable() || !self.pool.v_pool[l].paged_donatable() {
                     return Err(Error::InvalidArgument(don_err.into()));
                 }
+            }
+            for block in blocks {
+                crate::eval(&block.iter().collect::<Vec<_>>())?;
             }
             let mut refs: Vec<&Array> = Vec::with_capacity(roots.len() + self.pool.layers * 4);
             refs.extend_from_slice(roots);

@@ -1,14 +1,4 @@
-//! Single-graph paged KV forward bridge for LFM2 / LFM2-MoE (`ArchId::Lfm2`).
-//!
-//! Runs `B >= 1` ragged sequences on [`NemotronHExtra`] when `nh.config.lfm2.is_some()` (refusing
-//! Mamba2 `NemotronH` stacks):
-//! - Keeps the `F32` residual stream (`x.try_astype(F32)`) over `F32` / `BF16` / `F16` paged KV
-//!   planes (`f32_kv{bf16,f16}` dense/flash/fast/sealed kernels).
-//! - Compacts attention blocks onto `0..num_attn_layers` via [`PagedPoolGeometry`].
-//! - Runs per-slot [`crate::lfm2::ShortConv`] (`NhMixer::Conv`) and stages updated
-//!   [`crate::linear::LinearState`]s atomically inside [`crate::kvcache::PagedBatchWriteTx`].
-//! - Matches contiguous `nemotron_h::forward_hidden` at `0-ULP` (`to_bits()`) in `Exact` dense mode
-//!   on GPU and CPU (`AttnImpl::Exact` and `AttnImpl::Flash`).
+//! Paged KV forward for LFM2 and Exact Nemotron-H single-mixer blocks.
 
 use super::{NemotronHExtra, NhMixer};
 use crate::kvcache::pool::PagedSpillRouteLayer;
@@ -17,7 +7,7 @@ use crate::nn::{LlamaModel, RmsNorm};
 use crate::{Array, BinaryOp, Device, Dtype, Error, ExecMode, Result};
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn forward_batch_tokens_paged_lfm2(
+pub(crate) fn forward_batch_tokens_paged_nh(
     model: &LlamaModel,
     nh: &NemotronHExtra,
     geom: &PagedPoolGeometry,
@@ -28,11 +18,7 @@ pub(crate) fn forward_batch_tokens_paged_lfm2(
     bypass_sparse: Option<&[bool]>,
     spill_routes: Option<&[Vec<Option<PagedSpillRouteLayer>>]>,
 ) -> Result<Vec<Array>> {
-    if nh.is_mamba_stack() {
-        return Err(Error::Unsupported(
-            "paged_kv: model has recurrent state; paged KV is not supported".into(),
-        ));
-    }
+    let lfm2 = nh.config.lfm2.is_some();
     if model.active_adapter().is_some() {
         return Err(Error::Unsupported(format!(
             "LoRA adapters are not yet supported on {} models",
@@ -80,17 +66,14 @@ pub(crate) fn forward_batch_tokens_paged_lfm2(
     let mut cursor = 0usize;
     for (&toks, &off) in slot_tokens.iter().zip(&start_lens) {
         let m = toks.len();
-        let off32 = u32::try_from(off)
-            .map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
-        rope_tables.push(crate::rope::scaled_tables(
-            off32,
-            m,
-            c.head_dim,
-            c.rope_theta,
-            &crate::rope::Scaling::None,
-            u64::from(off32) + m as u64,
-            dev,
-        )?);
+        if lfm2 {
+            let off32 = u32::try_from(off)
+                .map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
+            rope_tables.push(crate::rope::scaled_tables(
+                off32, m, c.head_dim, c.rope_theta, &crate::rope::Scaling::None,
+                u64::from(off32) + m as u64, dev,
+            )?);
+        }
         spans.push((cursor, cursor + m, m));
         flat_tokens.extend_from_slice(toks);
         cursor += m;
@@ -102,8 +85,10 @@ pub(crate) fn forward_batch_tokens_paged_lfm2(
     let mut x = model
         .embed
         .forward(&flat_tokens, dev)?
-        .try_reshape(&[1, m_tot, c.hidden_size])?
-        .try_astype(Dtype::F32)?;
+        .try_reshape(&[1, m_tot, c.hidden_size])?;
+    if lfm2 {
+        x = x.try_astype(Dtype::F32)?;
+    }
     let dt = x.dtype();
     let can_fast_add_norm = model.exec_mode == ExecMode::Fast
         && dev == Device::Gpu
@@ -119,26 +104,41 @@ pub(crate) fn forward_batch_tokens_paged_lfm2(
     };
 
     let mut next_h: Option<Array> = None;
+    let materialize = !lfm2;
+    let mut staged_blocks = Vec::new();
     for (i, blk) in nh.layers.iter().enumerate() {
         let h = match next_h.take() {
             Some(h_pre) => h_pre,
             None => blk.norm.forward(&x)?,
         };
+        let mut block_roots = Vec::new();
         let out = match &blk.mixer {
-            NhMixer::Conv(m) => {
+            mixer @ (NhMixer::Conv(_) | NhMixer::Mamba(_)) => {
+                let mut forward_slot = |s, rows: &Array| -> Result<Array> {
+                    let prev = tx.linear_state(s, i);
+                    let (y, state) = match mixer {
+                        NhMixer::Conv(m) => m.forward(rows, prev, mm)?,
+                        NhMixer::Mamba(m) => {
+                            let (y, mut state) = m.forward(rows, prev, mm)?;
+                            // The scan view shares a packed [state | y] output. Only state is persistent.
+                            state.s = state.s.try_copy()?;
+                            (y, state)
+                        }
+                        _ => unreachable!(),
+                    };
+                    if materialize {
+                        block_roots.extend([state.conv.clone(), state.s.clone()]);
+                    }
+                    tx.set_linear_state(s, i, state)?;
+                    Ok(y)
+                };
                 if b == 1 {
-                    let prev = tx.linear_state(0, i);
-                    let (y0, st) = m.forward(&h, prev, mm)?;
-                    tx.set_linear_state(0, i, st)?;
-                    y0
+                    forward_slot(0, &h)?
                 } else {
                     let mut parts = Vec::with_capacity(b);
                     for (s, &(lo, hi, _)) in spans.iter().enumerate() {
                         let h_s = h.try_slice(1, lo, hi)?;
-                        let prev = tx.linear_state(s, i);
-                        let (y_s, st) = m.forward(&h_s, prev, mm)?;
-                        tx.set_linear_state(s, i, st)?;
-                        parts.push(y_s);
+                        parts.push(forward_slot(s, &h_s)?);
                     }
                     let refs: Vec<&Array> = parts.iter().collect();
                     Array::try_concatenate(&refs, 1)?
@@ -150,7 +150,7 @@ pub(crate) fn forward_batch_tokens_paged_lfm2(
                     .get(i)
                     .copied()
                     .flatten()
-                    .ok_or_else(|| Error::Internal(format!("missing pool_layer mapping for LFM2 attention block {i}")))?;
+                    .ok_or_else(|| Error::Internal(format!("missing pool_layer mapping for attention block {i}")))?;
                 let qkv = a.qkv.forward_with(&h, mm)?;
                 let [yq, yk, yv] = qkv.as_slice() else {
                     return Err(Error::Internal(format!("{} qkv yields three outputs", nh.config.label())));
@@ -162,15 +162,17 @@ pub(crate) fn forward_batch_tokens_paged_lfm2(
                 let mut owned_qkv = Vec::with_capacity(b);
                 let mut pre_rope = Vec::new();
                 for (s, &(lo, hi, _)) in spans.iter().enumerate() {
-                    let (cos_s, sin_s) = &rope_tables[s];
                     let pre_q = q_normed
                         .try_slice(1, lo, hi)?
                         .try_transpose(&[0, 2, 1, 3])?;
-                    let q_s = pre_q.try_rope(cos_s, sin_s, false)?;
                     let pre_k = k_normed
                         .try_slice(1, lo, hi)?
                         .try_transpose(&[0, 2, 1, 3])?;
-                    let k_s = pre_k.try_rope(cos_s, sin_s, false)?;
+                    let (q_s, k_s) = if let Some((cos, sin)) = rope_tables.get(s) {
+                        (pre_q.try_rope(cos, sin, false)?, pre_k.try_rope(cos, sin, false)?)
+                    } else {
+                        (pre_q.clone(), pre_k.clone())
+                    };
                     if sparse_paged {
                         pre_rope.push((pre_q, pre_k));
                     }
@@ -211,10 +213,11 @@ pub(crate) fn forward_batch_tokens_paged_lfm2(
                 f.forward_with(&h.try_reshape(&[m_tot, c.hidden_size])?, mm)?
                     .try_reshape(&[1, m_tot, c.hidden_size])?
             }
-            NhMixer::Mamba(_) | NhMixer::Mlp { .. } | NhMixer::Moe(_) => {
-                return Err(Error::Unsupported(
-                    "paged_kv: model has recurrent state; paged KV is not supported".into(),
-                ));
+            NhMixer::Mlp { up, down } => down.forward_with(&super::relu_sq(&up.forward_with(&h, mm)?)?, mm)?,
+            NhMixer::Moe(m) => {
+                let _reap_blk = crate::prune::reap_collect::enter_block(i);
+                m.forward(&h.try_reshape(&[m_tot, c.hidden_size])?, mm)?
+                    .try_reshape(&[1, m_tot, c.hidden_size])?
             }
         };
         if can_fast_add_norm
@@ -230,6 +233,10 @@ pub(crate) fn forward_batch_tokens_paged_lfm2(
         } else {
             x = x.try_binary(&out.try_astype(dt)?, BinaryOp::Add)?;
         }
+        if materialize {
+            block_roots.push(x.clone());
+            staged_blocks.push(block_roots);
+        }
     }
 
     let per_slot = crate::nn::paged_forward::slice_and_project_paged_logits(
@@ -240,6 +247,6 @@ pub(crate) fn forward_batch_tokens_paged_lfm2(
         m_tot,
     )?;
     let root_refs: Vec<&Array> = per_slot.iter().collect();
-    tx.commit_with_roots(&root_refs)?;
+    tx.commit_with_block_roots(&root_refs, staged_blocks)?;
     Ok(per_slot)
 }
