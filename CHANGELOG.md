@@ -5,13 +5,56 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ## [Unreleased]
 
+### Added
+
+- Slice 3 dyadic sparse sealed-KV GPU `sub16` routing, single-pass GPU summary sync, and cached
+  GPU per-block moments (`crates/kernels/src/msl/fast/dyadic_sub16_t1.metal`,
+  `crates/kernels/src/msl/fast/flash_decode_dyadic_tq4_t1.metal`,
+  `crates/rustymetal/src/kvcache/tq4/dyadic/{sub16_ops,metal_ops,attention,mod}.rs`,
+  `crates/rustymetal/src/offload/cli.rs`, `crates/rustymetal/examples/kv_quality/main.rs`):
+  - Adds single-pass GPU sync (`t1_tq4_dyadic_sync_range`) computing 4×16-token post-RoPE `F16`
+    sub-means and pre-RoPE `(kmean, km2, vmean)` `F32` block moments on GPU, cutting 128K Gemma 4
+    summary sync from `24.97 s` to `0.237 s` (`105×`).
+  - Caches per-block moments on GPU (`gpu_block_moments`) indexed directly by `ids[j]` inside
+    `t1_tq4_dyadic_attend` (`RxDyadicAttn` stays 44 bytes, `<= 3,174 B` SRAM, 0 spills), removing
+    the per-token `t1_tq4_dyadic_block_moments` dispatch and scratch buffer.
+  - Adds KV-head-shared multi-TG `sub16` routing (`t1_tq4_dyadic_score_sub16_kv`,
+    `t1_tq4_dyadic_res_lse`, `t1_tq4_dyadic_pool_lse`) supporting `1:1` / tile-grouped (`sub16`)
+    and `4:1` GQA Tail-Anchored LSE-Max (`sub16-g4`) alongside legacy `simhash`
+    (`DyadicRouterMode`, exposed via `--kv-sparse-router <sub16|sub16-g4|simhash>` in
+    `examples/kv_quality`). All 65 contiguous `t1_tq4_dyadic_*` pipelines pass `spillcheck --ratchet`
+    with 0 register spills.
+  - Live 128K Gemma 4 26B-A4B `Q4_0` snapshot decode tail: `k=32` mean KL `0.9445 -> 0.3742`
+    (`-60%`), max KL `7.959 -> 1.952` (`-75%`), `> 1 nat` `18/63 -> 6/63` at `71.8 tok/s` (within
+    `0.46 ms/tok` of legacy SimHash); `k=64` mean KL `0.3524`, max KL `1.746`, `90.5%` argmax
+    agreement (matching Dense TQ4) at `63.4 tok/s`.
+    [KV contract](docs/fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t1-metal-decode) ·
+    [Performance notes](docs/PERFORMANCE_NOTES.md#dyadic-sparse-sealed-kv-slice-3-128k-gemma-4-december-2026)
+
+- `examples/kv_quality` snapshot capture/replay, offline dyadic router ablations, and exact CPU
+  TQ4 oracle block-mass diagnostics (`--save-snapshot`, `--load-snapshot`, `--reuse-summaries` /
+  `--rebuild-summaries`, `--ablation`, `--diagnose-pos`, `--diagnose-out`, `--dump-kl`, with
+  4-phase decode-tail timing), backed by `#[doc(hidden)]` `KvCache` snapshot (`RMXKVSN1`), dyadic
+  summary sidecar (`RMXDYSM1`), ablation, and diagnostic helpers.
+  [CLI reference](docs/CLI_REFERENCE.md#52-benchmark--diagnostic-tools-rustymetal-subcommand--examples)
+
 ### Changed
+
+- `DyadicSparseConfig::new` (and `--kv-sparse-top-k` across CLIs) now defaults to
+  `DyadicRouterMode::Sub16` (previously `SimHash`) and `DyadicDeltaMode::Off` (previously
+  `DiagClamped`).
+  [KV contract](docs/fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t0-reference)
 
 - Eligible Q4_0 weights now map directly from their GGUF file and stream verbatim into SSD
   offload arenas. Copied weights use the same 18-byte block layout. Gemma 4 and DeepSeek-family
   fused expert weights copy both halves when a half starts outside Metal's 4-byte binding
   alignment. Exact arithmetic and the dedicated Fast decode schedule keep their existing order.
   [Mapped weights](docs/MAPPED_WEIGHTS.md)
+
+### Fixed
+
+- `KvCache::read_state_versioned_with_legacy` now invalidates cached dyadic sparse summaries on
+  state/snapshot restore (`crates/rustymetal/src/kvcache/persist.rs`).
 
 ## [0.5.3] - 2026-12-27
 

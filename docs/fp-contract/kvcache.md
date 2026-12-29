@@ -252,14 +252,15 @@ retains its existing dispatch; opt-in model-forward routing is defined under
   the block mean, then applies `R(-j)` to K only. The attention score rotates the
   pre-RoPE query by `R(t-j)` for a row and `R(t-p_bar)` for a summary. This uses
   physical positions across sinks, selected blocks, residual summaries, and the tail.
+- `DyadicSparseConfig::new(top_k)` defaults to `DyadicRouterMode::Sub16`,
+  `DyadicDeltaMode::Off`, `delta_max = 8.0`, and `tau_mass = 0.01`.
 - Summary key means use pairwise Dirichlet attenuation
   `sin(m*theta/2)/(m*sin(theta/2))`, with unity for `m <= 1` or
   `abs(m*theta) < 1e-7`. Each summary contributes a softmax mass of
-  `m * exp(logit - max)`. Its scaled score includes
-  `min(delta_max, (0.5 * scale^2) * sum(q_rel^2 * max(M2/m, 0)))` (unit variance gain),
-  with `delta_max = 8` by default. Values and value means stay unrotated.
-  `DyadicDeltaMode::Off` sets this correction to zero.
-  `DiagClamped` retains the diagonal correction above.
+  `m * exp(logit - max)`. Under `DyadicDeltaMode::DiagClamped`, its scaled score
+  includes `min(delta_max, (0.5 * scale^2) * sum(q_rel^2 * max(M2/m, 0)))` (unit
+  variance gain, `delta_max = 8` by default). Values and value means stay unrotated.
+  `DyadicDeltaMode::Off` (default) sets this correction to zero.
   `PhaseSmooth` adds `0.5 * (1 - gamma^2) * (k0^2 + k0_mate^2)` to
   the population variance before the query-weighted reduction. Here `gamma`
   is the pair's Dirichlet attenuation and `k0` is the undamped residual
@@ -273,14 +274,34 @@ retains its existing dispatch; opt-in model-forward routing is defined under
   with `Error::InvalidArgument("dyadic tau_mass must be finite and positive")`). Selected blocks do not influence
   the anchor, regardless of the split count. The overflow fixture allows a
   summary more than 90 nats above the anchor and requires finite output.
-- The same low-frequency pair mask (`theta * 63 < pi/2`) and Walsh transform,
-  including the cross-tile butterfly over complete H64 tiles, apply to keys and
-  queries. Packed sign agreement uses the maximum signed dot across
-  the KV head's query group. Ties favor the earlier physical block. The per-head LRU
-  keeps up to `2*top_k` blocks, capped at 128. Simultaneous selections favor lower
-  block IDs when the LRU is full. Each step smooths the selected set's hit rate into
-  `pi` with weight `1/8`, and the next step adds `D*(1-pi)/4` to resident blocks
-  after the first selection. Selected rows are consumed in physical order.
+- **Block routing (`DyadicRouterMode::{Sub16, Sub16Group4, SimHash}`):**
+  Route-group size `rgroup_size` (`resolve_rgroup_size`) aligns with the attend
+  query tile `tile` (`4` at `D ∈ {64, 128}`, `2` at `D = 256`, `1` at `D = 512`):
+  `Sub16` (default) uses `tile` when `tile | gqa` else `gqa` (`1:1` per-Q-head at
+  `D = 512`; `TILE`-grouped otherwise); `Sub16Group4` uses `target = max(4, tile)`
+  when `gqa >= target && target | gqa`, else `tile` when `tile | gqa`, else `gqa`
+  (`4:1` GQA pooling at `D = 512` when `4 | gqa`); legacy `SimHash` uses `gqa`
+  (one route list per KV head).
+  - For `Sub16` and `Sub16Group4`, each 64-token sealed block stores four 16-token
+    post-RoPE `F16` key sub-means. With post-RoPE query `q_post = R(pos) q_pre`,
+    each query head scores block `b` by
+    `s[qh, b] = max_{m in 0..4} (dot(q_post[qh], sub16[kv, b, m]) * scale)`.
+    When `rgroup_size == 1`, top-`k` selects directly on `s[qh, b]`. When
+    `rgroup_size > 1`, Tail-Anchored LSE-Max pooling computes per-Q-head
+    log-sum-exp `lse[qh]` over the `16 + tail_len` exact resident sink/tail keys
+    and all `blocks` block scores (`add_log_len = false`) and scores each block
+    for the route group by `max_{qh in group} (s[qh, b] - lse[qh])`. Ties favor
+    the earlier physical block, and selected block IDs are sorted ascending and
+    consumed in physical order.
+  - For legacy `SimHash`, the same low-frequency pair mask (`theta * 63 < pi/2`)
+    and Walsh transform, including the cross-tile butterfly over complete H64
+    tiles, apply to keys and queries. Packed sign agreement uses the maximum
+    signed dot across the KV head's query group. Ties favor the earlier physical
+    block. The per-head LRU keeps up to `2*top_k` blocks, capped at 128.
+    Simultaneous selections favor lower block IDs when the LRU is full. Each
+    step smooths the selected set's hit rate into `pi` with weight `1/8`, and
+    the next step adds `D*(1-pi)/4` to resident blocks after the first selection.
+    Selected rows are consumed in physical order.
 
 Forward moment merge and inverse downdate have absolute test bounds of
 `< 1e-5` and `< 1e-4`, respectively. Selecting all sealed blocks gives zero
@@ -300,25 +321,55 @@ uses the caller's attention scale for both the
 score and the `0.5 * scale^2` variance factor. The T0 convenience entry point
 uses `rsqrt(D)`; its scaled entry point uses the caller's scale. Both consume
 pre-RoPE queries and the same physical positions, sealed block IDs, and
-sequence-owned metadata. `DyadicLayerState` precomputes the host RoPE pair table
-(`route_rope`) once at construction and uploads it as `gpu_rope`. It caches
-`gpu_sketches` and the packed forest buffer `gpu_moments` across non-seal
-tokens and refreshes them when the sealed block count grows. The GPU node layout
-is also reused for a given sealed block count. `memory_bytes()` accounts for the host pair table and the cached GPU arrays.
+sequence-owned metadata. `DyadicLayerState` precomputes the host RoPE pair table (`route_rope`) once at
+construction and uploads it as `gpu_rope`. On GPU, `sync_gpu` dispatches the
+single-pass `t1_tq4_dyadic_sync_range` kernel (`dyadic_sub16_t1.metal`,
+`Prim::KvSealedAttention` with `SUB16_SYNC_INPUT_COUNT = 7` inputs, `D / 4`
+threads per sealed block) over newly sealed blocks `[first..blocks)` to compute
+both the 4×16-token post-RoPE `F16` key sub-means (cached in `gpu_sub16`,
+`[hkv, cap, 4, D]`, power-of-two capacity `>= 64`) and the pre-RoPE Welford
+`F32` `(kmean, km2, vmean)` block moments (cached in `gpu_block_moments`,
+`[hkv, cap, 3, D]`, power-of-two capacity `>= 64`). Only the compact per-block
+moments read back to the host to fold into the dyadic summary forest (`nodes`)
+and sign sketches (`sketches`). `DyadicLayerState` also caches the packed forest
+buffer `gpu_moments`, the GPU node layout `gpu_layout`, and (for legacy
+`SimHash`) `gpu_sketches`, refreshing them when the sealed block count grows.
+`memory_bytes()` accounts for the host pair table and all cached GPU arrays.
 
 The Metal schedule uses an F32 scale and mass per query head and at most 17
-active summary nodes. A selected block's temporary moments are built once per KV
-head in a separate dispatch with its physical midpoint as the position mean.
-The dispatch is skipped for full selection. The attend tile uses four channels
-per lane and shares packed key and value loads across query heads. It uses
-precise Metal sine and cosine for query and summary rotations. Only the
-block-moments dispatch reconstructs the selected keys and applies per-row
-inverse RoPE. Split zero attends the sinks, tail, and residual summaries. An
-untouched node uses its stored moments directly, and a completely selected
-node contributes no summary. Other splits attend disjoint intervals of selected
-blocks in physical order. Each query group owns four channels per lane. For
-tiles with multiple query groups, the producing SIMD groups unpack each packed
-K/V row once and share partial scores and decoded V through threadgroup memory.
+active summary nodes. `t1_tq4_dyadic_attend` (`INPUT_COUNT = 16`, 44-byte
+`RxDyadicAttn` packing `splits` and `rgroup_size` into `splits_rgroup` plus
+`block_moments_cap`) reads cached per-block moments directly from
+`gpu_block_moments` (`buffer(17)`) indexed by `ids[j]` inside
+`t1_dyadic_residual`, eliminating any per-token block-moments dispatch or
+scratch allocation. The attend tile uses four channels per lane and shares
+packed key and value loads across query heads, with every threadgroup sharing
+one route list (`rgroup = kv * (gqa / rgroup_size) + slot / rgroup_size`). It
+uses precise Metal sine and cosine for query and summary rotations. Split zero
+attends the sinks, tail, and residual summaries (using each selected block's
+physical midpoint `16 + 64 * id + 31.5` as its position mean). An untouched node
+uses its stored moments directly, and a completely selected node contributes no
+summary. Other splits attend disjoint intervals of selected blocks in physical
+order. Each query group owns four channels per lane. For tiles with multiple
+query groups, the producing SIMD groups unpack each packed K/V row once and
+share partial scores and decoded V through threadgroup memory.
+
+For `Sub16` and `Sub16Group4`, GPU routing (`Prim::KvSealedAttention` with
+`SUB16_ROUTE_INPUT_COUNT = 5` inputs, output `[route_groups, 130 + k]`) fails
+closed with `Error::Unsupported("dyadic sub16 Metal router supports top_k <= 128 or top_k >= blocks")`
+when `128 < k < blocks`. When `k == blocks`, `t1_tq4_dyadic_pool_lse` emits
+`0..k` directly (zeroing the 130-word header). Otherwise it runs: (1)
+`t1_tq4_dyadic_score_sub16_kv` (`Q_CHUNK = 8`, `BLOCKS_PER_TG = 64`, grid
+`(hkv, ceil(blocks / 64), 1)`), reading each block's 4×16-token `F16` sub-means
+once per KV head across up to 8 Q heads to write per-Q-head max scores; (2) when
+`rgroup_size > 1`, `t1_tq4_dyadic_res_lse` (grid `hq`), computing each Q head's
+resident (`16 + tail_len` exact sink+tail keys) plus block log-sum-exp via the
+T1 base-2 exponential (`t1_seal_alpha`) and `m_all + fast::log(max(total, 1e-30f))`;
+and (3) `t1_tq4_dyadic_pool_lse` (grid `route_groups`, 1792-block tiles),
+pooling `scores_in[qh, b] - lse_in[qh]` when `rgroup_size > 1` (or raw
+`scores_in[rgroup, b]` when `rgroup_size == 1`), selecting top-`k` with
+earlier-block tie-breaks, and writing sorted ascending block IDs into
+`out[130..130 + k]`.
 
 Each split keeps four unrotated and four H64 value accumulators per lane in
 registers. It computes the key-center score once per query and block. The existing
@@ -328,20 +379,24 @@ or score poisons the query row with the dtype's canonical NaN, including when
 only one split encounters it.
 
 The T1-to-T0 maximum absolute bounds are `1e-4` F32, `1e-3` F16, and
-`1e-2` BF16. Full selection has the same F32 and F16 bounds against dense
-sealed T1. `flash_decode_dyadic_tq4_t1.metal` binds immutable `RxDyadicAttn` and
-`RxDyadicRoute` parameters through `device const` (staging `RxDyadicAttn` and `pi_mask` in
-threadgroup memory and keeping codec widths/scaling and route dimensions in locals) so all
-36 contiguous dyadic pipelines in `Domain::SealedTq4Fast` (12 `t1_tq4_dyadic_route_*`, 8
-`t1_tq4_dyadic_block_moments_*`, and 16 `t1_tq4_dyadic_attend_*`) report both
-`kernelRegisterSpill = 0` and `kernelThreadInvariantRegisterSpill = 0` in `spillcheck`
-(`staticThreadgroupMemoryLength <= 16 KiB` in `spillcheck`; per-family unit-test bounds are
-`<= 12 KiB` for the 12 routing pipelines, `<= 3.5 KiB` for the 8 block-moments pipelines,
-and `<= 3.1 KiB` for the 16 attend pipelines). Split zero reuses the query tile's memory to stage the
-undamped key means for phase variance. Block-moments scratch is checked against the Metal
-allocation limit. The sparse cache config requires a positive block budget,
-sealed KV, and Fast execution. Default sealed dispatch keeps its existing FP
-contract.
+`1e-2` BF16 across `Sub16`, `Sub16Group4`, and `SimHash`. Full selection has
+the same F32 and F16 bounds against dense sealed T1.
+`flash_decode_dyadic_tq4_t1.metal` and `dyadic_sub16_t1.metal` bind immutable
+parameter structs through `device const` (staging `RxDyadicAttn` and `pi_mask`
+in threadgroup memory and keeping codec widths/scaling and route dimensions in
+locals) so all 65 contiguous dyadic pipelines in `Domain::SealedTq4Fast` (12
+`t1_tq4_dyadic_route_*`, 12 `t1_tq4_dyadic_score_sub16_kv_*`, 8
+`t1_tq4_dyadic_sync_range_*`, 16 `t1_tq4_dyadic_attend_*`, 16
+`t1_tq4_dyadic_res_lse_*`, and 1 `t1_tq4_dyadic_pool_lse`) report both
+`kernelRegisterSpill = 0` and `kernelThreadInvariantRegisterSpill = 0` in
+`spillcheck` (`staticThreadgroupMemoryLength <= 16 KiB` in `spillcheck`;
+per-family unit-test bounds are `<= 12 KiB` for `t1_tq4_dyadic_route_*` and
+`t1_tq4_dyadic_pool_lse`, `<= 16 KiB` for `t1_tq4_dyadic_score_sub16_kv_*`,
+`<= 3,584 B` for `t1_tq4_dyadic_sync_range_*`, `<= 4 KiB` for
+`t1_tq4_dyadic_res_lse_*`, and `<= 3,174 B` for `t1_tq4_dyadic_attend_*`).
+Split zero reuses the query tile's memory to stage the undamped key means for
+phase variance. The sparse cache config requires a positive block budget, sealed
+KV, and Fast execution. Default sealed dispatch keeps its existing FP contract.
 
 The teacher-forced `kv_quality --decode-after` ablation feeds individual tokens
 after the prefill boundary. Its sparse modes target an absolute difference of
@@ -365,32 +420,33 @@ Sparse decode routes from pre-RoPE Q (and generic Q/K-norm attention skips
 pre-RoPE queries stay available). Partial rotary layouts keep their
 nonrotary features, YaRN scales rotary Q features by its attention factor,
 and Mistral3 applies its query temperature. Gemma 4 uses its global rotary
-frequencies and unit attention scale. Shared Gemma layers reuse the donor's
-sketches, host forest moments, and immutable GPU metadata while keeping
-separate route histories. Muse uses NoPE for
+frequencies and unit attention scale. Shared Gemma layers reuse the donor's GPU sub-means (`gpu_sub16`), cached block
+moments (`gpu_block_moments`), sketches, host forest moments, and immutable GPU
+metadata while keeping separate route histories. Muse uses NoPE for
 global layers and applies its attention gate after the sparse output (skipping
 fused gated decode on sparse steps).
 
 Sealing steps build a lazy dense graph so packed writes can donate after the
 graph-undo snapshot drops. Other sparse steps use a functional Metal route
-operation over pre-RoPE Q and immutable, head-major sign sketches and return
-a pending Metal output under the enclosing graph-undo transaction. Each step
-produces a fresh route buffer with ascending selected IDs and the next LRU
-state. The routing comparisons preserve the T0 score and block-ID tie break.
-A non-finite Walsh component contributes a zero sign bit. For routing only,
-the H64 outputs feed a cross-tile Walsh butterfly in ascending stride order
-(zero, one, two or three stages for 64, 128, 256 and 512 channels).
-Each stage computes low + high and low - high. Normalization after these stages
-is unnecessary for the sign predicate. The residual codec keeps its original
-block-local rotation. Selecting all blocks
-emits their IDs directly. If the effective budget exceeds 128 and selects
-only part of the prefix, routing uses the host reference. The fallback reads
-queries on the host and can evaluate earlier attention outputs and incur
-copy-on-write in the 16-bit tail or sliding-window ring.
+operation over pre-RoPE Q and immutable GPU summaries (`gpu_sub16` for default
+`Sub16` / `Sub16Group4`, or head-major `gpu_sketches` for legacy `SimHash`) and
+return a pending Metal output under the enclosing graph-undo transaction. Each
+step produces a fresh route buffer with ascending selected IDs (and the next LRU
+state for `SimHash`). For `SimHash`, a non-finite Walsh component contributes a
+zero sign bit, the H64 outputs feed a cross-tile Walsh butterfly in ascending
+stride order (zero, one, two or three stages for 64, 128, 256 and 512 channels,
+computing low + high and low - high; the residual codec keeps its original
+block-local rotation), and budgets `128 < k < blocks` fall back to the host
+reference (which reads queries on the host and can evaluate earlier attention
+outputs and incur copy-on-write in the 16-bit tail or sliding-window ring). For
+`Sub16` and `Sub16Group4`, `128 < k < blocks` fails closed with
+`Error::Unsupported`. Selecting all blocks emits their IDs directly in all modes.
 
-The forest is rebuilt from batched reads of the committed packed planes, with
-the key inverse-RoPE coefficients reused across KV heads. Metal reuses the
-uploaded sketches, moments, and pair layout across steps. A pending route
+Newly sealed blocks are synchronized on GPU in one pass (`sync_gpu` ->
+`t1_tq4_dyadic_sync_range`), populating `gpu_sub16` and `gpu_block_moments` on
+GPU and folding the returned per-block moments into the host dyadic forest and
+sign sketches. Metal reuses the uploaded sub-means, block moments, forest
+moments, layout, sketches, and pair table across steps. A pending route
 whose attention graph has yet to evaluate is discarded before the next step
 and when capturing or exporting a prefix.
 The forest and route history are derived state and are absent
@@ -398,8 +454,9 @@ from checkpoints, the v3 wire format, and `model_fingerprint` (which matches
 `dyadic_sparse = None`). Rollback (`rollback`, `restore_graph_undo`), cache
 reset, `read_state_versioned`, and imported/adopted shared prefixes discard the
 metadata. A positive rewind through the tail (`0 < keep < len`) resets route
-history and preserves the packed host summaries and immutable `gpu_sketches`,
-`gpu_moments`, and `gpu_rope` buffers. Rewinding to `0` discards all metadata.
+history and preserves the packed host summaries and immutable `gpu_sub16`,
+`gpu_block_moments`, `gpu_sketches`, `gpu_moments`, and `gpu_rope` buffers.
+Rewinding to `0` discards all metadata.
 
 **Fail-closed refusals:**
 - Cache creation (`DyadicCache::for_model`, before `KvCacheConfig::validate`): refuses
@@ -1361,7 +1418,7 @@ fallback, and Fast GPU sealed Flash), `rustymetal/tests/serve/paged_kv.rs`, `rus
 `eval/fast_attn_paged.rs` unit tests, `kernels/src/lib.rs` (`flash_paged_params_layout`, `Domain::FlashPaged`),
 `kernels/tests/tq4_t1.rs` (paged `T1PagedAttnParams`/`T1Tq4DecodeParams` `sizeof`,
 `ulong` `k_end`, canonical qNaN, `Tq = 16` paged decode), `kernels/src/bin/spillcheck.rs` (44 paged decode pipelines, 51 paged sealed/dyadic pipelines
-via `--paged-sealed`, and all 36 contiguous dyadic pipelines via `contiguous_dyadic_kernel_names`
+via `--paged-sealed`, and all 65 contiguous dyadic pipelines via `contiguous_dyadic_kernel_names`
 and `dyadic_spill_audit_has_zero_spills_and_fits_sram`),
 `kvcache/tq4/paged_sealed/{tests,neon_route}.rs`, `crates/metal/src/neon.rs` (`xor_popcount`),
 and the `kvcache::pool` unit tests in `kvcache/pool/tests.rs` (including `paged_write_tx_alloc_fault_rolls_back_and_preserves_siblings`).

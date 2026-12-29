@@ -409,3 +409,29 @@ tokens in 287 command buffers (each commit-to-start gap is the driver's scheduli
 forward at 512 tokens (norm, elementwise, hyper-connection nodes: about 1400 of them, 40 ms). (4) Prefill of
 chunked contexts (`--chunk 2048` with an f16 KV cache) runs 8 to 10 % slower than one forward, mostly the second
 chunk's attention over the first.
+
+## Dyadic sparse sealed KV Slice 3 (128K Gemma 4, December 2026)
+
+Commit `12f6cd40` replaced the CPU-slab summary rebuild and legacy SimHash/PhaseSmooth defaults on
+contiguous sealed KV with Slice 3 GPU `sub16` routing, single-pass GPU summary sync, cached GPU
+per-block moments, and `DyadicDeltaMode::Off` as the default:
+
+- **Summary sync (`t1_tq4_dyadic_sync_range`):** computes 4×16-token post-RoPE `F16` sub-means and
+  pre-RoPE `(kmean, km2, vmean)` `F32` block moments in one GPU pass per sealed block, cutting 128K
+  Gemma 4 summary sync from **24.97 s to 0.237 s** (`105×`).
+- **Cached block moments (`gpu_block_moments`):** `t1_tq4_dyadic_attend` indexes cached per-block
+  moments directly by `ids[j]` (`RxDyadicAttn` stays 44 bytes, `<= 3,174 B` SRAM, 0 register
+  spills), removing the per-token `t1_tq4_dyadic_block_moments` dispatch and scratch buffer.
+- **KV-head-shared `sub16` router (`t1_tq4_dyadic_score_sub16_kv`, `t1_tq4_dyadic_res_lse`,
+  `t1_tq4_dyadic_pool_lse`):** supports `1:1` / tile-grouped (`sub16`, default) and `4:1` GQA
+  Tail-Anchored LSE-Max (`sub16-g4`) alongside legacy `simhash`. All 65 contiguous
+  `t1_tq4_dyadic_*` pipelines report 0 register spills in `spillcheck --ratchet`.
+- **Live 128K Gemma 4 26B-A4B `Q4_0` snapshot replay (`examples/kv_quality --load-snapshot`,
+  decode tail):**
+  - `k = 32` (`sub16`, `delta = off`): mean KL **0.9445 → 0.3742** (`-60%`), max KL
+    **7.959 → 1.952** (`-75%`), positions `> 1 nat` **18/63 → 6/63**, at **71.8 tok/s** (within
+    `0.46 ms/tok` of legacy SimHash).
+  - `k = 64` (`sub16`, `delta = off`): mean KL **0.3524**, max KL **1.746**, **90.5%** argmax
+    agreement (matches Dense TQ4) at **63.4 tok/s**.
+
+[KV contract](fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t1-metal-decode)
