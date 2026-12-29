@@ -144,8 +144,8 @@ fn gguf_load_never_holds_every_layer_twice() {
 /// Review item: `live_bytes` counted a mapped weight file (4,794 MiB on Qwen3-8B) as if it were
 /// allocated, so memory diagnostics read the weights twice. The mapping is now reported by
 /// `mapped_bytes` (still within `live_bytes`), and `owned_bytes` / `peak_owned_bytes` leave it
-/// out: opening a file moves only the mapped count, loading only the owned one, and closing
-/// the file returns the mapped count to where it was.
+/// out. Opening a file moves only the mapped count. Loading creates owned buffers for copied
+/// tensors and retains the mapping for eligible Q8_0 weights. Dropping the model releases both.
 #[test]
 fn mapped_weight_files_are_counted_apart_from_owned_buffers() {
     let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -163,9 +163,11 @@ fn mapped_weight_files_are_counted_apart_from_owned_buffers() {
     assert_eq!(alloc::peak_owned_bytes(), owned0, "the owned peak leaves the mapping out");
     let m = g.load_model().unwrap();
     drop(g);
-    // every tensor is repacked or copied: closing the file releases the mapping
-    assert_eq!(alloc::mapped_bytes(), mapped0);
-    assert_eq!((alloc::owned_bytes() - owned0) as usize, m.weight_bytes(), "owned bytes are the weights");
+    let (owned_weights, mapped_weights) = m.weight_bytes_split();
+    assert!(mapped_weights > 0, "the model includes file-backed Q8_0 tensors");
+    assert_eq!(alloc::mapped_bytes() - mapped0, file_pages as isize, "weight views retain the file mapping");
+    assert_eq!((alloc::owned_bytes() - owned0) as usize, owned_weights, "owned bytes exclude mapped weights");
+    assert_eq!(alloc::live_bytes(), alloc::owned_bytes() + alloc::mapped_bytes());
     assert!(alloc::peak_owned_bytes() >= alloc::owned_bytes());
     drop(m);
     alloc::clear_cache();

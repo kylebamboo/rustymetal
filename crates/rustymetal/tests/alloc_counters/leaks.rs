@@ -109,6 +109,7 @@ fn graphs_buffers_and_host_memory_are_released() {
         let fmt = OffloadWeightFormat::Gguf(rustymetal::GgufFormat::Q8_0);
         let s_gu = ComponentSpec::from_format("gu", fmt, inter, d).unwrap();
         let s_dn = ComponentSpec::from_format("dn", fmt, d, inter).unwrap();
+        let decode_planes = (s_gu.plane_count() + s_dn.plane_count()) as isize;
         let raw_gu = vec![0x01u8; s_gu.raw_expert_bytes * e];
         let raw_dn = vec![0x01u8; s_dn.raw_expert_bytes * e];
         let p_gu = std::env::temp_dir().join(format!("rustymetal-leaks-moe-gu-{}.bin", std::process::id()));
@@ -158,9 +159,11 @@ fn graphs_buffers_and_host_memory_are_released() {
                     let h0 = store.handle_for(0, ComponentRole::Down).unwrap();
                     let h1 = store.handle_for(1, ComponentRole::Down).unwrap();
                     if rung == OffloadRung::HybridMoePool {
-                        // Decode pools only allocated at construction (4 HostMem planes: qs+meta for gu & dn);
-                        // PrefillStagingRing is NOT simultaneously allocated!
-                        assert_eq!(kernels::metal::HOSTMEM_LIVE.load(std::sync::atomic::Ordering::Relaxed), 4);
+                        // Construction allocates the decode component planes only.
+                        assert_eq!(
+                            kernels::metal::HOSTMEM_LIVE.load(std::sync::atomic::Ordering::Relaxed),
+                            decode_planes,
+                        );
                     }
                     for s in [1usize, 16, 32, 1] {
                         let hb = Array::from_slice(&vec![0.1f32; s * top_k * d], &[s, top_k, d], dev).unwrap().astype(rustymetal::Dtype::BF16);
@@ -171,7 +174,7 @@ fn graphs_buffers_and_host_memory_are_released() {
                         let _ = out1.to_bits().unwrap();
                         drop((hb, idx, out0, out1));
                         if rung == OffloadRung::HybridMoePool {
-                            let want_hm = if s >= 32 { if opt_a { 2 } else { 1 } } else { 4 };
+                            let want_hm = if s >= 32 { if opt_a { 2 } else { 1 } } else { decode_planes };
                             assert_eq!(
                                 kernels::metal::HOSTMEM_LIVE.load(std::sync::atomic::Ordering::Relaxed),
                                 want_hm,
