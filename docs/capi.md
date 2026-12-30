@@ -12,7 +12,9 @@
 - **Zero-dependency Python `ctypes` package:** `crates/capi/python/rustymetal/__init__.py` (pure Python 3 stdlib `ctypes`)
 
 Metal execution and the release package target macOS on Apple silicon. On glibc Linux
-(x86_64 and aarch64), Cargo builds the CPU-only ABI, including `librustymetal_capi.so`. The
+(x86_64 and aarch64), Cargo builds the CPU-only ABI, including `librustymetal_capi.so`, by default;
+`crates/capi` also forwards the opt-in `cuda` Cargo feature (`--features cuda` -> `rustymetal/cuda`)
+for the Linux CUDA HAL scaffold (CUDA compute kernels are not yet wired). The
 scanner container runs the C ABI library tests with the Linux backend. [Developer setup](developing.md)
 
 ## macOS packaging and ABI version

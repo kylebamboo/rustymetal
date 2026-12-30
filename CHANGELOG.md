@@ -7,6 +7,41 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Zero-dependency CUDA Driver API + NVRTC HAL scaffold and PTX/CUBIN disk cache (`crates/metal/src/cuda/`,
+  feature `cuda` forwarded across `crates/metal`, `crates/kernels`, `crates/rustymetal`, and `crates/capi`;
+  `crates/metal/src/lib.rs`, `crates/rustymetal/src/eval.rs`):
+  - Exposes `metal::cuda` unconditionally for cross-platform ABI/layout/cache compilation and tests; on
+    glibc Linux (`x86_64` / `aarch64`) with `--features cuda`, replaces `linux_stub` by re-exporting the
+    11 `metal` GPU handle types (`Device`, `CommandQueue`, `Buffer`, `Library`, `Function`,
+    `ComputePipeline`, `BinaryArchive`, `PipelineArchive`, `CommandBuffer`, `ComputeEncoder`,
+    `CompileOptions`) and pass-through `autorelease_pool`. (HAL/FFI scaffold only; CUDA compute kernels
+    and NVIDIA hardware 0-ULP verification are not yet wired.)
+  - Adds RAII `DynLib` (`dlopen`/`dlsym`/`dlclose`, zero `transmute`) loaders for `libcuda.so.1`
+    (`cuInit(0)`) and `libnvrtc.so.{12,13}` / `libnvrtc.so`, failing closed with `Error::NoDevice` when
+    absent.
+  - Implements primary-context `Device` (`load_ptx`, `load_module_bytes` with `validate_module_image`
+    bounds-checking ELF64 little-endian CUBINs, fatbin v2 `0xba55ed50`, rejecting pointer-bearing
+    `__fatBinC_Wrapper_t` `0x466243b1`, requiring NUL-terminated PTX, and passing
+    `CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES` by value), `Buffer` (`cuMemAlloc_v2`, `cuMemHostRegister_v2`
+    no-copy with VRAM fallback, async H2D/D2H/D2D/memset DMA), `PinnedHostBuf` (`cuMemAllocHost_v2`),
+    and `RegisteredHostMem` (raw-pointer `Pod` read/write only, draining in-flight DMA in `Drop`).
+  - Implements ref-counted `CommandQueue` (`StreamInner`), `!Send`/`!Sync` `CommandBuffer` &
+    `ComputeEncoder` with `RetainedResources` (`Arc<ModuleInner>` / `Arc<BufferBacking>` drained on drop
+    or leaked via `core::mem::forget` if GPU completion cannot be confirmed), shared `CommandState`
+    encoding-close & first-error latch, fixed `[SlotArg; 32]` `SlotTable` (`MAX_SLOTS = 32`,
+    `MAX_INLINE_BYTES = 4096`, `InlineSlot`) validated against `cuFuncGetParamInfo` (CUDA 12.4+; refuses
+    unchecked launches when absent), `CudaEvent`, `CudaGraph`, and `CudaGraphExec`. Stream graph capture
+    entry (`CommandQueue::begin_capture` / `end_capture`) is disabled in Slice C2 (`Error::Unsupported`),
+    and command-buffer/dispatch paths fail closed if a stream is capturing or invalidated.
+  - Adds `NvrtcCompiler`, `NvrtcCompileOptions` (`bit_exact`: `--fmad=false --ftz=true --prec-div=true
+    --prec-sqrt=true`; `fast_t1`: `--fmad=true --use_fast_math`), and content-addressed `PtxCache`
+    (`RXCU` v1, 52-byte header with pure-Rust FIPS 180-4 SHA-256 checksum, `0o700` `O_NOFOLLOW` directory,
+    atomic exclusive rename, `RUSTYMETAL_CUDA_CACHE_DIR` / `XDG_CACHE_HOME` / `$HOME/.cache` / UID-scoped
+    temp-dir resolution, and self-healing on `Error::Format`).
+  - Disables generated MSL kernel fusion in `rustymetal::eval` (`EvalOptions::default().fuse` and
+    `run_submit`) on Linux and Windows builds with `--features cuda`.
+    [Developer setup](docs/developing.md#linux-cpu-builds) ·
+    [Fusion contract](docs/fp-contract/fusion-autodiff.md)
 - M0 backend-agnostic weight transport substrate (`rustymetal::transport`, zero `unsafe`,
   registered in `M0` in `crates/policy/src/arch/mod.rs`; `crates/rustymetal/src/transport.rs`,
   `src/transport/backends.rs`, `src/alloc.rs`, `src/preflight.rs`, `crates/metal/src/{sys,sys_linux}.rs`):

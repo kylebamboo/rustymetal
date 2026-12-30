@@ -32,6 +32,9 @@ Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
   its epoch (`eval/plan.rs`), compared in full; debug builds re-plan each hit. Never a bit.
 - **Regions never form across a non-fusible dependency:** every external input precedes the region's
   first member.
+- **CUDA feature guard (`eval.rs`).** With the `cuda` feature, the Linux/Windows target guard sets
+  `EvalOptions::default().fuse` to `false`. In `run_submit`, the same guard skips generated MSL region
+  planning even when `opts.fuse` is `true` and uses the per-node evaluation path.
 - **Evidence.** Fused == unfused bits (`eval_with` with fusion on vs off) on random graphs (broadcasting,
   casts, compares, where, strided copies, NaN/inf/subnormal/±0) in three dtypes. Every GPU == CPU test in
   the suite now runs fused. Mutants (no validity check, wrong load dtype, outputs not written) are caught.

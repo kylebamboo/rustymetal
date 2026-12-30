@@ -2,11 +2,14 @@
 
 ## Crates
 
-- `crates/metal`: the Metal FFI boundary (one of only two FFI crates allowed `unsafe`, alongside
-  `crates/capi`). It has a private Objective-C runtime module, plus safe RAII wrappers: device, queue,
-  bounds-checked buffers (zero-copy included), runtime MSL compilation, pipelines, encoders, sysctl
-  queries, and `host` (`swap_usage`, `self_vm_footprint` / `self_phys_footprint`, `pid_rusage`,
-  `signal_term_verified`).
+- `crates/metal`: the GPU & OS FFI boundary (one of only two FFI crates allowed `unsafe`, alongside
+  `crates/capi`). On macOS it has a private Objective-C runtime module plus safe RAII wrappers: device,
+  queue, bounds-checked buffers (zero-copy included), runtime MSL compilation, pipelines, encoders,
+  sysctl queries, and `host` (`swap_usage`, `self_vm_footprint` / `self_phys_footprint`, `pid_rusage`,
+  `signal_term_verified`). It also hosts `metal::cuda` — the zero-dependency CUDA Driver API
+  (`libcuda.so.1`) and NVRTC (`libnvrtc.so*`) FFI/HAL scaffold, `[SlotArg; 32]` parameter validator, and
+  content-addressed `PtxCache` (`RXCU` v1) enabled on glibc Linux (`x86_64` / `aarch64`) via
+  `--features cuda` (forwarded by `crates/kernels`, `crates/rustymetal`, and `crates/capi`).
 - `crates/reference`: the spec. `ops` (GPU-semantics f32 primitives), owned transcendentals, fixed-tree
   reductions, quantisation formats, random numbers, sorting.
 - `crates/kernels`: MSL twins of the reference, a pipeline cache, contract probes, and the `fpcheck`
@@ -43,11 +46,22 @@ let gpu = y.to_vec()?;                                            // eval on the
 
 ## Linux CPU builds
 
-On glibc Linux x86_64 and aarch64, `crates/metal` supplies host buffers and platform I/O for
-`Device::Cpu`. The virtual device reports `cpu-stub`. Command-buffer creation, shader function
+On glibc Linux x86_64 and aarch64 (default features), `crates/metal` supplies host buffers and platform
+I/O for `Device::Cpu`. The virtual device reports `cpu-stub`. Command-buffer creation, shader function
 lookup, and compute-pipeline creation return `Error::NoDevice`. The
 [scanner Dockerfile](../.oss-scanner/Dockerfile) checks glibc layouts and constants, builds the
 workspace, and runs the policy, reference, Metal wrapper and C ABI CPU checks.
+
+Enabling `--features cuda` on glibc Linux (`x86_64` / `aarch64`) swaps `linux_stub` for `metal::cuda`:
+a zero-dependency HAL scaffold that lazily loads `libcuda.so.1` and `libnvrtc.so.{12,13}` /
+`libnvrtc.so` via `dlopen`/`dlsym` (failing closed with `Error::NoDevice` when absent), caches compiled
+PTX/CUBIN entries in a `0o700` `O_NOFOLLOW` `PtxCache` (`RUSTYMETAL_CUDA_CACHE_DIR` >
+`$XDG_CACHE_HOME/rustymetal/cuda-cache` > `$HOME/.cache/rustymetal/cuda-cache` > UID-scoped temp dir),
+and disables generated MSL kernel fusion in `rustymetal::eval` (`eval.rs`). Pure-Rust ABI layouts,
+`SlotTable` validation, `NvrtcCompileOptions`, module-image validation, and `PtxCache` tests compile and
+run on both macOS and Linux with no CUDA SDK installed. Stream graph capture entry (`begin_capture` /
+`end_capture`) is disabled in Slice C2 (`Error::Unsupported`), and CUDA compute kernels plus NVIDIA
+hardware 0-ULP verification are not yet wired.
 
 ## Engineering rules
 

@@ -12,8 +12,8 @@ and CPU execution run natively without a GPU.
    embedded Jinja2 chat templates, JSON Schema grammars, importance matrices, LoRA checkpoints,
    KV-cache snapshots, and WSP edit/patch files).
 2. **`unsafe` FFI boundaries** confined strictly to `crates/capi/src/` (exported `extern "C"` ABI
-   + `include/rustymetal.h` + Python `ctypes` wrappers) and `crates/metal/src/` (OS syscalls and
-   Objective-C/Metal runtime calls). Every other crate enforces `#![deny(unsafe_code)]`.
+   + `include/rustymetal.h` + Python `ctypes` wrappers) and `crates/metal/src/` (OS syscalls,
+   Objective-C/Metal runtime calls, and feature-gated CUDA Driver/NVRTC FFI). Every other crate enforces `#![deny(unsafe_code)]`.
 3. **Network and HTTP interfaces** exposed by `rustymetal serve`, the leaderboard web service, and
    outbound model-download / benchmark-sharing clients.
 
