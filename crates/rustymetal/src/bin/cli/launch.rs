@@ -66,6 +66,38 @@ pub fn format_missing_config_dir(tool: &str, dir: &Path) -> String {
     format!("launch {tool}: config dir {} not found; pass --dry-run to preview", dir.display())
 }
 
+/// Verbatim error emitted (exit `1`) when a config-backed tool has no absolute implicit config root.
+pub fn format_unresolved_config_dir(tool: &str) -> String {
+    format!(
+        "launch {tool}: cannot determine config directory (set XDG_CONFIG_HOME, HOME, or USERPROFILE to an absolute path, or pass --config-dir <DIR>)"
+    )
+}
+
+/// Shared implicit client config directory resolver for `launch` and `launch list`.
+pub fn implicit_client_config_dir(tool: &str) -> Option<PathBuf> {
+    let xdg = env_path("XDG_CONFIG_HOME");
+    let home = env_path("HOME");
+    let user_profile = env_path("USERPROFILE");
+    launch_agents::resolve_default_config_dir_from(
+        cfg!(windows),
+        tool,
+        xdg.as_deref(),
+        home.as_deref(),
+        user_profile.as_deref(),
+    )
+}
+
+fn anchor_path(path: &Path) -> Result<PathBuf, String> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("cannot determine current directory: {e}"))?
+            .join(path)
+    };
+    Ok(PathBuf::from_iter(joined.components()))
+}
+
 /// Verbatim refusal emitted (exit `1`) when a patched target file drifted before `disconnect`.
 pub fn format_disconnect_drift_refusal(path: &Path) -> String {
     format!("disconnect: REFUSED: '{}' modified since launch (pass --force to overwrite)", path.display())
@@ -226,6 +258,9 @@ pub fn apply_config_launch(
     api_key: Option<&str>,
     dry_run: bool,
 ) -> Result<ConfigLaunchResult, String> {
+    if config_dir.as_os_str().is_empty() {
+        return Err(format!("launch {tool}: config dir must not be empty"));
+    }
     let target_path = config_dir.join(filename);
     if !dry_run {
         let dm = match fs::symlink_metadata(config_dir) {
@@ -272,7 +307,11 @@ pub fn apply_config_launch(
 
     ensure_dir_0700(backups)?;
     let mut manifest = load_manifest(backups)?;
-    let target_str = target_path.display().to_string();
+    let anchored_target = anchor_path(&target_path).map_err(|e| format!("launch {tool}: {e}"))?;
+    if !anchored_target.is_absolute() {
+        return Err(format!("launch {tool}: refusing relative manifest target {}", anchored_target.display()));
+    }
+    let target_str = anchored_target.display().to_string();
     let backup_file = format!("{tool}.orig.json");
     let backup_path = backups.join(&backup_file);
 
@@ -299,10 +338,10 @@ pub fn apply_config_launch(
 
     save_manifest(backups, &manifest)?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    atomic_write_mode(&target_path, &format!(".{filename}.tmp.{}.{seq}", std::process::id()), patched_json.as_bytes(), write_mode)?;
+    atomic_write_mode(&anchored_target, &format!(".{filename}.tmp.{}.{seq}", std::process::id()), patched_json.as_bytes(), write_mode)?;
 
     Ok(ConfigLaunchResult {
-        tool: tool.into(), target_path, backup_path: Some(backup_path), patched_json,
+        tool: tool.into(), target_path: anchored_target, backup_path: Some(backup_path), patched_json,
         patched_sha256, existed, preserved_existing_backup, dry_run: false,
     })
 }
@@ -399,7 +438,6 @@ fn env_path(key: &str) -> Option<PathBuf> {
 }
 
 fn run_list(as_json: bool) {
-    let (xdg, home) = (env_path("XDG_CONFIG_HOME"), env_path("HOME"));
     let manifest = optional_backups_dir()
         .and_then(|b| load_manifest(&b).ok())
         .unwrap_or_default();
@@ -407,7 +445,7 @@ fn run_list(as_json: bool) {
         let items: Vec<Json> = AGENTS
             .iter()
             .map(|a| {
-                let cfg_dir = launch_agents::default_config_dir(a.id, xdg.as_deref(), home.as_deref());
+                let cfg_dir = implicit_client_config_dir(a.id);
                 let cfg_exists = cfg_dir.as_deref().is_some_and(Path::is_dir);
                 let active = manifest.entries.iter().any(|e| e.tool == a.id);
                 Json::Object(vec![
@@ -510,10 +548,12 @@ pub fn run_cli(args: Vec<String>) {
             if !status.success() { std::process::exit(status.code().unwrap_or(1)); }
         }
         ToolKind::Config => {
-            let (xdg, home) = (env_path("XDG_CONFIG_HOME"), env_path("HOME"));
-            let cfg_dir = cfg_dir_ov
-                .or_else(|| launch_agents::default_config_dir(agent.id, xdg.as_deref(), home.as_deref()))
-                .unwrap_or_else(|| fail("launch", "cannot determine config directory"));
+            let cfg_dir = match cfg_dir_ov {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                Some(_) => fail("launch", &format!("launch {}: --config-dir must not be empty", agent.id)),
+                None => implicit_client_config_dir(agent.id)
+                    .unwrap_or_else(|| fail("launch", &format_unresolved_config_dir(agent.id))),
+            };
             let backups = if dry_run {
                 PathBuf::new()
             } else {

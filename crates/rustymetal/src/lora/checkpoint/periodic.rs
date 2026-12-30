@@ -3,16 +3,17 @@
 
 use super::fs::{
     MAX_JSON_BYTES, ensure_safe_existing_dir, ensure_safe_output_dir, io_err,
-    normalize_lexical_path, read_capped_regular_file, same_file, sync_dir, unsafe_dir, unsafe_file,
+    normalize_lexical_path, read_capped_regular_file, sync_dir, unsafe_dir, unsafe_file,
     validate_single_filename, write_atomic_file_checked,
 };
 use super::schema::SaveReason;
 use crate::json::{self, Json};
 use crate::lora::{CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
 use crate::{Error, Result};
-use kernels::metal::sys::{ERRNO_ELOOP, O_NOFOLLOW};
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
+use kernels::metal::sys::fs::{
+    file_id, is_nofollow_err, open_dir_nofollow, path_file_id_nofollow, sync_dir_file,
+};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -294,16 +295,27 @@ impl StagedDirGuard {
             let path = checkpoints_dir.join(format!(".tmp-step-{completed_steps:06}-{pid}-{seq}"));
             match std::fs::create_dir(&path) {
                 Ok(()) => {
-                    let dir_fd = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(&path).map_err(|e| {
-                        let _ = std::fs::remove_dir(&path);
-                        if e.raw_os_error() == Some(ERRNO_ELOOP) { unsafe_dir(&path) } else { io_err(&path, e) }
+                    let dir_fd = open_dir_nofollow(&path).map_err(|e| {
+                        if is_nofollow_err(&e) {
+                            unsafe_dir(&path)
+                        } else {
+                            let _ = std::fs::remove_dir(&path);
+                            io_err(&path, e)
+                        }
                     })?;
                     let fmd = dir_fd.metadata().map_err(|e| {
                         let _ = std::fs::remove_dir(&path);
                         io_err(&path, e)
                     })?;
+                    let open_id = file_id(&dir_fd).map_err(|e| {
+                        let _ = std::fs::remove_dir(&path);
+                        io_err(&path, e)
+                    })?;
                     let lmd = std::fs::symlink_metadata(&path).map_err(|e| io_err(&path, e))?;
-                    if lmd.file_type().is_symlink() || !fmd.is_dir() || !same_file(&fmd, &lmd) {
+                    let path_id = path_file_id_nofollow(&path).map_err(|e| {
+                        if is_nofollow_err(&e) { unsafe_dir(&path) } else { io_err(&path, e) }
+                    })?;
+                    if lmd.file_type().is_symlink() || !fmd.is_dir() || open_id != path_id {
                         return Err(unsafe_dir(&path));
                     }
                     return Ok(StagedDirGuard { path, dir_fd, committed: false });
@@ -320,8 +332,12 @@ impl StagedDirGuard {
     }
 
     fn still_ours(&self) -> bool {
-        match (self.dir_fd.metadata(), std::fs::symlink_metadata(&self.path)) {
-            (Ok(open), Ok(lmd)) => !lmd.file_type().is_symlink() && lmd.is_dir() && same_file(&open, &lmd),
+        match (
+            file_id(&self.dir_fd),
+            std::fs::symlink_metadata(&self.path),
+            path_file_id_nofollow(&self.path),
+        ) {
+            (Ok(open), Ok(lmd), Ok(path)) => !lmd.file_type().is_symlink() && lmd.is_dir() && open == path,
             _ => false,
         }
     }
@@ -454,7 +470,7 @@ where
             Err(e) => return Err(io_err(&p, e)),
         }
     }
-    staged.dir_fd.sync_all().map_err(|e| io_err(staged.path(), e))?;
+    sync_dir_file(&staged.dir_fd).map_err(|e| io_err(staged.path(), e))?;
 
     if let Some(hook) = precommit_hook {
         hook(staged.path())?;
@@ -483,6 +499,9 @@ where
             if md.file_type().is_symlink() || !md.is_dir() {
                 return Err(unsafe_dir(&target_dir));
             }
+            let target_id = path_file_id_nofollow(&target_dir).map_err(|e| {
+                if is_nofollow_err(&e) { unsafe_dir(&target_dir) } else { io_err(&target_dir, e) }
+            })?;
             let old_dir = alloc_old_backup_path(&checkpoints_dir, completed_steps)?;
             if !staged.still_ours() {
                 staged.committed = true;
@@ -506,7 +525,10 @@ where
             staged.committed = true;
             sync_dir(&checkpoints_dir)?;
             let old_md = std::fs::symlink_metadata(&old_dir).map_err(|e| io_err(&old_dir, e))?;
-            if old_md.file_type().is_symlink() || !old_md.is_dir() || !same_file(&md, &old_md) {
+            let old_id = path_file_id_nofollow(&old_dir).map_err(|e| {
+                if is_nofollow_err(&e) { unsafe_dir(&old_dir) } else { io_err(&old_dir, e) }
+            })?;
+            if old_md.file_type().is_symlink() || !old_md.is_dir() || target_id != old_id {
                 return Err(unsafe_dir(&old_dir));
             }
             std::fs::remove_dir_all(&old_dir).map_err(|e| io_err(&old_dir, e))?;

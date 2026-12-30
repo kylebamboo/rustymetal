@@ -750,8 +750,14 @@ fn audio_mmproj_image_tokens_paged_kv_and_daemon_matrix() {
 }
 
 mod train_s2;
+mod windows_launch;
 
 #[test]
 fn train_s2_telemetry_trace_contract() {
     train_s2::run_contract();
+}
+
+#[test]
+fn windows_launch_refuses_implicit_cwd_config() {
+    windows_launch::run_windows_launch_refuses_implicit_cwd_config();
 }

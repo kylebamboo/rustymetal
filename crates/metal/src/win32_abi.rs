@@ -80,6 +80,9 @@ pub(crate) const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
 pub(crate) const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 pub(crate) const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
 
+/// `<winternl.h>` `OBJECT_INFORMATION_CLASS::ObjectBasicInformation`.
+pub(crate) const OBJECT_BASIC_INFORMATION: u32 = 0;
+
 /// Pinned refusal message for reparse points / non-disk handles on Windows (and cross-platform check).
 pub(crate) const NOFOLLOW_REFUSAL_MSG: &str = "refused symlink/reparse point or non-disk handle";
 
@@ -265,6 +268,22 @@ const _: () = assert!(offset_of!(WsaPollFd, fd) == 0);
 const _: () = assert!(offset_of!(WsaPollFd, events) == 8);
 const _: () = assert!(offset_of!(WsaPollFd, revents) == 10);
 
+/// `<winternl.h>` `PUBLIC_OBJECT_BASIC_INFORMATION` (56 bytes, 4-byte aligned).
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub(crate) struct PublicObjectBasicInformation {
+    pub attributes: u32,
+    pub granted_access: u32,
+    pub handle_count: u32,
+    pub pointer_count: u32,
+    pub reserved: [u32; 10],
+}
+const _: () = assert!(size_of::<PublicObjectBasicInformation>() == 56);
+const _: () = assert!(align_of::<PublicObjectBasicInformation>() == 4);
+const _: () = assert!(offset_of!(PublicObjectBasicInformation, attributes) == 0);
+const _: () = assert!(offset_of!(PublicObjectBasicInformation, granted_access) == 4);
+const _: () = assert!(offset_of!(PublicObjectBasicInformation, reserved) == 16);
+
 // ---------------------------------------------------------------------------------------
 // Pure-Rust cross-platform helpers tested on macOS/Linux & used on Windows
 
@@ -327,6 +346,17 @@ pub(crate) const fn plan_open_nofollow_windows(
         flags,
         post_truncate,
     }
+}
+
+/// Verify that a Win32 handle's NT `GrantedAccess` mask permits cursor-independent positional
+/// I/O (`FILE_WRITE_DATA` for writes, `FILE_READ_DATA` for reads).
+///
+/// The NT kernel maps `GENERIC_READ`/`GENERIC_WRITE` into specific file rights in
+/// `GrantedAccess`, so read-only, write-only, and `FILE_APPEND_DATA`-only handles are strictly
+/// rejected when they lack the required data right.
+pub(crate) const fn handle_grants_positional_io(granted_access: u32, write: bool) -> bool {
+    let required = if write { FILE_WRITE_DATA } else { FILE_READ_DATA };
+    (granted_access & required) != 0
 }
 
 /// Compute Win32 `ReOpenFile` `(desired_access, share_mode, flags)` for cursor-independent
@@ -438,6 +468,9 @@ mod tests {
         assert_eq!(align_of::<WsaPollFd>(), 8);
         assert_eq!(size_of::<FileTime>(), 8);
         assert_eq!(align_of::<FileTime>(), 4);
+        assert_eq!(size_of::<PublicObjectBasicInformation>(), 56);
+        assert_eq!(align_of::<PublicObjectBasicInformation>(), 4);
+        assert_eq!(offset_of!(PublicObjectBasicInformation, granted_access), 4);
     }
 
     #[test]
@@ -548,5 +581,17 @@ mod tests {
                 0
             )
         );
+
+        assert!(handle_grants_positional_io(FILE_READ_DATA, false));
+        assert!(!handle_grants_positional_io(FILE_READ_DATA, true));
+        assert!(!handle_grants_positional_io(FILE_WRITE_DATA, false));
+        assert!(handle_grants_positional_io(FILE_WRITE_DATA, true));
+        assert!(handle_grants_positional_io(FILE_READ_DATA | FILE_WRITE_DATA, false));
+        assert!(handle_grants_positional_io(FILE_READ_DATA | FILE_WRITE_DATA, true));
+        let append_only_mask = FILE_READ_ATTRIBUTES | FILE_APPEND_DATA | SYNCHRONIZE;
+        assert!(!handle_grants_positional_io(append_only_mask, false));
+        assert!(!handle_grants_positional_io(append_only_mask, true));
+        assert!(!handle_grants_positional_io(0, false));
+        assert!(!handle_grants_positional_io(0, true));
     }
 }

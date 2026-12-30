@@ -342,47 +342,86 @@ impl PtxCache {
         Ok(Self { dir })
     }
 
-    /// Resolve the default cache directory from `RUSTYMETAL_CUDA_CACHE_DIR`, `XDG_CACHE_HOME`,
-    /// `$HOME/.cache/rustymetal/cuda-cache`, or a UID-scoped private temp directory.
-    pub fn default_dir() -> PathBuf {
-        if let Ok(custom) = std::env::var("RUSTYMETAL_CUDA_CACHE_DIR")
-            && !custom.is_empty()
-        {
-            return PathBuf::from(custom);
+    /// Pure resolver for the default CUDA PTX/CUBIN cache directory.
+    ///
+    /// Preserves explicit `RUSTYMETAL_CUDA_CACHE_DIR` overrides verbatim on all platforms.
+    /// On Windows, implicit resolution reuses [`crate::fs_ops::windows_local_app_data_root_from`]
+    /// (rejecting relative or missing `LOCALAPPDATA` / `USERPROFILE`) and returns `None` instead
+    /// of falling back to CWD or a shared temp child.
+    pub fn resolve_default_dir_from(
+        windows: bool,
+        explicit_override: Option<&Path>,
+        windows_local_app_data: Option<&Path>,
+        windows_user_profile: Option<&Path>,
+        unix_xdg_cache_home: Option<&Path>,
+        unix_home: Option<&Path>,
+        unix_temp_uid_dir: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if let Some(custom) = explicit_override.filter(|p| !p.as_os_str().is_empty()) {
+            return Some(custom.to_path_buf());
+        }
+        if windows {
+            return crate::fs_ops::windows_local_app_data_root_from(
+                windows_local_app_data,
+                windows_user_profile,
+            )
+            .map(|root| root.join("rustymetal").join("cuda-cache"));
+        }
+        if let Some(xdg) = unix_xdg_cache_home.filter(|p| !p.as_os_str().is_empty()) {
+            return Some(xdg.join("rustymetal").join("cuda-cache"));
+        }
+        if let Some(home) = unix_home.filter(|p| !p.as_os_str().is_empty()) {
+            return Some(home.join(".cache").join("rustymetal").join("cuda-cache"));
+        }
+        unix_temp_uid_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
+
+    /// Resolve the default cache directory from `RUSTYMETAL_CUDA_CACHE_DIR` or platform-specific
+    /// per-user cache roots (`LOCALAPPDATA` / `USERPROFILE\AppData\Local` on Windows;
+    /// `XDG_CACHE_HOME` / `$HOME/.cache` / UID-scoped temp directory on Unix). Returns `None` on
+    /// Windows when no absolute per-user root is available so callers skip implicit disk caching.
+    pub fn default_dir() -> Option<PathBuf> {
+        let custom = std::env::var_os("RUSTYMETAL_CUDA_CACHE_DIR").map(PathBuf::from);
+        if let Some(dir) = custom.filter(|p| !p.as_os_str().is_empty()) {
+            return Some(dir);
         }
         #[cfg(windows)]
         {
-            if let Ok(local) = std::env::var("LOCALAPPDATA")
-                && !local.is_empty()
-            {
-                return PathBuf::from(local).join("rustymetal").join("cuda-cache");
-            }
-            if let Ok(profile) = std::env::var("USERPROFILE")
-                && !profile.is_empty()
-            {
-                return PathBuf::from(profile).join(".cache").join("rustymetal").join("cuda-cache");
-            }
-            std::env::temp_dir().join("rustymetal-cuda-cache")
+            crate::fs_ops::windows_local_app_data_root()
+                .map(|root| root.join("rustymetal").join("cuda-cache"))
         }
         #[cfg(unix)]
         {
-            if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-                && !xdg.is_empty()
-            {
-                return PathBuf::from(xdg).join("rustymetal").join("cuda-cache");
-            }
-            if let Ok(home) = std::env::var("HOME")
-                && !home.is_empty()
-            {
-                return PathBuf::from(home).join(".cache").join("rustymetal").join("cuda-cache");
-            }
+            let xdg = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+            let home = std::env::var_os("HOME").map(PathBuf::from);
             unsafe extern "C" {
                 fn geteuid() -> u32;
             }
             // SAFETY: POSIX `geteuid()` takes no arguments and always succeeds.
             let uid = unsafe { geteuid() };
-            std::env::temp_dir().join(format!("rustymetal-cuda-cache-{uid}"))
+            let temp_uid = std::env::temp_dir().join(format!("rustymetal-cuda-cache-{uid}"));
+            Self::resolve_default_dir_from(
+                false,
+                None,
+                None,
+                None,
+                xdg.as_deref(),
+                home.as_deref(),
+                Some(&temp_uid),
+            )
         }
+    }
+
+    /// Open `dir` when resolved, or return `None` with zero filesystem I/O when `dir` is `None`.
+    pub fn open_optional(dir: Option<PathBuf>) -> Option<Self> {
+        dir.and_then(|d| Self::open(d).ok())
+    }
+
+    /// Open the default disk cache when resolved, skipping disk caching when unresolved.
+    pub fn open_default() -> Option<Self> {
+        Self::open_optional(Self::default_dir())
     }
 
     pub fn dir(&self) -> &Path {
@@ -479,5 +518,91 @@ impl PtxCache {
         let artifact = compile()?;
         self.put(key, artifact.kind, &artifact.bytes)?;
         Ok(artifact)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::tmp_path::TmpPath;
+
+    #[test]
+    fn windows_cuda_cache_default_dir_rejects_relative_or_missing_roots_and_skips_io() {
+        let root = TmpPath::dir("rustymetal-cuda-cache-win", "roots");
+        let local = root.join("local");
+        let profile = root.join("profile");
+        let explicit = root.join("explicit-cache");
+        let fixed_temp = std::env::temp_dir().join("rustymetal-cuda-cache");
+        let fixed_temp_existed = fixed_temp.exists();
+
+        // Missing or relative Windows roots must return None (never CWD or fixed temp fallback).
+        let unresolved_cases: [(Option<&Path>, Option<&Path>); 4] = [
+            (None, None),
+            (Some(Path::new("rel-local")), None),
+            (None, Some(Path::new("rel-profile"))),
+            (Some(Path::new("rel-local")), Some(Path::new("rel-profile"))),
+        ];
+        for (l, p) in unresolved_cases {
+            let resolved = PtxCache::resolve_default_dir_from(true, None, l, p, None, None, None);
+            assert_eq!(resolved, None, "expected None for local={l:?} profile={p:?}");
+            assert!(
+                PtxCache::open_optional(resolved).is_none(),
+                "unresolved Windows root must skip implicit disk cache open"
+            );
+        }
+
+        // Valid absolute USERPROFILE fallback when LOCALAPPDATA is absent or relative.
+        let expected_profile = profile.join("AppData").join("Local").join("rustymetal").join("cuda-cache");
+        assert_eq!(
+            PtxCache::resolve_default_dir_from(true, None, None, Some(&profile), None, None, None),
+            Some(expected_profile.clone())
+        );
+        assert_eq!(
+            PtxCache::resolve_default_dir_from(
+                true,
+                None,
+                Some(Path::new("rel-local")),
+                Some(&profile),
+                None,
+                None,
+                None,
+            ),
+            Some(expected_profile)
+        );
+
+        // Valid absolute LOCALAPPDATA wins over USERPROFILE.
+        assert_eq!(
+            PtxCache::resolve_default_dir_from(
+                true,
+                None,
+                Some(&local),
+                Some(&profile),
+                None,
+                None,
+                None,
+            ),
+            Some(local.join("rustymetal").join("cuda-cache"))
+        );
+
+        // Neither relative paths nor the legacy fixed temp dir were created implicitly.
+        assert!(!local.exists(), "resolution must not touch local root");
+        assert!(!profile.exists(), "resolution must not touch profile root");
+        assert_eq!(fixed_temp.exists(), fixed_temp_existed, "fixed temp cache dir must not be created");
+
+        // Explicit RUSTYMETAL_CUDA_CACHE_DIR override is preserved even when implicit roots are unresolved.
+        let override_dir = PtxCache::resolve_default_dir_from(
+            true,
+            Some(&explicit),
+            Some(Path::new("rel-local")),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(override_dir, Some(explicit.clone()));
+        let cache = PtxCache::open_optional(override_dir).expect("explicit override must open");
+        assert_eq!(cache.dir(), explicit.as_path());
+        assert!(explicit.is_dir());
     }
 }

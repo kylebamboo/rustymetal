@@ -361,6 +361,10 @@ fn write_at_raw(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
 }
 
 /// Single positional read at `offset` (capped at `1 GiB`), never mutating the caller handle cursor.
+///
+/// On Windows, reopens `file` via `ReOpenFile` after verifying the handle's granted `FILE_READ_DATA`
+/// right (`NtQueryObject`), requiring compatible Win32 sharing flags on `file` (`FILE_SHARE_READ`,
+/// default for `std::fs::File` and `OpenNofollowOptions`).
 pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     if buf.is_empty() {
         return Ok(0);
@@ -377,6 +381,10 @@ pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
 }
 
 /// Single positional write at `offset` (capped at `1 GiB`), never mutating the caller handle cursor.
+///
+/// On Windows, reopens `file` via `ReOpenFile` after verifying the handle's granted `FILE_WRITE_DATA`
+/// right (`NtQueryObject`), requiring compatible Win32 sharing flags on `file` (`FILE_SHARE_WRITE`,
+/// default for `std::fs::File` and `OpenNofollowOptions`).
 pub fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
     if buf.is_empty() {
         return Ok(0);
@@ -416,7 +424,7 @@ fn read_exact_at_loop(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::R
 }
 
 /// Positional read of exactly `buf.len()` bytes starting at `offset` in `<= 1 GiB` chunks,
-/// never mutating the caller handle cursor.
+/// never mutating the caller handle cursor (see [`read_at`] for Windows sharing preconditions).
 pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     if buf.is_empty() {
         return Ok(());
@@ -456,7 +464,7 @@ fn write_all_at_loop(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result
 }
 
 /// Positional write of all `buf` bytes starting at `offset` in `<= 1 GiB` chunks,
-/// never mutating the caller handle cursor.
+/// never mutating the caller handle cursor (see [`write_at`] for Windows sharing preconditions).
 pub fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     if buf.is_empty() {
         return Ok(());

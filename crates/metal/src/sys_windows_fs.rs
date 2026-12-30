@@ -8,7 +8,8 @@ use crate::win32_abi::{
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_TYPE_DISK, GENERIC_READ, INVALID_HANDLE_VALUE, LOCKFILE_EXCLUSIVE_LOCK,
-    LOCKFILE_FAIL_IMMEDIATELY, NOFOLLOW_REFUSAL_MSG, OPEN_EXISTING, Overlapped, VOLUME_NAME_GUID,
+    LOCKFILE_FAIL_IMMEDIATELY, NOFOLLOW_REFUSAL_MSG, OBJECT_BASIC_INFORMATION, OPEN_EXISTING,
+    Overlapped, PublicObjectBasicInformation, VOLUME_NAME_GUID, handle_grants_positional_io,
     plan_open_nofollow_windows, plan_reopen_positional_io_windows, validate_win32_component,
 };
 use core::ffi::{CStr, c_void};
@@ -73,6 +74,17 @@ unsafe extern "system" {
         lp_overlapped: *mut Overlapped,
     ) -> i32;
     fn GetLastError() -> u32;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryObject(
+        handle: *mut c_void,
+        object_information_class: u32,
+        object_information: *mut c_void,
+        object_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
 }
 
 fn to_wide(path: &Path) -> io::Result<Vec<u16>> {
@@ -169,13 +181,44 @@ pub(crate) fn open_read_disk_windows(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+fn ensure_handle_grants_positional_io(handle: *mut c_void, write: bool) -> io::Result<()> {
+    let mut info = PublicObjectBasicInformation::default();
+    let mut return_len: u32 = 0;
+    // SAFETY: `handle` is an open Win32 file handle borrowed for this call; `info` is a valid
+    // writable 56-byte `PUBLIC_OBJECT_BASIC_INFORMATION` matching `OBJECT_BASIC_INFORMATION`.
+    let status = unsafe {
+        NtQueryObject(
+            handle,
+            OBJECT_BASIC_INFORMATION,
+            (&raw mut info).cast::<c_void>(),
+            size_of::<PublicObjectBasicInformation>() as u32,
+            &raw mut return_len,
+        )
+    };
+    if status < 0 || !handle_grants_positional_io(info.granted_access, write) {
+        return Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32));
+    }
+    Ok(())
+}
+
 /// Reopen an existing file handle via `ReOpenFile` to obtain an independent kernel file object
 /// with its own file position pointer (zero path TOCTOU; never mutates the caller's `&File` cursor
 /// even under concurrent positional I/O or cloned handles).
+///
+/// Enforces original handle access rights via `NtQueryObject(ObjectBasicInformation)` before
+/// calling `ReOpenFile` so read-only, write-only, and append-only handles cannot escalate access
+/// through the file DACL.
+///
+/// # Precondition
+/// Because `ReOpenFile` checks active Win32 sharing modes, `file` must have been opened with
+/// compatible sharing flags (`FILE_SHARE_READ` / `FILE_SHARE_WRITE`, the default for `std::fs::File`
+/// and `OpenNofollowOptions`). Handles opened with exclusive sharing (`share_mode(0)`) return a
+/// sharing-violation error while leaving file contents and the caller's cursor unchanged.
 pub(crate) fn reopen_for_positional_io_windows(file: &File, write: bool) -> io::Result<File> {
+    ensure_handle_grants_positional_io(file.as_raw_handle(), write)?;
     let (access, share, flags) = plan_reopen_positional_io_windows(write);
-    // SAFETY: `file.as_raw_handle()` is a live Win32 file handle borrowed for this call;
-    // `ReOpenFile` returns either `INVALID_HANDLE_VALUE` or a fresh handle owned by `OwnedHandle`.
+    // SAFETY: `file.as_raw_handle()` is a live Win32 file handle whose granted access was verified
+    // above; `ReOpenFile` returns either `INVALID_HANDLE_VALUE` or a fresh owned handle.
     let raw = unsafe { ReOpenFile(file.as_raw_handle(), access, share, flags) };
     if raw == INVALID_HANDLE_VALUE || raw.is_null() {
         return Err(io::Error::last_os_error());

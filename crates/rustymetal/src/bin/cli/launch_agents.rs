@@ -211,34 +211,37 @@ pub fn masked_env_for_display(spec: &EnvLaunchSpec) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Default config directory for a config-backed tool (`opencode`, `cline`, `open-webui`, `editor`).
-pub fn default_config_dir(
+/// Resolve an implicit default config directory for a config-backed tool
+/// (`opencode`, `cline`, `open-webui`, `editor`).
+///
+/// Accepts only non-empty absolute roots (`XDG_CONFIG_HOME` > `HOME`, plus `USERPROFILE` on
+/// Windows) and returns `None` instead of falling back to `"."` so implicit resolution never
+/// reads or writes CWD-relative client configs.
+pub fn resolve_default_config_dir_from(
+    windows: bool,
     tool: &str,
     xdg_config_home: Option<&Path>,
     home: Option<&Path>,
+    user_profile: Option<&Path>,
 ) -> Option<PathBuf> {
-    let fallback_home = home.unwrap_or_else(|| Path::new("."));
+    let valid = |p: &Path| !p.as_os_str().is_empty() && p.is_absolute();
+    let xdg = xdg_config_home.filter(|p| valid(p));
+    let home_root = home
+        .filter(|p| valid(p))
+        .or_else(|| if windows { user_profile.filter(|p| valid(p)) } else { None });
     match tool.to_ascii_lowercase().as_str() {
-        "opencode" => Some(
-            xdg_config_home
-                .map(|x| x.join("opencode"))
-                .unwrap_or_else(|| fallback_home.join(".config").join("opencode")),
-        ),
-        "cline" => Some(
-            xdg_config_home
-                .map(|x| x.join("cline"))
-                .unwrap_or_else(|| fallback_home.join(".cline")),
-        ),
-        "open-webui" => Some(
-            xdg_config_home
-                .map(|x| x.join("open-webui"))
-                .unwrap_or_else(|| fallback_home.join(".open-webui")),
-        ),
-        "editor" => Some(
-            xdg_config_home
-                .map(|x| x.join("continue"))
-                .unwrap_or_else(|| fallback_home.join(".continue")),
-        ),
+        "opencode" => xdg
+            .map(|x| x.join("opencode"))
+            .or_else(|| home_root.map(|h| h.join(".config").join("opencode"))),
+        "cline" => xdg
+            .map(|x| x.join("cline"))
+            .or_else(|| home_root.map(|h| h.join(".cline"))),
+        "open-webui" => xdg
+            .map(|x| x.join("open-webui"))
+            .or_else(|| home_root.map(|h| h.join(".open-webui"))),
+        "editor" => xdg
+            .map(|x| x.join("continue"))
+            .or_else(|| home_root.map(|h| h.join(".continue"))),
         _ => None,
     }
 }

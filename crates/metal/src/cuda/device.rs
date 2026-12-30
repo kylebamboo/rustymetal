@@ -365,9 +365,9 @@ impl Device {
         let args = nvrtc_opts.to_args();
         let kind = nvrtc_opts.artifact_kind();
         let key = PtxCacheKey::compute(source, &args, &nvrtc_opts.arch_target(), ver, kind);
-        let artifact = match PtxCache::open(PtxCache::default_dir()) {
-            Ok(cache) => cache.load_or_compile(&key, || compiler.compile("kernel.cu", source, &nvrtc_opts))?,
-            Err(_) => compiler.compile("kernel.cu", source, &nvrtc_opts)?,
+        let artifact = match PtxCache::open_default() {
+            Some(cache) => cache.load_or_compile(&key, || compiler.compile("kernel.cu", source, &nvrtc_opts))?,
+            None => compiler.compile("kernel.cu", source, &nvrtc_opts)?,
         };
         self.load_module_bytes(&artifact.bytes)
     }
@@ -423,17 +423,17 @@ impl Device {
     }
 
     pub fn new_binary_archive(&self, existing_path: Option<&str>) -> Option<BinaryArchive> {
-        let dir = match existing_path {
-            None => PtxCache::default_dir(),
+        let cache = match existing_path {
+            None => PtxCache::open_default()?,
             Some(p) => {
                 let path = Path::new(p);
                 if path.extension().is_some_and(|e| e == "metallib") {
                     return None;
                 }
-                path.to_path_buf()
+                PtxCache::open(path).ok()?
             }
         };
-        PtxCache::open(dir).ok().map(BinaryArchive)
+        Some(BinaryArchive(cache))
     }
 
     pub fn new_compute_pipeline_with_archive(

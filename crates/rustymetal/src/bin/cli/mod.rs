@@ -624,4 +624,57 @@ mod windows_cli_tests {
         assert_eq!(lines[0], e1.to_json_line());
         assert_eq!(lines[1], e2.to_json_line());
     }
+
+    #[test]
+    fn windows_launch_implicit_client_dir_rejects_relative_and_missing_roots() {
+        use super::launch_agents;
+        let dir = TempDir::new("launch-roots");
+        let xdg = dir.0.join("xdg");
+        let home = dir.0.join("home");
+        let profile = dir.0.join("profile");
+
+        // Absolute XDG_CONFIG_HOME > HOME > USERPROFILE on Windows.
+        assert_eq!(
+            launch_agents::resolve_default_config_dir_from(true, "opencode", Some(&xdg), Some(&home), Some(&profile)),
+            Some(xdg.join("opencode"))
+        );
+        assert_eq!(
+            launch_agents::resolve_default_config_dir_from(true, "opencode", Some(Path::new("rel-xdg")), Some(&home), Some(&profile)),
+            Some(home.join(".config").join("opencode"))
+        );
+        assert_eq!(
+            launch_agents::resolve_default_config_dir_from(true, "opencode", None, Some(Path::new("rel-home")), Some(&profile)),
+            Some(profile.join(".config").join("opencode"))
+        );
+        assert_eq!(
+            launch_agents::resolve_default_config_dir_from(true, "cline", None, None, Some(&profile)),
+            Some(profile.join(".cline"))
+        );
+        assert_eq!(
+            launch_agents::resolve_default_config_dir_from(true, "open-webui", None, None, Some(&profile)),
+            Some(profile.join(".open-webui"))
+        );
+        assert_eq!(
+            launch_agents::resolve_default_config_dir_from(true, "editor", None, None, Some(&profile)),
+            Some(profile.join(".continue"))
+        );
+
+        // Absent or relative roots never fall back to CWD (".").
+        for tool in ["opencode", "cline", "open-webui", "editor"] {
+            assert_eq!(
+                launch_agents::resolve_default_config_dir_from(true, tool, None, None, None),
+                None
+            );
+            assert_eq!(
+                launch_agents::resolve_default_config_dir_from(
+                    true,
+                    tool,
+                    Some(Path::new("rel-xdg")),
+                    Some(Path::new("rel-home")),
+                    Some(Path::new("rel-prof")),
+                ),
+                None
+            );
+        }
+    }
 }

@@ -101,9 +101,12 @@ impl DynLib {
         (!handle.is_null()).then_some(Self { handle })
     }
 
-    /// Load `nvcuda.dll` strictly from System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x0800`).
-    /// Never searches the current working directory.
-    pub(crate) fn open_cuda_driver() -> Option<Self> {
+    /// Load `nvcuda.dll` strictly from System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x0800`) via an
+    /// injectable loader seam so tests can verify the exact UTF-16 name, flags, and missing-library path.
+    pub(crate) fn open_cuda_driver_with<F>(load: F) -> Option<Self>
+    where
+        F: FnOnce(&[u16], u32) -> Option<Self>,
+    {
         use crate::win32_abi::LOAD_LIBRARY_SEARCH_SYSTEM32;
         const NVCUDA_W: &[u16] = &[
             b'n' as u16,
@@ -118,7 +121,13 @@ impl DynLib {
             b'l' as u16,
             0,
         ];
-        Self::load_wide(NVCUDA_W, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        load(NVCUDA_W, LOAD_LIBRARY_SEARCH_SYSTEM32)
+    }
+
+    /// Load `nvcuda.dll` strictly from System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x0800`).
+    /// Never searches the current working directory.
+    pub(crate) fn open_cuda_driver() -> Option<Self> {
+        Self::open_cuda_driver_with(Self::load_wide)
     }
 
     fn load_verified_dll_path(path: &std::path::Path) -> Option<Self> {
@@ -178,6 +187,12 @@ impl DynLib {
         }
         // SAFETY: `raw` is non-null and caller guarantees `F` matches its ABI signature.
         Some(unsafe { cast_fn_ptr::<F>(raw) })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_symbol(&self, name: &CStr) -> bool {
+        // SAFETY: `self.handle` is a live `HMODULE` and `name` is a valid NUL-terminated ASCII string.
+        !unsafe { GetProcAddress(self.handle, name.as_ptr()) }.is_null()
     }
 }
 

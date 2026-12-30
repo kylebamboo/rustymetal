@@ -723,7 +723,7 @@ fn ptx_cache_roundtrip_self_heal_and_symlink_hygiene() -> crate::Result<()> {
             & 0o777;
         assert_eq!(mode, 0o700, "newly created CUDA cache dir must be private 0700");
     }
-    assert!(!PtxCache::default_dir().as_os_str().is_empty());
+    assert!(PtxCache::default_dir().is_none_or(|d| !d.as_os_str().is_empty()));
 
     let key = PtxCacheKey::compute(
         "extern \"C\" __global__ void noop() {}",
