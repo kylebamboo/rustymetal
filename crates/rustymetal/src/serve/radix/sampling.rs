@@ -38,12 +38,15 @@ impl ActiveJob {
 }
 
 #[cfg(test)]
+type SampleTraceEntry = (Vec<u32>, u32);
+
+#[cfg(test)]
 thread_local! {
-    static SAMPLE_TRACE: std::cell::RefCell<Option<Vec<(Vec<u32>, u32)>>> = const { std::cell::RefCell::new(None) };
+    static SAMPLE_TRACE: std::cell::RefCell<Option<Vec<SampleTraceEntry>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-pub(in crate::serve) fn capture_sample_trace<T>(run: impl FnOnce() -> T) -> (T, Vec<(Vec<u32>, u32)>) {
+pub(in crate::serve) fn capture_sample_trace<T>(run: impl FnOnce() -> T) -> (T, Vec<SampleTraceEntry>) {
     let previous = SAMPLE_TRACE.replace(Some(Vec::new()));
     let result = run();
     (result, SAMPLE_TRACE.replace(previous).unwrap_or_default())
