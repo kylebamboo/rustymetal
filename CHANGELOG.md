@@ -157,6 +157,30 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- External vision and audio projectors (`--mmproj`) now validate headers unmapped at attach and
+  materialize weights lazily on first encode (`crates/rustymetal/src/vision/{lazy,weights,media,gemma,glimmer,llama4,pixtral,qwen}.rs`,
+  `src/vision.rs`, `src/audio/{mod,whisper}.rs`, `src/gguf/{split,scale}.rs`, `src/gguf.rs`,
+  `src/preflight.rs`, `tests/multimodal/lazy_mmproj.rs`):
+  - `vision::attach`, `vision::load_store_for_encoder`, `audio::attach`, `audio::attach_to_store`,
+    and `audio::load_store_for_encoder` read single and split-shard GGUF tensor directories without
+    mapping (`gguf::read_split_tensor_header`) and run all metadata, activation/rotary, tensor
+    shape/dtype/data-section-bound (`vision::weights::HeaderWeights`), projection-width, token-limit,
+    and tokenizer-marker checks (plus Llama 4 host separator capture) before any weight mapping.
+    `preflight::gguf_bytes_split` uses the same unmapped split header reader first (falling back to
+    `Gguf::open_header_only` only beyond the bounded reader's limits), preserving the existing
+    admission budget (`mmproj_bytes_budget`).
+  - `MediaStore` request planning and preparation (`plan`, `prepare`, `plan_audio`, `prepare_audio`)
+    stay weight-free; the first encode (`ensure`, `encode_image`, `ensure_audio`, `encode_audio_pcm`,
+    `encode_audio_mel`) materializes projector weights via retryable single-flight `LazySlot` loading
+    (`vision/lazy.rs`, `MappedWeights`), fails closed if on-disk projector configuration changed
+    after attach (`"mmproj: vision configuration changed after attach"` /
+    `"mmproj: audio configuration changed after attach"`), and matches eager `VisionModel::load` /
+    `AudioModel::load` at `0 ULP` in Exact mode. Adds `MediaStore::{is_vision_loaded, vision_resident_bytes, is_audio_loaded, audio_resident_bytes}`.
+    [Vision notes](docs/VISION.md#54-prompt--prefix-cache-persistence-and-request-limits) ·
+    [Serving reference](docs/SERVE_REFERENCE.md#image-and-audio-input---mmproj) ·
+    [Mapped weights](docs/MAPPED_WEIGHTS.md#loading-flags) ·
+    [Audio/multimodal contract](docs/FP_CONTRACT_AUDIO_MULTIMODAL.md)
+
 - T1 `D = 512` packed-Q8 FlashDecoding ordinary-spill cleanup, dense batched shader split, and
   `bench_flash --q8` (`crates/kernels/src/domains.rs`,
   `crates/kernels/src/msl/fast/{flash_decode_t1,flash_decode_batch_t1}.metal`,

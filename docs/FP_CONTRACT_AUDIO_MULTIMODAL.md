@@ -4,11 +4,26 @@ This document pins the numerical semantics for host-side audio preprocessing (Ti
 
 The Exact path composes existing contracted Tier T2 primitives. Fast vision attention can dispatch T1 kernels or fall back to T2 online-softmax attention.
 
-`serve`, `embed`, and `generate` classify repeatable `--mmproj` files. Causal audio
-attachment uses `audio::attach` on compatible standard stacks. BERT-family
-encoder embeddings use `audio::load_store_for_encoder`. Both towers share a
+`serve`, `embed`, and `generate` classify repeatable `--mmproj` files. Causal vision
+and audio attachment use `vision::attach` and `audio::attach` on compatible hosts;
+BERT-family encoder embeddings use `vision::load_store_for_encoder` and
+`audio::load_store_for_encoder` (and standalone audio attachment uses
+`audio::attach_to_store`). Attachment validates single and split-shard projector
+metadata, activation/rotary rules, projection width, token limits, tokenizer markers,
+and tensor shapes/dtypes/data-section bounds from unmapped GGUF headers
+(`gguf::read_split_tensor_header` + `vision::weights::HeaderWeights`), keeping
+`MediaStore` request planning and preparation (`plan`, `prepare`, `plan_audio`,
+`prepare_audio`) weight-free. Both towers share a
 [`MediaStore`](../crates/rustymetal/src/vision/media.rs) with one 256 MiB
-projector-output LRU. The handle lookup uses both modality and content digest, so
+projector-output LRU and materialize projector weights lazily on the first vision or
+audio encode (`ensure`, `encode_image`, `ensure_audio`, `encode_audio_pcm`,
+`encode_audio_mel`) via retryable single-flight `LazySlot` loading
+([`vision/lazy.rs`](../crates/rustymetal/src/vision/lazy.rs)). Materialization fails
+closed without marking the slot loaded if on-disk projector configuration changed after
+attach (`"mmproj: vision configuration changed after attach"` /
+`"mmproj: audio configuration changed after attach"`), and lazy first-use encodes match
+eager `VisionModel::load` / `AudioModel::load` at **0 ULP** (`to_bits()`) in
+`ExecMode::Exact`. The handle lookup uses both modality and content digest, so
 audio and vision with the same digest use distinct handles and projected rows.
 Audio handles and continuation IDs carry `AUDIO_BIT = 1 << 29`. KV state with
 media handles is in-memory only.

@@ -299,7 +299,8 @@ check), `qwen4::mm` unit tests (the position rule, the IMRoPE axis cycle).
   out of the rendered prompt and replaced by `img_beg` + the image tokens + `img_end`:
   Qwen `<|vision_start|>` (248053) … `<|vision_end|>` (248054); Gemma 4 `<|image>` (255999) … `<image|>` (258882).
 - Router mode (`-m ALIAS=PATH,mmproj=PATH`, or `mmproj` in a `--models-config` entry): each routed model
-  loads its own projector with the model (and unloads it with it); a sibling without one answers as below.
+  attaches and header-validates its own projector with the model (materializing projector weights on first
+  encode and dropping them when unloaded); a sibling without one answers as below.
 - No mmproj loaded: the request fails with "image input is not supported - hint: if this is unexpected,
   you may need to provide the mmproj" (the reference's text), HTTP 400.
 - Anthropic `{"type":"image","source":{"type":"base64","media_type":...,"data":...}}` and Ollama
@@ -419,6 +420,17 @@ prefix past it. The model sees the placeholder id (PLE) and the projector rows.
   is never applied twice.
 - **M-RoPE sections** are checked when image input is attached (`--mmproj`), not at model load: sections that
   leave rotary pairs without a t / h / w axis (Qwen3-VL-style layouts) still load for text.
+- **Lazy projector materialization.** `vision::attach`, `vision::load_store_for_encoder`, and `audio::attach*`
+  validate projector metadata and tensor shapes/dtypes/bounds across single or split shards from unmapped
+  GGUF headers (`gguf::read_split_tensor_header` + `vision::weights::HeaderWeights`), capture Llama 4 host
+  separator rows once from the host embedding table, and keep `MediaStore` planning and preparation (`plan`,
+  `prepare`, `plan_audio`, `prepare_audio`) weight-free. Projector weights map and materialize on the first
+  encode (`ensure`, `encode_image`, `ensure_audio`, `encode_audio_pcm`, `encode_audio_mel`) via retryable
+  single-flight `LazySlot` loading (`vision/lazy.rs`), preserving the existing pre-load admission budget.
+  Materialization re-checks configuration equality and fails closed (`"mmproj: vision configuration changed
+  after attach"` / `"mmproj: audio configuration changed after attach"`) without marking the slot loaded on
+  drift; residency is observable via `MediaStore::{is_vision_loaded, vision_resident_bytes, is_audio_loaded,
+  audio_resident_bytes}`. Direct `VisionModel::load` / `AudioModel::load` remain eager.
 
 ## 6. FP contract (T2 vs T1)
 
