@@ -293,6 +293,67 @@ struct T1MoeQmvActLoop<T, F, true> {
     }
 };
 
+// Verbatim Q6_K segments contain 16 consecutive elements and may start at 2 B alignment.
+struct T1MoeQ6KSegment {
+    uint blk, s, lo, hi, sh4, sh2;
+
+    explicit T1MoeQ6KSegment(uint seg) {
+        blk = (seg >> 4) * 105u;
+        s = seg & 15u;
+        const uint h = s >> 3, t = (s >> 1) & 3u, l = (s & 1u) << 3;
+        lo = (h << 5) + ((t & 1u) << 4) + l;
+        hi = 64u + (h << 4) + l;
+        sh4 = (t >> 1) << 2;
+        sh2 = t << 1;
+    }
+
+    inline float scale(device const ushort* p) const {
+        const float d = float(as_type<half>(p[blk + 104u]));
+        const uint sw = uint(p[blk + 96u + (s >> 1)]);
+        return d * float(as_type<char>(uchar(sw >> ((s & 1u) << 3))));
+    }
+
+    inline float4 deq(device const ushort* p, uint j, float a) const {
+        const uint ql = t1_q6k_u32(p + blk + lo + (j << 1));
+        const uint qh = t1_q6k_u32(p + blk + hi + (j << 1));
+        const uint q = ((ql >> sh4) & 0x0f0f0f0fu) | (((qh >> sh2) & 0x03030303u) << 4);
+        return (float4(as_type<uchar4>(q)) - 32.0f) * a;
+    }
+};
+
+template <>
+struct T1MoeQmvActLoop<float, T1GgufQ6K, false> {
+    static inline void run(
+        device const float* X,
+        device const uint* G_QS, device const uint*,
+        device const uint* U_QS, device const uint*,
+        ulong wrow0, ulong wrow1, bool has1, uint n_segs, uint K,
+        long x_row, long x_cs, bool aligned4, bool contig, uint lane,
+        thread float (&acc_g)[2], thread float (&acc_u)[2]
+    ) {
+        const ulong stride = ulong(K >> 8) * 105ul;
+        device const ushort* g0 = (device const ushort*)G_QS + wrow0 * stride;
+        device const ushort* u0 = (device const ushort*)U_QS + wrow0 * stride;
+        device const ushort* g1 = (device const ushort*)G_QS + wrow1 * stride;
+        device const ushort* u1 = (device const ushort*)U_QS + wrow1 * stride;
+        for (uint seg = lane; seg < n_segs; seg += 32u) {
+            const T1MoeQ6KSegment sb(seg);
+            const float ag0 = sb.scale(g0), au0 = sb.scale(u0);
+            const float ag1 = has1 ? sb.scale(g1) : 0.0f, au1 = has1 ? sb.scale(u1) : 0.0f;
+            #pragma clang loop unroll(disable)
+            for (uint j = 0u; j < 4u; ++j) {
+                const float4 xv = t1_moe_qmv_load4(X, x_row, (seg << 4) + (j << 2), x_cs, aligned4, contig);
+                acc_g[0] += dot(xv, sb.deq(g0, j, ag0));
+                acc_u[0] += dot(xv, sb.deq(u0, j, au0));
+                if (has1) {
+                    acc_g[1] += dot(xv, sb.deq(g1, j, ag1));
+                    acc_u[1] += dot(xv, sb.deq(u1, j, au1));
+                }
+            }
+        }
+    }
+};
+
 template <typename T>
 struct T1MoeQmvActLoop<T, T1GgufQ5K, false> {
     static inline void run(

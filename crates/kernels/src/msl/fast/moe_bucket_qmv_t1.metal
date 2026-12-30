@@ -189,6 +189,10 @@ struct T1BucketActRem1<T, T1GgufQ5K> {
 
 template <typename T, typename F>
 struct T1BucketActMulti {
+    using Loop = T1BucketActMulti<T, F>;
+    static constant constexpr bool SPLIT_COLS = false;
+
+    template <bool ONE_ROW>
     static inline __attribute__((always_inline)) void run(
         device const T* X, device const uint* G_QS, device const uint* G_MT,
         device const uint* U_QS, device const uint* U_MT,
@@ -419,6 +423,9 @@ struct T1BucketActOai {
 };
 
 template <typename T, typename F>
+struct T1BucketActSplit;
+
+template <typename T, typename F>
 [[kernel]] void t1_moe_gguf_bucket_qmv_act(
     device const T*               X      [[buffer(0)]],
     device const uint*            G_QS   [[buffer(1)]],
@@ -490,23 +497,37 @@ template <typename T, typename F>
             const long xr3 = (has_r3) ? (P.x_off + long(r3_id / P.kk) * P.x_ts + long(r3_id % P.kk) * P.x_js) : xr0;
             const bool al3 = (has_r3) && contig && ((xr3 & 3l) == 0l);
 
-            float4 g0 = float4(0.0f), u0 = float4(0.0f);
-            float4 g1 = float4(0.0f), u1 = float4(0.0f);
-            T1BucketActMulti<T, F>::run(
-                X, G_QS, G_MT, U_QS, U_MT, wrow0, wrow1, has_c1, n_segs, P,
-                xr0, xr1, xr2, xr3, al0, al1, al2, al3, has_r2, has_r3, contig, lane, g0, u0, g1, u1);
-            const float sg00 = simd_sum(g0.x), su00 = simd_sum(u0.x), sg01 = simd_sum(g1.x), su01 = simd_sum(u1.x);
-            const float sg10 = simd_sum(g0.y), su10 = simd_sum(u0.y), sg11 = simd_sum(g1.y), su11 = simd_sum(u1.y);
-            const float sg20 = (has_r2) ? simd_sum(g0.z) : 0.0f, su20 = (has_r2) ? simd_sum(u0.z) : 0.0f;
-            const float sg21 = (has_r2) ? simd_sum(g1.z) : 0.0f, su21 = (has_r2) ? simd_sum(u1.z) : 0.0f;
-            const float sg30 = (has_r3) ? simd_sum(g0.w) : 0.0f, su30 = (has_r3) ? simd_sum(u0.w) : 0.0f;
-            const float sg31 = (has_r3) ? simd_sum(g1.w) : 0.0f, su31 = (has_r3) ? simd_sum(u1.w) : 0.0f;
-            if (lane == 0u) {
-                const auto oai = T1BucketActOai::load(G_BIAS, U_BIAS, ulong(e) * P.n + n_base, has_c1, P);
-                oai.store(Y, rows[m_off], P.n, n_base, has_c1, P.aux, float4(sg00, sg01, su00, su01));
-                oai.store(Y, rows[m_off + 1u], P.n, n_base, has_c1, P.aux, float4(sg10, sg11, su10, su11));
-                if (has_r2) oai.store(Y, rows[m_off + 2u], P.n, n_base, has_c1, P.aux, float4(sg20, sg21, su20, su21));
-                if (has_r3) oai.store(Y, rows[m_off + 3u], P.n, n_base, has_c1, P.aux, float4(sg30, sg31, su30, su31));
+            if constexpr (T1BucketActMulti<T, F>::SPLIT_COLS) {
+                const ulong bias = ulong(e) * P.n + n_base;
+                T1BucketActSplit<T, F>::store(
+                    X, G_QS, G_MT, U_QS, U_MT, wrow0, n_segs, P,
+                    xr0, xr1, xr2, xr3, al0, al1, al2, al3, has_r2, has_r3, contig, lane,
+                    Y, n_base, rows + m_off, G_BIAS, U_BIAS, bias);
+                if (has_c1) {
+                    T1BucketActSplit<T, F>::store(
+                        X, G_QS, G_MT, U_QS, U_MT, wrow1, n_segs, P,
+                        xr0, xr1, xr2, xr3, al0, al1, al2, al3, has_r2, has_r3, contig, lane,
+                        Y, n_base + 1u, rows + m_off, G_BIAS, U_BIAS, bias + 1ul);
+                }
+            } else {
+                float4 g0 = float4(0.0f), u0 = float4(0.0f);
+                float4 g1 = float4(0.0f), u1 = float4(0.0f);
+                T1BucketActMulti<T, F>::Loop::template run<false>(
+                    X, G_QS, G_MT, U_QS, U_MT, wrow0, wrow1, has_c1, n_segs, P,
+                    xr0, xr1, xr2, xr3, al0, al1, al2, al3, has_r2, has_r3, contig, lane, g0, u0, g1, u1);
+                const float sg00 = simd_sum(g0.x), su00 = simd_sum(u0.x), sg01 = simd_sum(g1.x), su01 = simd_sum(u1.x);
+                const float sg10 = simd_sum(g0.y), su10 = simd_sum(u0.y), sg11 = simd_sum(g1.y), su11 = simd_sum(u1.y);
+                const float sg20 = (has_r2) ? simd_sum(g0.z) : 0.0f, su20 = (has_r2) ? simd_sum(u0.z) : 0.0f;
+                const float sg21 = (has_r2) ? simd_sum(g1.z) : 0.0f, su21 = (has_r2) ? simd_sum(u1.z) : 0.0f;
+                const float sg30 = (has_r3) ? simd_sum(g0.w) : 0.0f, su30 = (has_r3) ? simd_sum(u0.w) : 0.0f;
+                const float sg31 = (has_r3) ? simd_sum(g1.w) : 0.0f, su31 = (has_r3) ? simd_sum(u1.w) : 0.0f;
+                if (lane == 0u) {
+                    const auto oai = T1BucketActOai::load(G_BIAS, U_BIAS, ulong(e) * P.n + n_base, has_c1, P);
+                    oai.store(Y, rows[m_off], P.n, n_base, has_c1, P.aux, float4(sg00, sg01, su00, su01));
+                    oai.store(Y, rows[m_off + 1u], P.n, n_base, has_c1, P.aux, float4(sg10, sg11, su10, su11));
+                    if (has_r2) oai.store(Y, rows[m_off + 2u], P.n, n_base, has_c1, P.aux, float4(sg20, sg21, su20, su21));
+                    if (has_r3) oai.store(Y, rows[m_off + 3u], P.n, n_base, has_c1, P.aux, float4(sg30, sg31, su30, su31));
+                }
             }
         }
     }
@@ -516,7 +537,9 @@ template <typename T, typename F>
     template [[host_name("t1_moe_gguf_bucket_qmv_" #FTAG "_" #DTAG)]]                              \
     [[kernel]] void t1_moe_gguf_bucket_qmv<DTYPE, FTYPE>(                                          \
         device const DTYPE*, device const uint*, device const uint*, device const DTYPE*,          \
-        device DTYPE*, constant T1MoeGatherParams&, device const uint*, uint3, uint, uint);        \
+        device DTYPE*, constant T1MoeGatherParams&, device const uint*, uint3, uint, uint);
+
+#define RX_T1_MOE_BQMV_ACT_INST(FTAG, FTYPE, DTAG, DTYPE)                                          \
     template [[host_name("t1_moe_gguf_bucket_qmv_act_" #FTAG "_" #DTAG)]]                          \
     [[kernel]] void t1_moe_gguf_bucket_qmv_act<DTYPE, FTYPE>(                                      \
         device const DTYPE*, device const uint*, device const uint*,                               \
@@ -524,14 +547,25 @@ template <typename T, typename F>
         constant T1MoeGatherParams&, device const uint*,                                           \
         device const DTYPE*, device const DTYPE*, uint3, uint, uint);
 
-#define RX_T1_MOE_BQMV_FMT(FTAG, FTYPE)                                                            \
-    RX_T1_MOE_BQMV_INST(FTAG, FTYPE, f32, float)                                                   \
-    RX_T1_MOE_BQMV_INST(FTAG, FTYPE, f16, half)                                                    \
+#define RX_T1_MOE_BQMV_ONLY_FMT(FTAG, FTYPE)                                                       \
+    RX_T1_MOE_BQMV_INST(FTAG, FTYPE, f32, float)                                                    \
+    RX_T1_MOE_BQMV_INST(FTAG, FTYPE, f16, half)                                                     \
     RX_T1_MOE_BQMV_INST(FTAG, FTYPE, bf16, bfloat)
+
+#define RX_T1_MOE_BQMV_ACT_FMT(FTAG, FTYPE)                                                        \
+    RX_T1_MOE_BQMV_ACT_INST(FTAG, FTYPE, f32, float)                                                \
+    RX_T1_MOE_BQMV_ACT_INST(FTAG, FTYPE, f16, half)                                                 \
+    RX_T1_MOE_BQMV_ACT_INST(FTAG, FTYPE, bf16, bfloat)
+
+#define RX_T1_MOE_BQMV_FMT(FTAG, FTYPE)                                                            \
+    RX_T1_MOE_BQMV_ONLY_FMT(FTAG, FTYPE)                                                           \
+    RX_T1_MOE_BQMV_ACT_FMT(FTAG, FTYPE)
 
 RX_T1_MOE_BQMV_FMT(q8_0, T1GgufQ8_0)
 RX_T1_MOE_BQMV_FMT(q4_k, T1GgufQ4K)
-RX_T1_MOE_BQMV_FMT(q6_k, T1GgufQ6K)
+RX_T1_MOE_BQMV_ONLY_FMT(q6_k, T1GgufQ6K)
+RX_T1_MOE_BQMV_ACT_INST(q6_k, T1GgufQ6K, f32, float)
+RX_T1_MOE_BQMV_ACT_INST(q6_k, T1GgufQ6K, bf16, bfloat)
 RX_T1_MOE_BQMV_FMT(q4_0, T1GgufQ4_0)
 RX_T1_MOE_BQMV_FMT(q4_1, T1GgufQ4_1)
 RX_T1_MOE_BQMV_FMT(q5_0, T1GgufQ5L<false>)

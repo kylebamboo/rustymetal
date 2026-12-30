@@ -12,3 +12,4 @@ mod fusion_rows;
 mod gguf_splitk;
 mod moe_q40_and_bucket;
 mod moe_q4k;
+mod moe_q6k_act;
