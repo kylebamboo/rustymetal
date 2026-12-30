@@ -205,6 +205,15 @@ pub struct ModelConfig {
     pub nanbeige: Option<crate::nanbeige::NanbeigeLoop>,
 }
 
+impl ModelConfig {
+    pub(crate) fn has_moe_layers(&self) -> bool {
+        self.config.moe.is_some()
+            || self.gemma4.as_ref().is_some_and(|g| g.num_experts > 0)
+            || self.nemotron_h.as_ref().is_some_and(|n| n.num_experts > 0)
+            || self.nemochonk.as_ref().is_some_and(|n| n.has_moe())
+    }
+}
+
 /// Opt-in loading mode for [`Gguf::load_model_with`] (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GgufLoadOptions {

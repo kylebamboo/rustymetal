@@ -220,20 +220,21 @@ fn zero_tensor_unaligned_shard_stays_mapped_with_zero_windows() {
 fn finish_read_zero_clone_alignment_immutability_and_drop_order() {
     const CHILD: &str = "RMX_FILEMAP_HOSTMEM_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        check_finish_read_zero_clone_and_drop_order();
+        check_finish_read_hostmem_lifetime();
     } else {
-        // HOSTMEM_LIVE includes allocations from every test running in this process.
+        // HOSTMEM_LIVE is process-wide and other library tests may allocate or drop HostMem.
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "filemap::tests::finish_read_zero_clone_alignment_immutability_and_drop_order"])
             .env(CHILD, "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout} {}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
     }
 }
 
-fn check_finish_read_zero_clone_and_drop_order() {
+fn check_finish_read_hostmem_lifetime() {
     use kernels::metal::HOSTMEM_LIVE;
     use std::sync::atomic::Ordering;
 

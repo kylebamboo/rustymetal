@@ -423,7 +423,7 @@ fn models_config_refuses_mtp_with_draft_model() {
     // `--models-config` CLI check refuses `--draft-k` and `--mem-budget`.
     let err = check_models_config_cli_flags(["--draft-k", "--mem-budget"]).unwrap_err().to_string();
     assert!(err.contains("--draft-k (no --models-config equivalent)"), "{err}");
-    assert!(err.contains("--mem-budget (no --models-config equivalent)"), "{err}");
+    assert!(err.contains(r#"--mem-budget (set "mem_budget" in the file, per model or under "defaults")"#), "{err}");
 }
 
 #[test]

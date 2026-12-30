@@ -40,28 +40,33 @@ fn run_with_env(args: &[&str], kvs: &[(&str, &str)]) -> (Option<i32>, String, St
     )
 }
 
-fn write_minimal_dense_gguf(path: &Path) {
+fn write_minimal_gguf_without_packed_experts(path: &Path, declares_moe: bool) {
     let (v, d, h, hd, ff) = (16usize, 32usize, 2usize, 16usize, 64usize);
     let u = |x: usize| Value::U32(x as u32);
+    let arch = if declares_moe { "qwen3moe" } else { "qwen3" };
+    let key = |field: &str| format!("{arch}.{field}");
     let mut toks: Vec<String> = (0..v).map(|i| format!("t{i}")).collect();
     toks[0] = "\u{2581}".into();
-    let md = vec![
-        ("general.architecture".into(), Value::String("qwen3".into())),
-        ("qwen3.block_count".into(), u(1)),
-        ("qwen3.context_length".into(), u(128)),
-        ("qwen3.embedding_length".into(), u(d)),
-        ("qwen3.feed_forward_length".into(), u(ff)),
-        ("qwen3.attention.head_count".into(), u(h)),
-        ("qwen3.attention.head_count_kv".into(), u(h)),
-        ("qwen3.attention.key_length".into(), u(hd)),
-        ("qwen3.attention.value_length".into(), u(hd)),
-        ("qwen3.rope.freq_base".into(), Value::F32(10000.0)),
-        ("qwen3.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6)),
+    let mut md = vec![
+        ("general.architecture".into(), Value::String(arch.into())),
+        (key("block_count"), u(1)),
+        (key("context_length"), u(128)),
+        (key("embedding_length"), u(d)),
+        (key("feed_forward_length"), u(ff)),
+        (key("attention.head_count"), u(h)),
+        (key("attention.head_count_kv"), u(h)),
+        (key("attention.key_length"), u(hd)),
+        (key("attention.value_length"), u(hd)),
+        (key("rope.freq_base"), Value::F32(10000.0)),
+        (key("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
         ("tokenizer.ggml.model".into(), Value::String("llama".into())),
         ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(toks))),
         ("tokenizer.ggml.scores".into(), Value::Array(ArrayValue::F32(vec![0.0; v]))),
         ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(vec![1; v]))),
     ];
+    if declares_moe {
+        md.extend([(key("expert_count"), u(4)), (key("expert_used_count"), u(2))]);
+    }
     let f32_bytes = |n: usize, val: f32| -> Vec<u8> { (0..n).flat_map(|_| val.to_le_bytes()).collect() };
     let tensors: Vec<(&str, Vec<usize>, Vec<u8>)> = vec![
         ("token_embd.weight", vec![d, v], f32_bytes(v * d, 0.05)),
@@ -339,8 +344,11 @@ fn offload_refuses_no_mmap_cpu_and_models_config() {
     // 4. Runtime exit-1 refusals on minimal synthetic GGUF models.
     let dir = TmpPath::dir("rustymetal-offload-cli", "runtime");
     let dense_p = dir.join("dense.gguf");
-    write_minimal_dense_gguf(&dense_p);
+    write_minimal_gguf_without_packed_experts(&dense_p, false);
     let ds = dense_p.to_str().unwrap();
+    let moe_p = dir.join("moe-without-packed-experts.gguf");
+    write_minimal_gguf_without_packed_experts(&moe_p, true);
+    let moe = moe_p.to_str().unwrap();
 
     for (args, needle) in [
         (
@@ -349,7 +357,11 @@ fn offload_refuses_no_mmap_cpu_and_models_config() {
         ),
         (
             &["generate", "--raw", "--offload", "moe", ds, "t1", "1"][..],
-            "offload: --offload moe requires a MoE model; this model has no MoE layers",
+            r#"InvalidArgument("offload: --offload moe requires a MoE model; this model has no MoE layers")"#,
+        ),
+        (
+            &["generate", "--raw", "--offload", "moe", moe, "t1", "1"][..],
+            r#"Unsupported("offload: --offload moe requires packed 3-D MoE expert tensors (ffn_*_exps.weight); this model has none")"#,
         ),
         (
             &["generate", "--raw", "--moe-cache-mib", "64", ds, "t1", "1"][..],
@@ -617,8 +629,12 @@ fn mem_budget_byte_size_parity_bounds_and_router_mutex() {
         err.contains("--mem-budget / --mem-budget-mib cannot be combined with --memory-budget; --memory-budget is the multi-model router budget (bytes)"),
         "got: {err}"
     );
-    let (_, _, mc_err) = run_code(&["serve", "--models-config", MISSING, "--mem-budget", "2G"]);
-    assert!(mc_err.contains("--mem-budget (no --models-config equivalent)"), "got: {mc_err}");
+    let (code, _, mc_err) = run_code(&["serve", "--models-config", MISSING, "--mem-budget", "2G"]);
+    assert_eq!(code, Some(2), "{mc_err}");
+    assert!(
+        mc_err.contains(r#"--mem-budget (set "mem_budget" in the file, per model or under "defaults")"#),
+        "got: {mc_err}"
+    );
     let (_, _, mm_err) = run_code(&["serve", "-m", "a=/nonexistent/a.gguf", "--mem-budget", "2G"]);
     assert!(
         mm_err.contains("--mem-budget is not supported with -m ALIAS=PATH or several -m models (offload needs a single model)"),

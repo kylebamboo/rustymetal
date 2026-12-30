@@ -128,10 +128,7 @@ impl Gguf {
                 "offload: --engram requires an Engram model; this model has no Engram layers".into(),
             ));
         }
-        let has_moe = mc.config.moe.is_some()
-            || mc.gemma4.as_ref().is_some_and(|g| g.num_experts > 0)
-            || mc.nemotron_h.as_ref().is_some_and(|n| n.num_experts > 0)
-            || mc.nemochonk.as_ref().is_some_and(|n| n.has_moe());
+        let has_moe = mc.has_moe_layers();
         let has_ple_or_engram = mc.qwen4.as_ref().is_some_and(|q| q.ple.is_some());
         if !has_ple_or_engram && !ple_overrides.is_empty() {
             return Err(Error::InvalidArgument(

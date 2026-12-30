@@ -145,7 +145,7 @@ flowchart TD
 | `upward` | `moe_store` -> `inkling2` | `crates/rustymetal/src/moe_store/dispatch_arch.rs:167` |
 | `upward` | `moe_store` -> `lora` | `crates/rustymetal/src/moe_store/dispatch_arch.rs:8` |
 | `upward` | `moe_store` -> `nemotron_h` | `crates/rustymetal/src/moe_store/lookahead_attach.rs:126` |
-| `upward` | `moe_store` -> `nn` | `crates/rustymetal/src/moe_store/gguf_load.rs:398` |
+| `upward` | `moe_store` -> `nn` | `crates/rustymetal/src/moe_store/gguf_load.rs:401` |
 | `upward` | `moe_store` -> `preflight` | `crates/rustymetal/src/moe_store/gguf_load.rs:65` |
 | `upward` | `mtp` -> `deepseek2` | `crates/rustymetal/src/mtp.rs:33` |
 | `upward` | `mtp` -> `glm5` | `crates/rustymetal/src/mtp.rs:34` |

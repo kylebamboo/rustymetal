@@ -347,6 +347,9 @@ pub(crate) fn gguf_open_placement(
             return Ok((placement, OffloadRung::AllResident));
         }
     };
+    if offload.mode == OffloadMode::Moe && !mc.has_moe_layers() {
+        return Err(Error::InvalidArgument("offload: --offload moe requires a MoE model; this model has no MoE layers".into()));
+    }
     let metas = crate::moe_store::gguf_scan::scan_header_moe_meta(&g, &mc, load.f32_residual)?;
     let mem = crate::preflight::offload_memory(facts);
     let (kv, spec_steps) = gguf_runtime_reserve(&g, &mc, load.skip_mtp, kv_reserve_bytes);
