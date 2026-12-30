@@ -1,7 +1,10 @@
 //! Fail-closed path normalization, file-identity comparison, reserved-path overlap checks,
 //! and checkpoint byte-size accounting for training telemetry and kernel traces.
 
-use crate::gguf::{MAX_PRECHECK_SPLIT_SHARDS, SplitSiblingsOutcome, split_sibling_paths_bounded};
+use crate::gguf::{
+    MAX_GGUF_HEADER_BYTES, MAX_PRECHECK_SPLIT_SHARDS, SplitSiblingsOutcome,
+    parse_header_from_file_bounded, split_sibling_paths_bounded,
+};
 use crate::lora::checkpoint::{CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, periodic_parent_root};
 use crate::lora::{CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
 use crate::nn::{BoundedShardsOutcome, Weights};
@@ -23,6 +26,7 @@ pub(crate) struct DiscoveryBudget {
     pub max_dir_entries: usize,
     pub max_ckpt_dirs: usize,
     pub max_split_shards: usize,
+    pub max_gguf_header_bytes: usize,
 }
 
 impl DiscoveryBudget {
@@ -31,6 +35,7 @@ impl DiscoveryBudget {
         max_dir_entries: MAX_PRELOAD_DIR_ENTRIES,
         max_ckpt_dirs: MAX_PRELOAD_CKPT_DIRS,
         max_split_shards: MAX_PRECHECK_SPLIT_SHARDS,
+        max_gguf_header_bytes: MAX_GGUF_HEADER_BYTES,
     };
 }
 
@@ -183,12 +188,16 @@ fn is_ref_cache_filename(name: &str) -> bool {
     name.starts_with("ref_nlls_") && name.ends_with(".safetensors")
 }
 
-fn scan_dir_for_ref_caches(
+fn scan_dir_for_ref_caches<F, I>(
     dir: &Path,
     max_entries: usize,
+    read_dir: &mut F,
     out: &mut DiscoveryResult,
-) {
-    let rd = match std::fs::read_dir(dir) {
+) where
+    F: FnMut(&Path) -> std::io::Result<I>,
+    I: IntoIterator<Item = std::io::Result<PathBuf>>,
+{
+    let rd = match read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
             out.record_incomplete(format!("cannot read directory {}: {e}", dir.display()));
@@ -205,10 +214,17 @@ fn scan_dir_for_ref_caches(
             ));
             break;
         }
-        if let Ok(e) = entry {
-            let p = e.path();
-            if p.file_name().and_then(|n| n.to_str()).is_some_and(is_ref_cache_filename) {
-                out.paths.push(p);
+        match entry {
+            Ok(p) => {
+                if p.file_name().and_then(|n| n.to_str()).is_some_and(is_ref_cache_filename) {
+                    out.paths.push(p);
+                }
+            }
+            Err(e) => {
+                out.record_incomplete(format!(
+                    "cannot read directory entry in {}: {e}",
+                    dir.display()
+                ));
             }
         }
     }
@@ -216,17 +232,22 @@ fn scan_dir_for_ref_caches(
 
 /// Bounded loader-compatible discovery of actual files belonging to a reserved training directory,
 /// canonical-step resume parent fallback inputs, or split GGUF file (HF shards via
-/// `Weights::discover_shards_bounded`, model/tokenizer/adapter/checkpoint files, periodic
-/// `checkpoints/step-*` snapshots, auto DPO ref caches, and split GGUF siblings).
-/// Records an explicit `incomplete_reason` whenever any safety budget is exhausted so callers
-/// fail closed instead of silently treating truncated discovery as disjoint.
-fn expand_reserved_inputs_into(
+/// `Weights::discover_shards_bounded_with_reader`, model/tokenizer/adapter/checkpoint files,
+/// periodic `checkpoints/step-*` snapshots, auto DPO ref caches, and split GGUF siblings).
+/// Records an explicit `incomplete_reason` whenever any safety budget, GGUF header read, or
+/// directory entry read fails so callers fail closed instead of treating truncated discovery as
+/// disjoint.
+fn expand_reserved_inputs_into<F, I>(
     cmd: &str,
     other: &Path,
     reserved_resolved: &[PathBuf],
     budget: DiscoveryBudget,
+    read_dir: &mut F,
     out: &mut DiscoveryResult,
-) {
+) where
+    F: FnMut(&Path) -> std::io::Result<I>,
+    I: IntoIterator<Item = std::io::Result<PathBuf>>,
+{
     // When resuming from `<old-out>/checkpoints/step-DDDDDD` into a different `--out`, reserve
     // only the specific parent-root fallback files that each trainer can read (never `<old-out>`
     // itself or unrelated siblings).
@@ -240,16 +261,26 @@ fn expand_reserved_inputs_into(
                 .ok()
                 .is_some_and(|rp| reserved_resolved.iter().any(|r| r == &rp));
             if !parent_already_reserved && std::fs::metadata(parent_root).is_ok_and(|m| m.is_dir()) {
-                scan_dir_for_ref_caches(parent_root, budget.max_dir_entries, out);
+                scan_dir_for_ref_caches(parent_root, budget.max_dir_entries, read_dir, out);
             }
         }
     }
 
-    let Ok(md) = std::fs::metadata(other) else {
-        return;
+    let md = match std::fs::metadata(other) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            out.record_incomplete(format!("cannot inspect {}: {e}", other.display()));
+            return;
+        }
     };
     if md.is_dir() {
-        match Weights::discover_shards_bounded(other, budget.max_index_bytes, budget.max_dir_entries) {
+        match Weights::discover_shards_bounded_with_reader(
+            other,
+            budget.max_index_bytes,
+            budget.max_dir_entries,
+            read_dir,
+        ) {
             BoundedShardsOutcome::Complete(shards) => out.paths.extend(shards),
             BoundedShardsOutcome::Incomplete { found, reason } => {
                 out.paths.extend(found);
@@ -263,7 +294,7 @@ fn expand_reserved_inputs_into(
             }
         }
         if cmd != "lora-train" {
-            scan_dir_for_ref_caches(other, budget.max_dir_entries, out);
+            scan_dir_for_ref_caches(other, budget.max_dir_entries, read_dir, out);
         }
         let ckpt_root = other.join(CHECKPOINTS_DIR);
         if std::fs::metadata(&ckpt_root).is_ok_and(|m| m.is_dir()) {
@@ -271,7 +302,7 @@ fn expand_reserved_inputs_into(
             if std::fs::symlink_metadata(&latest).is_ok() {
                 out.paths.push(latest);
             }
-            match std::fs::read_dir(&ckpt_root) {
+            match read_dir(&ckpt_root) {
                 Ok(rd) => {
                     let mut seen = 0usize;
                     for entry in rd {
@@ -284,10 +315,16 @@ fn expand_reserved_inputs_into(
                             ));
                             break;
                         }
-                        let Ok(entry) = entry else {
-                            continue;
+                        let step_dir = match entry {
+                            Ok(p) => p,
+                            Err(e) => {
+                                out.record_incomplete(format!(
+                                    "cannot read checkpoints directory entry in {}: {e}",
+                                    ckpt_root.display()
+                                ));
+                                continue;
+                            }
                         };
-                        let step_dir = entry.path();
                         let is_step = step_dir
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -318,19 +355,30 @@ fn expand_reserved_inputs_into(
         };
         let resolved = normalize_resolved_path(other).ok();
         let is_gguf = has_gguf_ext(other) || resolved.as_deref().is_some_and(has_gguf_ext);
-        if is_gguf && let Ok(hdr) = crate::gguf::parse_header_from_file(other) {
-            let mut outcome = split_sibling_paths_bounded(other, &hdr, budget.max_split_shards);
-            if matches!(&outcome, SplitSiblingsOutcome::Complete(v) if v.is_empty())
-                && let Some(ref res) = resolved
-                && res != other
-            {
-                outcome = split_sibling_paths_bounded(res, &hdr, budget.max_split_shards);
-            }
-            match outcome {
-                SplitSiblingsOutcome::Complete(sibs) => out.paths.extend(sibs),
-                SplitSiblingsOutcome::Incomplete { found, reason } => {
-                    out.paths.extend(found);
-                    out.record_incomplete(reason);
+        if is_gguf {
+            match parse_header_from_file_bounded(other, budget.max_gguf_header_bytes) {
+                Ok(hdr) => {
+                    let mut outcome =
+                        split_sibling_paths_bounded(other, &hdr, budget.max_split_shards);
+                    if matches!(&outcome, SplitSiblingsOutcome::Complete(v) if v.is_empty())
+                        && let Some(ref res) = resolved
+                        && res != other
+                    {
+                        outcome = split_sibling_paths_bounded(res, &hdr, budget.max_split_shards);
+                    }
+                    match outcome {
+                        SplitSiblingsOutcome::Complete(sibs) => out.paths.extend(sibs),
+                        SplitSiblingsOutcome::Incomplete { found, reason } => {
+                            out.paths.extend(found);
+                            out.record_incomplete(reason);
+                        }
+                    }
+                }
+                Err(e) => {
+                    out.record_incomplete(format!(
+                        "cannot inspect GGUF split header {}: {e}",
+                        other.display()
+                    ));
                 }
             }
         }
@@ -427,6 +475,28 @@ pub(crate) fn validate_diagnostic_paths_with_budget(
     reserved_paths: &[&Path],
     budget: DiscoveryBudget,
 ) -> Result<()> {
+    validate_diagnostic_paths_with_reader(
+        cmd,
+        telemetry_jsonl,
+        trace_kernels,
+        reserved_paths,
+        budget,
+        |d| std::fs::read_dir(d).map(|rd| rd.map(|e| e.map(|de| de.path()))),
+    )
+}
+
+pub(crate) fn validate_diagnostic_paths_with_reader<F, I>(
+    cmd: &str,
+    telemetry_jsonl: Option<&Path>,
+    trace_kernels: Option<&Path>,
+    reserved_paths: &[&Path],
+    budget: DiscoveryBudget,
+    mut read_dir: F,
+) -> Result<()>
+where
+    F: FnMut(&Path) -> std::io::Result<I>,
+    I: IntoIterator<Item = std::io::Result<PathBuf>>,
+{
     if let (Some(telem), Some(trace)) = (telemetry_jsonl, trace_kernels)
         && same_file_identity(telem, trace)?
     {
@@ -472,7 +542,14 @@ pub(crate) fn validate_diagnostic_paths_with_budget(
     if !targets.is_empty() {
         for &other in reserved_paths {
             if !other.as_os_str().is_empty() {
-                expand_reserved_inputs_into(cmd, other, &reserved_resolved, budget, &mut discovery);
+                expand_reserved_inputs_into(
+                    cmd,
+                    other,
+                    &reserved_resolved,
+                    budget,
+                    &mut read_dir,
+                    &mut discovery,
+                );
             }
         }
     }

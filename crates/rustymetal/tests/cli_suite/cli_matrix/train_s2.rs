@@ -43,6 +43,29 @@ fn minimal_split_gguf_header(split_count: u32) -> Vec<u8> {
     bytes
 }
 
+fn write_padded_split_gguf_header(path: &Path, split_count: u32, pad_mib: usize) {
+    let pad_bytes = pad_mib * 1024 * 1024;
+    let mut f = fs::File::create(path).unwrap();
+    f.write_all(b"GGUF").unwrap();
+    f.write_all(&3u32.to_le_bytes()).unwrap(); // version 3
+    f.write_all(&0u64.to_le_bytes()).unwrap(); // tensor_count = 0
+    f.write_all(&2u64.to_le_bytes()).unwrap(); // metadata_kv_count = 2
+    let desc = b"general.description";
+    f.write_all(&(desc.len() as u64).to_le_bytes()).unwrap();
+    f.write_all(desc).unwrap();
+    f.write_all(&8u32.to_le_bytes()).unwrap(); // STRING
+    f.write_all(&(pad_bytes as u64).to_le_bytes()).unwrap();
+    let chunk = vec![b'a'; 1024 * 1024];
+    for _ in 0..pad_mib {
+        f.write_all(&chunk).unwrap();
+    }
+    let key = b"split.count";
+    f.write_all(&(key.len() as u64).to_le_bytes()).unwrap();
+    f.write_all(key).unwrap();
+    f.write_all(&4u32.to_le_bytes()).unwrap(); // UINT32
+    f.write_all(&split_count.to_le_bytes()).unwrap();
+}
+
 fn write_synth_resume_state(dir: &Path, completed_steps: u32, total_steps: usize) {
     fs::create_dir_all(dir).unwrap();
     let hex64 = "a".repeat(64);
@@ -146,16 +169,25 @@ pub(super) fn run_contract() {
     let hard_parent_loop_hist = work.join("hard_parent_loop_hist.jsonl");
     let parent_unrelated = parent_out.join("unrelated.jsonl");
 
-    // Incomplete-discovery fixtures: > 64 MiB index naming non-`model*` shard, > 1024 split GGUF,
-    // and > 256 checkpoint-dir scan exhaustion.
+    // Incomplete-discovery fixtures: > 64 MiB index naming non-`model*` shard, > 64 MiB split
+    // GGUF primary header + normal-size control, > 1024 split GGUF, and > 256 checkpoint-dir scan.
     let big_idx_snap = work.join("big_idx_snap");
     let big_part = big_idx_snap.join("part.safetensors");
     let hard_big_part = work.join("hard_big_part.safetensors");
+    let big_hdr_gguf_dir = work.join("big_hdr_gguf");
+    let big_hdr_g1 = big_hdr_gguf_dir.join("hdr-00001-of-00002.gguf");
+    let big_hdr_g2 = big_hdr_gguf_dir.join("hdr-00002-of-00002.gguf");
+    let norm_hdr_gguf_dir = work.join("norm_hdr_gguf");
+    let norm_hdr_g1 = norm_hdr_gguf_dir.join("hdr-00001-of-00002.gguf");
+    let norm_hdr_g2 = norm_hdr_gguf_dir.join("hdr-00002-of-00002.gguf");
+    let hard_big_hdr_g2 = work.join("hard_big_hdr_g2.gguf");
     let overcap_gguf_dir = work.join("overcap_gguf");
     let overcap_g1 = overcap_gguf_dir.join("big-00001-of-01025.gguf");
+    let overcap_g1025 = overcap_gguf_dir.join("big-01025-of-01025.gguf");
     let hard_overcap_g = work.join("hard_overcap_g1025.gguf");
     let crowded_out = work.join("crowded_ckpts_out");
-    let existing_cap_sentinel = work.join("existing_cap_sentinel.jsonl");
+    let crowded_ckpt_file = crowded_out.join("checkpoints/step-000257/adapter_model.safetensors");
+    let hard_cap_ckpt = work.join("hard_cap_ckpt.safetensors");
 
     fs::create_dir_all(&out_dir).unwrap();
     fs::create_dir_all(&init_dir).unwrap();
@@ -222,13 +254,23 @@ pub(super) fn run_contract() {
         }
         idx_f.write_all(b"}\n").unwrap();
     }
+    fs::create_dir_all(&big_hdr_gguf_dir).unwrap();
+    fs::create_dir_all(&norm_hdr_gguf_dir).unwrap();
+    write_padded_split_gguf_header(&big_hdr_g1, 2, 65);
+    fs::write(&big_hdr_g2, b"SENTINEL_BIG_HDR_S2").unwrap();
+    fs::hard_link(&big_hdr_g2, &hard_big_hdr_g2).unwrap();
+    fs::write(&norm_hdr_g1, minimal_split_gguf_header(2)).unwrap();
+    fs::hard_link(&big_hdr_g2, &norm_hdr_g2).unwrap();
+
     fs::create_dir_all(&overcap_gguf_dir).unwrap();
     fs::write(&overcap_g1, minimal_split_gguf_header(1025)).unwrap();
-    fs::write(&hard_overcap_g, b"SENTINEL_OVERCAP_GGUF").unwrap();
+    fs::write(&overcap_g1025, b"SENTINEL_OVERCAP_GGUF").unwrap();
+    fs::hard_link(&overcap_g1025, &hard_overcap_g).unwrap();
     for i in 1..=257 {
         fs::create_dir_all(crowded_out.join(format!("checkpoints/step-{i:06}"))).unwrap();
     }
-    fs::write(&existing_cap_sentinel, b"SENTINEL_CAP_EXISTING").unwrap();
+    fs::write(&crowded_ckpt_file, b"SENTINEL_CAP_EXISTING").unwrap();
+    fs::hard_link(&crowded_ckpt_file, &hard_cap_ckpt).unwrap();
 
     let out_s = out_dir.to_str().unwrap();
     let data_s = data_file.to_str().unwrap();
@@ -272,10 +314,13 @@ pub(super) fn run_contract() {
     let punrel_s = parent_unrelated.to_str().unwrap();
     let big_idx_s = big_idx_snap.to_str().unwrap();
     let hbig_part_s = hard_big_part.to_str().unwrap();
+    let big_hdr_g1_s = big_hdr_g1.to_str().unwrap();
+    let norm_hdr_g1_s = norm_hdr_g1.to_str().unwrap();
+    let hbig_hdr_g2_s = hard_big_hdr_g2.to_str().unwrap();
     let overcap_g1_s = overcap_g1.to_str().unwrap();
     let hovercap_g_s = hard_overcap_g.to_str().unwrap();
     let crowded_out_s = crowded_out.to_str().unwrap();
-    let cap_sent_s = existing_cap_sentinel.to_str().unwrap();
+    let hcap_ckpt_s = hard_cap_ckpt.to_str().unwrap();
     let trailing_telem_s = format!("{}/nonexistent_telem/", work.display());
     let trailing_trace_s = format!("{}/nonexistent_trace/", work.display());
 
@@ -557,7 +602,7 @@ pub(super) fn run_contract() {
             }
 
             // Incomplete discovery (> 64 MiB index naming non-model shard, > 1024 split GGUF,
-            // and > 256 checkpoints scan cap) fails closed on existing alias sentinels.
+            // and > 256 checkpoints scan cap) fails closed on true external hardlink aliases.
             let incomplete_prefix = format!("{cmd}: {diag_flag} cannot verify disjointness from training inputs");
             assert_exit2_contains(
                 &[cmd, diag_flag, hbig_part_s, "--out", out_s, big_idx_s],
@@ -567,11 +612,23 @@ pub(super) fn run_contract() {
                 &[cmd, diag_flag, hovercap_g_s, "--out", out_s, overcap_g1_s],
                 &incomplete_prefix,
             );
-            assert_exit2_contains(
-                &[cmd, diag_flag, cap_sent_s, "--out", crowded_out_s, MISSING],
-                &incomplete_prefix,
+            let (ckpt_code, _, ckpt_err) = run_code(&[cmd, diag_flag, hcap_ckpt_s, "--out", crowded_out_s, MISSING]);
+            assert_eq!(ckpt_code, Some(2), "{cmd}: crowded ckpt hardlink must exit 2: {ckpt_err}");
+            assert!(
+                ckpt_err.contains(&incomplete_prefix) || ckpt_err == format!("{expected}\n"),
+                "{cmd}: unexpected crowded ckpt diagnostic: {ckpt_err:?}"
             );
         }
+        // Valid > 64 MiB primary split GGUF header fails closed on external shard-2 hardlink
+        // under `--cpu --telemetry-jsonl`, while normal-size header returns exact overlap.
+        assert_exit2_contains(
+            &[cmd, "--cpu", "--telemetry-jsonl", hbig_hdr_g2_s, "--out", out_s, big_hdr_g1_s],
+            &format!("{cmd}: --telemetry-jsonl cannot verify disjointness from training inputs"),
+        );
+        assert_exit2_exact(
+            &[cmd, "--cpu", "--telemetry-jsonl", hbig_hdr_g2_s, "--out", out_s, norm_hdr_g1_s],
+            &format!("{cmd}: --telemetry-jsonl path overlaps a training input or output"),
+        );
         // Unrelated sibling inside `<old-out>` is NOT falsely reserved on canonical-step resume.
         let unrel_res = run_code(&[cmd, "--telemetry-jsonl", punrel_s, "--resume", pstep_s, "--out", out_s, MISSING]);
         assert_ne!(
@@ -592,8 +649,9 @@ pub(super) fn run_contract() {
         assert_eq!(fs::read(&parent_loop_ref).unwrap(), b"SENTINEL_PARENT_LOOP_REF");
         assert_eq!(fs::read(&parent_loop_hist).unwrap(), b"SENTINEL_PARENT_LOOP_HIST");
         assert_eq!(fs::read(&big_part).unwrap(), b"SENTINEL_BIG_PART");
-        assert_eq!(fs::read(&hard_overcap_g).unwrap(), b"SENTINEL_OVERCAP_GGUF");
-        assert_eq!(fs::read(&existing_cap_sentinel).unwrap(), b"SENTINEL_CAP_EXISTING");
+        assert_eq!(fs::read(&big_hdr_g2).unwrap(), b"SENTINEL_BIG_HDR_S2");
+        assert_eq!(fs::read(&overcap_g1025).unwrap(), b"SENTINEL_OVERCAP_GGUF");
+        assert_eq!(fs::read(&crowded_ckpt_file).unwrap(), b"SENTINEL_CAP_EXISTING");
 
         // 9. Existing --trace-kernels target, non-regular --telemetry-jsonl targets, and trailing `/`
         if is_metal_host {

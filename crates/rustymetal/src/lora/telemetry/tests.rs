@@ -97,6 +97,26 @@ fn minimal_split_gguf_header(split_count: u32) -> Vec<u8> {
     bytes
 }
 
+fn padded_split_gguf_header(split_count: u32, pad_bytes: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(128 + pad_bytes);
+    bytes.extend_from_slice(b"GGUF");
+    bytes.extend_from_slice(&3u32.to_le_bytes()); // version 3
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // tensor_count = 0
+    bytes.extend_from_slice(&2u64.to_le_bytes()); // metadata_kv_count = 2
+    let desc = b"general.description";
+    bytes.extend_from_slice(&(desc.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(desc);
+    bytes.extend_from_slice(&8u32.to_le_bytes()); // STRING
+    bytes.extend_from_slice(&(pad_bytes as u64).to_le_bytes());
+    bytes.resize(bytes.len() + pad_bytes, b'a');
+    let key = b"split.count";
+    bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(key);
+    bytes.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+    bytes.extend_from_slice(&split_count.to_le_bytes());
+    bytes
+}
+
 #[test]
 fn cli_value_reader_rejects_following_option_and_preserves_explicit_paths() {
     assert_eq!(TelemetryCliConfig::take_cli_value(None, || Some("--cpu".into())), None);
@@ -254,6 +274,7 @@ fn path_overlap_catches_external_input_file_aliases_and_trailing_separators() {
         max_dir_entries: 4,
         max_ckpt_dirs: 2,
         max_split_shards: 4,
+        max_gguf_header_bytes: 64,
     };
 
     // 7a. Oversized valid index naming `part.safetensors` -> external hardlink sentinel refused
@@ -371,20 +392,104 @@ fn path_overlap_catches_external_input_file_aliases_and_trailing_separators() {
     for i in 1..=3 {
         fs::create_dir_all(crowded_ckpts.join(format!("checkpoints/step-{i:06}"))).unwrap();
     }
-    let e_ckpt = paths::validate_diagnostic_paths_with_budget(
+    let beyond_ckpt_file = crowded_ckpts.join("checkpoints/step-000003/adapter_model.safetensors");
+    let hard_beyond_ckpt = root.join("hard_beyond_ckpt.safetensors");
+    fs::write(&beyond_ckpt_file, b"CKPT_BEYOND_CAP").unwrap();
+    fs::hard_link(&beyond_ckpt_file, &hard_beyond_ckpt).unwrap();
+    let e_ckpt = paths::validate_diagnostic_paths_with_reader(
         "lora-train",
-        Some(&existing_sentinel),
+        Some(&hard_beyond_ckpt),
         None,
         &[crowded_ckpts.as_path()],
         small_budget,
+        |d| {
+            if d == crowded_ckpts.join("checkpoints") {
+                Ok(vec![
+                    Ok(d.join("step-000001")),
+                    Ok(d.join("step-000002")),
+                    Ok(d.join("step-000003")),
+                ])
+            } else {
+                Ok(Vec::new())
+            }
+        },
     )
     .unwrap_err();
     assert!(
         e_ckpt.to_string().contains("cannot verify disjointness from training inputs"),
         "expected fail-closed ckpt-dir cap error, got: {e_ckpt}"
     );
+
+    // 7d. Valid split primary GGUF header exceeding max_gguf_header_bytes (low budget) fails
+    //     closed on real shard-2 hardlink while preserving direct-overlap & normal-budget controls.
+    let hdr_cap_dir = root.join("hdr_cap_gguf");
+    fs::create_dir_all(&hdr_cap_dir).unwrap();
+    let hdr_g1 = hdr_cap_dir.join("h-00001-of-00002.gguf");
+    let hdr_g2 = hdr_cap_dir.join("h-00002-of-00002.gguf");
+    let hard_hdr_g1 = root.join("hard_hdr_g1.gguf");
+    let hard_hdr_g2 = root.join("hard_hdr_g2.gguf");
+    let padded_hdr = padded_split_gguf_header(2, 256);
+    assert!(crate::gguf::parse_header(&padded_hdr).is_ok(), "padded split header must be valid GGUF");
+    fs::write(&hdr_g1, &padded_hdr).unwrap();
+    fs::write(&hdr_g2, b"HDR_CAP_S2_SENTINEL").unwrap();
+    fs::hard_link(&hdr_g1, &hard_hdr_g1).unwrap();
+    fs::hard_link(&hdr_g2, &hard_hdr_g2).unwrap();
+    for cmd in ["lora-train", "dpo-train"] {
+        let overlap_err = format!("invalid argument: {cmd}: --telemetry-jsonl path overlaps a training input or output");
+        let e_cap = paths::validate_diagnostic_paths_with_budget(cmd, Some(&hard_hdr_g2), None, &[hdr_g1.as_path()], small_budget).unwrap_err();
+        assert!(e_cap.to_string().contains(&format!("{cmd}: --telemetry-jsonl cannot verify disjointness from training inputs")), "{e_cap}");
+        let e_direct = paths::validate_diagnostic_paths_with_budget(cmd, Some(&hard_hdr_g1), None, &[hdr_g1.as_path()], small_budget).unwrap_err();
+        assert_eq!(e_direct.to_string(), overlap_err);
+        let e_norm = validate_diagnostic_paths(cmd, Some(&hard_hdr_g2), None, &[hdr_g1.as_path()]).unwrap_err();
+        assert_eq!(e_norm.to_string(), overlap_err);
+        assert!(paths::validate_diagnostic_paths_with_budget(cmd, Some(&fresh_dest), None, &[hdr_g1.as_path()], small_budget).is_ok());
+    }
+
+    // 7e. Injected read_dir item errors across shard scan, checkpoints scan, and DPO parent
+    //     ref-cache scan record Incomplete while preserving known-overlap precedence.
+    let assert_dir_entry_err = |cmd: &str, reserved: &[&Path], target_dir: &Path, known_entry: &Path, known_alias: &Path, tag: &str| {
+        let run = |dest: &Path| {
+            paths::validate_diagnostic_paths_with_reader(cmd, Some(dest), None, reserved, paths::DiscoveryBudget::DEFAULT, |d| {
+                if d == target_dir {
+                    Ok(vec![Err(io::Error::other(tag)), Ok(known_entry.to_path_buf())])
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+        };
+        assert_eq!(
+            run(known_alias).unwrap_err().to_string(),
+            format!("invalid argument: {cmd}: --telemetry-jsonl path overlaps a training input or output")
+        );
+        let e_inc = run(&existing_sentinel).unwrap_err().to_string();
+        assert!(
+            e_inc.contains("cannot verify disjointness from training inputs") && e_inc.contains(tag),
+            "expected incomplete {tag} error, got: {e_inc}"
+        );
+        assert!(run(&fresh_dest).is_ok());
+    };
+    let err_model = root.join("err_model");
+    fs::create_dir_all(&err_model).unwrap();
+    let err_shard = err_model.join("model-00001.safetensors");
+    let hard_err_shard = root.join("hard_err_shard.safetensors");
+    fs::write(&err_shard, b"ERR_SHARD_SENTINEL").unwrap();
+    fs::hard_link(&err_shard, &hard_err_shard).unwrap();
+    assert_dir_entry_err("lora-train", &[err_model.as_path()], &err_model, &err_shard, &hard_err_shard, "injected shard EIO");
+    assert_dir_entry_err(
+        "lora-train",
+        &[crowded_ckpts.as_path()],
+        &crowded_ckpts.join("checkpoints"),
+        &crowded_ckpts.join("checkpoints/step-000003"),
+        &hard_beyond_ckpt,
+        "injected ckpt EIO",
+    );
+    assert_dir_entry_err("dpo-train", &fork_reserved, &old_out, &parent_ref, &hard_parent_ref, "injected ref EIO");
+
     assert_eq!(fs::read(&part_shard).unwrap(), b"PART_SENTINEL");
     assert_eq!(fs::read(&over_g5).unwrap(), b"G5_SENTINEL");
+    assert_eq!(fs::read(&hdr_g2).unwrap(), b"HDR_CAP_S2_SENTINEL");
+    assert_eq!(fs::read(&err_shard).unwrap(), b"ERR_SHARD_SENTINEL");
+    assert_eq!(fs::read(&beyond_ckpt_file).unwrap(), b"CKPT_BEYOND_CAP");
     assert_eq!(fs::read(&existing_sentinel).unwrap(), b"SENTINEL_UNTOUCHED");
     assert_eq!(fs::read(&parent_ref).unwrap(), b"PARENT_REF_SENTINEL");
 }

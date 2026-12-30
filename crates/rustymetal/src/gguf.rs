@@ -448,55 +448,19 @@ pub fn parse_header(file: &[u8]) -> Result<Header> {
 /// (zero `mmap`, zero Metal device/context initialisation, bounded by `64 MiB`). Rewinds `f` to
 /// offset 0 before reading and returns `(header, file_len)` from the same open file descriptor.
 pub(crate) fn parse_header_from_open_file(f: &mut std::fs::File, path: &Path) -> Result<(Header, u64)> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    const MAX_GGUF_HEADER_BYTES: usize = 64 << 20;
-    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    let meta = f.metadata().map_err(io)?;
-    if !meta.is_file() {
-        return Err(Error::Format(format!("{}: expected a regular GGUF file", path.display())));
-    }
-    let file_len = meta.len();
-    let total = usize::try_from(file_len)
-        .map_err(|_| Error::Format(format!("{}: file length overflows usize", path.display())))?;
-    f.seek(SeekFrom::Start(0)).map_err(io)?;
-    let cap = total.min(MAX_GGUF_HEADER_BYTES);
-    let mut want = (1usize << 20).min(cap).max(1);
-    let mut buf = Vec::new();
-    loop {
-        let need = want.saturating_sub(buf.len());
-        if need > 0 {
-            let before = buf.len();
-            f.by_ref().take(need as u64).read_to_end(&mut buf).map_err(io)?;
-            if buf.len() == before && buf.len() < want {
-                // File shrunk or EOF reached early; let parser report exact truncation error.
-                return parse::parse_with(&buf, total)
-                    .map(|h| (h, file_len))
-                    .map_err(|m| Error::Format(format!("{}: {m}", path.display())));
-            }
-        }
-        match parse::parse_with(&buf, total) {
-            Ok(h) => return Ok((h, file_len)),
-            Err(m) if buf.len() >= cap => {
-                return Err(Error::Format(format!("{}: {m}", path.display())));
-            }
-            Err(_) => {
-                want = want.saturating_mul(4).min(cap);
-            }
-        }
-    }
+    split::parse_header_from_open_file_bounded(f, path, split::MAX_GGUF_HEADER_BYTES)
 }
 
 /// Parse only the GGUF header of `path` using plain [`std::fs::File`] reads (zero `mmap`,
 /// zero Metal device/context initialisation, bounded by `64 MiB`, non-blocking open on Unix).
 pub fn parse_header_from_file(path: &Path) -> Result<Header> {
-    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    let mut f = crate::filemap::open_file_nonblocking(path).map_err(io)?;
-    parse_header_from_open_file(&mut f, path).map(|(h, _)| h)
+    split::parse_header_from_file_bounded(path, split::MAX_GGUF_HEADER_BYTES)
 }
 
 pub(crate) use split::{
-    MAX_PRECHECK_SPLIT_SHARDS, SplitSiblingsOutcome, split_sibling_paths,
-    split_sibling_paths_bounded, validate_primary_header,
+    MAX_GGUF_HEADER_BYTES, MAX_PRECHECK_SPLIT_SHARDS, SplitSiblingsOutcome,
+    parse_header_from_file_bounded, split_sibling_paths, split_sibling_paths_bounded,
+    validate_primary_header,
 };
 
 pub(crate) fn header_usize(h: &Header, key: &str) -> Result<Option<usize>> {

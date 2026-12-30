@@ -69,12 +69,18 @@ impl Weights {
 
     /// Bounded loader-equivalent shard discovery enforcing `max_index_bytes` on the opened index
     /// file handle and `max_dir_entries` during `read_dir` iteration. Returns
-    /// [`BoundedShardsOutcome::Incomplete`] whenever any cap prevents proving all shards were seen.
-    pub(crate) fn discover_shards_bounded(
+    /// [`BoundedShardsOutcome::Incomplete`] whenever any cap or directory entry error prevents
+    /// proving all shards were seen.
+    pub(crate) fn discover_shards_bounded_with_reader<F, I>(
         dir: &Path,
         max_index_bytes: u64,
         max_dir_entries: usize,
-    ) -> BoundedShardsOutcome {
+        read_dir: &mut F,
+    ) -> BoundedShardsOutcome
+    where
+        F: FnMut(&Path) -> std::io::Result<I>,
+        I: IntoIterator<Item = std::io::Result<PathBuf>>,
+    {
         let index_path = dir.join("model.safetensors.index.json");
         match crate::filemap::open_file_nonblocking(&index_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -149,7 +155,7 @@ impl Weights {
         if single.exists() {
             return BoundedShardsOutcome::Complete(vec![single]);
         }
-        let rd = match std::fs::read_dir(dir) {
+        let rd = match read_dir(dir) {
             Ok(rd) => rd,
             Err(e) => {
                 return BoundedShardsOutcome::Incomplete {
@@ -159,27 +165,42 @@ impl Weights {
             }
         };
         let mut found = Vec::new();
+        let mut incomplete_reason: Option<String> = None;
         let mut seen = 0usize;
         for entry in rd {
             seen += 1;
             if seen > max_dir_entries {
                 return BoundedShardsOutcome::Incomplete {
                     found,
-                    reason: format!(
-                        "directory {} exceeds {max_dir_entries}-entry pre-load discovery budget",
-                        dir.display()
-                    ),
+                    reason: incomplete_reason.unwrap_or_else(|| {
+                        format!(
+                            "directory {} exceeds {max_dir_entries}-entry pre-load discovery budget",
+                            dir.display()
+                        )
+                    }),
                 };
             }
-            if let Ok(e) = entry {
-                let p = e.path();
-                let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if n.starts_with("model") && n.ends_with(".safetensors") {
-                    found.push(p);
+            match entry {
+                Ok(p) => {
+                    let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if n.starts_with("model") && n.ends_with(".safetensors") {
+                        found.push(p);
+                    }
+                }
+                Err(e) => {
+                    if incomplete_reason.is_none() {
+                        incomplete_reason = Some(format!(
+                            "cannot read directory entry in {}: {e}",
+                            dir.display()
+                        ));
+                    }
                 }
             }
         }
-        BoundedShardsOutcome::Complete(found)
+        match incomplete_reason {
+            Some(reason) => BoundedShardsOutcome::Incomplete { found, reason },
+            None => BoundedShardsOutcome::Complete(found),
+        }
     }
 
     /// Open the weight shards selected for this model directory, skipping indexed shards whose
