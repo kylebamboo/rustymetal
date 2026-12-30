@@ -606,6 +606,22 @@ impl KvCache {
 #[path = "shared_trunk_tests.rs"]
 mod tests;
 
+/// A radix hit carries the identity of the execution that produced its KV state.
+pub(crate) struct ScopedKvPrefix {
+    prefix: KvSharedPrefix,
+    namespace_digest: [u8; 32],
+}
+
+impl ScopedKvPrefix {
+    pub(crate) fn new(prefix: KvSharedPrefix, namespace_digest: [u8; 32]) -> Self {
+        Self { prefix, namespace_digest }
+    }
+
+    pub(crate) fn snapshot(&self) -> &KvPrefixSnapshot {
+        self.prefix.snapshot()
+    }
+}
+
 impl KvCache {
     /// Export a shareable Copy-on-Write [`KvSharedPrefix`] at the current `self.len` boundary.
     pub(crate) fn export_shared_prefix(&self) -> Result<KvSharedPrefix> {
@@ -675,6 +691,18 @@ impl KvCache {
             owner_id: self.radix_owner_id,
             shared_trunk: Arc::new(OnceLock::new()),
         })
+    }
+
+    /// Reject a namespace mismatch before touching any KV planes or recurrent state.
+    pub(crate) fn import_scoped_shared_prefix(
+        &mut self,
+        shared: &ScopedKvPrefix,
+        namespace_digest: [u8; 32],
+    ) -> Result<()> {
+        if shared.namespace_digest != namespace_digest {
+            return Err(Error::InvalidArgument("shared KV prefix namespace mismatch".into()));
+        }
+        self.import_shared_prefix(&shared.prefix)
     }
 
     /// Adopt a cross-slot Copy-on-Write [`KvSharedPrefix`] in O(layers) with zero buffer copies.

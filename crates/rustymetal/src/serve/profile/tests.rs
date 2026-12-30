@@ -117,6 +117,7 @@ fn desktop_stream_priority_on_nonzero_slot_and_code_bounds() {
             active,
             shifted_keep: None,
             lora: Default::default(),
+            ns: Default::default(),
             cache_gen: 0,
             rewind_ring: SlotRewindRing::new(id, RewindRingConfig::default()),
         }

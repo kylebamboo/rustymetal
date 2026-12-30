@@ -1,10 +1,9 @@
 //! Copy-on-Write LRU Radix Prefix Cache backed by RAII [`PagedSeq`] forks (zero `Array` clones,
-//! zero cross-LoRA hits).
+//! namespace-scoped hits).
 
 use crate::kvcache::PagedSeq;
-use crate::serve::lora_set::AdapterSetKey;
-use crate::serve::radix::common_prefix_len;
-use std::collections::VecDeque;
+use crate::serve::radix::{PrefixNamespace, common_prefix_len};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Weak};
 
 /// Default upper bound on cached paged radix entries per model instance.
@@ -13,8 +12,8 @@ const MAX_PAGED_RADIX_ENTRIES: usize = 16;
 struct PagedRadixEntry {
     entry_id: u64,
     tokens: Vec<u32>,
-    /// LoRA adapter set the KV was computed under: entries only match requests of the same set.
-    lora: AdapterSetKey,
+    ns: PrefixNamespace,
+    block_keys: Vec<[u8; 32]>,
     seq: PagedSeq,
     last_used: u64,
     lifetime: Arc<()>,
@@ -25,7 +24,7 @@ struct PagedRadixEntry {
 /// donation while enabling `O(blocks)` zero-copy cross-slot prefix sharing.
 pub(crate) struct PagedRadixCache {
     entries: Vec<PagedRadixEntry>,
-    recent_prompts: VecDeque<Vec<u32>>,
+    recent_prompts: VecDeque<(Vec<u32>, PrefixNamespace)>,
     cap: usize,
     next_entry_id: u64,
 }
@@ -47,24 +46,24 @@ impl PagedRadixCache {
     }
 
     /// Record a completed prompt's token IDs (zero block retention) for LCP discovery.
-    pub(crate) fn record_prompt(&mut self, tokens: Vec<u32>) {
-        if tokens.is_empty() || self.recent_prompts.iter().any(|p| *p == tokens) {
+    pub(crate) fn record_prompt(&mut self, tokens: Vec<u32>, ns: &PrefixNamespace) {
+        if tokens.is_empty() || self.recent_prompts.iter().any(|(t, key)| *t == tokens && key == ns) {
             return;
         }
         let recent_cap = self.cap.max(MAX_PAGED_RADIX_ENTRIES);
         if self.recent_prompts.len() >= recent_cap {
             self.recent_prompts.pop_front();
         }
-        self.recent_prompts.push_back(tokens);
+        self.recent_prompts.push_back((tokens, ns.clone()));
     }
 
-    /// Insert or refresh a CoW [`PagedSeq`] prefix entry keyed by `(tokens, lora)`.
+    /// Insert or refresh a CoW [`PagedSeq`] prefix entry keyed by `(tokens, namespace)`.
     pub(crate) fn insert(
         &mut self,
         tokens: Vec<u32>,
         seq: PagedSeq,
         clock: u64,
-        lora: &AdapterSetKey,
+        ns: &PrefixNamespace,
     ) {
         if self.cap == 0 || tokens.is_empty() || seq.len() != tokens.len() {
             return;
@@ -72,23 +71,27 @@ impl PagedRadixCache {
         if let Some(existing) = self
             .entries
             .iter_mut()
-            .find(|e| e.lora == *lora && e.tokens == tokens)
+            .find(|e| &e.ns == ns && e.tokens == tokens)
         {
+            if existing.seq.block_size() != seq.block_size() {
+                existing.block_keys = block_keys(ns, &tokens, seq.block_size());
+            }
             existing.seq = seq;
             existing.last_used = clock;
             return;
         }
         while self.entries.len() >= self.cap {
-            if !self.evict_lru() {
-                break;
+            if !self.evict_lru_where(|e| ns.is_disk_cacheable() || !e.ns.is_disk_cacheable()) {
+                return;
             }
         }
         let entry_id = self.next_entry_id;
         self.next_entry_id = self.next_entry_id.wrapping_add(1);
         self.entries.push(PagedRadixEntry {
             entry_id,
+            block_keys: block_keys(ns, &tokens, seq.block_size()),
             tokens,
-            lora: lora.clone(),
+            ns: ns.clone(),
             seq,
             last_used: clock,
             lifetime: Arc::new(()),
@@ -98,10 +101,15 @@ impl PagedRadixCache {
     /// Evict the least-recently-used entry ordered deterministically by `(last_used, entry_id)`.
     /// Dropping its [`PagedSeq`] releases its physical block references immediately.
     pub(crate) fn evict_lru(&mut self) -> bool {
+        self.evict_lru_where(|_| true)
+    }
+
+    fn evict_lru_where(&mut self, eligible: impl Fn(&PagedRadixEntry) -> bool) -> bool {
         let Some((idx, _)) = self
             .entries
             .iter()
             .enumerate()
+            .filter(|(_, e)| eligible(e))
             .min_by_key(|(_, e)| (e.last_used, e.entry_id))
         else {
             return false;
@@ -110,40 +118,37 @@ impl PagedRadixCache {
         true
     }
 
-    /// Length of the longest cached prefix of `prompt_tokens` (`1..=max_reuse`) matching `lora`
+    /// Length of the longest cached prefix of `prompt_tokens` (`1..=max_reuse`) matching the namespace
     /// without mutating LRU timestamps.
     pub(crate) fn best_prefix_len(
         &self,
         prompt_tokens: &[u32],
         max_reuse: usize,
-        lora: &AdapterSetKey,
+        ns: &PrefixNamespace,
     ) -> usize {
         if max_reuse == 0 {
             return 0;
         }
-        self.entries
-            .iter()
-            .filter(|e| e.lora == *lora)
-            .map(|e| e.seq.reusable_radix_prefix(common_prefix_len(&e.tokens, prompt_tokens).min(max_reuse)))
+        self.matching_prefixes(prompt_tokens, max_reuse, ns)
+            .map(|(_, len)| len)
             .max()
             .unwrap_or(0)
     }
 
-    /// Look up the longest cached prefix of `prompt_tokens` (`1..=max_reuse`) matching `lora`,
+    /// Look up the longest cached prefix of `prompt_tokens` (`1..=max_reuse`) matching the namespace,
     /// update its `last_used`, and return `(matched_len, forked_seq)`.
     pub(crate) fn lookup_fork(
         &mut self,
         prompt_tokens: &[u32],
         max_reuse: usize,
         clock: u64,
-        lora: &AdapterSetKey,
+        ns: &PrefixNamespace,
     ) -> Option<(usize, PagedSeq)> {
         if max_reuse == 0 {
             return None;
         }
         let mut best: Option<(usize, usize)> = None;
-        for (i, e) in self.entries.iter().enumerate().filter(|(_, e)| e.lora == *lora) {
-            let m = e.seq.reusable_radix_prefix(common_prefix_len(&e.tokens, prompt_tokens).min(max_reuse));
+        for (i, m) in self.matching_prefixes(prompt_tokens, max_reuse, ns) {
             if m > 0 && best.is_none_or(|(_, bm)| m > bm) {
                 best = Some((i, m));
             }
@@ -160,11 +165,10 @@ impl PagedRadixCache {
         prompt_tokens: &[u32],
         max_reuse: usize,
         min_len: usize,
+        ns: &PrefixNamespace,
     ) -> usize {
-        self.entries
-            .iter()
-            .map(|e| e.tokens.as_slice())
-            .chain(self.recent_prompts.iter().map(Vec::as_slice))
+        self.diagnostic_prefixes(ns)
+            .chain(self.recent_prompts.iter().filter(|(_, key)| key == ns).map(|(tokens, _)| tokens.as_slice()))
             .map(|toks| common_prefix_len(toks, prompt_tokens).min(max_reuse))
             .filter(|&l| l >= min_len)
             .max()
@@ -173,73 +177,55 @@ impl PagedRadixCache {
 
     pub(crate) fn diagnostic_prefixes<'a>(
         &'a self,
-        lora: &'a AdapterSetKey,
+        ns: &'a PrefixNamespace,
     ) -> impl Iterator<Item = &'a [u32]> {
         self.entries
             .iter()
-            .filter(move |e| &e.lora == lora)
+            .filter(move |e| &e.ns == ns)
             .map(|e| e.tokens.as_slice())
     }
 
     pub(crate) fn weak_prefix(
         &self,
         tokens: &[u32],
-        lora: &AdapterSetKey,
+        ns: &PrefixNamespace,
     ) -> Option<Weak<()>> {
-        self.entries
-            .iter()
-            .find(|e| {
-                &e.lora == lora
-                    && e.seq.reusable_radix_prefix(common_prefix_len(&e.tokens, tokens)) == tokens.len()
-            })
-            .map(|e| Arc::downgrade(&e.lifetime))
+        let (i, _) = self.matching_prefixes(tokens, tokens.len(), ns).find(|&(_, len)| len == tokens.len())?;
+        Some(Arc::downgrade(&self.entries[i].lifetime))
+    }
+
+    fn matching_prefixes<'a>(
+        &'a self, prompt: &'a [u32], max_reuse: usize, ns: &'a PrefixNamespace,
+    ) -> impl Iterator<Item = (usize, usize)> + 'a {
+        let prompt = &prompt[..prompt.len().min(max_reuse)];
+        let mut query_keys = BTreeMap::new();
+        self.entries.iter().enumerate().filter(move |(_, e)| &e.ns == ns).map(move |(i, e)| {
+            let block_size = e.seq.block_size();
+            let keys = query_keys.entry(block_size).or_insert_with(|| block_keys(ns, prompt, block_size));
+            let matched_blocks = keys.iter().zip(&e.block_keys).take_while(|(a, b)| a == b).count();
+            let offset = matched_blocks * block_size;
+            let tail = common_prefix_len(&prompt[offset..], &e.tokens[offset..]).min(block_size);
+            (i, e.seq.reusable_radix_prefix(offset + tail))
+        })
     }
 }
 
+fn block_keys(ns: &PrefixNamespace, tokens: &[u32], block_size: usize) -> Vec<[u8; 32]> {
+    let mut parent = ns.digest();
+    tokens.chunks_exact(block_size).map(|block| {
+        parent = PrefixNamespace::block_key(parent, block);
+        parent
+    }).collect()
+}
+
+#[cfg(test)]
+#[path = "radix/tests.rs"]
+mod radix_tests;
+
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::kvcache::{KvCacheConfig, PagedKvPool};
-    use crate::linear::LinearState;
-    use crate::{Array, Device, Dtype};
-
-    #[test]
-    fn paged_radix_recurrent_seq_only_hits_exact_anchor() {
-        let mut pool = PagedKvPool::new(1, 4, 1, 4, 8, Dtype::F32, Device::Cpu).unwrap();
-        let mut seq = pool.new_seq();
-        let k = Array::from_slice(&[0.1f32; 32], &[1, 1, 4, 8], Device::Cpu).unwrap();
-        let v = Array::from_slice(&[0.2f32; 32], &[1, 1, 4, 8], Device::Cpu).unwrap();
-        {
-            let mut tx = pool.begin_append(&mut seq, 4).unwrap();
-            tx.write_layer(0, &k, &v).unwrap();
-            tx.commit().unwrap();
-        }
-        let conv = Array::from_slice(&[1.0f32; 8], &[1, 2, 4], Device::Cpu).unwrap();
-        let s = Array::from_slice(&[2.0f32; 4], &[1, 1, 2, 2], Device::Cpu).unwrap();
-        crate::eval(&[&conv, &s]).unwrap();
-        let conv_bits = conv.to_bits().unwrap();
-        let s_bits = s.to_bits().unwrap();
-        seq.linear = Some(vec![Some(LinearState { conv, s })]);
-
-        let lora = AdapterSetKey::default();
-        let mut radix = PagedRadixCache::new(2, Some(4));
-        radix.insert(vec![10, 20, 30, 40], seq, 1, &lora);
-
-        // Partial prefix (len 2 or 3 < 4) must NOT hit or fork recurrent state.
-        assert_eq!(radix.best_prefix_len(&[10, 20, 99, 100], 3, &lora), 0);
-        assert!(radix.lookup_fork(&[10, 20, 30, 99], 3, 2, &lora).is_none());
-        assert!(radix.weak_prefix(&[10, 20], &lora).is_none());
-
-        // Exact anchor hit (len == 4 <= max_reuse) forks cleanly with identical LinearState.
-        assert_eq!(radix.best_prefix_len(&[10, 20, 30, 40, 50], 4, &lora), 4);
-        assert!(radix.weak_prefix(&[10, 20, 30, 40], &lora).is_some());
-        let (matched, forked) = radix.lookup_fork(&[10, 20, 30, 40, 50], 4, 3, &lora).unwrap();
-        assert_eq!(matched, 4);
-        assert!(forked.has_recurrent_state());
-        let st = forked.linear_state(0).unwrap();
-        assert_eq!(st.conv.to_bits().unwrap(), conv_bits);
-        assert_eq!(st.s.to_bits().unwrap(), s_bits);
-    }
+    use crate::{Device, Dtype};
 
     #[test]
     fn estimate_path_paged_kv_bytes_compacts_qwen35_and_includes_recurrent() {
@@ -457,51 +443,6 @@ mod tests {
         ws.finish().unwrap();
         assert!(estimate_path_paged_kv_bytes(&p_short, 512, 2, &kv, false).is_none());
         let _ = std::fs::remove_file(&p_short);
-    }
-
-    #[test]
-    fn paged_radix_swa_seq_only_hits_exact_anchor() {
-        let mut pool = PagedKvPool::new(1, 4, 1, 4, 8, Dtype::F32, Device::Cpu).unwrap();
-        let mut seq = pool.new_seq();
-        let k = Array::from_slice(&[0.1f32; 32], &[1, 1, 4, 8], Device::Cpu).unwrap();
-        let v = Array::from_slice(&[0.2f32; 32], &[1, 1, 4, 8], Device::Cpu).unwrap();
-        {
-            let mut tx = pool.begin_append(&mut seq, 4).unwrap();
-            tx.write_layer(0, &k, &v).unwrap();
-            tx.commit().unwrap();
-        }
-        let sk = Array::from_slice(&[0.3f32; 32], &[1, 1, 4, 8], Device::Cpu).unwrap();
-        let sv = Array::from_slice(&[0.4f32; 32], &[1, 1, 4, 8], Device::Cpu).unwrap();
-        crate::eval(&[&sk, &sv]).unwrap();
-        let (sk_bits, sv_bits) = (sk.to_bits().unwrap(), sv.to_bits().unwrap());
-        seq.swa = Some(vec![crate::kvcache::SwaRingSlot {
-            model_layer: 0,
-            window: 4,
-            ring: 16,
-            hkv: 1,
-            head_dim: 8,
-            k: Some(sk),
-            v: Some(sv),
-        }]);
-
-        let lora = AdapterSetKey::default();
-        let mut radix = PagedRadixCache::new(2, Some(4));
-        radix.insert(vec![10, 20, 30, 40], seq, 1, &lora);
-
-        // Partial prefix (len 2 or 3 < 4) must NOT hit or fork an SWA radix entry.
-        assert_eq!(radix.best_prefix_len(&[10, 20, 99, 100], 3, &lora), 0);
-        assert!(radix.lookup_fork(&[10, 20, 30, 99], 3, 2, &lora).is_none());
-        assert!(radix.weak_prefix(&[10, 20], &lora).is_none());
-
-        // Exact anchor hit (len == 4) forks cleanly with identical SWA ring buffers.
-        assert_eq!(radix.best_prefix_len(&[10, 20, 30, 40, 50], 4, &lora), 4);
-        assert!(radix.weak_prefix(&[10, 20, 30, 40], &lora).is_some());
-        let (matched, forked) = radix.lookup_fork(&[10, 20, 30, 40, 50], 4, 3, &lora).unwrap();
-        assert_eq!(matched, 4);
-        assert!(forked.has_swa_rings());
-        let (fk, fv) = forked.swa_rings()[0].stores().unwrap();
-        assert_eq!(fk.to_bits().unwrap(), sk_bits);
-        assert_eq!(fv.to_bits().unwrap(), sv_bits);
     }
 
     #[test]

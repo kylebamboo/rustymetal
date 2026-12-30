@@ -222,7 +222,7 @@ fn install_clean_turn(
         state.reset(draft, req_id);
     }
     slot.cached_tokens.clone_from(&clean);
-    radix.insert(clean, prefix, mtp, clock, &slot.lora.key);
+    radix.insert(clean, prefix, mtp, clock, &slot.ns);
     let freed = slot
         .rewind_ring
         .prune_after_rewind(&slot.cached_tokens, anchor);

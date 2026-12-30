@@ -420,6 +420,7 @@ impl Qwen4MtpHead {
         let full_logits = if full_logit_rows.is_empty() {
             None
         } else {
+            let _readout = LlamaModel::gather_draft_readout_rows(full_logit_rows)?;
             let sub_hc = gather_hc_rows(&res_hc, full_logit_rows, b)?;
             let (head_out, _) = self.hc_head.forward_with_unit(&sub_hc, mm, unit_d)?;
             Some(model.logits_from_hidden(&head_out.try_reshape(&[full_logit_rows.len(), d])?)?)
@@ -429,9 +430,11 @@ impl Qwen4MtpHead {
         } else {
             let ph = pruned_head
                 .ok_or_else(|| Error::Internal("MTP pruned_logit_rows without PrunedDraftHead".into()))?;
+            let _readout = LlamaModel::gather_draft_readout_rows(pruned_logit_rows)?;
             let sub_hc = gather_hc_rows(&res_hc, pruned_logit_rows, b)?;
             let (head_out, _) = self.hc_head.forward_with_unit(&sub_hc, mm, unit_d)?;
-            Some(ph.forward_with(&head_out.try_reshape(&[pruned_logit_rows.len(), d])?, mm)?)
+            let readout = model.norm_hidden_for_readout(&head_out.try_reshape(&[pruned_logit_rows.len(), d])?)?;
+            Some(ph.forward_with(&readout, mm)?)
         };
         let mut out_hcs = Vec::with_capacity(b);
         for s in 0..b {

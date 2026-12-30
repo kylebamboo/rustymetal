@@ -259,6 +259,7 @@ mod tests {
                 active: Some(act),
                 shifted_keep: None,
                 lora: Default::default(),
+                ns: Default::default(),
                 cache_gen: 0,
                 rewind_ring: SlotRewindRing::new(id, RewindRingConfig { cap: 0, max_host_bytes: 0, arch_fingerprint: 0, kv_quant_tag: 0 }),
             }

@@ -192,10 +192,9 @@ pub(super) fn finish_prefill_chunk(
         });
         if allow_prefix_reuse
             && act.job.cache_prompt
-            && act.job.cache.loop_depth.is_none()
             && let Ok(shared) = cache.export_shared_prefix()
         {
-            radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock, &slot.lora.key);
+            radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock, &slot.ns);
         }
     }
     if act.shared_anchor_at == Some(end) {
@@ -207,10 +206,9 @@ pub(super) fn finish_prefill_chunk(
         });
         if allow_prefix_reuse
             && act.job.cache_prompt
-            && act.job.cache.loop_depth.is_none()
             && let Ok(shared) = cache.export_shared_prefix()
         {
-            radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock, &slot.lora.key);
+            radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock, &slot.ns);
         }
     }
     if act.body_anchor_at == Some(end) {
@@ -231,7 +229,6 @@ pub(super) fn finish_prefill_chunk(
     }
     let pin_anchor = allow_prefix_reuse
         && act.job.cache_prompt
-        && act.job.cache.loop_depth.is_none()
         && slot.cache.has_recurrent_state()
         && slot.shifted_keep.is_none()
         && (act.sys_anchor_at == Some(end)
@@ -240,10 +237,9 @@ pub(super) fn finish_prefill_chunk(
     if end == prompt_len
         && allow_prefix_reuse
         && act.job.cache_prompt
-        && act.job.cache.loop_depth.is_none()
         && prompt_len >= MIN_LEARNED_PREFIX_TOKENS
     {
-        radix.record_prompt(slot.cached_tokens.clone());
+        radix.record_prompt(slot.cached_tokens.clone(), &slot.ns);
     }
     if prompt_len - act.reused_tokens >= 2048 {
         eprintln!(
@@ -301,7 +297,7 @@ pub(super) fn complete_slot(
     let excised = crate::serve::chat::render::reasoning_cache::finish_turn(ctx, radix, &mut slots[slot_idx], act, *clock);
     if excised {
         act.spec_stats.sidecar = None;
-    } else if ctx.allow_prefix_reuse && act.job.cache_prompt && act.job.cache.loop_depth.is_none() {
+    } else if ctx.allow_prefix_reuse && act.job.cache_prompt {
         publish_completed_anchors(
             &slots[slot_idx],
             radix,
@@ -316,7 +312,7 @@ pub(super) fn complete_slot(
             slot_idx,
             false,
             ctx.allow_prefix_reuse,
-            act.job.cache_prompt && act.job.cache.loop_depth.is_none(),
+            act.job.cache_prompt,
             ctx.rewind_ring,
             *clock,
             Some(ctx.sched),
@@ -341,30 +337,29 @@ fn record_response_anchor(
     if slot.shifted_keep.is_some()
         || !allow_prefix_reuse
         || !act.job.cache_prompt
-        || act.job.cache.loop_depth.is_some()
         || act.job.cancelled.load(Ordering::Relaxed)
     {
         return;
     }
-    let tokens = &act.job.prompt_tokens[..anchor.token_len];
+    let Some(tokens) = act.job.prompt_tokens.get(..anchor.token_len) else { return };
     if !slot.cache.has_recurrent_state()
         && slot.mtp_state.is_none()
         && slot.cached_tokens.starts_with(tokens)
-        && radix.weak_prefix(tokens, &slot.lora.key).is_none()
+        && radix.weak_prefix(tokens, &slot.ns).is_none()
         && let Some(cache) = slot.cache.as_contiguous()
         && let Ok(shared) = cache.export_shared_stateless_at(tokens.len())
     {
         // Completion is the first point at which a Responses anchor can be published.
-        radix.insert(tokens.to_vec(), shared, None, clock, &slot.lora.key);
+        radix.insert(tokens.to_vec(), shared, None, clock, &slot.ns);
     }
-    let handle = radix.weak_prefix(tokens, &slot.lora.key).map(WeakKvAnchor::Radix).or_else(|| {
+    let handle = radix.weak_prefix(tokens, &slot.ns).map(WeakKvAnchor::Radix).or_else(|| {
         slot.rewind_ring.best_match(
-            slot.id, slot.cache_gen, &slot.lora.key, &slot.cached_tokens,
+            slot.id, slot.cache_gen, &slot.ns, &slot.cached_tokens,
             tokens, tokens.len(), slot.cache.len(),
         ).filter(|checkpoint| checkpoint.token_len == tokens.len()).map(|checkpoint| WeakKvAnchor::Turn(std::sync::Arc::downgrade(&checkpoint)))
     });
     if let Some(handle) = handle {
-        let _ = anchor.handle.set(handle);
+        anchor.publish(&slot.ns, handle);
     }
 }
 
@@ -374,23 +369,8 @@ pub(super) fn fail_slot(
 ) {
     eprintln!("[slot {}] req #{req_id}: error: {err}", slot.id);
     let _ = tx.send(JobEvent::Error { code: 500, message: err.to_string() });
-    if let Ok(mut fresh) = model.new_cache_with(kv_cfg) {
-        fresh.set_radix_owner_id(sched.radix_owner_id());
-        fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
-        slot.cache = fresh.into();
-    }
-    if let Some(ms) = slot.mtp_state.as_mut() {
-        ms.clear();
-    }
-    slot.mtp_last_hc = None;
-    slot.cached_tokens.clear();
-    slot.shifted_keep = None;
-    slot.system_anchor = None;
-    slot.shared_anchor = None;
-    slot.body_anchor = None;
-    slot.prompt_anchor = None;
+    crate::serve::engine::slot_ops::reset_slot_after_failure(slot, model.new_cache_with(kv_cfg), sched);
     slot.active = None;
-    slot.invalidate_rewind_ring(Some(sched));
     sched.update_slot(slot.id, false, None, 0, 0);
 }
 
@@ -464,6 +444,7 @@ mod tests {
             active: None,
             shifted_keep: Some(2),
             lora: Default::default(),
+            ns: Default::default(),
             cache_gen: 0,
             rewind_ring: SlotRewindRing::new(0, RewindRingConfig::default()),
         };

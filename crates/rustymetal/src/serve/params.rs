@@ -5,6 +5,7 @@ use super::engine::SharedScheduler;
 use super::sampling::{SamplingContext, SamplingDefaults, ValidationMode, parse_json_f32, validate_serve_sampling};
 use crate::json::Json;
 use crate::random::SamplerChainParams;
+use crate::steer::bank::{MAX_ACTIVE_SUBSPACES, SubspaceBank, SubspaceOverlay, validate_alpha};
 
 pub(crate) struct ParsedGenOpts {
     pub params: SamplerChainParams,
@@ -20,6 +21,51 @@ pub(crate) struct ParsedGenOpts {
     pub grammar: Option<crate::grammar::Grammar>,
     /// The request's LoRA adapter set (`lora: [{id, scale}]`, else the global scales).
     pub lora: super::lora_set::AdapterSetKey,
+}
+
+/// Parse the per-request selection against the model's immutable bank.
+pub(super) fn parse_subspace(
+    value: Option<&Json>,
+    bank: Option<&SubspaceBank>,
+) -> Result<SubspaceOverlay, (u16, &'static str, String)> {
+    let bad = |m: &str| (400u16, "invalid_request_error", m.to_owned());
+    let invalid = |e: crate::Error| (400u16, "invalid_request_error", e.to_string());
+    let Some(value) = value.filter(|v| !v.is_null() && v.as_str() != Some("off")) else {
+        return Ok(SubspaceOverlay::default());
+    };
+    let obj = value.as_object().ok_or_else(|| bad(r#""subspace" must be an object or "off""#))?;
+    if obj.iter().any(|(k, _)| k != "entries") {
+        return Err(bad("subspace contains an unknown field"));
+    }
+    let entries = value.get("entries").and_then(Json::as_array)
+        .ok_or_else(|| bad("subspace.entries must be an array"))?;
+    if entries.len() > MAX_ACTIVE_SUBSPACES {
+        return Err(bad("subspace.entries supports at most 8 entries"));
+    }
+    if entries.is_empty() {
+        return Ok(SubspaceOverlay::default());
+    }
+    let bank = bank.ok_or_else(|| bad("subspace entries require a loaded subspace bank"))?;
+    let mut selection = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let fields = entry.as_object().ok_or_else(|| bad("subspace.entries items must be objects"))?;
+        if fields.iter().any(|(k, _)| !matches!(k.as_str(), "id" | "name" | "alpha")) {
+            return Err(bad("subspace entry contains an unknown field"));
+        }
+        let id = entry.get("id").map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| bad("subspace entry id must be a 32-bit unsigned integer"))).transpose()?;
+        let name = entry.get("name").map(|v| v.as_str().filter(|name| !name.is_empty())
+            .ok_or_else(|| bad("subspace entry name must be a non-empty string"))).transpose()?;
+        let alpha = entry.get("alpha").and_then(Json::as_f64)
+            .ok_or_else(|| bad("subspace entry alpha must be finite and within [-4, 4]"))?;
+        validate_alpha(alpha).map_err(invalid)?;
+        selection.push((bank.resolve_id(id, name).map_err(invalid)?, alpha as f32));
+    }
+    let overlay = bank.select(&selection).map_err(invalid)?;
+    if overlay.kv_modifier_hash() != [0; 32] {
+        return Err(bad("subspace: trunk execution is not supported"));
+    }
+    Ok(overlay)
 }
 
 fn parse_f32_opt(
@@ -87,6 +133,8 @@ pub(crate) fn parse_gen_opts(
     sampling_ctx: SamplingContext,
 ) -> std::result::Result<ParsedGenOpts, (u16, &'static str, String)> {
     let bad = |m: String| (400u16, "invalid_request_error", m);
+    // HTTP bank mounting and request forwarding are enabled together in the serving integration.
+    parse_subspace(root.get("subspace"), None)?;
     let req_sampling = SamplingDefaults {
         temperature: parse_f32_opt(root, &["temperature"])?,
         top_p: parse_f32_opt(root, &["top_p"])?,
@@ -325,5 +373,64 @@ fn parse_response_grammar(
         other => Err(bad(format!(
             "unsupported response_format.type {other:?} (expected \"text\", \"json_object\", or \"json_schema\")"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod subspace_tests {
+    use super::*;
+    use crate::steer::bank::{HookPoint, test_bank};
+
+    #[test]
+    fn subspace_http_accepts_canonical_selection_and_off_forms() {
+        let bank = test_bank(2, crate::Device::Cpu, HookPoint::ReadoutPostNorm);
+        let off = |s| parse_subspace(Some(&crate::json::parse(s).unwrap()), Some(&bank)).unwrap().is_off();
+        assert!(parse_subspace(None, None).unwrap().is_off());
+        assert!(off("null"));
+        assert!(off(r#""off""#));
+        assert!(off(r#"{"entries":[]}"#));
+        assert!(off(r#"{"entries":[{"id":1,"alpha":0},{"name":"second","alpha":-0.0}]}"#));
+        assert!(!off(r#"{"entries":[{"id":1,"name":"first","alpha":4},{"name":"second","alpha":-4}]}"#));
+        let raw = crate::json::parse(r#"{"entries":[{"id":1,"alpha":1}]}"#).unwrap();
+        let (_, _, msg) = parse_subspace(Some(&raw), None).err().unwrap();
+        assert_eq!(msg, "subspace entries require a loaded subspace bank");
+    }
+
+    #[test]
+    fn subspace_http_rejects_bad_schema_duplicate_ids_and_invalid_strength() {
+        let bank = test_bank(2, crate::Device::Cpu, HookPoint::ReadoutPostNorm);
+        let check = |raw: &Json, message: &str| {
+            let (status, code, error) = parse_subspace(Some(raw), Some(&bank)).err().unwrap();
+            assert_eq!((status, code), (400, "invalid_request_error"));
+            assert!(error.ends_with(message), "{error:?}");
+        };
+        for (raw, message) in [
+            ("[]", r#""subspace" must be an object or "off""#),
+            (r#""on""#, r#""subspace" must be an object or "off""#),
+            (r#"{"extra":true}"#, "subspace contains an unknown field"),
+            (r#"{"entries":null}"#, "subspace.entries must be an array"),
+            (r#"{"entries":[0]}"#, "subspace.entries items must be objects"),
+            (r#"{"entries":[{"extra":0}]}"#, "subspace entry contains an unknown field"),
+            (r#"{"entries":[{"id":4294967296}]}"#, "subspace entry id must be a 32-bit unsigned integer"),
+            (r#"{"entries":[{"name":""}]}"#, "subspace entry name must be a non-empty string"),
+            (r#"{"entries":[{"alpha":1}]}"#, "subspace entry requires id or name"),
+            (r#"{"entries":[{"id":9,"alpha":1}]}"#, "subspace entry has an unknown id"),
+            (r#"{"entries":[{"name":"third","alpha":1}]}"#, "subspace entry has an unknown name"),
+            (r#"{"entries":[{"id":1,"name":"second","alpha":1}]}"#, "subspace entry id and name do not match"),
+            (r#"{"entries":[{"id":1,"alpha":0},{"name":"first","alpha":1}]}"#, "subspace.entries contains a duplicate id"),
+            (r#"{"entries":[{"id":1}]}"#, "subspace entry alpha must be finite and within [-4, 4]"),
+            (r#"{"entries":[{"id":1,"alpha":4.000000001}]}"#, "subspace entry alpha must be finite and within [-4, 4]"),
+            (r#"{"entries":[{"id":1,"alpha":-5}]}"#, "subspace entry alpha must be finite and within [-4, 4]"),
+            (r#"{"entries":[0,0,0,0,0,0,0,0,0]}"#, "subspace.entries supports at most 8 entries"),
+        ] {
+            check(&crate::json::parse(raw).unwrap(), message);
+        }
+        for alpha in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(validate_alpha(alpha).is_err());
+        }
+        let trunk = test_bank(2, crate::Device::Cpu, HookPoint::TrunkLayers);
+        let raw = crate::json::parse(r#"{"entries":[{"id":1,"alpha":1}]}"#).unwrap();
+        let (status, _, error) = parse_subspace(Some(&raw), Some(&trunk)).err().unwrap();
+        assert_eq!((status, error.as_str()), (400, "subspace: trunk execution is not supported"));
     }
 }

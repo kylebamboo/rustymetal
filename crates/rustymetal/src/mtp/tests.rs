@@ -107,3 +107,71 @@ fn pick_draft_token_multiple_fast_path_matches_masked_argmax_bit_exact() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn subspace_native_glm_mtp_draft_and_verify_readout_parity() -> Result<()> {
+    use crate::glm5::mtp::tests::tiny_glm54_model_with_kpool;
+    use crate::steer::bank::{HookPoint, test_bank};
+    use crate::{Array, Device};
+
+    let model = tiny_glm54_model_with_kpool(Device::Cpu, true, 1);
+    let g5 = model.glm5.as_ref().unwrap();
+    let mtp = g5.mtp.as_ref().unwrap();
+    let prompt = [1, 2, 3, 4];
+    let tail = [5, 6];
+    let width = model.config.hidden_size;
+    let bank = test_bank(width, Device::Cpu, HookPoint::ReadoutPostNorm);
+    let on = bank.select(&[(1, 1.0)])?;
+    let mut axis = vec![0.0; width];
+    axis[0] = 1.0;
+    let basis = Array::from_slice(&axis, &[width, 1], Device::Cpu)?;
+    let prime = |overlay: bool| -> Result<_> {
+        let _guard = overlay.then(|| on.override_readout()).transpose()?;
+        let mut cache = model.new_cache();
+        cache.set_mtp_capture(true);
+        let logits = model.forward(&prompt, &mut cache, false)?;
+        cache.eval_arrays(&[&logits])?;
+        let hidden = cache.take_mtp_hidden().unwrap();
+        Ok((cache, hidden))
+    };
+    let (mut base, base_h) = prime(false)?;
+    let (mut steered, on_h) = prime(true)?;
+    assert_eq!(base_h.to_bits()?, on_h.to_bits()?);
+
+    let last = base_h.try_slice(1, 3, 4)?;
+    let block = &mtp.blocks[0];
+    let (carry_base, draft_base) =
+        block.forward_step(&model, &g5.config, &last, &tail[..1], None, None, true)?;
+    let (carry_on, draft_on) = {
+        let _guard = on.override_readout()?;
+        block.forward_step(&model, &g5.config, &last, &tail[..1], None, None, true)?
+    };
+    assert_eq!(carry_base.to_bits()?, carry_on.to_bits()?);
+    let projected = crate::steer::project_out_subspace(&carry_base.try_reshape(&[1, width])?, &basis, 1.0)?;
+    let expected_draft = model.head_post().apply(&model.head_linear().forward_with(&projected, model.effective_matmul())?)?;
+    assert_ne!(draft_base.unwrap().to_bits()?, expected_draft.to_bits()?);
+    assert_eq!(draft_on.unwrap().to_bits()?, expected_draft.to_bits()?);
+
+    let shortlist = super::PrunedDraftHead::from_linear(model.head_linear(), 256, &[7, 8, 9])?;
+    let (_, pruned) = {
+        let _guard = on.override_readout()?;
+        block.forward_step_with_head(
+            &model, &g5.config, &last, &tail[..1], None, None,
+            super::DraftLogitsMode::Pruned(&shortlist),
+        )?
+    };
+    assert_eq!(
+        pruned.unwrap().to_bits()?,
+        shortlist.forward_with(&projected, model.effective_matmul())?.to_bits()?,
+    );
+
+    let base_verify = base.forward_speculative(&model, &tail)?.to_bits()?;
+    let _guard = on.override_readout()?;
+    let got = steered.forward_speculative(&model, &tail)?.to_bits()?;
+    let mut cold = model.new_cache();
+    let _ = model.forward(&prompt, &mut cold, true)?;
+    let cold = model.forward(&tail, &mut cold, false)?.to_bits()?;
+    assert_ne!(base_verify, cold);
+    assert_eq!(got, cold);
+    Ok(())
+}

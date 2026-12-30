@@ -21,7 +21,7 @@ use std::time::Instant;
 mod admit;
 #[path = "aux_lane.rs"]
 pub(super) mod aux_lane;
-mod slot_ops;
+pub(in crate::serve) mod slot_ops;
 pub(in crate::serve) mod tick;
 
 pub use tick::run_engine_loop;
@@ -39,6 +39,7 @@ pub struct GenerationCache {
     pub(super) kv_spill: Option<Arc<super::ctx_shift::RequestSpillState>>,
     pub(super) escalate_exact: bool,
     pub(super) loop_depth: Option<usize>,
+    pub subspace: crate::steer::bank::SubspaceOverlay,
 }
 
 impl GenerationCache {
@@ -119,11 +120,12 @@ pub struct GenerationJob {
 impl GenerationJob {
     pub fn has_media(&self) -> bool { !self.media.is_empty() || !self.audio.is_empty() }
     pub(super) fn is_aux(&self) -> bool { self.cache.lane == aux_lane::RequestLane::Aux }
-    pub(super) fn allow_spec(&self) -> bool { !self.is_aux() && self.cache.loop_depth.is_none() }
-
-    pub(super) fn needs_slot_step(&self) -> bool { self.is_aux() || self.cache.loop_depth.is_some() }
+    pub(super) fn allow_spec(&self) -> bool { self.allow_native_mtp() && self.cache.subspace.is_off() }
+    pub(super) fn allow_native_mtp(&self) -> bool { !self.is_aux() && self.cache.loop_depth.is_none() }
+    pub(super) fn needs_slot_step(&self) -> bool { self.is_aux() || self.cache.loop_depth.is_some() || !self.cache.subspace.is_off() }
 
     pub(super) fn max_prefix_reuse(&self) -> usize {
+        // Always replay the final prompt token under the current request readout.
         let end = self.prompt_tokens.len().saturating_sub(1);
         self.cache.reasoning.as_ref().and_then(|turn| turn.anchor).map_or(end, |anchor| {
             end.min(anchor.saturating_sub(1))

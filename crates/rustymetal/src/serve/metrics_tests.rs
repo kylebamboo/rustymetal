@@ -388,6 +388,7 @@ fn two_loaded_models_scope_radix_trunk_metrics_per_owner() {
                 active: None,
                 shifted_keep: None,
                 lora: Default::default(),
+                ns: Default::default(),
                 cache_gen: 0,
                 rewind_ring: SlotRewindRing::new(id, RewindRingConfig::default()),
             }

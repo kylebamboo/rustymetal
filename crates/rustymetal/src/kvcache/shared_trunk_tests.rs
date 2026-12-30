@@ -148,9 +148,9 @@ fn radix_trimmed_exports_release_oversized_allocator_buffers() {
     drop(source);
     assert_eq!(live_source_bytes(), 0, "the radix entry pinned a source allocation");
     let (_, kept, _) = radix.lookup(&tokens, tokens.len(), 2, &Default::default()).unwrap();
-    assert_eq!(kept.add_unique_bytes(&mut HashSet::new()), compact_bytes);
-    assert_eq!(kept.mla_kv[1].as_ref().unwrap().shape(), &[1, 1, 256, 64]);
-    assert_eq!(kept.qwen4_idx_k[2].as_ref().unwrap().shape(), &[1, 256, 64]);
+    assert_eq!(kept.prefix.add_unique_bytes(&mut HashSet::new()), compact_bytes);
+    assert_eq!(kept.prefix.mla_kv[1].as_ref().unwrap().shape(), &[1, 1, 256, 64]);
+    assert_eq!(kept.prefix.qwen4_idx_k[2].as_ref().unwrap().shape(), &[1, 256, 64]);
 }
 
 #[test]
@@ -327,7 +327,7 @@ fn shared_trunk_release_exclusive_skip_and_alloc_fault_rollback() {
     assert_eq!(slot.shared_trunk_len(), prefix.len());
     let trunk_bits_before = slot.shared_trunk_layer_bits_for_test(0).unwrap().unwrap();
     assert!(
-        !radix.release_exclusive_stateless_entry(&prefix, &slot),
+        !radix.release_exclusive_stateless_entry(&prefix, &slot, &Default::default()),
         "release_exclusive_stateless_entry MUST skip caches carrying SharedKvTrunk"
     );
 

@@ -7,7 +7,7 @@ use crate::kvcache::rewind::{TurnRewindRing, capture_turn_checkpoint, kv_quant_t
 use crate::kvcache::{KvCache, KvCacheConfig, KvQuant, PagedKvPool};
 use crate::linear::LinearState;
 use crate::nn::{Config, LlamaModel, Weights};
-use crate::serve::AdapterSetKey;
+use crate::serve::radix::PrefixNamespace;
 use crate::serve::radix::RadixPrefixCache;
 use crate::serve::slot_store::{decode_state, encode_state, model_fingerprint};
 use reference::fp::CANONICAL_NAN_F16;
@@ -106,7 +106,8 @@ fn cow_radix_and_rewind_ring_zero_leak() -> Result<()> {
 
             // Insert into RadixPrefixCache, fork into another slot, verify 0-ULP continuation.
             let mut radix = RadixPrefixCache::new(2);
-            radix.insert(pre.to_vec(), shared, None, 1, &AdapterSetKey::default());
+            let ns = PrefixNamespace::default();
+            radix.insert(pre.to_vec(), shared, None, 1, &ns);
             assert!(!c.planes(1).unwrap().1.as_tq4().unwrap().0.donatable(1, 1));
             assert!(!c.planes(1).unwrap().1.as_tq4().unwrap().1.donatable(1, 1));
 
@@ -115,16 +116,16 @@ fn cow_radix_and_rewind_ring_zero_leak() -> Result<()> {
             let want_cont = m.forward(&cont, &mut ref_cache, false)?.to_bits()?;
 
             {
-                let (mlen, hit, _) = radix.lookup(&[2, 5, 7, 11, 13, 17, 19], pre.len(), 2, &AdapterSetKey::default()).unwrap();
+                let (mlen, hit, _) = radix.lookup(&[2, 5, 7, 11, 13, 17, 19], pre.len(), 2, &ns).unwrap();
                 assert_eq!(mlen, pre.len());
                 let mut c2 = m.new_cache_with(cfg)?;
-                c2.import_shared_prefix(&hit)?;
+                c2.import_scoped_shared_prefix(&hit, ns.digest())?;
                 let got_cow = m.forward(&cont, &mut c2, false)?.to_bits()?;
                 assert_eq!(got_cow, want_cont, "{qmode:?} CoW fork diverged");
             }
 
             // Release exclusive stateless entry -> restores `donatable(1, 1)` on BOTH `qs` and `meta`.
-            assert!(radix.release_exclusive_stateless_entry(&pre, &c));
+            assert!(radix.release_exclusive_stateless_entry(&pre, &c, &ns));
             let (k1, v1) = c.planes(1).unwrap();
             let (vq, vm) = v1.as_tq4().unwrap();
             assert!(vq.donatable(1, 1) && vm.donatable(1, 1), "V qs/meta still aliased after release");

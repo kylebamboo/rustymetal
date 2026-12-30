@@ -6,6 +6,7 @@ use super::{HttpErr, bad, jstr, obj};
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
 use std::collections::VecDeque;
+use crate::serve::radix::PrefixNamespace;
 use std::io::Read;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -54,7 +55,13 @@ impl WeakKvAnchor {
 
 pub(in crate::serve) struct PendingAnchor {
     pub(in crate::serve) token_len: usize,
-    pub(in crate::serve) handle: OnceLock<WeakKvAnchor>,
+    handle: OnceLock<(PrefixNamespace, WeakKvAnchor)>,
+}
+
+impl PendingAnchor {
+    pub(in crate::serve) fn publish(&self, ns: &PrefixNamespace, handle: WeakKvAnchor) {
+        let _ = self.handle.set((ns.clone(), handle));
+    }
 }
 
 pub(super) struct TokenHistory {
@@ -62,7 +69,14 @@ pub(super) struct TokenHistory {
     tokens: Vec<u32>,
     system_prefix_len: usize,
     settings: Json,
-    lora: super::super::lora_set::AdapterSetKey,
+    ns: PrefixNamespace,
+}
+
+impl TokenHistory {
+    fn has_live_prefix_in(&self, ns: &PrefixNamespace) -> bool {
+        &self.ns == ns
+            && self.anchor.handle.get().is_some_and(|(key, anchor)| key == ns && anchor.is_live())
+    }
 }
 
 pub(super) struct ResponseEntry {
@@ -286,7 +300,7 @@ pub(super) fn token_history(
         tokens: tokens.to_vec(),
         system_prefix_len: enc.system_prefix_len,
         settings: settings(root),
-        lora: lora.clone(),
+        ns: PrefixNamespace::static_model(lora.clone()),
     })
 }
 
@@ -302,8 +316,9 @@ pub(super) fn encode_delta(
 ) -> Option<chat::EncodedChat> {
     let prior = input.previous.as_ref()?;
     let history = prior.token_history.as_ref()?;
-    if !history.anchor.handle.get()?.is_live()
-        || &history.lora != lora
+    let ns = PrefixNamespace::static_model(lora.clone());
+    if *lora != lora.clone().with_loop_depth(None)
+        || !history.has_live_prefix_in(&ns)
         || !appendable(sched, tok, &input.root, family)
         || history.settings != settings(&input.root)
     {
@@ -381,6 +396,22 @@ pub(super) fn encode_delta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_history_rejects_namespace_mismatch_even_with_live_anchor() {
+        let live = Arc::new(());
+        let base = PrefixNamespace::default();
+        let modified = PrefixNamespace::new(0, Default::default(), [1; 32], false);
+        let history = |requested: &PrefixNamespace, published: &PrefixNamespace| {
+            let anchor = Arc::new(PendingAnchor { token_len: 1, handle: OnceLock::new() });
+            anchor.publish(published, WeakKvAnchor::Radix(Arc::downgrade(&live)));
+            TokenHistory { anchor, tokens: vec![1], system_prefix_len: 0, settings: Json::Null, ns: requested.clone() }
+        };
+        assert!(history(&base, &base).has_live_prefix_in(&base));
+        assert!(!history(&base, &modified).has_live_prefix_in(&base));
+        assert!(!history(&modified, &modified).has_live_prefix_in(&base));
+        assert!(history(&modified, &modified).has_live_prefix_in(&modified));
+    }
 
     #[test]
     fn response_branches_share_an_immutable_transcript() -> crate::Result<()> {

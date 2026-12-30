@@ -337,7 +337,9 @@ impl Qwen4MtpHead {
         let logits = match logits_mode {
             crate::mtp::DraftLogitsMode::Skip => unreachable!(),
             crate::mtp::DraftLogitsMode::Full => model.logits_from_hidden(&h_2d)?,
-            crate::mtp::DraftLogitsMode::Pruned(ph) => ph.forward_with(&h_2d, model.effective_matmul())?,
+            crate::mtp::DraftLogitsMode::Pruned(ph) => {
+                ph.forward_with(&model.norm_hidden_for_readout(&h_2d)?, model.effective_matmul())?
+            }
         };
         Ok((res_hc, Some(logits)))
     }

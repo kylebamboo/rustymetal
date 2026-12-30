@@ -286,6 +286,7 @@ mod tests {
             active,
             shifted_keep: None,
             lora: Default::default(),
+            ns: Default::default(),
             cache_gen: 0,
             rewind_ring: SlotRewindRing::new(id, RewindRingConfig::default()),
         }

@@ -237,6 +237,7 @@ impl EngineState {
                     active: None,
                     shifted_keep: None,
                     lora: Default::default(),
+                    ns: Default::default(),
                     cache_gen: 0,
                     rewind_ring: SlotRewindRing::new(id, ring_off),
                 })
@@ -303,6 +304,7 @@ impl EngineState {
                     active: None,
                     shifted_keep: None,
                     lora: Default::default(),
+                    ns: Default::default(),
                     cache_gen: 0,
                     rewind_ring: SlotRewindRing::new(id, ctx.rewind_ring),
                 })
@@ -544,6 +546,8 @@ fn reset_slot_after_error(ctx: &EngineCtx<'_>, slot: &mut EngineSlot, act: &Acti
         fresh.set_radix_owner_id(ctx.sched.radix_owner_id());
         fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
         slot.cache = fresh.into();
+        slot.lora = ctx.sched.lora.static_slot_lora();
+        slot.ns = crate::serve::radix::PrefixNamespace::static_model(slot.lora.key.clone());
     }
     if let Some(ms) = slot.mtp_state.as_mut() {
         ms.clear();

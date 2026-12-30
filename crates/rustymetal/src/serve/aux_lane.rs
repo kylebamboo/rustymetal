@@ -211,6 +211,7 @@ pub(super) fn reserve_slot(
         active: None,
         shifted_keep: None,
         lora: Default::default(),
+        ns: Default::default(),
         cache_gen: 0,
         rewind_ring: SlotRewindRing::new(
             id,

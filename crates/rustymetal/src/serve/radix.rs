@@ -129,6 +129,7 @@ pub(super) struct EngineSlot {
     pub(super) shifted_keep: Option<usize>,
     /// Adapter set of the KV held by `cache` (and of the active job's forwards).
     pub(super) lora: super::lora_set::SlotLora,
+    pub(super) ns: PrefixNamespace,
     /// Monotonic generation bumped whenever `cache` is reset, imported, shifted, or poisoned.
     pub(super) cache_gen: u64,
     /// Per-slot pageable host-memory turn-boundary rewind ring (0 wired Metal RAM for inactive entries).
@@ -152,6 +153,8 @@ pub(super) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 }
 
 mod mtp_step;
+pub(super) mod namespace;
+pub(crate) use namespace::PrefixNamespace;
 pub(super) mod reuse;
 pub(super) mod prefix_diag;
 pub(super) use prefix_diag::peer_prefix_lcp;
@@ -177,61 +180,6 @@ pub(super) fn next_prefill_end(
         }
     }
     end
-}
-
-/// Publish a slot's completed `body_anchor` and `prompt_anchor` (or stateless `max_reuse` prefix)
-/// into `RadixPrefixCache` AFTER decoding finishes (or before eviction), avoiding any CoW buffer
-/// sharing during the request's own decode loop while ensuring cross-slot and interleaved retries
-/// hit the full 14k+ prompt anchor instead of a short learned prefix.
-pub(super) fn publish_completed_anchors(
-    slot: &EngineSlot,
-    radix: &mut RadixPrefixCache,
-    prompt_len: usize,
-    include_prompt: bool,
-    clock: u64,
-) {
-    let Some(cache) = slot.cache.as_contiguous() else { return };
-    if slot.shifted_keep.is_some() {
-        return;
-    }
-    // The MTP state cut to `n` tokens, with the hidden state at `n - 1` when the anchor kept it
-    // (otherwise a hit re-derives it, see `resume_mtp`).
-    let mtp_at = |n: usize, lhc: Option<&Array>| -> Option<(MtpState, Option<Array>)> {
-        let ms = slot.mtp_state.as_ref()?;
-        if n == 0 || ms.len() < n - 1 {
-            return None;
-        }
-        let mut ms_sub = ms.clone();
-        ms_sub.truncate(n - 1);
-        crate::eval(&ms_sub.arrays()).ok()?;
-        Some((ms_sub, lhc.cloned()))
-    };
-    let mut published_any = false;
-    for anch in [slot.body_anchor.as_ref(), slot.prompt_anchor.as_ref().filter(|_| include_prompt)].into_iter().flatten() {
-        let n = anch.tokens.len();
-        if n > 0
-            && n <= cache.len()
-            && slot.cached_tokens.starts_with(&anch.tokens)
-            && let Ok(shared) = cache.export_shared_from_snapshot(&anch.snap)
-        {
-            radix.insert(
-                anch.tokens.clone(),
-                shared,
-                mtp_at(n, anch.mtp_last_hc.as_ref()),
-                clock,
-                &slot.lora.key,
-            );
-            published_any = true;
-        }
-    }
-    if !published_any && !cache.has_recurrent_state() && prompt_len > 1 {
-        let n = (prompt_len - 1).min(cache.len()).min(slot.cached_tokens.len());
-        if n >= MIN_LEARNED_PREFIX_TOKENS
-            && let Ok(shared) = cache.export_shared_stateless_at(n)
-        {
-            radix.insert(slot.cached_tokens[..n].to_vec(), shared, mtp_at(n, None), clock, &slot.lora.key);
-        }
-    }
 }
 
 pub(super) fn sample_one(
@@ -487,9 +435,11 @@ pub(super) fn step_slot(
     slot_idx: usize,
     act: &mut ActiveJob,
 ) -> Result<bool> {
+    let _subspace = act.job.cache.subspace.override_readout()?;
+    let allow_mtp = allow_spec_lookup && act.job.allow_native_mtp();
     let allow_spec_lookup = allow_spec_lookup && act.job.allow_spec();
     let sidecar = act.job.allow_spec() && spec.sidecar.is_some();
-    let allow_prefix_reuse = allow_prefix_reuse && !act.job.is_aux() && act.job.cache.loop_depth.is_none();
+    let allow_prefix_reuse = allow_prefix_reuse && !act.job.is_aux();
     if let Some(head) = spec.sidecar.filter(|_| act.job.allow_spec())
         && !act.spec_stats.sidecar_checked
     {
@@ -502,7 +452,7 @@ pub(super) fn step_slot(
     }
     let mtp_head = model
         .mtp_head()
-        .filter(|_| act.job.allow_spec() && mtp_draft_k > 0 && model.adapter.is_none());
+        .filter(|_| act.job.allow_native_mtp() && mtp_draft_k > 0 && model.adapter.is_none());
     let prompt_len = act.job.prompt_tokens.len();
     if act.prefill_pos < prompt_len {
         let (outcome, pin_anchor) = {
@@ -683,7 +633,7 @@ pub(super) fn step_slot(
     }
 
     // Lossless `0-ULP` MTP speculative verification (Qwen4, DeepSeek2 / GLM, GLM-5).
-    if allow_spec_lookup
+    if allow_mtp
         && let Some(done) = mtp_step::mtp_verify_step(
             model, tok, stop_ids, vocab_trie, mtp_draft_k, mtp_draft_p_min, mtp_min_accept, active_slots, spec, pruned_draft_head, mtp_head, rem_budget, slot, act, sampled, Some(&sched.metrics),
         )?
@@ -747,4 +697,4 @@ pub(super) fn step_slot(
 }
 pub(super) mod cache;
 pub(crate) use cache::RadixPrefixCache;
-pub(in crate::serve) use cache::default_radix_max_bytes;
+pub(in crate::serve) use cache::{default_radix_max_bytes, publish_completed_anchors};

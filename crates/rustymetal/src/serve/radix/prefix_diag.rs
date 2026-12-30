@@ -1,23 +1,24 @@
 //! Prefix comparison and cache-break diagnostics.
 
-use super::{ActiveJob, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, common_prefix_len};
+use super::{ActiveJob, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, PrefixNamespace, common_prefix_len};
 
 /// Longest common prefix between `prompt` and any peer prompt (capped at `max_reuse`).
 pub(in crate::serve) fn peer_prefix_lcp(
     prompt: &[u32],
     max_reuse: usize,
-    peer_prompts: &[Vec<u32>],
+    ns: &PrefixNamespace,
+    peer_prompts: &[Option<(Vec<u32>, PrefixNamespace)>],
     self_idx: usize,
     slots: &[EngineSlot],
 ) -> usize {
     let mut best = 0usize;
     for (i, other) in peer_prompts.iter().enumerate() {
-        if i != self_idx {
-            best = best.max(common_prefix_len(prompt, other).min(max_reuse));
+        if i != self_idx && let Some((tokens, key)) = other && key == ns {
+            best = best.max(common_prefix_len(prompt, tokens).min(max_reuse));
         }
     }
     for s in slots {
-        if let Some(a) = s.active.as_ref().filter(|a| a.job.cache_prompt) {
+        if &s.ns == ns && let Some(a) = s.active.as_ref().filter(|a| a.job.cache_prompt) {
             best = best.max(common_prefix_len(prompt, &a.job.prompt_tokens).min(max_reuse));
         }
     }
@@ -38,7 +39,6 @@ pub(in crate::serve) fn reusable_cached_tokens(slot: &EngineSlot) -> &[u32] {
 use crate::json::Json;
 use crate::serve::chat::render::reasoning_cache::visible_hash;
 use crate::serve::engine::{JobEvent, SharedScheduler};
-use crate::serve::lora_set::AdapterSetKey;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -226,14 +226,14 @@ fn hash_json(value: &Json) -> Hash {
 
 #[derive(Default)]
 pub(in crate::serve) struct PrefixHistory {
-    candidates: VecDeque<(Vec<u32>, AdapterSetKey, PromptLayout)>,
+    candidates: VecDeque<(Vec<u32>, PrefixNamespace, PromptLayout)>,
 }
 
 impl PrefixHistory {
     pub(in crate::serve) fn classify<'a>(
         &self,
         prompt: &[u32],
-        lora: &AdapterSetKey,
+        ns: &PrefixNamespace,
         layout: &PromptLayout,
         candidates: impl Iterator<Item = &'a [u32]>,
     ) -> PrefixBreak {
@@ -251,7 +251,7 @@ impl PrefixHistory {
         self.candidates
             .iter()
             .rev()
-            .filter(|(_, key, _)| key == lora)
+            .filter(|(_, key, _)| key == ns)
             .filter(|(tokens, _, _)| tokens.starts_with(cached) || cached.starts_with(tokens))
             .max_by_key(|(tokens, _, _)| common_prefix_len(tokens, cached))
             .map_or_else(PrefixBreak::default, |(_, _, previous)| {
@@ -259,7 +259,7 @@ impl PrefixHistory {
             })
     }
 
-    fn record(&mut self, tokens: &[u32], lora: &AdapterSetKey, layout: PromptLayout) {
+    fn record(&mut self, tokens: &[u32], ns: &PrefixNamespace, layout: PromptLayout) {
         const MAX_CANDIDATES: usize = 16;
         const MAX_TOKENS: usize = 32_768;
         if tokens.len() <= MAX_TOKENS {
@@ -267,7 +267,7 @@ impl PrefixHistory {
                 self.candidates.pop_front();
             }
             self.candidates
-                .push_back((tokens.to_vec(), lora.clone(), layout));
+                .push_back((tokens.to_vec(), ns.clone(), layout));
         }
     }
 }
@@ -279,7 +279,6 @@ pub(in crate::serve) fn record_finished(
     excised: bool,
 ) {
     if !act.job.cache_prompt
-        || act.job.cache.loop_depth.is_some()
         || slot.shifted_keep.is_some()
         || act.job.cancelled.load(std::sync::atomic::Ordering::Acquire)
     {
@@ -305,7 +304,7 @@ pub(in crate::serve) fn record_finished(
                     .and_then(|turn| turn.anchor),
             ));
         }
-        history.record(&slot.cached_tokens, &act.job.lora, layout);
+        history.record(&slot.cached_tokens, &slot.ns, layout);
     }
 }
 
@@ -430,7 +429,7 @@ mod tests {
                 r#"{{"system":"{system}","messages":[{{"role":"assistant",{assistant}"content":"ok"}}]}}"#
             );
             let mut history = PrefixHistory::default();
-            let key = AdapterSetKey::default();
+            let key = PrefixNamespace::default();
             assert_eq!(
                 history.classify(&[1, 2, 3], &key, &layout(source, "f"), std::iter::empty()),
                 PrefixBreak::default()

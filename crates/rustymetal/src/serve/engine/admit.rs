@@ -8,7 +8,7 @@ use crate::grammar::{GrammarActivation, GrammarSession, VocabByteTrie};
 use crate::random::{DryBreakers, SamplerState, dry_breakers_from_tokenizer};
 use crate::serve::chat::TokenStreamDecoder;
 use crate::serve::radix::{
-    ActiveJob, BODY_TAIL_SLACK, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, RadixPrefixCache, apply_reuse_plan,
+    ActiveJob, BODY_TAIL_SLACK, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, PrefixNamespace, RadixPrefixCache, apply_reuse_plan,
     common_prefix_len, plan_slot_reuse, select_idle_slot,
 };
 use crate::serve::tools::opener::CallOpener;
@@ -44,8 +44,8 @@ pub(in crate::serve) fn reserve_hint(prompt: usize, max_new: usize, ctx_size: us
 
 /// Phase 2: admit popped jobs onto idle slots in order, requeueing the remainder once no slot fits.
 pub(in crate::serve) fn admit_jobs(ctx: &EngineCtx<'_>, st: &mut EngineState, admit_jobs: Vec<(GenerationJob, Instant)>) {
-    let admit_prompts: Vec<Vec<u32>> = admit_jobs.iter().map(|(j, _)| {
-        if j.cache_prompt && j.cache.loop_depth.is_none() { j.prompt_tokens.clone() } else { Vec::new() }
+    let admit_prompts: Vec<_> = admit_jobs.iter().map(|(j, _)| {
+        (j.cache_prompt && !j.is_aux()).then(|| (j.prompt_tokens.clone(), j.prefix_namespace()))
     }).collect();
     let mut admit_iter = admit_jobs.into_iter().enumerate();
     while let Some((admit_i, (mut job, enqueued_at))) = admit_iter.next() {
@@ -99,11 +99,12 @@ pub(in crate::serve) fn admit_jobs(ctx: &EngineCtx<'_>, st: &mut EngineState, ad
             continue;
         }
         let max_reuse = job.max_prefix_reuse();
-        let radix_reuse = if ctx.allow_prefix_reuse && job.cache_prompt && job.cache.loop_depth.is_none() && max_reuse > 0 {
+        let ns = job.prefix_namespace();
+        let radix_reuse = if ctx.allow_prefix_reuse && job.cache_prompt && max_reuse > 0 {
             if let Some(paged) = st.paged.as_ref() {
-                paged.radix.best_prefix_len(&job.prompt_tokens, max_reuse, &job.lora)
+                paged.radix.best_prefix_len(&job.prompt_tokens, max_reuse, &ns)
             } else {
-                st.radix.best_prefix_len(&job.prompt_tokens, max_reuse, &job.lora)
+                st.radix.best_prefix_len(&job.prompt_tokens, max_reuse, &ns)
             }
         } else {
             0
@@ -163,11 +164,16 @@ fn requeue_front(sched: &SharedScheduler, job: (GenerationJob, Instant), rest: i
 #[allow(clippy::too_many_arguments)]
 fn admit_onto_slot(
     ctx: &EngineCtx<'_>, st: &mut EngineState, mut job: GenerationJob, enqueued_at: Instant, slot_idx: usize, max_reuse: usize,
-    admit_i: usize, admit_prompts: &[Vec<u32>],
+    admit_i: usize, admit_prompts: &[Option<(Vec<u32>, PrefixNamespace)>],
 ) {
     job.lora = job.lora.with_loop_depth(job.cache.loop_depth);
     if let Some(turn) = job.cache.reasoning.as_mut() {
         turn.set_scope(&job.lora);
+    }
+    let ns = job.prefix_namespace();
+    if job.cache.subspace.kv_modifier_hash() != [0; 32] {
+        let _ = job.tx.send(JobEvent::Error { code: 400, message: "subspace: trunk execution is not supported".into() });
+        return;
     }
     let depth_cache = match job.cache.loop_depth.map(|depth| {
         if st.paged.is_some() || job.is_aux() || job.has_media() {
@@ -196,16 +202,16 @@ fn admit_onto_slot(
             return;
         }
     };
-    let reuse_ok = ctx.allow_prefix_reuse && job.cache_prompt && job.cache.loop_depth.is_none();
+    let reuse_ok = ctx.allow_prefix_reuse && job.cache_prompt && !job.is_aux();
     st.clock += 1;
     crate::serve::ctx_shift::sanitize_slot(&mut st.slots[slot_idx], Some(ctx.sched));
     // Disk entries match the server's static model fingerprint (base or server-wide lowrank overlay).
     if reuse_ok
         && max_reuse > 0
-        && job.lora.is_static_model_key()
+        && ns.is_disk_cacheable()
         && let Some(disk) = st.disk.as_mut()
     {
-        let beat = plan_slot_reuse(&st.slots[slot_idx], &job, true).tokens().max(st.radix.best_prefix_len(&job.prompt_tokens, max_reuse, &job.lora));
+        let beat = plan_slot_reuse(&st.slots[slot_idx], &job, true).tokens().max(st.radix.best_prefix_len(&job.prompt_tokens, max_reuse, &ns));
         let mtp_cfg = st.slots[slot_idx].mtp_state.is_some().then_some(ctx.kv_cfg.for_draft());
         disk.promote(
             ctx.model, ctx.kv_cfg, mtp_cfg, &mut st.radix, &job.prompt_tokens, max_reuse, beat, st.clock,
@@ -213,19 +219,19 @@ fn admit_onto_slot(
         );
     }
     let peer_lcp = if reuse_ok && max_reuse > 0 {
-        crate::serve::radix::peer_prefix_lcp(&job.prompt_tokens, max_reuse, admit_prompts, admit_i, &st.slots)
+        crate::serve::radix::peer_prefix_lcp(&job.prompt_tokens, max_reuse, &ns, admit_prompts, admit_i, &st.slots)
     } else {
         0
     };
     let break_info = if reuse_ok && let Some(layout) = job.cache.layout.as_ref() {
-        let slots = st.slots[..ctx.sched.num_slots].iter().filter(|slot| slot.lora.key == job.lora).map(crate::serve::radix::prefix_diag::reusable_cached_tokens);
+        let slots = st.slots[..ctx.sched.num_slots].iter().filter(|slot| slot.ns == ns).map(crate::serve::radix::prefix_diag::reusable_cached_tokens);
         ctx.sched.prefixes.lock().map_or_else(|_| Default::default(), |history| {
             if let Some(paged) = st.paged.as_ref() {
-                let candidates = slots.chain(paged.radix.diagnostic_prefixes(&job.lora));
-                history.classify(&job.prompt_tokens, &job.lora, layout, candidates)
+                let candidates = slots.chain(paged.radix.diagnostic_prefixes(&ns));
+                history.classify(&job.prompt_tokens, &ns, layout, candidates)
             } else {
-                let candidates = slots.chain(st.radix.diagnostic_prefixes(&job.lora));
-                history.classify(&job.prompt_tokens, &job.lora, layout, candidates)
+                let candidates = slots.chain(st.radix.diagnostic_prefixes(&ns));
+                history.classify(&job.prompt_tokens, &ns, layout, candidates)
             }
         })
     } else {
@@ -233,21 +239,25 @@ fn admit_onto_slot(
     };
     let slot = &mut st.slots[slot_idx];
     slot.last_used = st.clock;
-    let slot_lcp = if reuse_ok { common_prefix_len(&slot.cached_tokens, &job.prompt_tokens).min(max_reuse) } else { 0 };
+    let slot_lcp = if reuse_ok && slot.ns == ns { common_prefix_len(&slot.cached_tokens, &job.prompt_tokens).min(max_reuse) } else { 0 };
     let radix_lcp = if reuse_ok {
         if let Some(paged) = st.paged.as_ref() {
-            paged.radix.best_lcp(&job.prompt_tokens, max_reuse, MIN_LEARNED_PREFIX_TOKENS)
+            paged.radix.best_lcp(&job.prompt_tokens, max_reuse, MIN_LEARNED_PREFIX_TOKENS, &ns)
         } else {
-            st.radix.best_lcp(&job.prompt_tokens, max_reuse, MIN_LEARNED_PREFIX_TOKENS)
+            st.radix.best_lcp(&job.prompt_tokens, max_reuse, MIN_LEARNED_PREFIX_TOKENS, &ns)
         }
     } else {
         0
     };
     let prev_lcp = slot_lcp.max(radix_lcp).max(peer_lcp);
-    let used_depth_cache = depth_cache.is_some();
     let reused = match if let Some(cache) = depth_cache {
         super::slot_ops::reset_slot(slot, cache, Some(ctx.sched));
-        Ok(0)
+        let hit = if reuse_ok { st.radix.lookup(&job.prompt_tokens, max_reuse, st.clock, &ns) } else { None };
+        Ok(hit.and_then(|(n, prefix, mtp)| {
+            crate::serve::radix::import_radix_hit_into_slot(
+                slot, &job.prompt_tokens, n, &prefix, mtp, &ns, Some(ctx.sched),
+            ).ok()
+        }).unwrap_or(0))
     } else if let Some(paged) = st.paged.as_mut() {
         if job.is_aux() {
             crate::serve::paged::reset_paged_slot(slot, Some(ctx.sched), paged.spill.as_mut());
@@ -255,14 +265,14 @@ fn admit_onto_slot(
         } else {
             let plan = plan_slot_reuse(slot, &job, ctx.allow_prefix_reuse);
             crate::serve::paged::restore_paged_prefix(
-                paged, st.clock, slot, &job.prompt_tokens, max_reuse, &job.lora,
+                paged, st.clock, slot, &job.prompt_tokens, max_reuse, &ns,
                 ctx.allow_prefix_reuse, job.cache_prompt, plan, Some(ctx.sched),
             )
         }
     } else if job.is_aux() {
         Ok(0)
     } else {
-        restore_prefix_kv(ctx, &mut st.radix, st.clock, slot, &job, max_reuse, peer_lcp)
+        restore_prefix_kv(ctx, &mut st.radix, st.clock, slot, &job, &ns, max_reuse, peer_lcp)
     } {
         Ok(n) => n,
         Err(e) => {
@@ -271,18 +281,21 @@ fn admit_onto_slot(
         }
     };
     slot.lora = slot_lora;
-    let reused = {
+    slot.ns = ns;
+    let reused = if job.allow_native_mtp() {
         let _lora = slot.lora.override_guard();
         match crate::serve::radix::resume_mtp(ctx.model, slot) {
             Ok(()) => slot.cached_tokens.len().min(reused),
             Err(e) => {
-                if used_depth_cache && let Ok(fresh) = ctx.model.new_cache_with(ctx.kv_cfg) {
-                    super::slot_ops::reset_slot(slot, fresh, Some(ctx.sched));
-                }
+                super::slot_ops::reset_slot_after_failure(
+                    slot, ctx.model.new_cache_with(ctx.kv_cfg), ctx.sched,
+                );
                 let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
                 return;
             }
         }
+    } else {
+        reused
     };
     // per request, bounded: the prompt plus a small headroom, so the first decode steps never reallocate the stores
     // (the stall of a prompt that lands on a capacity boundary), without sizing a one-line chat's stores for
@@ -336,18 +349,18 @@ fn admit_onto_slot(
 #[allow(clippy::too_many_arguments)]
 fn restore_prefix_kv(
     ctx: &EngineCtx<'_>, radix: &mut RadixPrefixCache, clock: u64, slot: &mut EngineSlot, job: &GenerationJob,
-    max_reuse: usize, peer_lcp: usize,
+    ns: &PrefixNamespace, max_reuse: usize, peer_lcp: usize,
 ) -> Result<usize> {
     let plan = plan_slot_reuse(slot, job, ctx.allow_prefix_reuse);
     let radix_hit = if ctx.allow_prefix_reuse && job.cache_prompt {
-        radix.lookup(&job.prompt_tokens, max_reuse, clock, &job.lora)
+        radix.lookup(&job.prompt_tokens, max_reuse, clock, ns)
     } else {
         None
     };
     match radix_hit.filter(|(rn, _, _)| *rn > plan.tokens()) {
         Some((rn, shared_pfx, shared_mtp)) => {
             match crate::serve::radix::import_radix_hit_into_slot(
-                slot, &job.prompt_tokens, rn, &shared_pfx, shared_mtp, Some(ctx.sched),
+                slot, &job.prompt_tokens, rn, &shared_pfx, shared_mtp, ns, Some(ctx.sched),
             ) {
                 Ok(n) => Ok(n),
                 Err(_) => apply_reuse_plan(ctx.model, ctx.kv_cfg, ctx.rewind_ring, Some(ctx.sched), slot, plan),
@@ -358,7 +371,7 @@ fn restore_prefix_kv(
             if n > 0 && n == max_reuse && peer_lcp == 0 && !slot.cache.has_recurrent_state()
                 && let Some(cache) = slot.cache.as_contiguous()
             {
-                radix.release_exclusive_stateless_entry(&job.prompt_tokens[..n], cache);
+                radix.release_exclusive_stateless_entry(&job.prompt_tokens[..n], cache, ns);
             }
             Ok(n)
         }
@@ -369,7 +382,7 @@ fn restore_prefix_kv(
 fn plan_anchors(ctx: &EngineCtx<'_>, job: &GenerationJob, reused: usize, max_reuse: usize, prev_lcp: usize) -> AnchorPlan {
     #[cfg(test)]
     crate::serve::http_audio_exact::observe_cache_boundary(job.explicit_prefix_len);
-    let reuse_ok = ctx.allow_prefix_reuse && job.cache_prompt && job.cache.loop_depth.is_none();
+    let reuse_ok = ctx.allow_prefix_reuse && job.cache_prompt && !job.is_aux();
     let sys = (reuse_ok && job.system_prefix_len > reused && job.system_prefix_len <= max_reuse)
         .then_some(job.system_prefix_len);
     let explicit_at = job.explicit_prefix_len.filter(|&n| reuse_ok && n > reused && n <= max_reuse);
@@ -474,32 +487,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn direct_loop_depth_job_cannot_leak_into_or_match_full_depth_prefix_cache() {
+    fn text_test_inputs() -> (crate::nn::LlamaModel, crate::tokenizer::Tokenizer, std::sync::Arc<SharedScheduler>) {
         use crate::serve::chat::ChatRenderConfig;
-        use crate::serve::engine::tick::{EngineCtx, EngineState, run_admit_phase, step_one_prefill};
-        use crate::serve::lora_set::AdapterSetKey;
-        use crate::serve::profile::ServeProfile;
-        use crate::serve::radix::reuse::tests::dummy_job;
         use std::sync::Arc;
-
-        assert!(!AdapterSetKey::default().with_loop_depth(Some(2)).is_static_model_key());
 
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/nanbeige_tiny/model.gguf");
-        let gguf = crate::gguf::Gguf::open(&fixture, crate::Device::Cpu).unwrap();
-        let model = gguf.load_model().unwrap();
-        let tok = crate::tokenizer::Tokenizer::from_json(
-            &crate::json::parse(
-                r###"{"pre_tokenizer":{"type":"WhitespaceSplit"},"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","vocab":{"[UNK]":0,"a":1,"b":2,"c":3}}}"###,
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        let mut model = crate::gguf::Gguf::open(&fixture, crate::Device::Cpu).unwrap().load_model().unwrap();
+        model.exec_mode = crate::ExecMode::Exact;
+        let vocab: String = (1..model.config.vocab_size)
+            .map(|i| format!(r#","tok{i}":{i}"#)).collect();
+        let tok = crate::tokenizer::Tokenizer::from_json(&crate::json::parse(&format!(
+            r###"{{"pre_tokenizer":{{"type":"WhitespaceSplit"}},"model":{{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","vocab":{{"[UNK]":0{vocab}}}}}}}"###,
+        )).unwrap()).unwrap();
         let render = Arc::new(ChatRenderConfig::build(&tok, false, false, None, None).unwrap());
         let sched = SharedScheduler::new(
             "nanbeige".into(), 64, 1, 8, false, None, false, crate::ExecMode::Exact, render,
         );
+        (model, tok, sched)
+    }
+
+    #[test]
+    fn loop_depth_engine_sinks_cannot_poison_even_with_cache_prompt_true() {
+        use crate::serve::engine::tick::{run_admit_phase, step_one_prefill};
+        use crate::serve::lora_set::AdapterSetKey;
+        use crate::serve::profile::ServeProfile;
+        use crate::serve::radix::reuse::tests::dummy_job;
+
+        assert!(!AdapterSetKey::default().with_loop_depth(Some(2)).is_static_model_key());
+        let (model, tok, sched) = text_test_inputs();
         let ctx = EngineCtx::new(
             &model, &tok, &sched, KvCacheConfig::default(), 32, ServeProfile::Auto, None, 0, 0.0, 0.0,
         ).unwrap();
@@ -517,17 +533,33 @@ mod tests {
         depth_job.cache.loop_depth = Some(1);
         let (tx1, rx1) = std::sync::mpsc::channel();
         depth_job.tx = tx1;
+        let depth_ns = depth_job.prefix_namespace();
+        state.radix.enable_spill();
 
         run_admit_phase(&ctx, &mut state, Vec::new(), vec![(depth_job, Instant::now())]);
         assert_eq!(state.slots[0].lora.key, AdapterSetKey::default().with_loop_depth(Some(1)));
-        assert!(state.slots[0].active.as_ref().unwrap().sys_anchor_at.is_none());
-        assert!(state.slots[0].active.as_ref().unwrap().shared_anchor_at.is_none());
-        assert!(step_one_prefill(&ctx, &mut state, None) > 0);
+        assert_eq!(state.slots[0].ns, depth_ns);
+        assert_eq!(state.slots[0].active.as_ref().unwrap().sys_anchor_at, Some(8));
+        assert_eq!(state.slots[0].active.as_ref().unwrap().shared_anchor_at, Some(16));
+        for _ in 0..3 {
+            assert!(step_one_prefill(&ctx, &mut state, None) > 0);
+        }
         assert!(state.slots[0].active.is_none());
+        assert_eq!(state.slots[0].ns, PrefixNamespace::default());
+        assert!(state.radix.take_spills().is_empty());
+        assert_eq!(state.radix.best_prefix_len(&prompt, prompt.len() - 1, &depth_ns), prompt.len() - 1);
         assert!(rx1.try_iter().any(|ev| matches!(ev, JobEvent::Done { reused_tokens: 0, .. })));
 
+        let mut retry = dummy_job(prompt.clone());
+        retry.cache.loop_depth = Some(1);
+        retry.max_new = 0;
+        run_admit_phase(&ctx, &mut state, Vec::new(), vec![(retry, Instant::now())]);
+        assert_eq!(state.slots[0].active.as_ref().unwrap().reused_tokens, prompt.len() - 1);
+        assert_eq!(step_one_prefill(&ctx, &mut state, None), 1);
+        assert!(state.radix.take_spills().is_empty());
+
         // Neither radix nor slot prefix lookup for a full-depth request may hit the reduced-depth KV.
-        assert_eq!(state.radix.best_prefix_len(&prompt, prompt.len() - 1, &AdapterSetKey::default()), 0);
+        assert_eq!(state.radix.best_prefix_len(&prompt, prompt.len() - 1, &PrefixNamespace::default()), 0);
         let mut full_job = dummy_job(prompt.clone());
         full_job.req_id = 2;
         full_job.cache_prompt = true;
@@ -540,4 +572,93 @@ mod tests {
         assert!(step_one_prefill(&ctx, &mut state, None) > 0);
         assert!(rx2.try_iter().any(|ev| matches!(ev, JobEvent::Done { reused_tokens: 0, .. })));
     }
+
+    #[test]
+    fn slot_save_refuses_nonstatic_namespace_and_erase_restores_base() -> Result<()> {
+        use crate::serve::profile::ServeProfile;
+        use crate::serve::slot_store::{SlotOp, SlotOpKind};
+
+        let (model, tok, sched) = text_test_inputs();
+        let ctx = EngineCtx::new(
+            &model, &tok, &sched, KvCacheConfig::default(), 32, ServeProfile::Auto, None, 0, 0.0, 0.0,
+        )?;
+        let mut state = EngineState::new(&ctx)?;
+        state.slots[0].ns = PrefixNamespace::new(0, Default::default(), [0; 32], true);
+        let dir = crate::tmp_path::TmpPath::dir("slot_save", "namespace");
+        let path = dir.join("slot.bin");
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::super::slot_ops::run_slot_ops(&ctx, &mut state, vec![SlotOp {
+            id: 0,
+            kind: SlotOpKind::Save { path: path.clone(), filename: "slot.bin".into() },
+            tx: tx.clone(),
+        }]);
+        assert_eq!(
+            rx.recv().unwrap(),
+            Err((400, "slot 0 holds KV outside the static model namespace; only static-model slots can be saved".into())),
+        );
+        assert!(!path.exists());
+        super::super::slot_ops::run_slot_ops(&ctx, &mut state, vec![SlotOp { id: 0, kind: SlotOpKind::Erase, tx }]);
+        assert!(rx.recv().unwrap().is_ok());
+        assert_eq!(state.slots[0].ns, PrefixNamespace::default());
+        Ok(())
+    }
+
+    #[test]
+    fn subspace_exact_length_radix_hit_replays_final_token_at_zero_ulp() -> Result<()> {
+        use crate::serve::engine::tick::{run_admit_phase, step_one_prefill};
+        use crate::serve::profile::ServeProfile;
+        use crate::serve::radix::reuse::tests::dummy_job;
+        use crate::steer::bank::{HookPoint, SubspaceOverlay, test_bank};
+
+        let (model, tok, sched) = text_test_inputs();
+        let ctx = EngineCtx::new(
+            &model, &tok, &sched, KvCacheConfig::default(), 32, ServeProfile::Auto, None, 0, 0.0, 0.0,
+        )?;
+        let prompt = vec![1, 2, 3, 4, 5];
+        let bank = test_bank(model.config.hidden_size, crate::Device::Cpu, HookPoint::ReadoutPostNorm);
+        let on = bank.select(&[(1, 1.0)])?;
+        let off = SubspaceOverlay::default();
+
+        for (producer, consumer) in [(&off, &on), (&on, &off)] {
+            let mut state = EngineState::new(&ctx)?;
+            let mut producer_cache = model.new_cache();
+            let producer_bits = {
+                let _overlay = producer.override_readout()?;
+                model.forward(&prompt, &mut producer_cache, true)?.to_bits()?
+            };
+            let prefix = producer_cache.export_shared_prefix()?;
+            let ns = PrefixNamespace::default();
+            state.radix.insert(prompt.clone(), prefix, None, 0, &ns);
+            assert_eq!(state.radix.best_prefix_len(&prompt, prompt.len(), &ns), prompt.len());
+
+            let mut job = dummy_job(prompt.clone());
+            job.cache.subspace = consumer.clone();
+            job.max_new = 1;
+            let (tx, rx) = std::sync::mpsc::channel();
+            job.tx = tx;
+            assert_eq!(job.prefix_namespace(), ns);
+            run_admit_phase(&ctx, &mut state, Vec::new(), vec![(job, Instant::now())]);
+
+            let slot = &mut state.slots[0];
+            let act = slot.active.as_ref().unwrap();
+            let n = prompt.len() - 1;
+            assert_eq!((act.prefill_pos, act.reused_tokens, slot.cache.len()), (n, n, n));
+            assert!(act.next_logits.is_none());
+            {
+                let _overlay = consumer.override_readout()?;
+                let cold = model.forward(&prompt, &mut model.new_cache(), true)?.to_bits()?;
+                let warm = slot.cache.require_contiguous_mut()?;
+                let replayed = model.forward(&prompt[n..], warm, true)?.to_bits()?;
+                assert_ne!(producer_bits, cold);
+                assert_eq!(replayed, cold);
+                warm.truncate_stateless(n)?;
+            }
+            assert_eq!(step_one_prefill(&ctx, &mut state, None), 1);
+            assert!(rx.try_iter().any(|event| matches!(
+                event, JobEvent::Done { reused_tokens, completion_tokens: 1, .. } if reused_tokens == n
+            )));
+        }
+        Ok(())
+    }
+
 }

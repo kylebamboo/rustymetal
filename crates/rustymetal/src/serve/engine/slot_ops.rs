@@ -3,7 +3,7 @@
 
 use super::tick::{EngineCtx, EngineState};
 use crate::serve::ctx_shift::sanitize_slot;
-use crate::serve::radix::{EngineSlot, PrefixAnchor, flush_pending_mtp};
+use crate::serve::radix::{EngineSlot, PrefixAnchor, PrefixNamespace, flush_pending_mtp};
 use crate::serve::slot_store::{
     SavedState, SlotOp, SlotOpKind, SlotOpReply, decode_state, encode_state, model_fingerprint, restore_reply, save_reply,
     write_atomic,
@@ -43,11 +43,16 @@ fn run_one(ctx: &EngineCtx<'_>, st: &mut EngineState, op: &SlotOp) -> SlotOpRepl
     let ms = || t0.elapsed().as_secs_f64() * 1e3;
     let body = match &op.kind {
         SlotOpKind::Save { path, filename } => {
-            let fp = model_fingerprint(ctx.model, &ctx.kv_cfg, &ctx.sched.persist().model_id).map_err(|e| (500, e.to_string()))?;
             // Saved KV must match the server's static model fingerprint (base or server-wide lowrank overlay).
-            if !slot.lora.key.is_static_model_key() {
-                return Err((400, format!("slot {} holds KV computed with LoRA adapters; only base-model slots can be saved", op.id)));
+            if !slot.ns.is_disk_cacheable() {
+                let message = if !slot.lora.key.clone().with_loop_depth(None).is_static_model_key() {
+                    format!("slot {} holds KV computed with LoRA adapters; only base-model slots can be saved", op.id)
+                } else {
+                    format!("slot {} holds KV outside the static model namespace; only static-model slots can be saved", op.id)
+                };
+                return Err((400, message));
             }
+            let fp = model_fingerprint(ctx.model, &ctx.kv_cfg, &ctx.sched.persist().model_id).map_err(|e| (500, e.to_string()))?;
             flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref()).map_err(|e| internal(&e))?;
             let mtp = slot.mtp_state.as_ref().map(|ms| (ms, slot.mtp_last_hc.as_ref()));
             let cache = slot.cache.require_contiguous().map_err(|e| internal(&e))?;
@@ -93,6 +98,29 @@ pub(in crate::serve) fn reset_slot(
     }
     fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
     slot.cache = fresh.into();
+    slot.lora = sched.map_or_else(Default::default, |s| s.lora.static_slot_lora());
+    slot.ns = PrefixNamespace::static_model(slot.lora.key.clone());
+    clear_slot_history(slot, sched);
+}
+
+pub(in crate::serve) fn reset_slot_after_failure(
+    slot: &mut EngineSlot,
+    fresh: Result<crate::kvcache::KvCache>,
+    sched: &super::SharedScheduler,
+) {
+    match fresh {
+        Ok(fresh) => reset_slot(slot, fresh, Some(sched)),
+        Err(_) => {
+            // Retain the old namespace until the backing KV can be replaced.
+            if let Some(cache) = slot.cache.as_contiguous_mut() {
+                cache.poisoned = true;
+            }
+            clear_slot_history(slot, Some(sched));
+        }
+    }
+}
+
+fn clear_slot_history(slot: &mut EngineSlot, sched: Option<&super::SharedScheduler>) {
     if let Some(ms) = slot.mtp_state.as_mut() {
         ms.clear();
     }
@@ -103,8 +131,6 @@ pub(in crate::serve) fn reset_slot(
     slot.body_anchor = None;
     slot.prompt_anchor = None;
     slot.shifted_keep = None;
-    // Restored / erased KV matches the server's static model fingerprint.
-    slot.lora = sched.map_or_else(Default::default, |s| s.lora.static_slot_lora());
     slot.invalidate_rewind_ring(sched);
 }
 

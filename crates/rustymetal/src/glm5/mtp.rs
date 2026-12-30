@@ -448,16 +448,18 @@ impl Glm5MtpBlock {
 
         // 3. Head norm: the normed hidden feeds the next MTP depth and the shared LM head.
         let x_2d = x.try_reshape(&[b * t, d])?;
-        let normed = self.head_norm.as_ref().unwrap_or(&model.norm).forward(&x_2d)?;
+        let head_norm = self.head_norm.as_ref().unwrap_or(&model.norm);
+        let normed = head_norm.forward(&x_2d)?;
         let h_out = normed.try_reshape(&[b, t, d])?;
+        let readout = || LlamaModel::draft_readout_input(&x_2d, &normed, |x| head_norm.forward(x));
         let logits = match logits_mode {
             DraftLogitsMode::Skip => None,
             DraftLogitsMode::Full => {
-                let raw = self.head_proj.as_ref().unwrap_or(model.head_linear()).forward_with(&normed, mm)?;
+                let raw = self.head_proj.as_ref().unwrap_or(model.head_linear()).forward_with(&readout()?, mm)?;
                 Some(model.head_post().apply(&raw)?)
             }
             DraftLogitsMode::Pruned(ph) => {
-                let raw = ph.forward_with(&normed, mm)?;
+                let raw = ph.forward_with(&readout()?, mm)?;
                 let mut post = model.head_post();
                 post.vocab_slice = None;
                 Some(post.apply(&raw)?)

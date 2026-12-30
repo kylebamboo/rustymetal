@@ -5,11 +5,12 @@ use super::cache::SharedMtpPrefix;
 use super::ring::RewindRingConfig;
 use super::prefix_diag::reusable_cached_tokens;
 use super::{
-    ActiveJob, AnchorKind, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, PrefixAnchor, RadixPrefixCache, ReusePlan,
+    ActiveJob, AnchorKind, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, PrefixAnchor, PrefixNamespace, RadixPrefixCache, ReusePlan,
     common_prefix_len,
 };
 use crate::kvcache::rewind::{RestoreRejectReason, restore_checkpoint_into_cache};
-use crate::kvcache::{KvCacheConfig, KvSharedPrefix};
+use crate::kvcache::KvCacheConfig;
+use crate::kvcache::shared_trunk::ScopedKvPrefix;
 use crate::nn::LlamaModel;
 use crate::serve::engine::{GenerationJob, SharedScheduler};
 use crate::Result;
@@ -22,13 +23,14 @@ pub(in crate::serve) fn import_radix_hit_into_slot(
     slot: &mut EngineSlot,
     prompt_tokens: &[u32],
     rn: usize,
-    shared_pfx: &KvSharedPrefix,
+    shared_pfx: &ScopedKvPrefix,
     shared_mtp: SharedMtpPrefix,
+    ns: &PrefixNamespace,
     sched: Option<&SharedScheduler>,
 ) -> Result<usize> {
     let cache = slot.cache.require_contiguous_mut()?;
     let capture = cache.qwen4_capture_res_hc || slot.mtp_state.is_some();
-    cache.import_shared_prefix(shared_pfx)?;
+    cache.import_scoped_shared_prefix(shared_pfx, ns.digest())?;
     cache.set_mtp_capture(capture);
     if slot.mtp_state.is_some() {
         match shared_mtp {
@@ -44,6 +46,7 @@ pub(in crate::serve) fn import_radix_hit_into_slot(
             }
         }
     }
+    slot.ns = ns.clone();
     slot.cached_tokens.clear();
     slot.cached_tokens.extend_from_slice(&prompt_tokens[..rn]);
     slot.system_anchor = None;
@@ -139,12 +142,16 @@ pub(in crate::serve) fn late_bind_radix_prefix(
     {
         return None;
     }
-    let (rn, shared_pfx, shared_mtp) = radix.lookup(&act.job.prompt_tokens, act.job.max_prefix_reuse(), clock, &act.job.lora)?;
+    let ns = act.job.prefix_namespace();
+    if slot.ns != ns {
+        return None;
+    }
+    let (rn, shared_pfx, shared_mtp) = radix.lookup(&act.job.prompt_tokens, act.job.max_prefix_reuse(), clock, &ns)?;
     if rn == 0 {
         return None;
     }
-    import_radix_hit_into_slot(slot, &act.job.prompt_tokens, rn, &shared_pfx, shared_mtp, sched).ok()?;
-    if let Err(e) = resume_mtp(model, slot) {
+    import_radix_hit_into_slot(slot, &act.job.prompt_tokens, rn, &shared_pfx, shared_mtp, &ns, sched).ok()?;
+    if act.job.allow_native_mtp() && let Err(e) = resume_mtp(model, slot) {
         eprintln!("[slot {}] req #{}: MTP resume failed: {e}", slot.id, act.job.req_id);
         if let Some(ms) = slot.mtp_state.as_mut() {
             ms.clear();
@@ -182,10 +189,9 @@ pub(in crate::serve) fn plan_slot_reuse(
     let cached = reusable_cached_tokens(slot);
     if !allow_prefix_reuse
         || !job.cache_prompt
-        || job.cache.loop_depth.is_some()
         || job.prompt_tokens.len() <= 1
         || cached.is_empty()
-        || slot.lora.key != job.lora
+        || slot.ns != job.prefix_namespace()
     {
         return ReusePlan::Fresh;
     }
@@ -240,7 +246,7 @@ pub(in crate::serve) fn plan_slot_reuse(
     let best_ring = slot.rewind_ring.best_match(
         slot.id,
         slot.cache_gen,
-        &slot.lora.key,
+        &slot.ns,
         cached,
         &job.prompt_tokens,
         max_reuse,
@@ -340,7 +346,7 @@ pub(in crate::serve) fn apply_reuse_plan(
         } => {
             let restore_res = if slot.cache_gen != cache_gen
                 || slot.rewind_ring.bound_gen() != slot.cache_gen
-                || slot.lora.key != *slot.rewind_ring.bound_lora()
+                || slot.ns != *slot.rewind_ring.bound_namespace()
             {
                 Err(RestoreRejectReason::StaleCacheGen)
             } else if checkpoint.token_len != token_len
@@ -389,7 +395,7 @@ pub(in crate::serve) fn apply_reuse_plan(
             }
         }
         ReusePlan::Fresh => {
-            let wrong_layers = slot.cache.as_contiguous().is_some_and(|c| c.num_layers() != model.cache_layers());
+            let wrong_layers = slot.cache.as_contiguous().is_some_and(|c| c.poisoned || c.num_layers() != model.cache_layers());
             if !slot.cached_tokens.is_empty() || !slot.cache.is_empty() || wrong_layers {
                 if slot.cache.has_recurrent_state()
                     && ring_cfg.is_enabled()
@@ -426,6 +432,7 @@ pub(in crate::serve) fn select_idle_slot(
 ) -> Option<usize> {
     if allow_prefix_reuse && job.cache_prompt && job.prompt_tokens.len() > 1 {
         let max_reuse = job.max_prefix_reuse();
+        let ns = job.prefix_namespace();
         let best_prefix = slots
             .iter()
             .enumerate()
@@ -435,7 +442,11 @@ pub(in crate::serve) fn select_idle_slot(
                 let cached_len = cached.len();
                 let slot_n = s.cache.reusable_prefix(plan_slot_reuse(s, job, true).tokens());
                 let eff_n = slot_n.max(radix_reuse);
-                let lcp = common_prefix_len(cached, &job.prompt_tokens).min(max_reuse);
+                let lcp = if s.ns == ns {
+                    common_prefix_len(cached, &job.prompt_tokens).min(max_reuse)
+                } else {
+                    0
+                };
                 let protect_hot = (!s.rewind_ring.is_empty() || cached_len >= 1024)
                     && lcp.saturating_mul(2) < cached_len;
                 let tier = if eff_n > 0 {
@@ -560,6 +571,7 @@ pub(in crate::serve) mod tests {
             active: None,
             shifted_keep: None,
             lora: Default::default(),
+            ns: Default::default(),
             cache_gen: 0,
             rewind_ring: SlotRewindRing::new(id, cfg),
         };

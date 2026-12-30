@@ -407,11 +407,11 @@ impl LlamaModel {
 
     /// Final post-stack normalisation applied before the output head (identity on Qwen4).
     pub(crate) fn norm_hidden_for_logits(&self, x: &Array) -> Result<Array> {
-        if self.qwen4.is_some() {
-            Ok(x.clone())
-        } else {
-            self.norm.forward(x)
-        }
+        if self.qwen4.is_some() { Ok(x.clone()) } else { self.norm.forward(x) }
+    }
+
+    pub(crate) fn subspace_checkpoint_digest(&self, dir: &std::path::Path) -> Result<String> {
+        crate::wsp::W0Identity::from_safetensors_dir(dir, self).map(|identity| identity.w0_sha256)
     }
 
     /// Output vocabulary projection (`lm_head`, or tied `embed_tokens`).
@@ -450,7 +450,7 @@ impl LlamaModel {
     /// Final norm and output projection of hidden rows [N, hidden]: logits [N, vocab]. Every
     /// op is per row, so any subset of rows gives the bits of the full forward's rows.
     pub fn logits_from_hidden(&self, x: &Array) -> Result<Array> {
-        let mut h = self.norm_hidden_for_logits(x)?;
+        let mut h = self.norm_hidden_for_readout(x)?;
         if self.nemochonk.as_ref().is_some_and(|nc| nc.config.unemb_logits_in_fp32)
             && h.dtype() != crate::Dtype::F32
         {

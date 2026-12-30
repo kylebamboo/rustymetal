@@ -411,3 +411,19 @@ Model constants (`R` / `(U, V)`, `mu_x`, `mu_y`) keep structural plan-cache keys
 `PositionTarget::LastInCall` during multi-token calls (`T > 1`) slices position `T - 1` on every
 call (call-shape-dependent slice/write nodes). Single-token decode (`T == 1`) operates directly on
 `[B, 1, D]` with zero slicing.
+
+### Serving readout subspace banks
+
+A readout bank applies one projection per selected entry in ascending numeric ID order,
+at the declared pre-norm or post-norm LM-head input. Each projection follows
+[the rank-`r` ablation contract](FP_CONTRACT_ABLITERATE.md) and rounds its result
+back to the input activation dtype before the next entry. The same placement applies
+relative to a draft head's own final normalization. Omitted and zero-strength entries
+are an identity, including both signs of zero. With all entries off, the readout takes
+the existing path with zero projection or cast nodes. In mixed batches, only active
+rows undergo projection arithmetic. OFF rows retain their original activation bits.
+
+On bank load, the stored F32 values, or the exact F32 expansion of BF16 values, must
+pass the host F64 Frobenius Gram check `||U^T U - I_r||_F <= ortho_tol_f32(r)`.
+Readout projection follows all KV writes. Its selection is outside the KV namespace.
+A cache hit leaves the final prompt token for replay through the current readout.

@@ -78,7 +78,7 @@ pub(super) fn cancel_paged_slot(
     {
         paged
             .radix
-            .insert(slot.cached_tokens.clone(), forked, *clock, &slot.lora.key);
+            .insert(slot.cached_tokens.clone(), forked, *clock, &slot.ns);
     }
     ctx.sched
         .update_slot(slot.id, false, None, slot.cached_tokens.len(), 0);
@@ -130,7 +130,7 @@ pub(in crate::serve) fn complete_paged_slot(
         {
             paged
                 .radix
-                .insert(slot.cached_tokens.clone(), forked, *clock, &slot.lora.key);
+                .insert(slot.cached_tokens.clone(), forked, *clock, &slot.ns);
         }
         ctx.sched
             .update_slot(slot_id, false, None, slot.cached_tokens.len(), n_gen);
@@ -141,11 +141,9 @@ pub(in crate::serve) fn complete_paged_slot(
         && act.job.cache_prompt
         && !act.job.cancelled.load(Ordering::Relaxed)
         && let Some(tokens) = act.job.prompt_tokens.get(..anchor.token_len)
-        && let Some(weak) = paged.radix.weak_prefix(tokens, &slot.lora.key)
+        && let Some(weak) = paged.radix.weak_prefix(tokens, &slot.ns)
     {
-        let _ = anchor
-            .handle
-            .set(crate::serve::responses::store::WeakKvAnchor::Radix(weak));
+        anchor.publish(&slot.ns, crate::serve::responses::store::WeakKvAnchor::Radix(weak));
     }
     if let Some(done) = act.job.cache.completion.take() {
         let _ = act.job.tx.send(done);
@@ -177,7 +175,7 @@ pub(super) fn finish_paged_prefill_chunk(
     {
         paged
             .radix
-            .insert(slot.cached_tokens.clone(), forked, clock, &slot.lora.key);
+            .insert(slot.cached_tokens.clone(), forked, clock, &slot.ns);
     }
     if end == prompt_len
         && allow_prefix_reuse
@@ -185,7 +183,7 @@ pub(super) fn finish_paged_prefill_chunk(
         && !act.job.is_aux()
         && prompt_len >= MIN_LEARNED_PREFIX_TOKENS
     {
-        paged.radix.record_prompt(slot.cached_tokens.clone());
+        paged.radix.record_prompt(slot.cached_tokens.clone(), &slot.ns);
     }
     if prompt_len - act.reused_tokens >= 2048 {
         eprintln!(
@@ -251,6 +249,13 @@ pub(in crate::serve) fn step_fallback_slot_paged(
     let allow_prefix_reuse = ctx.allow_prefix_reuse && !act.job.is_aux();
     let prompt_len = act.job.prompt_tokens.len();
     let (prev_pos, prev_reused) = (act.prefill_pos, act.reused_tokens);
+    let _subspace = match act.job.cache.subspace.override_readout() {
+        Ok(guard) => guard,
+        Err(e) => {
+            fail_paged_slot_error(ctx.sched, paged, &mut st.slots[slot_idx], act.job.req_id, &act.job.tx, &e);
+            return 0;
+        }
+    };
 
     if act.prefill_pos < prompt_len {
         late_bind_paged_radix_prefix(

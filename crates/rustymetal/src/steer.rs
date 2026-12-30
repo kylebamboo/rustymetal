@@ -5,6 +5,7 @@
 //! so T2 (GPU == CPU bit-exact), fusion invariance, and reverse-mode autodiff hold by
 //! construction with zero new Metal kernels or `Prim` variants.
 
+pub mod bank;
 mod cvec;
 mod probes;
 mod procrustes;

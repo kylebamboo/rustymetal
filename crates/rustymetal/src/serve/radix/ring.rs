@@ -2,7 +2,7 @@
 //! and unified SSE cancellation cleanup for `rustymetal serve`.
 
 use super::{
-    ActiveJob, EngineSlot, RadixPrefixCache, flush_pending_mtp, publish_completed_anchors,
+    ActiveJob, EngineSlot, PrefixNamespace, RadixPrefixCache, flush_pending_mtp, publish_completed_anchors,
 };
 use crate::kvcache::KvCacheConfig;
 use crate::kvcache::rewind::{
@@ -11,7 +11,6 @@ use crate::kvcache::rewind::{
 };
 use crate::nn::LlamaModel;
 use crate::serve::engine::SharedScheduler;
-use crate::serve::lora_set::AdapterSetKey;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -79,13 +78,13 @@ pub struct SlotRewindStatus {
     pub anchor_tokens: usize,
 }
 
-/// Per-slot wrapper around [`TurnRewindRing`] binding entries to `(slot_id, cache_gen, lora)`.
+/// Per-slot wrapper around [`TurnRewindRing`] binding entries to `(slot_id, cache_gen, namespace)`.
 #[derive(Clone, Debug)]
 pub(in crate::serve) struct SlotRewindRing {
     slot_id: usize,
     ring: TurnRewindRing,
     bound_gen: u64,
-    bound_lora: AdapterSetKey,
+    bound_namespace: PrefixNamespace,
     anchor_clock: u64,
     recent_clocks: VecDeque<u64>,
     hits: u64,
@@ -97,7 +96,7 @@ impl SlotRewindRing {
             slot_id,
             ring: TurnRewindRing::new(cfg.cap, cfg.max_host_bytes),
             bound_gen: 0,
-            bound_lora: AdapterSetKey::default(),
+            bound_namespace: PrefixNamespace::default(),
             anchor_clock: 0,
             recent_clocks: VecDeque::new(),
             hits: 0,
@@ -110,7 +109,7 @@ impl SlotRewindRing {
     pub(in crate::serve) fn live_bytes(&self) -> usize { self.ring.live_host_bytes() }
     pub(in crate::serve) fn anchor_bytes(&self) -> usize { self.ring.anchor_bytes() }
     pub(in crate::serve) fn bound_gen(&self) -> u64 { self.bound_gen }
-    pub(in crate::serve) fn bound_lora(&self) -> &AdapterSetKey { &self.bound_lora }
+    pub(in crate::serve) fn bound_namespace(&self) -> &PrefixNamespace { &self.bound_namespace }
     pub(in crate::serve) fn record_hit(&mut self) { self.hits = self.hits.saturating_add(1); }
 
     pub(in crate::serve) fn status(&self) -> SlotRewindStatus {
@@ -131,19 +130,19 @@ impl SlotRewindRing {
         freed
     }
 
-    /// Match the longest valid checkpoint strictly bound to `(slot_id, cache_gen, lora)`.
+    /// Match the longest valid checkpoint strictly bound to `(slot_id, cache_gen, namespace)`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::serve) fn best_match(
         &self,
         slot_id: usize,
         cache_gen: u64,
-        lora: &AdapterSetKey,
+        ns: &PrefixNamespace,
         cached_tokens: &[u32],
         prompt_tokens: &[u32],
         max_reuse: usize,
         cache_len: usize,
     ) -> Option<Arc<TurnCheckpoint>> {
-        if self.slot_id != slot_id || self.bound_gen != cache_gen || self.bound_lora != *lora {
+        if self.slot_id != slot_id || self.bound_gen != cache_gen || self.bound_namespace != *ns {
             return None;
         }
         self.ring
@@ -200,12 +199,12 @@ impl SlotRewindRing {
         pin_as_anchor: bool,
         clock: u64,
         cache_gen: u64,
-        lora: &AdapterSetKey,
+        ns: &PrefixNamespace,
     ) -> RingInsertOutcome {
-        if self.bound_gen != cache_gen || self.bound_lora != *lora {
+        if self.bound_gen != cache_gen || self.bound_namespace != *ns {
             let _ = self.clear();
             self.bound_gen = cache_gen;
-            self.bound_lora = lora.clone();
+            self.bound_namespace = ns.clone();
         }
         let replacing_back = !pin_as_anchor
             && self
@@ -338,10 +337,10 @@ pub(in crate::serve) fn insert_checkpoint_global(
         ));
     }
 
-    let (cache_gen, lora) = (slots[target_idx].cache_gen, slots[target_idx].lora.key.clone());
+    let (cache_gen, namespace) = (slots[target_idx].cache_gen, slots[target_idx].ns.clone());
     let outcome = slots[target_idx]
         .rewind_ring
-        .insert_local(cp, pin_as_anchor, clock, cache_gen, &lora);
+        .insert_local(cp, pin_as_anchor, clock, cache_gen, &namespace);
     let total_live_after: usize = slots.iter().map(|s| s.rewind_ring.live_bytes()).sum();
 
     let (budget_evicted, total_evicted) = match outcome {
@@ -470,22 +469,7 @@ pub(in crate::serve) fn cancel_active_slot(
     });
     if slot.cache.is_paged() { return; }
     if !cache_ok || act.job.cache.loop_depth.is_some() {
-        if let Ok(mut fresh) = model.new_cache_with(kv_cfg) {
-            fresh.set_radix_owner_id(sched.radix_owner_id());
-            fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
-            slot.cache = fresh.into();
-        }
-        if let Some(ms) = slot.mtp_state.as_mut() {
-            ms.clear();
-        }
-        slot.mtp_last_hc = None;
-        slot.cached_tokens.clear();
-        slot.system_anchor = None;
-        slot.shared_anchor = None;
-        slot.body_anchor = None;
-        slot.prompt_anchor = None;
-        slot.shifted_keep = None;
-        slot.invalidate_rewind_ring(Some(sched));
+        crate::serve::engine::slot_ops::reset_slot_after_failure(slot, model.new_cache_with(kv_cfg), sched);
         sched.update_slot(slot.id, false, None, 0, 0);
         return;
     }
@@ -526,9 +510,24 @@ mod tests {
             id, cache: cache.into(), mtp_state: None, mtp_last_hc: None, draft: None,
             cached_tokens: vec![10, 20, 30, 40], system_anchor: None, shared_anchor: None,
             body_anchor: None, prompt_anchor: None, last_used: 0, active: None,
-            shifted_keep: None, lora: Default::default(), cache_gen: 0,
+            shifted_keep: None, lora: Default::default(), ns: Default::default(), cache_gen: 0,
             rewind_ring: SlotRewindRing::new(id, cfg),
         }
+    }
+
+    #[test]
+    fn slot_rewind_ring_rejects_namespace_mismatch() {
+        let cfg = RewindRingConfig { cap: 2, max_host_bytes: 1 << 20, ..Default::default() };
+        let mut slots = [make_slot(0, cfg)];
+        let ns = PrefixNamespace::new(0, Default::default(), [3; 32], false);
+        slots[0].ns = ns.clone();
+        assert!(capture_slot_checkpoint(&mut slots, 0, true, true, true, cfg, 1, None).is_none());
+        let slot = &slots[0];
+        let cached = &slot.cached_tokens;
+        let prompt: Vec<_> = cached.iter().copied().chain([99]).collect();
+        let best = |ns| slot.rewind_ring.best_match(0, slot.cache_gen, ns, cached, &prompt, 4, 4);
+        assert!(best(&ns).is_some());
+        assert!(best(&PrefixNamespace::default()).is_none());
     }
 
     #[test]

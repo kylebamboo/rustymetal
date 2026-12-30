@@ -423,6 +423,7 @@ pub(in crate::serve) fn reset_paged_slot(
     slot.prompt_anchor = None;
     slot.shifted_keep = None;
     slot.lora = sched.map_or_else(Default::default, |s| s.lora.static_slot_lora());
+    slot.ns = super::radix::PrefixNamespace::static_model(slot.lora.key.clone());
     slot.invalidate_rewind_ring(sched);
     if let Some(s) = sched {
         s.update_slot(slot.id, false, None, 0, 0);
@@ -498,14 +499,14 @@ pub(in crate::serve) fn restore_paged_prefix(
     slot: &mut EngineSlot,
     prompt_tokens: &[u32],
     max_reuse: usize,
-    lora: &super::lora_set::AdapterSetKey,
+    ns: &super::radix::PrefixNamespace,
     allow_prefix_reuse: bool,
     cache_prompt: bool,
     plan: ReusePlan,
     sched: Option<&SharedScheduler>,
 ) -> Result<usize> {
     let radix_hit = if allow_prefix_reuse && cache_prompt && max_reuse > 0 {
-        paged.radix.lookup_fork(prompt_tokens, max_reuse, clock, lora)
+        paged.radix.lookup_fork(prompt_tokens, max_reuse, clock, ns)
     } else {
         None
     };
@@ -607,11 +608,15 @@ pub(in crate::serve) fn late_bind_paged_radix_prefix(
     {
         return None;
     }
+    let ns = act.job.prefix_namespace();
+    if slot.ns != ns {
+        return None;
+    }
     let max_reuse = act.job.max_prefix_reuse();
     let (rn, forked_seq) =
         paged
             .radix
-            .lookup_fork(&act.job.prompt_tokens, max_reuse, clock, &act.job.lora)?;
+            .lookup_fork(&act.job.prompt_tokens, max_reuse, clock, &ns)?;
     if rn == 0 {
         return None;
     }
