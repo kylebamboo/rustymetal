@@ -32,6 +32,71 @@ fn parse_jsonl(path: &std::path::Path) -> Vec<Json> {
     text.lines().map(|l| json::parse(l).unwrap_or_else(|e| panic!("bad JSONL line {l:?}: {e}"))).collect()
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_telemetry_refuses_link_destinations_and_appends_to_regular_jsonl() {
+    use std::path::Path;
+
+    let _g = alloc_guard();
+    let root = TmpPath::dir("lora-win-telemetry-links", "root");
+    let model = root.join("model");
+    write_disk_model(&model, 31);
+    let data = root.join("sft.jsonl");
+    let data_bytes = b"{\"prompt\":\"ab\",\"response\":\"cd\"}\r\n";
+    fs::write(&data, data_bytes).unwrap();
+    let out_dir = root.join("adapter");
+    let run = |telemetry: &Path| {
+        run_cmd(&[
+            "lora-train", "--cpu", "--raw", "--skip-preflight", "--data", data.to_str().unwrap(),
+            "--rank", "2", "--alpha", "4", "--steps", "1", "--telemetry-jsonl", telemetry.to_str().unwrap(),
+            "--out", out_dir.to_str().unwrap(), model.to_str().unwrap(),
+        ])
+    };
+
+    let hardlink = root.join("data-alias.jsonl");
+    fs::hard_link(&data, &hardlink).expect("create hardlink to the training input");
+    let (code, _, err) = run(&hardlink);
+    assert_eq!(code, Some(2), "telemetry hardlink stderr={err}");
+    assert_eq!(err.trim(), "lora-train: --telemetry-jsonl path overlaps a training input or output");
+    assert_eq!(fs::read(&data).unwrap(), data_bytes);
+    assert_eq!(fs::read(&hardlink).unwrap(), data_bytes);
+    assert!(!out_dir.exists(), "hardlink refusal created training output");
+
+    let sentinel = root.join("unrelated.jsonl");
+    let prefix = b"{ \"event\": \"sentinel\" }\r\n";
+    fs::write(&sentinel, prefix).unwrap();
+    let symlink = root.join("sentinel-alias.jsonl");
+    match std::os::windows::fs::symlink_file(&sentinel, &symlink) {
+        Ok(()) => {
+            let (code, _, err) = run(&symlink);
+            assert_eq!(code, Some(2), "telemetry file symlink stderr={err}");
+            assert_eq!(err.trim(), "lora-train: --telemetry-jsonl must be a regular file path");
+            assert!(fs::symlink_metadata(&symlink).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read(&symlink).unwrap(), prefix);
+            assert_eq!(fs::read(&sentinel).unwrap(), prefix);
+            assert!(!out_dir.exists(), "file symlink refusal created training output");
+        }
+        Err(err) if err.raw_os_error() == Some(1314) => {
+            eprintln!("skipping telemetry file symlink case: ERROR_PRIVILEGE_NOT_HELD ({err})");
+        }
+        Err(err) => panic!("failed to create telemetry file symlink: {err}"),
+    }
+
+    let regular = root.join("telemetry.jsonl");
+    fs::write(&regular, prefix).unwrap();
+    let (code, _, err) = run(&regular);
+    assert_eq!(code, Some(0), "regular telemetry append stderr={err}");
+    let bytes = fs::read(&regular).unwrap();
+    assert!(bytes.starts_with(prefix), "telemetry append changed the existing JSONL prefix");
+    let events = parse_jsonl(&regular);
+    assert_eq!(events[1].get("event").and_then(Json::as_str), Some("run_start"));
+    let end = events.last().unwrap();
+    assert_eq!(end.get("event").and_then(Json::as_str), Some("run_end"));
+    assert_eq!(end.get("completed_opt_steps").and_then(Json::as_u64), Some(1));
+    assert_eq!(fs::read(&data).unwrap(), data_bytes);
+    assert_eq!(fs::read(&sentinel).unwrap(), prefix);
+}
+
 #[test]
 fn lora_train_cli_telemetry_byte_parity_schema_periodic_and_resume_append() {
     let _g = alloc_guard();

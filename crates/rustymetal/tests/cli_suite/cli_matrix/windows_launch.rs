@@ -20,7 +20,9 @@ fn run_launch_isolated(cwd: &Path, envs: &[(&str, &str)], args: &[&str]) -> (Opt
         .env_remove("LOCALAPPDATA")
         .env_remove("RUSTYMETAL_API_KEY")
         .env_remove("RUSTYMETAL_HOST")
-        .env_remove("RUSTYMETAL_PORT");
+        .env_remove("RUSTYMETAL_PORT")
+        .env_remove("RUSTYMETAL_MODELS_DIR")
+        .env_remove("RUSTYMETAL_DEFAULT_MODEL");
     for &(k, v) in envs {
         cmd.env(k, v);
     }
@@ -37,20 +39,195 @@ fn assert_list_config_paths_null(stdout: &str) {
     let doc = json::parse(stdout).unwrap();
     let tools = doc.get("tools").and_then(Json::as_array).unwrap();
     assert_eq!(tools.len(), 6);
-    for tool in tools {
-        let id = tool.get("id").and_then(Json::as_str).unwrap();
-        if matches!(id, "opencode" | "cline" | "open-webui" | "editor") {
-            assert!(
-                tool.get("config_dir").is_some_and(Json::is_null),
-                "{id}: expected null config_dir, got {tool:?}"
-            );
-            assert_eq!(
-                tool.get("config_dir_exists").and_then(Json::as_bool),
-                Some(false),
-                "{id}: expected config_dir_exists=false"
-            );
+    for id in ["opencode", "cline", "open-webui", "editor"] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool.get("id").and_then(Json::as_str) == Some(id))
+            .unwrap_or_else(|| panic!("missing {id} in launch list"));
+        assert!(
+            tool.get("config_dir").is_some_and(Json::is_null),
+            "{id}: expected null config_dir, got {tool:?}"
+        );
+        assert_eq!(
+            tool.get("config_dir_exists").and_then(Json::as_bool),
+            Some(false),
+            "{id}: expected config_dir_exists=false"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_launch_refuses_drive_relative_and_rooted_client_roots() {
+    use std::path::{Component, Prefix};
+
+    let work = TmpPath::dir("cli-win-partial-roots", "root");
+    let cwd = fs::canonicalize(&work).unwrap();
+    let Some(Component::Prefix(volume)) = cwd.components().next() else {
+        panic!("expected an absolute Windows temp directory: {cwd:?}");
+    };
+    let drive = match volume.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => char::from(drive),
+        _ => panic!("fixture needs a drive-backed Windows temp directory: {cwd:?}"),
+    };
+    let client_root = cwd.join("client-root");
+    let rooted = client_root.strip_prefix(volume.as_os_str()).unwrap();
+    let drive_relative = format!("{drive}:client-root");
+    assert!(rooted.has_root() && !rooted.is_absolute());
+    assert!(!Path::new(&drive_relative).has_root() && !Path::new(&drive_relative).is_absolute());
+
+    let state_root = cwd.join("state");
+    fs::create_dir(&state_root).unwrap();
+    let xdg_target = client_root.join("opencode").join("opencode.json");
+    let home_target = client_root.join(".config").join("opencode").join("opencode.json");
+    let dot_target = cwd.join(".config").join("opencode").join("opencode.json");
+    let sentinels = [
+        (&xdg_target, b"{\"sentinel\":\"xdg\"}\r\n".as_slice()),
+        (&home_target, b"{\"sentinel\":\"home\"}\r\n".as_slice()),
+        (&dot_target, b"{\"sentinel\":\"cwd\"}\r\n".as_slice()),
+    ];
+    for (path, original) in sentinels {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, original).unwrap();
+    }
+
+    for root in [drive_relative.as_str(), rooted.to_str().unwrap()] {
+        let env = [
+            ("XDG_CONFIG_HOME", root),
+            ("HOME", root),
+            ("XDG_STATE_HOME", state_root.to_str().unwrap()),
+        ];
+        let (code, out, err) = run_launch_isolated(&cwd, &env, &["launch", "list", "--json"]);
+        assert_eq!(code, Some(0), "list with root {root:?}: {err}");
+        assert_list_config_paths_null(&out);
+
+        for args in [
+            &["launch", "opencode", "--api-key", "test-fixture-token", "--json", "--dry-run"][..],
+            &["launch", "opencode", "--api-key", "test-fixture-token", "--json"][..],
+        ] {
+            let (code, out, err) = run_launch_isolated(&cwd, &env, args);
+            assert_eq!(code, Some(1), "{root:?}, {args:?}: {err}");
+            assert_eq!(err.trim(), EXPECTED_OPENCODE_ERR, "{root:?}, {args:?}");
+            assert!(out.is_empty(), "{root:?}, {args:?}: unexpected stdout {out:?}");
+            for (path, original) in sentinels {
+                assert_eq!(fs::read(path).unwrap(), original, "modified sentinel {path:?}");
+            }
+            assert!(fs::read_dir(&state_root).unwrap().next().is_none(), "modified backup state for {root:?}");
         }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_launch_uses_absolute_unicode_userprofile_and_restores_from_another_cwd() {
+    let work = TmpPath::dir("cli-win-userprofile", "root");
+    let cwd = work.join("cwd");
+    let profile = work.join("Profile café 日本");
+    let config_dir = profile.join(".config").join("opencode");
+    let target = config_dir.join("opencode.json");
+    let xdg_target = cwd.join("rel-xdg").join("opencode").join("opencode.json");
+    let home_target = cwd.join("rel-home").join(".config").join("opencode").join("opencode.json");
+    let state_root = work.join("state");
+    let original = b"{ \"theme\": \"profile\" }\r\n";
+    let sentinel = b"{ \"theme\": \"sentinel\" }\r\n";
+    assert!(profile.is_absolute());
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(&target, original).unwrap();
+    for path in [&xdg_target, &home_target] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, sentinel).unwrap();
+    }
+    let env = [
+        ("XDG_CONFIG_HOME", "rel-xdg"),
+        ("HOME", "rel-home"),
+        ("USERPROFILE", profile.to_str().unwrap()),
+        ("XDG_STATE_HOME", state_root.to_str().unwrap()),
+    ];
+
+    let (code, out, err) = run_launch_isolated(&cwd, &env, &["launch", "list", "--json"]);
+    assert_eq!(code, Some(0), "list stderr={err}");
+    let listed = json::parse(&out).unwrap();
+    let opencode = listed.get("tools").and_then(Json::as_array).unwrap().iter()
+        .find(|tool| tool.get("id").and_then(Json::as_str) == Some("opencode"))
+        .unwrap();
+    let listed_dir = Path::new(opencode.get("config_dir").and_then(Json::as_str).unwrap());
+    assert_eq!(listed_dir, config_dir);
+    assert_eq!(opencode.get("config_dir_exists").and_then(Json::as_bool), Some(true));
+
+    let (code, out, err) = run_launch_isolated(
+        &cwd, &env, &["launch", "opencode", "--api-key", "test-profile-token", "--json"],
+    );
+    assert_eq!(code, Some(0), "profile launch stderr={err}");
+    let launched = json::parse(&out).unwrap();
+    let launched_target = Path::new(launched.get("target_path").and_then(Json::as_str).unwrap());
+    assert_eq!(launched_target, listed_dir.join("opencode.json"));
+    assert!(fs::read_to_string(&target).unwrap().contains("test-profile-token"));
+
+    let manifest_path = state_root.join("rustymetal").join("backups").join("manifest.json");
+    let manifest = json::parse(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let entries = manifest.get("entries").and_then(Json::as_array).unwrap();
+    assert_eq!(entries.len(), 1);
+    let manifest_target = Path::new(entries[0].get("target_path").and_then(Json::as_str).unwrap());
+    assert!(manifest_target.is_absolute());
+    assert_eq!(manifest_target, target);
+    for path in [&xdg_target, &home_target] {
+        assert_eq!(fs::read(path).unwrap(), sentinel, "modified relative config {path:?}");
+    }
+
+    let (code, _, err) = run_launch_isolated(&work, &env, &["disconnect", "opencode", "--json"]);
+    assert_eq!(code, Some(0), "profile disconnect from another cwd stderr={err}");
+    assert_eq!(fs::read(&target).unwrap(), original);
+    for path in [&xdg_target, &home_target] {
+        assert_eq!(fs::read(path).unwrap(), sentinel, "modified relative config {path:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_launch_refuses_second_relative_target_while_first_backup_is_active() {
+    let work = TmpPath::dir("cli-win-active-backup", "root");
+    let first_cwd = work.join("first");
+    let second_cwd = work.join("second");
+    let config_dir = "client-config";
+    let first = first_cwd.join(config_dir).join("opencode.json");
+    let second = second_cwd.join(config_dir).join("opencode.json");
+    let first_original = b"{ \"theme\": \"first\" }\r\n";
+    let second_original = b"{ \"theme\": \"second\" }\r\n";
+    for (path, original) in [(&first, first_original.as_slice()), (&second, second_original.as_slice())] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, original).unwrap();
+    }
+    let state_root = work.join("state");
+    assert!(state_root.is_absolute());
+    let env = [("XDG_STATE_HOME", state_root.to_str().unwrap())];
+    let args = ["launch", "opencode", "--config-dir", config_dir, "--api-key", "test-active-token", "--json"];
+
+    let (code, out, err) = run_launch_isolated(&first_cwd, &env, &args);
+    assert_eq!(code, Some(0), "first launch stderr={err}");
+    let launched = json::parse(&out).unwrap();
+    let recorded_target = launched.get("target_path").and_then(Json::as_str).unwrap();
+    assert_eq!(Path::new(recorded_target), first);
+    let first_patched = fs::read(&first).unwrap();
+    assert_ne!(first_patched, first_original);
+    let backups = state_root.join("rustymetal").join("backups");
+    let backup = backups.join("opencode.orig.json");
+    let manifest = backups.join("manifest.json");
+    assert_eq!(fs::read(&backup).unwrap(), first_original);
+    let manifest_before = fs::read(&manifest).unwrap();
+
+    let (code, out, err) = run_launch_isolated(&second_cwd, &env, &args);
+    assert_eq!(code, Some(1), "second launch stderr={err}");
+    assert_eq!(err.trim(), format!("launch opencode: active backup exists for '{recorded_target}' (run `rustymetal disconnect opencode` first)"));
+    assert!(out.is_empty(), "unexpected stdout {out:?}");
+    assert_eq!(fs::read(&second).unwrap(), second_original);
+    assert_eq!(fs::read(&first).unwrap(), first_patched);
+    assert_eq!(fs::read(&backup).unwrap(), first_original);
+    assert_eq!(fs::read(&manifest).unwrap(), manifest_before);
+
+    let (code, _, err) = run_launch_isolated(&second_cwd, &env, &["disconnect", "opencode", "--json"]);
+    assert_eq!(code, Some(0), "disconnect from second cwd stderr={err}");
+    assert_eq!(fs::read(&first).unwrap(), first_original);
+    assert_eq!(fs::read(&second).unwrap(), second_original);
 }
 
 #[cfg(windows)]
