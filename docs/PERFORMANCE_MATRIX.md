@@ -66,7 +66,7 @@ scripts/bench_matrix.py table --out results [--after results_after]   # the mark
 Model keys (`qwen3-8b`, `muse15`, `muse15-q6k`, `gemma4-26b`, `glm47-flash`, `inkling2-mini`, `qwen4`, `mistral-small4`) map to
 files under `~/models`, see `MODELS` in the script; any `.gguf` path works. The script holds the lock only for
 the duration of one engine's batch on a model above 10 GB and waits 60 s before every hold so that other
-waiters get in. A run that pushes swap above 30 GB is killed.
+waiters get in. A run that pushes swap above `max(30 GB, baseline + 16 GB)` is killed (so pre-existing cold idle swap does not false-kill a run).
 
 Since `f4bbde17` the rustymetal decode cells time `--steps` steps after one untimed step: a prompt of exactly 2^k tokens
 (8192, 32768) fills the KV cache and the first decode step reallocates and copies it (hundreds of ms at 32k), which the
@@ -462,7 +462,7 @@ only make the verification mode less painful at long context.
 (table above). The rustymetal baseline row is **not measured**: the first load of the 73 GB file at `4c7528f`
 (3 GB over-commit margin, other jobs resident) thrashed (swap rose from 4 GB to 79 GB, RSS stayed at 125 MB for
 10 min) and was killed; the driver now refuses to start such a hold unless swap is under 10 GB and kills
-a run that pushes swap past 30 GB. Re-run `scripts/bench_matrix.py rx mistral-small4` alone, after the
+a run that pushes swap past `max(30 GB, baseline + 16 GB)`. Re-run `scripts/bench_matrix.py rx mistral-small4` alone, after the
 zero-copy mapping work, on an otherwise idle machine. Its MLA microbenchmark above (36 layers, 32 heads,
 `dk` 320) predicts the Fast attention at 32k costs 36 x 0.62 ms = 22 ms per token (latent 0.75 GB, 34 GB/s),
 against about 1.1 ms for the 0.75 GB latent read at 700 GB/s, so the same kernel item applies; its Exact tier is as slow per

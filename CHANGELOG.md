@@ -190,6 +190,11 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Published the v0.5.4 M3 Ultra 14-model benchmark matrix (`3a2544c4`) to the leaderboard
+  `/llms.txt` and `/llms-full.txt` feeds (`V054_FULL_BENCHMARK`) and `README.md`, and bumped the
+  leaderboard UI telemetry badge to `v0.5.4 // TELEMETRY`
+  (`site/leaderboard/{lb_server.py,test_lb_server.py,web/index.html}`, `README.md`).
+
 - External vision and audio projectors (`--mmproj`) now validate headers unmapped at attach and
   materialize weights lazily on first encode (`crates/rustymetal/src/vision/{lazy,weights,media,gemma,glimmer,llama4,pixtral,qwen}.rs`,
   `src/vision.rs`, `src/audio/{mod,whisper}.rs`, `src/gguf/{split,scale}.rs`, `src/gguf.rs`,
@@ -313,6 +318,12 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   [Mapped weights](docs/MAPPED_WEIGHTS.md)
 
 ### Fixed
+
+- `scripts/bench_matrix.py` (`timed`) now uses a baseline-relative swap kill ceiling of
+  `max(30.0, start_swap + 16.0)` GB (reporting the start swap on kill) so pre-existing cold idle
+  swap above 30 GB does not false-kill runs (`scripts/bench_matrix.py`,
+  `scripts/test_bench_matrix.py`).
+  [Performance matrix](docs/PERFORMANCE_MATRIX.md#reproduce)
 
 - Metal buffer/filemap hygiene, multimodal `Skip` barriers, and serving `loop_depth` / reasoning
   cache scope isolation (`crates/metal/src/{block,buffer,device,lib,linux_stub,sys,sys_linux}.rs`,
