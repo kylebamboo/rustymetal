@@ -230,8 +230,8 @@ fn verbatim_qs_is_the_files_bytes() {
     }
 
     for f in GgufFormat::ALL {
-        let raw16 = matches!(f, GgufFormat::Q4_0 | GgufFormat::Q8_0 | GgufFormat::Q6K | GgufFormat::Q1_0);
-        assert_eq!(f.verbatim(), raw16 || matches!(f, GgufFormat::Q4K | GgufFormat::Q5K), "{f:?}");
+        let raw16 = matches!(f, GgufFormat::Q4_0 | GgufFormat::Q8_0 | GgufFormat::Q3K | GgufFormat::Q6K | GgufFormat::Q1_0);
+        assert_eq!(f.verbatim(), raw16 || matches!(f, GgufFormat::Q2K | GgufFormat::Q4K | GgufFormat::Q5K), "{f:?}");
         assert!(!f.verbatim() || f.interleaved());
         assert_eq!(f.qs_dtype(), if raw16 { Dtype::F16 } else { Dtype::U32 }, "{f:?}");
     }
