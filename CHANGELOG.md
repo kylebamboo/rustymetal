@@ -7,6 +7,39 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Dense unquantised paged KV (`serve --paged-kv`, router key `paged_kv`) for Llama 4 GGUF
+  (`general.architecture = "llama4"`, Scout & Maverick) across `ExecMode::Exact` (GPU and CPU) and
+  `ExecMode::Fast` (Metal GPU) (`crates/rustymetal/src/llama4/paged_forward.rs`,
+  `src/kvcache/pool/{geom_llama4,irope,batch,geom}.rs`, `src/serve/paged/estimate_llama4.rs`,
+  `src/serve/{admission,loader/admission,paged,router,router_serve}.rs`,
+  `src/moe_store/{gguf_load,gguf_scan,layout,partition}.rs`, `src/gguf/model.rs`,
+  `examples/serve/{args,cli,main,paged_startup}.rs`):
+  - Pools global NoPE layers (`N_glo = L / no_rope_layer_step`) under the chunked `C > 0` schedule
+    or all `L` layers (with RoPE and configured post-RoPE Q/K RMSNorm intact) when `C == 0`
+    in `PagedKvPool`, while keeping 3:1 chunked local iRoPE layers (`C > 0`, `KvSpanKind::ChunkedIrope`)
+    in per-slot open partial chunks (`PagedSeq::irope`, `<= C` rows, dropping to `0 B` at `len == 0`
+    and every `len % C == 0` chunk seam) with zero new Metal kernels: pooled layers reuse dense paged
+    kernels (`KvAttentionPaged`, `FlashAttentionPaged` when `C == 0`, `FastKvAttentionPaged`) plus
+    lazy multi-token Exact gather (`write_and_attend_layer_exact_gather` + per-layer
+    `commit_with_block_roots` staging) for `0-ULP` (`to_bits()`) GPU == CPU == contiguous parity;
+    chunked iRoPE layers reuse `AttnImpl::Exact`, `try_fast_flash_attention`, and Fast GPU
+    `try_fast_flash_decode_batch` (`ring = 0`) with per-slot NoPE temperature elision, chunk-seam
+    radix forks (`n % C == 0`), open-chunk rewind checks, and in-place GPU `WriteSlice` donation with
+    immutable rollback on `eval()` failure.
+  - Resolves `--kv-quant auto` to dense (`None`) and `--attn auto` to `exact` for chunked `C > 0`
+    iRoPE (`flash` in Fast when `C == 0`), refusing explicit non-dense `--kv-quant`,
+    `--kv-sparse-top-k`, chunked `C > 0` `--attn flash`, dynamic RoPE, zero-global-NoPE schedules,
+    malformed headers, and budget overflows header-only pre-load (exit `2` on GGUF).
+  - Connects planned pre-load standalone (`precheck_llama4_paged`) and router
+    (`estimate_model_bytes_for_router_budget`) admission with the GGUF MoE offload planner via shared
+    metadata descriptors (`MoeLayerMetaDesc`, `plan_gguf_moe_offload_meta`,
+    `Gguf::load_model_with_offload_and_kv_reserve`), passing the same KV reservation and effective
+    working-set cap override to GGUF offload planning.
+    [Llama 4 contract](docs/FP_CONTRACT_LLAMA4.md#14-paged-kv-serve---paged-kv-forward_batch_tokens_paged) ·
+    [KV contract](docs/fp-contract/kvcache.md#paged-kv-pool) ·
+    [SSD offload contract](docs/FP_CONTRACT_SSD_OFFLOAD.md#63-operation-order-side-tensor-orig_idx-chunking--prefill-double-buffering) ·
+    [Serving reference](docs/SERVE_REFERENCE.md#overview--flags)
+
 - Dense unquantised paged KV (`serve --paged-kv`, router key `paged_kv`) for text-only
   Muse-Glimmer (`general.architecture = "muse-glimmer"`, requiring `>= 1` global NoPE layer and
   non-dynamic RoPE) across both `ExecMode::Exact` (GPU and CPU) and `ExecMode::Fast` (Metal GPU)

@@ -230,6 +230,18 @@ whole-layer tuple fragmentation. Fused `ffn_gate_up_exps` uses 2-arena `FusedGat
     exclusivity and `ShortPread` detection), awaits `mixer_ticket.wait()?`, and consumes the
     `PreparedDecodeSpan` through `NemoChonkMoe::finish_routed` -> `dispatch_arch::eval_prepared_span`
     at `0-ULP` Exact parity with resident NemoChonk ([FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md) §8).
+- **Shared metadata-only MoE offload planner (`moe_store/{layout,partition,gguf_scan,gguf_load}.rs`, `gguf/model.rs`, `serve/{admission,loader/admission}.rs`):**
+  `plan_gguf_moe_offload_meta` operates on pure `MoeLayerMetaDesc` descriptors via `partition_meta_layers[_forced]`,
+  and `Gguf::load_model_with_offload_and_kv_reserve` accepts explicit `kv_reserve_bytes` and `budget_override_bytes`.
+  When `budget_override_bytes` is `Some(cap)`, `cap` drives both `PreflightMemoryLimits`
+  (`metal_working_set_budget_bytes = cap`, `safety_margin_bytes = 0`) and the post-backbone `remaining` budget
+  (`moe_store/gguf_load.rs:85-169`). On the planned load path (`precheck_llama4_paged`, and router
+  `estimate_model_bytes_for_router_budget` without `estimated_bytes_override`), admission and GGUF offload
+  allocation share the same KV reservation and cap override, selecting the identical rung, resident layer set,
+  pool sizes, and OptA/OptB prefill staging mode whenever their remaining planner inputs — including
+  `fixed_backbone_bytes` — match (header admission subtracts the MTP region at `serve/admission.rs:274-282`,
+  whereas load-time paged Llama 4 can retain a trailing `blk.<num_layers>.*` backbone contribution when MTP
+  metadata is present and `skip_mtp` is `false`, `serve/loader.rs:296-312`).
 - **Auto-MTP gating:** When `offloaded_moe_layers > 0` (Rung 2/3), default auto-MTP `draft_num_predict = 0`
   (respecting explicit `--mtp K` CLI override); Rungs 0–1 retain model default MTP depth.
 - **Training & WSP guards:** Reverse-mode autodiff (`vjp`/`value_and_grad`) refuses Rung 2–3 MoE offload

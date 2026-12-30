@@ -1055,20 +1055,37 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
   `output_gate`, `attn_temp_scale`, and active LoRA adapters (refused on LFM2 and Nemotron-H). `PagedPoolGeometry`
   (`pool/geom.rs`, derived from `KvModelTopology::from_model`) compacts `PagedKvPool` to `num_attn_layers`
   (`~75%` fewer pool layers on 3:1 hybrids), `N_glo` global layers (`~1/6` of layers on 5:1 `Gemma4`,
-  `1/4` on 3:1 `MuseGlimmer`), or `N_glo = L / no_rope_layer_step` global NoPE layers (`1/4` of layers on
-  3:1 `Llama4`, or all layers when `C == 0`).
+  `1/4` on 3:1 `MuseGlimmer`), or on `Llama4`, `N_glo = L / no_rope_layer_step` global NoPE layers under
+  the chunked `C > 0` schedule (`1/4` of layers on 3:1 `Llama4`) or all `L` layers when `C == 0` (where
+  `no_rope_layer_step == 0` and all layers retain RoPE and configured post-RoPE Q/K RMSNorm).
   [Hybrid recurrent paging](#hybrid-recurrent-paging) defines the per-sequence state commit and memory accounting.
-  On `Llama4` (`llama4/paged_forward.rs`, `kvcache/pool/irope.rs`; see [FP_CONTRACT_LLAMA4.md §1.4](../FP_CONTRACT_LLAMA4.md#14-paged-kv-serve---paged-kv-forward_batch_tokens_paged)),
+  On `Llama4` (`llama4/paged_forward.rs`, `kvcache/pool/{geom_llama4,irope}.rs`,
+  `serve/paged/estimate_llama4.rs`; see [FP_CONTRACT_LLAMA4.md §1.4](../FP_CONTRACT_LLAMA4.md#14-paged-kv-serve---paged-kv-forward_batch_tokens_paged)),
   dense unquantised global KV is admitted under `ExecMode::Exact` (CPU & GPU) and `ExecMode::Fast` (GPU), with
-  `AttnImpl::Flash` allowed iff `C == 0` (refused when `C > 0`). Chunked local iRoPE layers (`C > 0`) hold
-  per-slot open chunks (`PagedSeq::irope`, `<= C` rows, `0 B` at `len % C == 0`) with local mixed-store
-  operands for `need <= C` and on Fast GPU T1 Flash (`use_t1`), and `store::widened` on `Exact` /
+  `AttnImpl::Flash` allowed iff `C == 0` (`D <= 512`, refused when `C > 0`). Chunked local iRoPE layers (`C > 0`,
+  `KvSpanKind::ChunkedIrope`) hold per-slot open chunks (`PagedSeq::irope`, `<= C` rows, `0 B` at `len % C == 0`)
+  with Fast GPU batched decode (`try_fast_flash_decode_batch`, `ring = 0`) when no slot crosses or closes a seam,
+  local mixed-store operands for `need <= C` and on Fast GPU T1 Flash (`use_t1`), and `store::widened` on `Exact` /
   non-T1 (`!use_t1`) for `need > C`. Under `ExecMode::Exact && AttnImpl::Exact`,
   single-token (`m_s == 1`) global slots use `Prim::KvAttentionPaged` while multi-token (`m_s > 1`) global
-  slots lazily gather `[1, Hkv, need, D]` in store dtype and call `AttnImpl::Exact.attend` so masked-row
-  `+Inf`/`NaN` FMA semantics match contiguous `LlamaModel::forward` at `0-ULP` under matched per-slot call
-  segmentation; NoPE temperature scaling skips the multiply completely per slot when
-  `off + m < attn_temp_floor_scale`.
+  slots lazily gather `[1, Hkv, need, D]` in store dtype (`write_and_attend_layer_exact_gather`, staging per-layer
+  residual outputs via `commit_with_block_roots` whenever any slot in the batch has `m_s > 1`) and call
+  `AttnImpl::Exact.attend` so masked-row `+Inf`/`NaN` FMA semantics match contiguous `LlamaModel::forward` at
+  `0-ULP` under matched per-slot call segmentation; NoPE temperature scaling skips the multiply completely per
+  slot when `off + m < attn_temp_floor_scale`. Header-only O(1) (`estimate_llama4_gguf_paged_bytes`) and
+  loaded-model (`paged_raw_bytes_for_ctx`, `paged_resident_weight_bytes`) budgets share `irope_effective_rows` /
+  `irope_chunk_layer_bytes_checked` (`(slots + radix)` open chunks) and `llama4_workspace_bytes_checked`
+  (widening, multi-slot Exact global gather planes, and Exact score scratch). On the planned load path —
+  standalone `precheck_llama4_paged` and router `estimate_model_bytes_for_router_budget` without
+  `estimated_bytes_override` (explicit `estimated_bytes_override` returns `load_reserve: None` at
+  `serve/loader/admission.rs:106-108`, whose loader fallback at `serve/loader.rs:301-308` recomputes KV without
+  a cap override) — admission hands the KV reservation and effective cap to
+  `Gguf::load_model_with_offload_and_kv_reserve` (`plan_gguf_moe_offload_meta`), yielding identical offload
+  plans whenever planner inputs (including fixed-backbone accounting) match. Direct `PagedPoolGeometry::from_model`
+  (`pool/geom.rs:171-189`) refuses every `Some(quant)` including `KvQuant::Auto`, non-empty single-sequence
+  `begin_append` returns `"paged_kv: chunked iRoPE pool writes require forward_batch_tokens_paged"`, and a
+  non-iRoPE pool returns
+  `"forward_batch_tokens_paged: Llama 4 chunked iRoPE model requires a pool constructed via PagedKvPool::for_model"`.
   On non-PLE, non-KV-sharing `Gemma4` (`26B-A4B`, `31B`; `gemma4/paged_forward.rs`),
   only the global layers (`D = 512`, `W = 0`, `scale = 1.0`, storing distinct post-RoPE `K` and unit-norm `V`
   for dense `k_eq_v`) are pooled in `PagedKvPool`, while 5:1 sliding-window layers (`D = 256`, `W > 0`)
@@ -1101,8 +1118,8 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
   Serving and CLI resolution before pool geometry (`validate_and_resolve_path_paged_kv_muse`,
   `precheck_loaded_muse_paged_kv`, `check_and_resolve_muse_paged_kv`, `resolve_kv_at_load_for_paged`)
   normalizes `--kv-quant auto` to dense (`None`); direct `PagedPoolGeometry::from_model` and
-  `PagedKvPool::for_model` refuse every `Some(quant)` including `KvQuant::Auto` (`pool/geom.rs:166-175`,
-  `pool.rs:271-281`). After header parsing (malformed GGUF geometry fails closed with
+  `PagedKvPool::for_model` refuse every `Some(quant)` including `KvQuant::Auto` (`pool/geom.rs:201-214`,
+  `pool.rs:280-310`). After header parsing (malformed GGUF geometry fails closed with
   `Error::Format("Muse-Glimmer paged KV geometry: ...")`) and generic pre-load embedding/flag checks on
   header-only validators (`validate_path_paged_kv_muse[_with]`, `validate_and_resolve_path_paged_kv_muse`),
   the Muse-specific rules (`check_muse_paged_kv_rules`) fail closed in locked precedence:
@@ -1113,9 +1130,9 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
   and normalized KV validation / `act_dt` compatibility checks (`--kv-dtype` vs `act_dt`, honoring `--f32-residual`).
   Checked header-only (`estimate_path_paged_kv_bytes_muse_checked`, O(1) on scalar/omitted
   `sliding_window_pattern`) and loaded-model admission (`PagedEngineState::new` calling
-  `muse_paged_raw_bytes_checked` at `serve/paged.rs:169`, propagating the pinned overflow error
+  `muse_paged_raw_bytes_checked` at `serve/paged.rs:99`, propagating the pinned overflow error
   `Error::InvalidArgument("--paged-kv: local KV memory budget overflows")`; whereas the scalar estimate
-  wrapper `paged_raw_bytes_for_ctx` at `serve/paged.rs:235-245` maps estimator failure to `usize::MAX`)
+  wrapper `paged_raw_bytes_for_ctx` at `serve/paged.rs:169-185` maps estimator failure to `usize::MAX`)
   share `muse_paged_local_bytes_checked` (persistent `(slots + radix) * swa_ring_layer_bytes_checked`
   plus, when `slots > 0`, active SWA gather staging over `gather_tk = max(ring, (W - 1) + 255 + eff_chunk)`,
   optional `store_dt != act_dt` cast staging, and `attention_scratch_bound`) and
@@ -1204,8 +1221,8 @@ Windowed `Tq4` / `TqK8V4` / sealed KV returns `ERR_SWA_WINDOW_SHIFT`. Sealed KV 
 execution returns `ERR_MODE` (`"paged sealed KV requires Fast GPU execution"`). Affine quantisation, unresolved `Auto`,
 a window, sinks, and remaining non-full models (uniform sliding window, other per-layer attention, gpt-oss,
 DeepSeek2, Nanbeige, populated `mla_kv`) still return `"paged_kv: only full-mode non-quantised KV is supported"`
-for legacy paging (while Gemma 4 and Muse-Glimmer apply their dedicated dense-only / PLE / dynamic-RoPE /
-global-NoPE guards above). `attend_planes_with_views` supports both `AttnImpl::Exact` and `AttnImpl::Flash`
+for legacy paging (while Gemma 4, Muse-Glimmer, and Llama 4 apply their dedicated dense-only / PLE / dynamic-RoPE /
+global-NoPE / Flash-iRoPE guards above). `attend_planes_with_views` supports both `AttnImpl::Exact` and `AttnImpl::Flash`
 (with `D <= 512`, else `"paged_kv: --attn flash requires head_dim <= 512 (got {d})"`) across
 `ExecMode::Fast` on GPU (dense via `FastKvAttentionPaged` below, paged `Tq4`/`TqK8V4`/boundary-Q8 via the T1
 paged path, and sealed KV via the Fast sealed path) and `ExecMode::Exact` (GPU or CPU, dense via
@@ -1598,9 +1615,13 @@ fallback, and Fast GPU sealed Flash), `rustymetal/tests/kvcache/paged_batch_deco
 Fast dense paged KV parity vs contiguous Fast, resident one-slot single-flush decode timeline, D=8 T2 fallback, and CoW),
 `rustymetal/tests/kvcache/paged_batch_decode/paged_muse.rs`,
 `rustymetal/tests/kvcache/paged_batch_decode/paged_muse_edge.rs` (Muse-Glimmer dense paged KV `0-ULP` (`to_bits()`) GPU == CPU == contiguous across `Exact`/`Flash` on the tested matched-span/finite-SWA-history fixtures, store dtypes, `attn_gate` variants, LoRA, SWA wraparound/rewind/CoW, masked future `NaN`/`+Inf` on Exact global prefill (`to_bits()`), `BF16` separate `sigmoid_f32` cast discriminator, Fast GPU roundoff (`max abs diff <= 0.02 * max(1, max_finite(abs(exact)))` vs paged Exact) and T1 dispatch check (`1` global `t1_attn_flash_paged` + `3` SWA `t1_flash_decode_batch`), and `alloc::fault` rollback),
+`rustymetal/tests/kvcache/paged_batch_decode/paged_llama4.rs`,
+`rustymetal/tests/kvcache/paged_batch_decode/paged_llama4_special.rs` (Llama 4 dense paged KV: `0-ULP` (`to_bits()`) GPU == CPU == contiguous across `Exact`/`Flash` (`C == 0`), mixed `store_dt`, `use_qk_norm`, `rope_freqs.weight`, per-slot NoPE temperature elision, multi-seam `m > C`, chunk-seam radix forks, open-chunk rewinds, and LoRA; plus bounded Fast GPU parity `<= 2e-2 * max(1e-3, max_finite(abs(Exact)))` with `t1_flash_decode_batch` / `t1_flash_attn` / `t1_attn_flash_paged` dispatch and zero `BF16 -> F32` widening Cast verification in `paged_llama4.rs:332-395`),
 `rustymetal/tests/serve/paged_kv.rs`, `rustymetal/tests/serve/paged_kv_fast.rs`,
 `rustymetal/tests/serve/paged_kv_flash.rs`, `rustymetal/tests/serve/paged_kv_nemotron_h.rs`,
-`rustymetal/tests/serve/paged_kv_muse.rs`, `serve/paged/muse_tests.rs`, `kvcache/pool/swa_tests.rs`,
+`rustymetal/tests/serve/paged_kv_muse.rs`, `rustymetal/tests/serve/paged_kv_llama4.rs`,
+`serve/paged/muse_tests.rs`, `serve/loader/tests_llama4*.rs`, `kvcache/pool/swa_tests.rs`,
+`kvcache/pool/irope_tests.rs` (including injected `alloc::fault` rollback + `0-ULP` retry on donated `WriteSlice`, seam-close, and seam-cross at `irope_tests.rs:112-207`),
 `rustymetal/tests/cli_suite/paged_kv_cli.rs`,
 `rustymetal/tests/serve_router/router_config.rs`, `serve/config/tests.rs`, `serve/profile/tests.rs`
 (`paged_kv_blocks_tuned_flash_attn`, `resolve_router_attn_and_windowed_auto_kv_normalization`),

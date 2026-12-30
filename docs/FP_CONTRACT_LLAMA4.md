@@ -56,37 +56,74 @@ divided by `f64(rope_freqs[j])` before computing `tables_from_inv_freq`.
 3. Standard full causal mask `0 <= j <= p`.
 
 ### 1.4 Paged KV (`serve --paged-kv`, `forward_batch_tokens_paged`)
-1. **Admitted modes:** Dense unquantised global KV only (`--kv-quant auto` resolves to dense `None`;
-   explicit quantised/sealed/sparse KV is refused) under `ExecMode::Exact` (CPU & GPU) and
-   `ExecMode::Fast` (GPU). `AttnImpl::Flash` is admitted iff `C_swa == 0` (`C_swa > 0` refuses
-   `AttnImpl::Flash` with `"Llama 4 chunked iRoPE does not support AttnImpl::Flash"`).
-   `Scaling::Dynamic` RoPE and schedules with zero global NoPE layers are refused.
+1. **Admitted modes:** Dense unquantised global KV only (serve/CLI resolves `--kv-quant auto` to
+   dense `None` via `validate_and_resolve_path_paged_kv_llama4` / `precheck_loaded_llama4` /
+   `resolve_kv_at_load_for_paged`, while direct `PagedPoolGeometry::from_model` and
+   `PagedKvPool::for_model` refuse every `Some(quant)` including `KvQuant::Auto`; explicit
+   quantised/sealed/sparse KV is refused with
+   `"--paged-kv: Llama 4 paged KV supports dense unquantised global KV only"`) under
+   `ExecMode::Exact` (CPU & GPU) and `ExecMode::Fast` (GPU). `AttnImpl::Flash` is admitted iff
+   `C_swa == 0` with `head_dim <= 512` (`C_swa > 0` refuses `AttnImpl::Flash` with
+   `"Llama 4 chunked iRoPE does not support AttnImpl::Flash"`). `Scaling::Dynamic` RoPE
+   (`"--paged-kv: dynamic RoPE is not supported for Muse-Glimmer or Llama 4"`), chunked (`C_swa > 0`)
+   schedules with zero global NoPE layers (`"--paged-kv: Llama 4 requires at least one global NoPE layer"`),
+   and image tokens (`"Llama 4 image tokens run in the single-sequence forward"`) are refused.
 2. **Matched segmentation for 0-ULP parity:** Exact paged (`Exact` CPU/GPU, and `Flash` when
    `C_swa == 0`) matches contiguous `LlamaModel::forward` at **0-ULP (`to_bits()`)** under matched
    per-slot call segmentation (same token spans per call; contiguous `forward` may otherwise split
    on `cache.forward_chunk()`).
-3. **Global/pooled layers (`PagedKvPool`):** Global NoPE layers (`N_glo = L / S_step`, or all layers
-   when `C_swa == 0`) live in `PagedKvPool`. Single-token slots (`m_s == 1`) attend via
-   `Prim::KvAttentionPaged` (zero masked rows, 0-ULP identical to contiguous Exact). Under
+3. **Global/pooled layers (`PagedKvPool`):** Under the chunked schedule (`C_swa > 0`), the
+   `N_glo = L / S_step` full-context NoPE layers live in `PagedKvPool`. When `C_swa == 0`,
+   `S_step == 0` as well (`gguf/config.rs:405-418`), so all `L` layers enter `PagedKvPool` while
+   retaining their interleaved RoPE and configured post-RoPE Q/K RMSNorm path
+   (`llama4/paged_forward.rs:184-195`). Single-token slots (`m_s == 1`) select their paged kernel
+   by execution/attention mode (`kvcache/pool/attend.rs:207-216`): `Prim::KvAttentionPaged` under
+   `ExecMode::Exact && AttnImpl::Exact` (zero masked rows, 0-ULP identical to contiguous Exact),
+   `Prim::FlashAttentionPaged` under `ExecMode::Exact && AttnImpl::Flash` (`C_swa == 0`), and
+   `Prim::FastKvAttentionPaged` under `ExecMode::Fast` on GPU. Under
    `ExecMode::Exact && AttnImpl::Exact`, multi-token slots (`m_s > 1`) write to the staged pool planes
-   and lazily gather `[1, Hkv, need, D]` in `store_dt` before calling `AttnImpl::Exact.attend` with
-   `AttnMask::Causal { offset, window: 0 }`, preserving exact masked-row `+Inf`/`NaN` FMA semantics
-   against contiguous `AttnImpl::Exact` (`C_swa == 0` `Flash` and `ExecMode::Fast` stay on paged
-   kernels).
+   and lazily gather `[1, Hkv, need, D]` in `store_dt` (`write_and_attend_layer_exact_gather`) before
+   calling `AttnImpl::Exact.attend` with `AttnMask::Causal { offset, window: 0 }`, preserving exact
+   masked-row `+Inf`/`NaN` FMA semantics against contiguous `AttnImpl::Exact`; whenever any slot in
+   such an `Exact && Exact` batch has `m_s > 1` (including mixed decode+prefill batches such as spans
+   `[1, 2]`), every layer's residual output is staged as a sequential block root
+   (`commit_with_block_roots`, `llama4/paged_forward.rs:144-155, 248-261`) so 1-layer gather
+   intermediates match the modeled workspace budget. Only `C_swa == 0` `Flash`, `ExecMode::Fast`, and
+   `Exact` batches where every slot has `m_s == 1` stay on the single-eval paged kernel path.
 4. **Chunked local iRoPE layers (`C_swa > 0`, `PagedSeq::irope`):** Each slot retains only its
-   currently open partial chunk `[chunk_start .. len)` (`<= C_swa` rows, dropping to `None` / `0 B`
-   at `len == 0` and every exact chunk seam `len % C_swa == 0`, with fresh chunks allocated into
-   independent storage). New `K`/`V` are cast to `store_dt` first. Under `ExecMode::Fast` on GPU
-   when Tier T1 Flash is eligible (`use_t1`), `Array::try_fast_flash_attention` consumes `K`/`V`
-   directly in `store_dt` (avoiding widening casts for both `need <= C_swa` and `need > C_swa`).
-   On the `Exact` / non-T1 (`!use_t1`) branch, `need <= C_swa` keeps mixed-store `(Q: act_dt,
-   K/V: store_dt)` operands through `AttnImpl::Exact`, whereas `need > C_swa` widens each piece via
-   `store::widened(&ks, act_dt)` before attending and joins disjoint chunk outputs in query order
-   (matching §1.2 and `llama4.rs:361-386`).
+   currently open partial chunk `[chunk_start .. len)` (`<= C_swa` rows, budgeted capacity
+   `irope_effective_rows(C_swa, ctx)` = `irope_rows_at(min(ctx, C_swa), C_swa)` for positive capped
+   contexts `ctx > 0` or full `C_swa` when uncapped `None` / `Some(0)`, `geom_llama4.rs:57-68`,
+   dropping to `None` / `0 B` at `len == 0` and every exact chunk seam `len % C_swa == 0`, with fresh
+   chunks allocated into independent storage via `Prim::Copy` or padded concat). New `K`/`V` are cast
+   to `store_dt` first. Under `ExecMode::Fast` on GPU, eligible multi-slot non-seam-crossing/non-seam-closing
+   decode (`2 <= B <= MAX_FLASH_DECODE_BATCH`, `head_dim ∈ {64, 128, 256, 512}`, every
+   `m <= T1_DECODE_SPLITK_MAX_TQ`) uses `Array::try_fast_flash_decode_batch` (`ring = 0`) directly in
+   `store_dt`; otherwise when Tier T1 Flash is eligible (`use_t1`), `Array::try_fast_flash_attention`
+   consumes `K`/`V` directly in `store_dt` (avoiding widening casts for both `need <= C_swa` and
+   `need > C_swa`). On the `Exact` / non-T1 (`!use_t1`) branch, `need <= C_swa` keeps mixed-store
+   `(Q: act_dt, K/V: store_dt)` operands through `AttnImpl::Exact`, whereas `need > C_swa` widens each
+   piece via `store::widened(&ks, act_dt)` before attending and joins disjoint chunk outputs in query
+   order (matching §1.2 and `llama4.rs:362-389`).
 5. **Per-slot NoPE temperature elision:** In ragged batches, each slot independently computes its
    `f32` temperature vector and casts once to `act_dt` iff `S_step > 0 && floor_scale > 0 && off + m >= floor_scale`.
    Slots with `off + m < floor_scale` skip the multiply completely (no `* 1.0`), preserving exact
    raw bits (including signed zeros) even when sibling slots in the same batch are past the floor.
+6. **Chunk-seam radix reuse, rewind, & transactional rollback (`irope.rs`, `pool_alloc.rs`):**
+   `truncate(target)` and `fork_prefix(target)` first reject `target > len` with `Error::InvalidArgument`
+   before checking iRoPE predicates (`pool_alloc.rs:322-339, 405-419`). For `target <= len`,
+   `truncate(target)` admits `target == 0`, `target == len`, exact chunk seams `target % C_swa == 0`
+   (clearing the open chunk to `0 B`), or targets inside the currently open chunk
+   (`len % C_swa != 0 && target / C_swa == len / C_swa`), and otherwise fails closed with
+   `"prefix rewind target precedes retained Llama 4 iRoPE chunk"`. `fork_prefix(target)` admits `0`,
+   `len`, and exact chunk seams `target % C_swa == 0` (`0 B` chunk copy); non-seam intermediate forks
+   fail closed with
+   `"paged_kv: cannot fork Llama 4 chunked iRoPE PagedSeq to non-chunk-boundary intermediate prefix"`.
+   `reusable_radix_prefix(target)` returns `target` for exact anchors (`target == len`) and exact
+   chunk seams (`0 < target < len && target % C_swa == 0`), and `0` for inadmissible earlier targets
+   or `target > len` (`pool_alloc.rs:291-303`). Same-chunk same-shape GPU `Prim::WriteSlice` appends
+   donate in place when exclusively owned, and `eval_with_donation` restores pre-step handles on
+   `eval()` failure (`[0..off % C_swa)` untouched for `0-ULP` retry).
 
 ---
 

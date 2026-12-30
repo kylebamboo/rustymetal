@@ -329,8 +329,21 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   sealed paged attention, and paged TQ4 attention are not claimed 0-ULP against Exact/contiguous attention.
   `gather_layer` dequantises a Q8 `U32` plane and inverse-rotates a legacy TQ4 plane (refused on sealed pools), 0-ULP against that
   decode-then-unrotate definition, not against the pre-quant activation. Windowed TQ4 and sealed KV return
-  `kv_tq4: sliding-window (--kv-window), per-layer SWA, and --context-shift are not supported in Slice 1`;
-  Llama 4 returns `"--paged-kv: Llama 4 decoder is not supported in paged serve yet"`.
+  `kv_tq4: sliding-window (--kv-window), per-layer SWA, and --context-shift are not supported in Slice 1`.
+  Llama 4 GGUF (`general.architecture = "llama4"`, `Scout`/`Maverick`) supports dense unquantised global
+  KV paging (`N_glo = L / no_rope_layer_step` NoPE layers when `C > 0`, or all `L` layers with RoPE and
+  configured post-RoPE Q/K RMSNorm intact when `C == 0`) with per-slot open disjoint chunked iRoPE buffers (`PagedSeq::irope`, `<= C` rows, `0 B` at `len % C == 0` seams) across
+  Exact (`--exact`/`--cpu`, `0-ULP` GPU == CPU == contiguous under matched call segmentation, using
+  `write_and_attend_layer_exact_gather` + per-layer `commit_with_block_roots` for multi-token Exact global
+  slots) and Fast (Metal GPU) execution (`--kv-quant auto` resolves to dense; `--attn auto` selects `exact`
+  for chunked `C > 0` iRoPE and `flash` in Fast when `C == 0`; explicit `--attn flash` on chunked `C > 0`
+  returns `"Llama 4 chunked iRoPE does not support AttnImpl::Flash"`; explicit non-dense `--kv-quant` or
+  `--kv-sparse-top-k` returns `"--paged-kv: Llama 4 paged KV supports dense unquantised global KV only"`;
+  dynamic RoPE returns `"--paged-kv: dynamic RoPE is not supported for Muse-Glimmer or Llama 4"`;
+  chunked schedules with zero global NoPE layers return `"--paged-kv: Llama 4 requires at least one global NoPE layer"`;
+  chunk-seam radix forks at `n % C == 0` and open-chunk rewinds are allowed while earlier rewinds return
+  `"prefix rewind target precedes retained Llama 4 iRoPE chunk"` and non-seam intermediate forks return
+  `"paged_kv: cannot fork Llama 4 chunked iRoPE PagedSeq to non-chunk-boundary intermediate prefix"`).
   Non-PLE, non-KV-sharing Gemma 4 (`26B-A4B`, `31B`) supports dense unquantised global KV paging with per-slot
   bounded dense SWA rings; Gemma 4 PLE / KV-sharing models return
   `"--paged-kv: Gemma 4 PLE / KV-sharing models are not supported in paged serve yet"`, quantised/sealed Gemma 4
