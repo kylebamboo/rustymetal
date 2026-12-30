@@ -253,7 +253,7 @@ fn serve_cli_refuses_flags_router_modes_would_ignore() {
     let (ok, err) = serve_cli(&["--models-config", cfg, "--port", "0", "--host", "127.0.0.1", "--metrics", "--memory-budget", "1G"]);
     assert!(!ok && err.contains("read --models-config") && !err.contains("refusing"), "{err}");
     let (ok, err) = serve_cli(&["--models-config", cfg, "--port", "0", "model.gguf"]);
-    assert!(!ok && err.contains("\\\"models\\\" array"), "{err}");
+    assert!(!ok && err.contains(r#""models" array"#), "{err}");
     // -m ALIAS=PATH / several -m: single-model sizing flags are refused.
     for (flag, extra) in [
         ("--low-mem", &[][..]),
