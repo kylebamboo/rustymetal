@@ -40,6 +40,8 @@ training, resume & optimiser options:
   --resume DIR                     Resume exact 0-ULP DPO training from DIR (adapter + optimizer_state.safetensors + trainer_state.json)
   --max-steps-this-run K           Run at most K optimiser steps in this invocation (K >= 1; auto-implies --save-trainer-state)
   --save-trainer-state             Persist optimizer_state.safetensors + trainer_state.json alongside PEFT files
+  --save-every N                   Save crash-safe periodic checkpoints into <out>/checkpoints/step-DDDDDD/ every N steps (N >= 1; auto-implies --save-trainer-state)
+  --keep-last-checkpoints K        Retain only the K newest periodic step-DDDDDD checkpoints after each commit (K >= 1; requires --save-every)
   --yield-on-file PATH             Poll PATH (existing file or non-empty dir) at completed step boundaries; flush checkpoint and exit 75
   --min-hold-secs N                Minimum wall-clock seconds before honoring --yield-on-file (default: 300; 0 for immediate test yields)
   --data FILE.jsonl                JSONL {\"prompt\": ..., \"chosen\": ..., \"rejected\": ...} (default: 3 built-in triples)
@@ -91,7 +93,7 @@ adapter rank, DoRA, IA3, targets & export options:
 
 fn usage() -> ! {
     eprintln!(
-        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--resume DIR | --init-adapter DIR] [--ref-from-init-adapter | --allow-base-ref] [--cache-ref-logprobs FILE | --no-ref-cache] [--rewrite-ref-logprobs] [--max-steps-this-run K] [--save-trainer-state] [--yield-on-file PATH] [--min-hold-secs N] [--raw] [--dora] [--dora-skip-normed] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
+        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--resume DIR | --init-adapter DIR] [--ref-from-init-adapter | --allow-base-ref] [--cache-ref-logprobs FILE | --no-ref-cache] [--rewrite-ref-logprobs] [--max-steps-this-run K] [--save-trainer-state] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [--raw] [--dora] [--dora-skip-normed] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -161,6 +163,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut skip_preflight, mut preflight_only, mut trace_peak_mem) = (false, false, false);
     let (mut grad_checkpoint, mut checkpoint_every) = (false, None::<usize>);
     let mut yield_cfg = yield_ctl::YieldConfig::default();
+    let mut periodic_cfg = rustymetal::lora::checkpoint::PeriodicCheckpointConfig::default();
     let mut seen_flags = Vec::<String>::new();
     let (mut max_lora_frob, mut frob_mode) = (None, None);
 
@@ -205,6 +208,11 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--resume" => resume = Some(val("a checkpoint directory")),
             "--max-steps-this-run" => max_steps_this_run = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--save-trainer-state" => save_trainer_state_flag = true,
+            "--save-every" => periodic_cfg.save_every = Some(int(val("a step interval"))),
+            "--keep-last-checkpoints" => {
+                periodic_cfg.keep_last_checkpoints =
+                    Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage()));
+            }
             "--yield-on-file" => yield_cfg.yield_on_file = Some(std::path::PathBuf::from(val("a path"))),
             "--min-hold-secs" => {
                 yield_cfg.min_hold_secs = int(val("seconds"));
@@ -341,6 +349,10 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     if max_steps_this_run == Some(0) {
         return Err(Error::InvalidArgument("--max-steps-this-run must be >= 1".into()));
     }
+    if let Err(err) = periodic_cfg.validate_cli() {
+        eprintln!("{err}");
+        std::process::exit(2);
+    }
     if frob_mode.is_some() && max_lora_frob.is_none() {
         return Err(Error::InvalidArgument("--max-lora-frob-mode requires --max-lora-frob".into()));
     }
@@ -410,6 +422,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         dpo_cfg,
         delta_norm_clamp,
         yield_cfg,
+        periodic_cfg,
         steps_opt,
         lr_opt,
         sched_kind_opt,

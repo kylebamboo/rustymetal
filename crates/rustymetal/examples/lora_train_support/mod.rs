@@ -1,16 +1,18 @@
 //! Runtime support for LoRA training, including dataset encoding and checkpoints.
 
+mod ckpt;
 pub(super) mod loop_guard;
 mod memory_trace;
 pub(super) mod yield_ctl;
 
 use super::{phase_b_need, resolve_checkpoint_every, usage};
+use ckpt::LoraCheckpointCtx;
 use memory_trace::{MicroBatch, TrainingMemoryTrace};
 use rustymetal::dpo::chat::{ChatDelimiters, LoraRow, parse_lora_jsonl};
 use rustymetal::dpo::ref_cache::model_and_tokenizer_sha256;
 use rustymetal::lora::checkpoint::{
-    ResumeExpectations, TrainerCheckpointMeta, dataset_sha256, peek_trainer_state,
-    peek_trainer_state_metadata, save_peft_atomic, unlink_stale_sidecars,
+    PeriodicCheckpointConfig, ResumeExpectations, SaveReason, dataset_sha256, peek_trainer_state,
+    peek_trainer_state_metadata,
 };
 use rustymetal::lora::{
     AccumulationEvent, Batch, DeltaNormClamp, Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, TrainShape, estimate_memory_for,
@@ -112,6 +114,7 @@ pub(super) struct Args {
     pub(super) expert_selection: Option<ExpertSelection>,
     pub(super) delta_norm_clamp: Option<DeltaNormClamp>,
     pub(super) yield_cfg: yield_ctl::YieldConfig,
+    pub(super) periodic_cfg: PeriodicCheckpointConfig,
     pub(super) loop_depth_cfg: loop_guard::LoopDepthConfig,
     pub(super) loop_aux_exit_weight: f32,
     pub(super) steps_opt: Option<usize>,
@@ -161,6 +164,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         expert_selection,
         delta_norm_clamp,
         yield_cfg,
+        periodic_cfg,
         loop_depth_cfg,
         loop_aux_exit_weight,
         steps_opt,
@@ -303,8 +307,11 @@ pub(super) fn run(args: Args) -> Result<()> {
     }
 
     let pad = pad_token_id(&tok, model.config.vocab_size);
-    let save_trainer_state =
-        save_trainer_state_flag || resume.is_some() || max_steps_this_run.is_some() || yield_cfg.is_enabled();
+    let save_trainer_state = save_trainer_state_flag
+        || resume.is_some()
+        || max_steps_this_run.is_some()
+        || yield_cfg.is_enabled()
+        || periodic_cfg.is_enabled();
 
     let (
         mut trainer,
@@ -512,35 +519,20 @@ pub(super) fn run(args: Args) -> Result<()> {
         Some(k) => total_steps.min(start_step.saturating_add(k)),
         None => total_steps,
     };
-    let save_ckpt = |trainer: &LoraTrainer, model: &LlamaModel, cur_next: usize, completed: usize| -> Result<()> {
-        memory.training("checkpoint_save", completed, None);
-        if save_trainer_state {
-            let (bm_sha, tok_sha, ds_sha) = digests
-                .as_ref()
-                .ok_or_else(|| Error::Internal("missing checkpoint digests".into()))?;
-            let meta = TrainerCheckpointMeta {
-                base_model_sha256: bm_sha.clone(),
-                tokenizer_sha256: tok_sha.clone(),
-                dataset_sha256: ds_sha.clone(),
-                uses_external_data: data.is_some(),
-                raw_mode: effective_raw,
-                no_append_eos: effective_no_eos,
-                peft_experts: effective_peft_experts,
-                batch,
-                accum,
-                next_example_idx: cur_next,
-                dataset_len: examples.len(),
-                schedule: sched,
-            };
-            trainer.save_checkpoint(&out, model, &meta)?;
-        } else if let Some(a) = &model.adapter {
-            save_peft_atomic(Path::new(&out), a, effective_peft_experts)?;
-            if init_adapter.is_some() {
-                unlink_stale_sidecars(Path::new(&out))?;
-            }
-        }
-        memory.training("checkpoint_saved", completed, None);
-        Ok(())
+    let ckpt = LoraCheckpointCtx {
+        out: Path::new(&out),
+        save_trainer_state,
+        init_adapter: init_adapter.is_some(),
+        periodic_cfg,
+        digests: digests.as_ref(),
+        uses_external_data: data.is_some(),
+        raw_mode: effective_raw,
+        no_append_eos: effective_no_eos,
+        peft_experts: effective_peft_experts,
+        batch,
+        accum,
+        dataset_len: examples.len(),
+        schedule: sched,
     };
     if let Some(guard) = depth_guard.as_mut()
         && start_step == 0
@@ -552,7 +544,7 @@ pub(super) fn run(args: Args) -> Result<()> {
             eprintln!("loop-depth guard aborted at step 0: {reason}");
             return Err(Error::InvalidArgument(format!("loop-depth guard aborted at step 0: {reason}")));
         }
-        save_ckpt(&trainer, &model, next, 0)?;
+        ckpt.save_to_out(&trainer, &model, next, 0, SaveReason::PeriodicStep, &memory)?;
     }
     let yield_ctl = yield_ctl::YieldController::new(yield_cfg, total_steps);
     let mut yield_cb = yield_ctl.step_callback(end_step);
@@ -612,6 +604,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         if s == start_step && let Some(trace) = memory.snapshot() {
             eprintln!("{}", trace.summary_line());
         }
+        let mut depth_passed = false;
         if let Some(guard) = depth_guard.as_mut()
             && guard.should_eval(completed_steps)
         {
@@ -626,11 +619,16 @@ pub(super) fn run(args: Args) -> Result<()> {
                     "loop-depth guard aborted at step {completed_steps}: {reason}"
                 )));
             }
-            save_ckpt(&trainer, &model, next, completed_steps)?;
+            depth_passed = true;
         }
         if yield_ctl::check_step_boundary(completed_steps, &mut yield_cb) {
             yielded_at = Some(completed_steps);
             break;
+        }
+        if depth_passed && completed_steps < end_step {
+            ckpt.save_to_out(&trainer, &model, next, completed_steps, SaveReason::PeriodicStep, &memory)?;
+        } else if !depth_passed && periodic_cfg.should_save(completed_steps, end_step) {
+            let _ = ckpt.save_periodic(&trainer, &model, next, completed_steps, &memory)?;
         }
     }
     let run_steps = completed_steps.saturating_sub(start_step);
@@ -644,7 +642,8 @@ pub(super) fn run(args: Args) -> Result<()> {
         rustymetal::alloc::peak_bytes() as f64 / (1u64 << 20) as f64
     );
 
-    save_ckpt(&trainer, &model, next, completed_steps)?;
+    let final_reason = if yielded_at.is_some() { SaveReason::CooperativeYield } else { SaveReason::Completed };
+    ckpt.save_to_out(&trainer, &model, next, completed_steps, final_reason, &memory)?;
     if save_trainer_state {
         eprintln!("adapter and trainer state saved to {out} ({completed_steps}/{total_steps} steps)");
     } else if model.adapter.is_some() {

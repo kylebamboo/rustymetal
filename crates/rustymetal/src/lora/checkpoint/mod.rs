@@ -4,13 +4,20 @@
 
 mod fs;
 mod optim_io;
+mod periodic;
 mod schema;
 
-pub use fs::{MAX_JSON_BYTES, unlink_stale_sidecars};
+pub use fs::{MAX_JSON_BYTES, save_peft_atomic, unlink_stale_sidecars, write_atomic_file_checked};
+pub use periodic::{
+    CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, LATEST_CHECKPOINT_FORMAT, LATEST_CHECKPOINT_VERSION,
+    LatestCheckpoint, PeriodicCheckpointConfig, PeriodicSaveResult, parse_canonical_step_dir,
+    prune_old_checkpoints, read_latest_checkpoint, save_periodic_checkpoint,
+    save_periodic_checkpoint_with_hook, step_dir_name, write_latest_checkpoint,
+};
 pub use schema::{
-    AdamWState, LrScheduleState, OPTIMIZER_STATE_FORMAT, OPTIMIZER_STATE_VERSION, ParamManifestEntry,
-    TRAINER_STATE_FORMAT, TRAINER_STATE_VERSION, TrainerState, dataset_sha256, in_memory_model_sha256,
-    model_arch_fingerprint,
+    AdamWState, LrScheduleState, OPTIMIZER_KIND_ADAMW, OPTIMIZER_STATE_FORMAT, OPTIMIZER_STATE_VERSION,
+    ParamManifestEntry, SaveReason, TRAINER_STATE_FORMAT, TRAINER_STATE_VERSION, TrainerState,
+    dataset_sha256, in_memory_model_sha256, model_arch_fingerprint,
 };
 
 use super::{CONFIG_FILE, LoraAdapter, LoraTrainer, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
@@ -180,7 +187,18 @@ pub fn save_trainer_checkpoint(
     trainer: &LoraTrainer,
     meta: &TrainerCheckpointMeta,
 ) -> Result<()> {
-    save_trainer_checkpoint_inner(dir, model, trainer, meta, None::<fn(&[&Path]) -> Result<()>>)
+    save_trainer_checkpoint_inner(dir, model, trainer, meta, None, None::<fn(&[&Path]) -> Result<()>>)
+}
+
+/// Save a 4-file atomic trainer checkpoint recording an optional [`SaveReason`] in `trainer_state.json`.
+pub fn save_trainer_checkpoint_with_reason(
+    dir: &Path,
+    model: &LlamaModel,
+    trainer: &LoraTrainer,
+    meta: &TrainerCheckpointMeta,
+    save_reason: Option<SaveReason>,
+) -> Result<()> {
+    save_trainer_checkpoint_inner(dir, model, trainer, meta, save_reason, None::<fn(&[&Path]) -> Result<()>>)
 }
 
 /// Test hook exposing staged partial paths right before the atomic rename phase so tests can
@@ -196,7 +214,7 @@ pub fn save_trainer_checkpoint_with_precommit_hook<F>(
 where
     F: FnOnce(&[&Path]) -> Result<()>,
 {
-    save_trainer_checkpoint_inner(dir, model, trainer, meta, Some(hook))
+    save_trainer_checkpoint_inner(dir, model, trainer, meta, None, Some(hook))
 }
 
 fn save_trainer_checkpoint_inner<F>(
@@ -204,6 +222,7 @@ fn save_trainer_checkpoint_inner<F>(
     model: &LlamaModel,
     trainer: &LoraTrainer,
     meta: &TrainerCheckpointMeta,
+    save_reason: Option<SaveReason>,
     precommit_hook: Option<F>,
 ) -> Result<()>
 where
@@ -377,6 +396,8 @@ where
         batch: meta.batch,
         accum: meta.accum,
         lr_schedule: lr_sched_state,
+        optimizer_kind: OPTIMIZER_KIND_ADAMW.to_string(),
+        save_reason,
         adamw: adamw_state,
         params: manifest,
     };
@@ -670,46 +691,22 @@ pub fn load_trainer_checkpoint(
         );
     }
 
-    let completed_steps = state.completed_steps as usize;
-    let next_example_idx = state.next_example_idx;
-    let epoch = state.epoch;
-    let dataset_len = state.dataset_len;
-    let batch = state.batch;
-    let accum = state.accum;
-    let peft_experts = state.peft_experts;
-    let raw_mode = state.raw_mode;
-    let no_append_eos = state.no_append_eos;
-    let seed = state.seed;
-
     Ok(LoadedTrainerCheckpoint {
         trainer,
         schedule,
-        completed_steps,
-        next_example_idx,
-        epoch,
-        dataset_len,
-        batch,
-        accum,
-        peft_experts,
-        raw_mode,
-        no_append_eos,
+        completed_steps: state.completed_steps as usize,
+        next_example_idx: state.next_example_idx,
+        epoch: state.epoch,
+        dataset_len: state.dataset_len,
+        batch: state.batch,
+        accum: state.accum,
+        peft_experts: state.peft_experts,
+        raw_mode: state.raw_mode,
+        no_append_eos: state.no_append_eos,
         loraplus_lr_ratio: loraplus_ratio,
-        seed,
+        seed: state.seed,
         state,
     })
-}
-
-/// Streaming, zero-`unsafe`, `O_NOFOLLOW` atomic 2-file PEFT save (`adapter_model.safetensors`
-/// -> `adapter_config.json` -> `dir.sync_all()`), safe for `--init-adapter DIR --out DIR`.
-pub fn save_peft_atomic(dir: &Path, adapter: &LoraAdapter, peft_experts: bool) -> Result<()> {
-    ensure_safe_output_dir(dir)?;
-    let (peft_tensors, cfg_text) = adapter.peft_tensors_and_config(peft_experts)?;
-    let mut staged_model = StagedGuard::create(dir, WEIGHTS_FILE)?;
-    let peft_refs: Vec<(&str, &Array)> = peft_tensors.iter().map(|(n, a)| (n.as_str(), a)).collect();
-    let _ = staged_model.write_safetensors_and_sync(&peft_refs, &[("format", "pt")])?;
-    let mut staged_cfg = StagedGuard::create(dir, CONFIG_FILE)?;
-    let _ = staged_cfg.write_bytes_and_sync(cfg_text.as_bytes())?;
-    commit_staged_files(dir, vec![staged_model, staged_cfg])
 }
 
 impl LoraTrainer {
@@ -721,6 +718,17 @@ impl LoraTrainer {
         meta: &TrainerCheckpointMeta,
     ) -> Result<()> {
         save_trainer_checkpoint(dir.as_ref(), model, self, meta)
+    }
+
+    /// Save a streaming 4-file atomic trainer checkpoint into `dir` with an explicit [`SaveReason`].
+    pub fn save_checkpoint_with_reason(
+        &self,
+        dir: impl AsRef<Path>,
+        model: &LlamaModel,
+        meta: &TrainerCheckpointMeta,
+        save_reason: Option<SaveReason>,
+    ) -> Result<()> {
+        save_trainer_checkpoint_with_reason(dir.as_ref(), model, self, meta, save_reason)
     }
 
     /// Restore a [`LoraTrainer`] and its adapter into `model` from a 4-file checkpoint in `dir`.

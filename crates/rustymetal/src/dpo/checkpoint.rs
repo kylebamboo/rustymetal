@@ -4,7 +4,7 @@
 
 use super::{DpoConfig, DpoTrainer};
 use crate::lora::LoraTrainer;
-use crate::lora::checkpoint::{ResumeExpectations, TrainerCheckpointMeta, TrainerState};
+use crate::lora::checkpoint::{ResumeExpectations, SaveReason, TrainerCheckpointMeta, TrainerState};
 use crate::nn::LlamaModel;
 use crate::optim::LrSchedule;
 use crate::{Error, Result};
@@ -33,13 +33,24 @@ impl DpoTrainer {
         model: &LlamaModel,
         meta: &TrainerCheckpointMeta,
     ) -> Result<()> {
+        self.save_checkpoint_with_reason(dir, model, meta, None)
+    }
+
+    /// Save a streaming 4-file atomic trainer checkpoint into `dir` with an explicit [`SaveReason`].
+    pub fn save_checkpoint_with_reason(
+        &self,
+        dir: impl AsRef<Path>,
+        model: &LlamaModel,
+        meta: &TrainerCheckpointMeta,
+        save_reason: Option<SaveReason>,
+    ) -> Result<()> {
         self.ensure_no_pending()?;
         let shadow = LoraTrainer::from_restored(
             self.opt.clone(),
             self.loraplus_lr_ratio(),
             self.dropout_step(),
         );
-        shadow.save_checkpoint(dir, model, meta)
+        shadow.save_checkpoint_with_reason(dir, model, meta, save_reason)
     }
 
     /// Restore a [`DpoTrainer`] and its adapter into `model` from a 4-file checkpoint in `dir`.

@@ -42,7 +42,7 @@ const CREATION_FLAGS_LIST: &str = "(--rank, --alpha, --dora, --dora-skip-normed,
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lora_train [--cpu] [--raw] [--no-append-eos] [--resume DIR | --init-adapter DIR] [--steps N] [--max-steps-this-run K] [--save-trainer-state] [--yield-on-file PATH] [--min-hold-secs N] [--loop-depth-eval-jsonl FILE] [--loop-depth-eval-every N] [--loop-depth-ref K1,K2,...] [--loop-depth-max-drift F] [--loop-depth-min-final-gain F] [--loop-aux-exit-weight W] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--dora-skip-normed] [--ia3] [--feedforward-modules LIST] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--experts LIST | --expert-mask JSON] [--ple PATH] [--offload auto|engram|none] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
+        "usage: lora_train [--cpu] [--raw] [--no-append-eos] [--resume DIR | --init-adapter DIR] [--steps N] [--max-steps-this-run K] [--save-trainer-state] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [--loop-depth-eval-jsonl FILE] [--loop-depth-eval-every N] [--loop-depth-ref K1,K2,...] [--loop-depth-max-drift F] [--loop-depth-min-final-gain F] [--loop-aux-exit-weight W] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--dora-skip-normed] [--ia3] [--feedforward-modules LIST] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--experts LIST | --expert-mask JSON] [--ple PATH] [--offload auto|engram|none] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -62,7 +62,9 @@ training, resume & optimiser options:
   --max-steps-this-run K           Run at most K optimiser steps in this invocation (K >= 1; stops at min(--steps, start + K);
                                    auto-implies --save-trainer-state so the next slice can --resume bit-identically)
   --save-trainer-state             Persist optimizer_state.safetensors + trainer_state.json alongside PEFT files
-                                   (off by default on single-shot runs; auto-implied by --resume, --max-steps-this-run, and --yield-on-file)
+                                   (off by default on single-shot runs; auto-implied by --resume, --max-steps-this-run, --save-every, and --yield-on-file)
+  --save-every N                   Save crash-safe periodic checkpoints into <out>/checkpoints/step-DDDDDD/ every N steps (N >= 1; auto-implies --save-trainer-state)
+  --keep-last-checkpoints K        Retain only the K newest periodic step-DDDDDD checkpoints after each commit (K >= 1; requires --save-every)
   --yield-on-file PATH             Poll PATH (existing file or non-empty dir) at completed step boundaries; flush checkpoint and exit 75
   --min-hold-secs N                Minimum wall-clock seconds before honoring --yield-on-file (default: 300; 0 for immediate test yields)
   --loop-depth-eval-jsonl FILE     Periodic Inkling-2 loop-depth probe JSONL (writes loop_depth_history.jsonl / loop_depth_abort.json)
@@ -202,6 +204,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let mut offload = rustymetal::offload::OffloadOptions::default();
     let (mut experts, mut expert_mask) = (None, None);
     let mut yield_cfg = support::yield_ctl::YieldConfig::default();
+    let mut periodic_cfg = rustymetal::lora::checkpoint::PeriodicCheckpointConfig::default();
     let mut loop_depth_cfg = support::loop_guard::LoopDepthConfig::default();
     let mut loop_aux_exit_weight = 0.0_f32;
     let mut args = raw_args.into_iter();
@@ -260,6 +263,11 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--init-adapter" => init_adapter = Some(val("an adapter directory")),
             "--max-steps-this-run" => max_steps_this_run = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--save-trainer-state" => save_trainer_state_flag = true,
+            "--save-every" => periodic_cfg.save_every = Some(int(val("a step interval"))),
+            "--keep-last-checkpoints" => {
+                periodic_cfg.keep_last_checkpoints =
+                    Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage()));
+            }
             "--yield-on-file" => yield_cfg.yield_on_file = Some(std::path::PathBuf::from(val("a path"))),
             "--min-hold-secs" => {
                 yield_cfg.min_hold_secs = int(val("seconds"));
@@ -393,6 +401,10 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     if max_steps_this_run == Some(0) {
         return Err(Error::InvalidArgument("--max-steps-this-run must be >= 1".into()));
     }
+    if let Err(err) = periodic_cfg.validate_cli() {
+        eprintln!("{err}");
+        std::process::exit(2);
+    }
     if frob_mode.is_some() && max_lora_frob.is_none() {
         return Err(Error::InvalidArgument("--max-lora-frob-mode requires --max-lora-frob".into()));
     }
@@ -452,6 +464,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         expert_selection,
         delta_norm_clamp,
         yield_cfg,
+        periodic_cfg,
         loop_depth_cfg,
         loop_aux_exit_weight,
         steps_opt,

@@ -4,9 +4,9 @@ This document specifies the bit-exact continuation (`1 x N == K x (N / K)` at **
 four-file checkpoint persistence and interrupted-write detection for `rustymetal::lora::checkpoint`,
 `DpoTrainer::{save_checkpoint, from_checkpoint}`, `rustymetal::lora::yield_ctl`, and
 `rustymetal lora-train` / `dpo-train` `--resume` / `--init-adapter` / `--max-steps-this-run` /
-`--save-trainer-state` / `--yield-on-file` (`crates/rustymetal/src/lora/checkpoint/`,
-`src/dpo/checkpoint.rs`, `src/lora/yield_ctl.rs`, `src/optim.rs`,
-`examples/lora_train.rs`, `examples/dpo_train.rs`).
+`--save-trainer-state` / `--save-every` / `--keep-last-checkpoints` / `--yield-on-file`
+(`crates/rustymetal/src/lora/checkpoint/`, `src/dpo/checkpoint.rs`, `src/lora/yield_ctl.rs`,
+`src/optim.rs`, `examples/lora_train.rs`, `examples/dpo_train.rs`).
 
 ## 1. Exact Continuation Invariant (0 ULP, No Tolerance Band)
 
@@ -90,6 +90,14 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
      and `shuffle_state: null` (non-null refused fail-closed).
    - `lr_schedule`: `kind`, `max_lr_bits`, `min_lr_bits`, `warmup_steps`, `total_steps`. Resumed
      slices always evaluate `sched.lr_at(start_step + local)` against the fixed global `total_steps`.
+   - `optimizer_kind`: always emitted as `"adamw"` for AdamW trainer checkpoints. Legacy `version: 1`
+     manifests that omit `optimizer_kind` default to `"adamw"`; any unknown or non-string value
+     fails closed with `Error::Format`. Does not alter the legacy v1 `checkpoint_id` preimage for
+     `"adamw"`.
+   - `save_reason` (optional): `"periodic_step" | "cooperative_yield" | "completed" | "signal_exit"`.
+     Validated fail-closed (`Error::Format`) when present as non-null, and explicitly excluded from
+     `checkpoint_id` so identical mathematical states share the exact same `checkpoint_id` regardless
+     of save trigger.
    - `adamw`: `b1_bits`, `b2_bits`, `eps_bits`, `weight_decay_bits`, `loraplus_lr_ratio_bits`,
      `lr_mults_bits`, `wd_mults_bits` (re-derived from `param_lr_mults_for_model` / `param_wd_mults`
      and bit-asserted on resume).
@@ -175,6 +183,28 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     baseline from `loop_depth_history.jsonl` (checking `--out`, then `--resume` when
     `--out != --resume`) only when `--resume` is set, failing closed (`exit 2`) on malformed
     history or pass-count mismatch.
+- **In-process periodic checkpointing (`--save-every N`, `--keep-last-checkpoints K`):**
+  - Pre-load fail-closed `exit 2` validation in both `lora-train` and `dpo-train`:
+    `--save-every 0` (`invalid argument: --save-every must be >= 1`), `--keep-last-checkpoints 0`
+    (`invalid argument: --keep-last-checkpoints must be >= 1`), and `--keep-last-checkpoints K`
+    without `--save-every` (`invalid argument: --keep-last-checkpoints requires --save-every`).
+    Auto-implies `--save-trainer-state` (`save_trainer_state |= save_every.is_some()`).
+  - Periodic snapshots fire strictly at completed optimizer step boundaries when
+    `completed_steps % N == 0 && completed_steps < end_step` and neither `LoopDepthGuard` nor
+    `YieldController` already saved/yielded at `completed_steps` (zero double-saves, zero base
+    model reloads).
+  - Crash-safe directory staging (`lora/checkpoint/periodic.rs`): stages all 4 files (5 on DPO
+    with `dpo_ref_meta.json`) inside `<out>/checkpoints/.tmp-step-{completed_steps:06}-{pid}-{seq}/`,
+    `sync_all()`s every file and the staged directory, verifies `(dev, ino)` & no-symlink safety,
+    atomically renames into `<out>/checkpoints/step-{completed_steps:06}/` (moving any pre-existing
+    same-step dir to `.old-step-...` first and removing `.old-...` only after `<out>/checkpoints/`
+    `sync_all()`), atomically updates `<out>/checkpoints/latest.json` via `crate::json`, and ONLY
+    THEN prunes oldest canonical `step-DDDDDD` directories beyond `--keep-last-checkpoints K`
+    (refusing symlinks fail-closed). Exit/yield/completion saves write cleanly to `<out>/` and
+    atomically update `<out>/checkpoints/latest.json` when `--save-every` is active.
+  - Resuming independently from any periodic snapshot `step-DDDDDD` to `total_steps` is `0-ULP`
+    bit-identical (`to_bits()`) to an uninterrupted run on final loss, `adapter_model.safetensors`,
+    `optimizer_state.safetensors`, `lr`, and `next_example_idx`.
 
 ## 4. Test Obligations
 
@@ -201,6 +231,13 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     fail-closed `pi_ref = "init_adapter"` resume guards), clean HF-checkpoint yield (`exit 75` +
     `config.json`) on `full-train`, plus `LoopDepthGuard` step-0 baseline reload from
     `loop_depth_history.jsonl`.
+  - T8 (`periodic.rs`): `0-ULP` (`to_bits()`) fork-equivalence (`0 -> 6` with `--save-every 2`
+    producing `step-000002`, `step-000004`, and final `<out>`; independent resumes from
+    `step-000002 -> 6` and `step-000004 -> 6` for both `lora-train` and `dpo-train` incl.
+    `dpo_ref_meta.json`), crash-safety (pre-existing `step-000002` preserved intact when sibling
+    `.tmp-*` fails), `--keep-last-checkpoints` pruning + symlink refusal, no-double-save with
+    `yield_ctl` / `depth_guard`, `optimizer_kind` / `save_reason` schema compatibility & fail-closed
+    validation, and CLI `exit 2` validation.
 - `crates/rustymetal/tests/cli_suite/` (`lora_resume.rs`): pre-load CLI flag refusals +
   end-to-end `lora-train` `2x2` vs `1x4` CLI parity, `--wsp-patch` split/resume/refusal/warm-start
   lifecycle, and sidecar lifecycle.

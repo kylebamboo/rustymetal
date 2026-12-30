@@ -11,7 +11,9 @@ use rustymetal::dpo::{
 };
 use rustymetal::json::{self, Json};
 use rustymetal::lora::checkpoint::{
-    ResumeExpectations, TrainerCheckpointMeta, peek_trainer_state, save_peft_atomic,
+    CHECKPOINTS_DIR, LatestCheckpoint, PeriodicCheckpointConfig, ResumeExpectations, SaveReason,
+    TrainerCheckpointMeta, peek_trainer_state, save_peft_atomic, save_periodic_checkpoint,
+    write_atomic_file_checked, write_latest_checkpoint,
 };
 use rustymetal::lora::{
     DeltaNormClamp, Ia3Config, LoraAdapter, LoraConfig, estimate_memory, save_merged_checkpoint,
@@ -20,7 +22,6 @@ use rustymetal::nn::LlamaModel;
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{Array, Device, Dtype, Error, Result};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -49,6 +50,7 @@ pub(super) struct DpoArgs {
     pub(super) dpo_cfg: DpoConfig,
     pub(super) delta_norm_clamp: Option<DeltaNormClamp>,
     pub(super) yield_cfg: yield_ctl::YieldConfig,
+    pub(super) periodic_cfg: PeriodicCheckpointConfig,
     pub(super) steps_opt: Option<usize>,
     pub(super) lr_opt: Option<f32>,
     pub(super) sched_kind_opt: Option<LrScheduleKind>,
@@ -147,25 +149,12 @@ fn parse_layers(spec: &str, num_layers: usize) -> std::result::Result<Vec<usize>
 }
 
 fn save_dpo_ref_meta_atomic(dir: &Path, pi_ref: &str, init_adapter_sha256: &str) -> Result<()> {
-    let final_path = dir.join(DPO_REF_META_FILE);
-    let tmp_path = dir.join(format!("{DPO_REF_META_FILE}.tmp.{}", std::process::id()));
     let body = format!(
         "{{\"pi_ref\":{},\"init_adapter_sha256\":{}}}\n",
         json::json_quote(pi_ref),
         json::json_quote(init_adapter_sha256),
     );
-    let res = (|| -> Result<()> {
-        let mut f = std::fs::File::create(&tmp_path)
-            .map_err(|e| Error::Io(format!("{}: {e}", tmp_path.display())))?;
-        f.write_all(body.as_bytes()).map_err(|e| Error::Io(format!("{}: {e}", tmp_path.display())))?;
-        f.sync_all().map_err(|e| Error::Io(format!("{}: {e}", tmp_path.display())))?;
-        std::fs::rename(&tmp_path, &final_path)
-            .map_err(|e| Error::Io(format!("{}: {e}", final_path.display())))
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    res
+    write_atomic_file_checked(dir, DPO_REF_META_FILE, body.as_bytes())
 }
 
 fn load_dpo_ref_meta(dir: &Path) -> Result<Option<(RefPolicyMode, String)>> {
@@ -213,6 +202,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         dpo_cfg,
         delta_norm_clamp,
         yield_cfg,
+        periodic_cfg,
         steps_opt,
         lr_opt,
         sched_kind_opt,
@@ -312,8 +302,11 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         .filter(|&id| (id as usize) < model.config.vocab_size)
         .unwrap_or(0);
     let use_ref_cache = dpo_cfg.kind == PreferenceLossKind::Dpo && !no_ref_cache;
-    let save_trainer_state =
-        save_trainer_state_flag || resume.is_some() || max_steps_this_run.is_some() || yield_cfg.is_enabled();
+    let save_trainer_state = save_trainer_state_flag
+        || resume.is_some()
+        || max_steps_this_run.is_some()
+        || yield_cfg.is_enabled()
+        || periodic_cfg.is_enabled();
 
     let triples: Vec<(String, String, String)> = match &data {
         None => BUILTIN_PREFS.iter().map(|(p, c, r)| (p.to_string(), c.to_string(), r.to_string())).collect(),
@@ -521,9 +514,18 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
                     && let Some(rdir) = resume.as_deref()
                     && Path::new(rdir) != Path::new(&out)
                 {
-                    let resume_cache = auto_ref_cache_path(Path::new(rdir), &key);
+                    let rpath = Path::new(rdir);
+                    let resume_cache = auto_ref_cache_path(rpath, &key);
+                    let parent_cache = rpath
+                        .parent()
+                        .filter(|p| p.file_name().is_some_and(|n| n == CHECKPOINTS_DIR))
+                        .and_then(Path::parent)
+                        .map(|root| auto_ref_cache_path(root, &key))
+                        .filter(|p| p.symlink_metadata().is_ok());
                     if resume_cache.symlink_metadata().is_ok() {
                         (resume_cache, true)
+                    } else if let Some(pc) = parent_cache {
+                        (pc, true)
                     } else {
                         (out_cache, true)
                     }
@@ -566,6 +568,35 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     let end_step = match max_steps_this_run {
         Some(k) => total_steps.min(start_step.saturating_add(k)),
         None => total_steps,
+    };
+    let save_ckpt = |trainer: &DpoTrainer,
+                     model: &LlamaModel,
+                     cur_next: usize,
+                     dir: &Path,
+                     reason: SaveReason|
+     -> Result<()> {
+        let (bm_sha, tok_sha, ds_sha) = digests
+            .as_ref()
+            .ok_or_else(|| Error::Internal("missing checkpoint digests".into()))?;
+        let meta = TrainerCheckpointMeta {
+            base_model_sha256: bm_sha.clone(),
+            tokenizer_sha256: tok_sha.clone(),
+            dataset_sha256: ds_sha.clone(),
+            uses_external_data: data.is_some(),
+            raw_mode: effective_raw,
+            no_append_eos: false,
+            peft_experts: effective_peft_experts,
+            batch,
+            accum,
+            next_example_idx: cur_next,
+            dataset_len: pairs.len(),
+            schedule: sched,
+        };
+        trainer.save_checkpoint_with_reason(dir, model, &meta, Some(reason))?;
+        if let Some((pi_ref, init_sha)) = &ref_meta_to_save {
+            save_dpo_ref_meta_atomic(dir, pi_ref, init_sha)?;
+        }
+        Ok(())
     };
     let yield_ctl = yield_ctl::YieldController::new(yield_cfg, total_steps);
     let mut yield_cb = yield_ctl.step_callback(end_step);
@@ -618,6 +649,18 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             yielded_at = Some(completed_steps);
             break;
         }
+        if periodic_cfg.should_save(completed_steps, end_step) {
+            let extra: &[&str] = if ref_meta_to_save.is_some() { &[DPO_REF_META_FILE] } else { &[] };
+            let res = save_periodic_checkpoint(
+                Path::new(&out),
+                completed_steps as u64,
+                total_steps as u64,
+                periodic_cfg.keep_last_checkpoints,
+                extra,
+                |staged_dir| save_ckpt(&trainer, &model, next, staged_dir, SaveReason::PeriodicStep),
+            )?;
+            eprintln!("periodic checkpoint saved to {} ({completed_steps}/{total_steps})", res.step_dir.display());
+        }
     }
     let run_steps = completed_steps.saturating_sub(start_step);
     if let Some(t) = tracer {
@@ -632,25 +675,19 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         total_rows as f64 / total.max(1e-9),
         rustymetal::alloc::peak_bytes() as f64 / (1u64 << 20) as f64
     );
+    let final_reason = if yielded_at.is_some() { SaveReason::CooperativeYield } else { SaveReason::Completed };
     if save_trainer_state {
-        let (bm_sha, tok_sha, ds_sha) = digests.ok_or_else(|| Error::Internal("missing checkpoint digests".into()))?;
-        let meta = TrainerCheckpointMeta {
-            base_model_sha256: bm_sha,
-            tokenizer_sha256: tok_sha,
-            dataset_sha256: ds_sha,
-            uses_external_data: data.is_some(),
-            raw_mode: effective_raw,
-            no_append_eos: false,
-            peft_experts: effective_peft_experts,
-            batch,
-            accum,
-            next_example_idx: next,
-            dataset_len: pairs.len(),
-            schedule: sched,
-        };
-        trainer.save_checkpoint(&out, &model, &meta)?;
-        if let Some((pi_ref, init_sha)) = &ref_meta_to_save {
-            save_dpo_ref_meta_atomic(Path::new(&out), pi_ref, init_sha)?;
+        save_ckpt(&trainer, &model, next, Path::new(&out), final_reason)?;
+        if periodic_cfg.is_enabled() {
+            write_latest_checkpoint(
+                Path::new(&out),
+                &LatestCheckpoint {
+                    completed_steps: completed_steps as u64,
+                    total_steps: total_steps as u64,
+                    path: ".".to_string(),
+                    save_reason: final_reason,
+                },
+            )?;
         }
         eprintln!("adapter and trainer state saved to {out} ({completed_steps}/{total_steps} steps)");
     } else if let Some(a) = &model.adapter {

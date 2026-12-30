@@ -12,6 +12,37 @@ pub const TRAINER_STATE_FORMAT: &str = "rustymetal.lora-trainer-state";
 pub const TRAINER_STATE_VERSION: u64 = 1;
 pub const OPTIMIZER_STATE_FORMAT: &str = "rustymetal.lora-optim";
 pub const OPTIMIZER_STATE_VERSION: &str = "1";
+pub const OPTIMIZER_KIND_ADAMW: &str = "adamw";
+
+/// Trigger that initiated a trainer checkpoint save (excluded from `checkpoint_id`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SaveReason {
+    PeriodicStep,
+    CooperativeYield,
+    Completed,
+    SignalExit,
+}
+
+impl SaveReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PeriodicStep => "periodic_step",
+            Self::CooperativeYield => "cooperative_yield",
+            Self::Completed => "completed",
+            Self::SignalExit => "signal_exit",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "periodic_step" => Ok(Self::PeriodicStep),
+            "cooperative_yield" => Ok(Self::CooperativeYield),
+            "completed" => Ok(Self::Completed),
+            "signal_exit" => Ok(Self::SignalExit),
+            other => Err(Error::Format(format!("trainer_state.json: invalid save_reason {other:?}"))),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LrScheduleState {
@@ -90,6 +121,8 @@ pub struct TrainerState {
     pub batch: usize,
     pub accum: usize,
     pub lr_schedule: LrScheduleState,
+    pub optimizer_kind: String,
+    pub save_reason: Option<SaveReason>,
     pub adamw: AdamWState,
     pub params: Vec<ParamManifestEntry>,
 }
@@ -393,6 +426,7 @@ impl TrainerState {
             ("model_arch_fingerprint".into(), s(&self.model_arch_fingerprint)),
             ("next_example_idx".into(), u(self.next_example_idx as u64)),
             ("no_append_eos".into(), Json::Bool(self.no_append_eos)),
+            ("optimizer_kind".into(), s(&self.optimizer_kind)),
             ("optimizer_state_sha256".into(), s(&self.optimizer_state_sha256)),
             ("params".into(), params_arr),
             ("peft_experts".into(), Json::Bool(self.peft_experts)),
@@ -405,6 +439,9 @@ impl TrainerState {
             ("version".into(), u(TRAINER_STATE_VERSION)),
             ("wsp_patch_digest".into(), self.wsp_patch_digest.as_deref().map_or(Json::Null, s)),
         ];
+        if let Some(reason) = self.save_reason {
+            fields.push(("save_reason".into(), s(reason.as_str())));
+        }
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = String::from("{\n");
         for (i, (k, v)) in fields.iter().enumerate() {
@@ -455,7 +492,7 @@ impl TrainerState {
             "uses_external_data",
             "version",
         ];
-        const OPT_TOP_KEYS: &[&str] = &["wsp_patch_digest"];
+        const OPT_TOP_KEYS: &[&str] = &["optimizer_kind", "save_reason", "wsp_patch_digest"];
         const LR_KEYS: &[&str] = &["kind", "max_lr_bits", "min_lr_bits", "total_steps", "warmup_steps"];
         const ADAMW_KEYS: &[&str] = &[
             "b1_bits",
@@ -533,6 +570,25 @@ impl TrainerState {
         if !j.get("shuffle_state").is_some_and(Json::is_null) {
             return Err(Error::Format("trainer_state.json: non-null shuffle_state is not supported".into()));
         }
+        let optimizer_kind = match j.get("optimizer_kind") {
+            None => OPTIMIZER_KIND_ADAMW.to_string(),
+            Some(Json::String(s)) if s == OPTIMIZER_KIND_ADAMW => s.clone(),
+            Some(Json::String(s)) => {
+                return Err(Error::Format(format!(
+                    "trainer_state.json: unsupported optimizer_kind {s:?} (expected {OPTIMIZER_KIND_ADAMW:?})"
+                )));
+            }
+            Some(_) => {
+                return Err(Error::Format("trainer_state.json: field 'optimizer_kind' must be a string".into()));
+            }
+        };
+        let save_reason = match j.get("save_reason") {
+            None | Some(Json::Null) => None,
+            Some(Json::String(s)) => Some(SaveReason::parse(s)?),
+            Some(_) => {
+                return Err(Error::Format("trainer_state.json: field 'save_reason' must be a string or null".into()));
+            }
+        };
         let (wsp_patch_digest, wsp_patch_digest_present) = match j.get("wsp_patch_digest") {
             None => (None, false),
             Some(Json::Null) => (None, true),
@@ -658,6 +714,8 @@ impl TrainerState {
                 batch,
                 accum,
                 lr_schedule,
+                optimizer_kind,
+                save_reason,
                 adamw,
                 params,
             },

@@ -2,7 +2,7 @@
 //! checkpoints (`docs/FP_CONTRACT_LORA_RESUME.md`).
 
 use crate::json::{self, Json};
-use crate::lora::{CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
+use crate::lora::{CONFIG_FILE, LoraAdapter, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
 use crate::safetensors::{MAX_HEADER_BYTES, dtype_name};
 use crate::sha256::Sha256;
 use crate::{Array, Error, Result};
@@ -22,16 +22,29 @@ use kernels::metal::sys::{ERRNO_ELOOP, O_NOFOLLOW};
 
 static STAGED_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn unsafe_dir(path: &Path) -> Error {
+pub(super) fn unsafe_dir(path: &Path) -> Error {
     Error::InvalidArgument(format!("lora checkpoint: REFUSED: unsafe directory or symlink at '{}'", path.display()))
 }
 
-fn unsafe_file(path: &Path) -> Error {
+pub(super) fn unsafe_file(path: &Path) -> Error {
     Error::InvalidArgument(format!("lora checkpoint: REFUSED: unsafe file or symlink at '{}'", path.display()))
 }
 
-fn io_err(path: &Path, e: std::io::Error) -> Error {
+pub(super) fn io_err(path: &Path, e: std::io::Error) -> Error {
     Error::Io(format!("{}: {e}", path.display()))
+}
+
+/// Open an existing real directory (`O_NOFOLLOW`, verified `is_dir()`) and call `sync_all()`.
+pub(super) fn sync_dir(dir: &Path) -> Result<()> {
+    ensure_safe_existing_dir(dir)?;
+    let dir_fd = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(dir).map_err(|e| {
+        if e.raw_os_error() == Some(ERRNO_ELOOP) { unsafe_dir(dir) } else { io_err(dir, e) }
+    })?;
+    let fmd = dir_fd.metadata().map_err(|e| io_err(dir, e))?;
+    if !fmd.is_dir() {
+        return Err(unsafe_dir(dir));
+    }
+    dir_fd.sync_all().map_err(|e| io_err(dir, e))
 }
 
 /// Verify an existing directory is a real directory (not a symlink or non-directory).
@@ -174,12 +187,10 @@ pub fn unlink_stale_sidecars(dir: &Path) -> Result<()> {
             Err(e) => return Err(io_err(&p, e)),
         }
     }
-    let dir_fd = File::open(dir).map_err(|e| io_err(dir, e))?;
-    dir_fd.sync_all().map_err(|e| io_err(dir, e))?;
-    Ok(())
+    sync_dir(dir)
 }
 
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+pub(super) fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     (a.dev(), a.ino()) == (b.dev(), b.ino())
 }
 
@@ -349,9 +360,29 @@ pub(super) fn commit_staged_files(dir: &Path, mut staged: Vec<StagedGuard>) -> R
         })?;
         s.committed = true;
     }
-    let dir_fd = File::open(dir).map_err(|e| io_err(dir, e))?;
-    dir_fd.sync_all().map_err(|e| io_err(dir, e))?;
-    Ok(())
+    sync_dir(dir)
+}
+
+/// Atomically write `bytes` into `dir/filename` via `O_NOFOLLOW | create_new` staging, `(dev, ino)`
+/// ownership verification, `sync_all()`, atomic rename, and parent directory `sync_all()`.
+pub fn write_atomic_file_checked(dir: &Path, filename: &str, bytes: &[u8]) -> Result<()> {
+    ensure_safe_output_dir(dir)?;
+    let mut staged = StagedGuard::create(dir, filename)?;
+    let _ = staged.write_bytes_and_sync(bytes)?;
+    commit_staged_files(dir, vec![staged])
+}
+
+/// Streaming, zero-`unsafe`, `O_NOFOLLOW` atomic 2-file PEFT save (`adapter_model.safetensors`
+/// -> `adapter_config.json` -> `dir.sync_all()`), safe for `--init-adapter DIR --out DIR`.
+pub fn save_peft_atomic(dir: &Path, adapter: &LoraAdapter, peft_experts: bool) -> Result<()> {
+    ensure_safe_output_dir(dir)?;
+    let (peft_tensors, cfg_text) = adapter.peft_tensors_and_config(peft_experts)?;
+    let mut staged_model = StagedGuard::create(dir, WEIGHTS_FILE)?;
+    let peft_refs: Vec<(&str, &Array)> = peft_tensors.iter().map(|(n, a)| (n.as_str(), a)).collect();
+    let _ = staged_model.write_safetensors_and_sync(&peft_refs, &[("format", "pt")])?;
+    let mut staged_cfg = StagedGuard::create(dir, CONFIG_FILE)?;
+    let _ = staged_cfg.write_bytes_and_sync(cfg_text.as_bytes())?;
+    commit_staged_files(dir, vec![staged_model, staged_cfg])
 }
 
 struct HashingBufWriter {
