@@ -146,11 +146,15 @@ struct ServerGuard {
 
 impl ServerGuard {
     fn spawn(dev: Device, cfg: ServeConfig) -> Self {
+        Self::spawn_model(cfg, move || build_model(dev))
+    }
+
+    fn spawn_model(cfg: ServeConfig, model: impl FnOnce() -> LlamaModel + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (tx, rx) = mpsc::channel();
         let jh = std::thread::spawn(move || {
             let tok = build_tokenizer();
-            let model = build_model(dev);
+            let model = model();
             let (_, res) = serve_with_listener(listener, &model, &tok, cfg, Some(tx)).unwrap();
             res.unwrap();
         });
@@ -778,3 +782,6 @@ fn paged_kv_pool_recovers_every_block_after_fork_drain() -> rustymetal::Result<(
     }
     Ok(())
 }
+
+#[path = "lora_route_boundaries.rs"]
+mod lora_route_boundaries;

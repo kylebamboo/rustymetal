@@ -27,6 +27,7 @@ use std::sync::{Mutex, MutexGuard};
 mod inkling2_and_quant;
 mod parity;
 mod periodic;
+mod periodic_boundaries;
 mod periodic_forks;
 mod security_and_mutants;
 mod wsp_patch;

@@ -39,6 +39,7 @@ mod kv_load_policy_boundaries;
 mod lora_resume;
 mod mtp_policy_cli;
 mod paged_kv_cli;
+mod periodic_checkpoint_boundaries;
 mod quantize;
 mod refusals;
 mod sidecar_cli;

@@ -63,3 +63,4 @@ mod s2_round1_fixes;
 mod vision_encoder;
 mod vision_glimmer;
 mod vision_preprocess;
+mod vision_residency_boundaries;

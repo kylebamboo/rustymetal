@@ -23,7 +23,7 @@ fn byte_char(b: u8) -> char {
     if direct(b) { b as char } else { char::from_u32(256 + (0..b).filter(|&p| !direct(p)).count() as u32).unwrap() }
 }
 
-fn tokenizer() -> Tokenizer {
+pub(super) fn tokenizer() -> Tokenizer {
     let mut tokens: Vec<String> = (0u8..=255).map(|b| byte_char(b).to_string()).collect();
     let mut types = vec![1i32; 256];
     for sp in ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|endoftext|>", "<pad>", "<extra0>", "<extra1>"] {
@@ -48,7 +48,7 @@ fn tokenizer() -> Tokenizer {
 }
 
 /// A fresh fixture per test (bind the guard: dropping it deletes the file).
-fn model_file() -> TmpPath {
+pub(super) fn model_file() -> TmpPath {
     let p = TmpPath::new("rustymetal-serve-qwen4-mtp", "model.gguf");
     write_qwen4_mtp_gguf(&p);
     p
