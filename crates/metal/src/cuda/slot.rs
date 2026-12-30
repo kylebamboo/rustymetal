@@ -423,3 +423,34 @@ impl CommandState {
         }
     }
 }
+
+/// Release retained GPU resource owners ONLY when `confirm_drain()` confirms GPU completion;
+/// otherwise intentionally leak them via `core::mem::forget` rather than unloading/unmapping
+/// live GPU memory. Returns `true` when owners were dropped (or already empty), `false` if leaked.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        feature = "cuda",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    test
+))]
+pub(crate) fn drain_or_leak<M, B>(
+    modules: &mut Vec<M>,
+    buffers: &mut Vec<B>,
+    confirm_drain: impl FnOnce() -> bool,
+) -> bool {
+    if modules.is_empty() && buffers.is_empty() {
+        return true;
+    }
+    if confirm_drain() {
+        modules.clear();
+        buffers.clear();
+        true
+    } else {
+        core::mem::forget(core::mem::take(modules));
+        core::mem::forget(core::mem::take(buffers));
+        false
+    }
+}

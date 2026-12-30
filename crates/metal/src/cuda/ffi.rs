@@ -551,7 +551,10 @@ pub(crate) struct CudaDriverApi {
         *mut *mut c_void,
         *mut *mut c_void,
     ) -> CUresult,
+    // Reserved for graph capture once graph resource retention lands (disabled in Slice C2).
+    #[allow(dead_code)]
     pub cu_stream_begin_capture: unsafe extern "C" fn(CUstream, c_int) -> CUresult,
+    #[allow(dead_code)]
     pub cu_stream_end_capture: unsafe extern "C" fn(CUstream, *mut CUgraph) -> CUresult,
     pub cu_stream_is_capturing: unsafe extern "C" fn(CUstream, *mut c_int) -> CUresult,
     pub cu_graph_create: unsafe extern "C" fn(*mut CUgraph, c_uint) -> CUresult,

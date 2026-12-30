@@ -2,10 +2,10 @@
 //!
 //! `CUstream` ownership is reference-counted via [`StreamInner`] so dropping a `CommandQueue`
 //! cannot invalidate live `CommandBuffer` or `ComputeEncoder` handles. Bound `Arc<ModuleInner>`
-//! and `Arc<BufferBacking>` handles are retained in [`RetainedResources`] (which synchronizes
-//! the stream on `Drop` if still non-empty), encoding closes on commit/wait/parent-drop via a
-//! shared `Rc<CommandState>`, stream-captured command buffers/dispatches are rejected in Slice C2,
-//! and all encoder/commit failures latch onto `CommandState` without being overwritten by `wait`.
+//! and `Arc<BufferBacking>` handles are retained in [`RetainedResources`] (which drains on `Drop`
+//! and leaks owners if GPU completion cannot be confirmed), encoding closes on commit/wait/parent-drop
+//! via a shared `Rc<CommandState>`, stream graph capture entry (`begin_capture`/`end_capture`) is
+//! disabled in Slice C2, and all encoder/commit failures latch onto `CommandState`.
 
 pub use super::slot::{InlineSlot, MAX_INLINE_BYTES, MAX_SLOTS, SlotArg, SlotTable};
 #[cfg(any(
@@ -17,7 +17,7 @@ pub use super::slot::{InlineSlot, MAX_INLINE_BYTES, MAX_SLOTS, SlotArg, SlotTabl
     ),
     test
 ))]
-pub(crate) use super::slot::CommandState;
+pub(crate) use super::slot::{CommandState, drain_or_leak};
 
 /// Stream graph capture mode (`CUstreamCaptureMode`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -54,11 +54,9 @@ mod runtime {
         compile::{ComputePipeline, ModuleInner},
         device::DeviceInner,
         ffi::{
-            CU_EVENT_DEFAULT, CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_CAPTURE_MODE_RELAXED,
-            CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CU_STREAM_CAPTURE_STATUS_ACTIVE,
+            CU_EVENT_DEFAULT, CU_STREAM_CAPTURE_STATUS_ACTIVE,
             CU_STREAM_CAPTURE_STATUS_INVALIDATED, CU_STREAM_CAPTURE_STATUS_NONE,
-            CUDA_ERROR_NOT_READY, CUDA_SUCCESS, CUevent, CUfunction, CUgraph, CUstream,
-            check_cuda,
+            CUDA_ERROR_NOT_READY, CUDA_SUCCESS, CUevent, CUfunction, CUstream, check_cuda,
         },
         graph::{CudaEvent, CudaGraph},
     };
@@ -128,13 +126,23 @@ mod runtime {
 
     impl Drop for RetainedResources {
         fn drop(&mut self) {
-            if !self.is_empty() && self.stream.device.make_current().is_ok() {
+            drain_or_leak(&mut self.modules, &mut self.buffers, || {
+                if self.stream.device.make_current().is_err() {
+                    return false;
+                }
                 // SAFETY: `self.stream.stream` is a live `CUstream`. Synchronize before dropping
                 // retained modules and buffers so in-flight GPU kernels cannot observe unloaded
                 // modules or freed/unregistered buffers even if `ComputeEncoder` outlives `CommandBuffer`.
-                let _ =
+                let stream_rc =
                     unsafe { (self.stream.device.api.cu_stream_synchronize)(self.stream.stream) };
-            }
+                if stream_rc == CUDA_SUCCESS {
+                    return true;
+                }
+                // SAFETY: Primary context is current; fall back to a context-wide drain if the
+                // stream sync failed before deciding whether retained owners can be released.
+                let ctx_rc = unsafe { (self.stream.device.api.cu_ctx_synchronize)() };
+                ctx_rc == CUDA_SUCCESS
+            });
         }
     }
 
@@ -241,29 +249,18 @@ mod runtime {
             check_cuda(rc, "cuStreamWaitEvent")
         }
 
-        pub fn begin_capture(&self, mode: CaptureMode) -> Result<()> {
-            self.stream.device.make_current()?;
-            let raw_mode = match mode {
-                CaptureMode::Global => CU_STREAM_CAPTURE_MODE_GLOBAL,
-                CaptureMode::ThreadLocal => CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-                CaptureMode::Relaxed => CU_STREAM_CAPTURE_MODE_RELAXED,
-            };
-            // SAFETY: `self.stream.stream` is a live stream and `raw_mode` is a valid capture mode.
-            let rc = unsafe {
-                (self.stream.device.api.cu_stream_begin_capture)(self.stream.stream, raw_mode)
-            };
-            check_cuda(rc, "cuStreamBeginCapture_v2")
+        pub fn begin_capture(&self, _mode: CaptureMode) -> Result<()> {
+            Err(Error::Unsupported(
+                "CUDA stream graph capture is unsupported in Slice C2; deferred until graph resource retention lands"
+                    .into(),
+            ))
         }
 
         pub fn end_capture(&self) -> Result<CudaGraph> {
-            self.stream.device.make_current()?;
-            let mut graph: CUgraph = core::ptr::null_mut();
-            // SAFETY: `self.stream.stream` is a live capturing stream and `graph` is an out-pointer.
-            let rc = unsafe {
-                (self.stream.device.api.cu_stream_end_capture)(self.stream.stream, &raw mut graph)
-            };
-            check_cuda(rc, "cuStreamEndCapture")?;
-            Ok(CudaGraph::from_raw(graph, Arc::clone(&self.stream.device)))
+            Err(Error::Unsupported(
+                "CUDA stream graph capture is unsupported in Slice C2; deferred until graph resource retention lands"
+                    .into(),
+            ))
         }
 
         pub fn capture_status(&self) -> Result<CaptureStatus> {
@@ -303,11 +300,12 @@ mod runtime {
                         rc == CUDA_SUCCESS
                     } else {
                         // SAFETY: Drain uncommitted dispatches on `self.stream.stream` before
-                        // releasing retained modules and buffers.
-                        let _ = unsafe {
+                        // releasing retained modules and buffers; non-`CUDA_SUCCESS` leaves
+                        // `self.retained` intact for `RetainedResources::drop` fallback/leak.
+                        let rc = unsafe {
                             (self.stream.device.api.cu_stream_synchronize)(self.stream.stream)
                         };
-                        true
+                        rc == CUDA_SUCCESS
                     };
                     if synced {
                         self.retained.borrow_mut().clear();

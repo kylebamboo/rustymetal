@@ -8,7 +8,7 @@ use super::cache::{
     CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_VERSION, PtxCache, PtxCacheKey, decode_entry,
     encode_entry, sha256,
 };
-use super::command::CommandState;
+use super::command::{CommandState, drain_or_leak};
 use super::slot::{InlineSlot, MAX_INLINE_BYTES, MAX_SLOTS, SlotArg, SlotTable};
 use super::compile::{
     CompileOptions, CompiledArtifact, CompiledArtifactKind, NVRTC_ERROR_BUILTIN_OPERATION_FAILURE,
@@ -360,27 +360,24 @@ fn module_image_and_ptx_validators_reject_empty_and_unterminated_inputs() -> cra
 
 #[test]
 fn command_state_closes_encoding_and_preserves_first_error_across_lifecycle() {
+    use core::cell::Cell;
     use std::rc::Rc;
 
     // 1. Happy path: open -> dispatch -> commit closes encoding -> repeat commit is no-op -> wait.
     let ok = Rc::new(CommandState::new());
-    assert!(ok.encoding_open());
-    assert!(ok.try_open_encoder().is_ok());
+    assert!(ok.encoding_open() && ok.try_open_encoder().is_ok());
     let mut launches = 0usize;
     ok.guard_dispatch(false, "ended", || { launches += 1; Ok(()) });
     assert_eq!(launches, 1);
-    assert!(ok.begin_commit());
-    assert!(!ok.encoding_open());
+    assert!(ok.begin_commit() && !ok.encoding_open());
     assert!(matches!(ok.try_open_encoder(), Err(Error::Internal(_))));
     ok.finish_commit(Ok(()));
     assert_eq!(ok.status(), CommandBufferStatus::Committed);
     assert!(!ok.begin_commit(), "repeated commit must be a strict no-op");
-    assert!(ok.finish_wait(Some(Ok(()))));
-    assert!(ok.synced());
+    assert!(ok.finish_wait(Some(Ok(()))) && ok.synced());
     assert_eq!(ok.status(), CommandBufferStatus::Completed);
     assert!(!ok.begin_commit(), "commit after Completed must not flip status");
     assert_eq!(ok.status(), CommandBufferStatus::Completed);
-    // Post-close dispatch never invokes launch callback and latches closed error.
     ok.guard_dispatch(false, "ended", || { launches += 1; Ok(()) });
     assert_eq!(launches, 1);
     assert_eq!(ok.status(), CommandBufferStatus::Error);
@@ -400,28 +397,35 @@ fn command_state_closes_encoding_and_preserves_first_error_across_lifecycle() {
     let commit_fail = CommandState::new();
     assert!(commit_fail.begin_commit());
     commit_fail.finish_commit(Err("cuEventRecord failed".into()));
-    assert!(!commit_fail.end_recorded() && !commit_fail.begin_commit());
-    assert!(!commit_fail.finish_wait(None));
+    assert!(!commit_fail.end_recorded() && !commit_fail.begin_commit() && !commit_fail.finish_wait(None));
     assert_eq!(commit_fail.error_message().as_deref(), Some("cuEventRecord failed"));
 
     let uncomm = CommandState::new();
-    assert!(!uncomm.finish_wait(None));
-    assert!(!uncomm.encoding_open() && !uncomm.begin_commit());
+    assert!(!uncomm.finish_wait(None) && !uncomm.encoding_open() && !uncomm.begin_commit());
     assert_eq!(uncomm.status(), CommandBufferStatus::Error);
 
     // 4. Parent drop closes encoding; surviving encoder handle cannot launch or open new encoders.
     struct ParentDropGuard(Rc<CommandState>);
-    impl Drop for ParentDropGuard {
-        fn drop(&mut self) { self.0.close_encoding(); }
-    }
+    impl Drop for ParentDropGuard { fn drop(&mut self) { self.0.close_encoding(); } }
     let shared = Rc::new(CommandState::new());
     { let _parent = ParentDropGuard(Rc::clone(&shared)); assert!(shared.encoding_open()); }
-    assert!(!shared.encoding_open());
-    assert!(matches!(shared.try_open_encoder(), Err(Error::Internal(_))));
+    assert!(!shared.encoding_open() && matches!(shared.try_open_encoder(), Err(Error::Internal(_))));
     let mut after_drop = 0usize;
     shared.guard_dispatch(false, "ended", || { after_drop += 1; Ok(()) });
-    assert_eq!(after_drop, 0);
-    assert_eq!(shared.status(), CommandBufferStatus::Error);
+    assert_eq!((after_drop, shared.status()), (0, CommandBufferStatus::Error));
+
+    // 5. `drain_or_leak` drops owners only on confirmed GPU drain and leaks them if unconfirmed.
+    struct DropCounter(Rc<Cell<usize>>);
+    impl Drop for DropCounter { fn drop(&mut self) { self.0.set(self.0.get() + 1); } }
+    let drops = Rc::new(Cell::new(0usize));
+    let (mut empty_m, mut empty_b): (Vec<DropCounter>, Vec<DropCounter>) = (Vec::new(), Vec::new());
+    assert!(drain_or_leak(&mut empty_m, &mut empty_b, || panic!("empty must not sync")));
+    let (mut m1, mut b1) = (vec![DropCounter(Rc::clone(&drops))], vec![DropCounter(Rc::clone(&drops))]);
+    assert!(drain_or_leak(&mut m1, &mut b1, || true));
+    assert_eq!(drops.get(), 2);
+    let (mut m2, mut b2) = (vec![DropCounter(Rc::clone(&drops))], vec![DropCounter(Rc::clone(&drops))]);
+    assert!(!drain_or_leak(&mut m2, &mut b2, || false));
+    assert_eq!(drops.get(), 2, "unconfirmed drain must leak owners instead of dropping them");
 }
 
 // ---------------------------------------------------------------------------------------
