@@ -141,14 +141,21 @@ low and minimal effort floors are 64 tokens and the medium, high and max
 floors are 128 tokens, subject to the cutoff. Forced close is disabled for
 `max_new < 32`.
 
+The guard evaluates thought triggers in fixed priority order while in `Monitoring` inside an active thought channel: `ThoughtCycle` (body tokens only; an opener starts the channel, clears the cycle ring, and counts toward the reserve without consuming thought budget) > `EffortBudget` (`has_explicit_effort_ceiling && thought_tokens >= ceiling`) > `MaxTokensReserve` (`completion_tokens >= reserve_ceiling`). When `grammar_engaged` is `true`, counter updates (`completion_tokens`, `thought_tokens`), cycle-ring updates/clears, and trigger-candidate evaluation still run, while trigger reporting and the phase transition are suppressed. The next eligible token observed with grammar dormant is evaluated using the accumulated state.
+
 A queued protocol close is forced only while the answer-start grammar is
-dormant. Protocol close tokens leave Mirostat v2 `mu` unchanged, both when
+dormant. If remaining `max_new` tokens cannot fit `close_seq`, `close_run`
+replaces the queue with `hard_stop_id` (falling back to the first close token)
+and ends the turn via `finish_on_eos` rather than emitting a partial close.
+Protocol close tokens leave Mirostat v2 `mu` unchanged, both when
 drained one at a time and when emitted in a forced run. They still enter
 sampler history as committed tokens. Grammar singleton tokens continue to
 update `mu` with `add(mu, mul(eta, tau))` in the reference operation order.
 
 After the close drains, thought-open token IDs defined by that protocol
-receive a negative-infinity logit before sampling. Permissible logits retain
+receive a negative-infinity logit before sampling via bit-preserving
+`Array::try_write_slice` (or direct slice assignment on host-masked/sparse
+grammar rows). Permissible logits retain
 their exact bits. CPU sampling and GPU presampling validate the selected ID
 before recording or emission. An exhausted row fails the slot with a sampling
 error. While opener bans are active, each grammar singleton is checked against

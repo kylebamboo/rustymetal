@@ -7,6 +7,28 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- End-to-end `rustymetal serve`, router, and `daemon` wiring for `LoopGuard` and `<think>` effort
+  elasticity (`crates/rustymetal/examples/serve/{args,cli,main,tokens}.rs`,
+  `crates/rustymetal/src/bin/cli/daemon.rs`, `crates/rustymetal/src/bin/cli/daemon/loop_guard.rs`,
+  `crates/rustymetal/src/serve/{loop_guard,loop_guard/request,loop_guard/history,loop_guard/tool_dedup,config,config/json_io,radix,radix/sampling,radix/mtp_step,batch_sample,batch_step,paged/step,paged/batch,spec_sidecar,openai,anthropic,ollama,ollama/request,responses,responses/prepare,http,metrics,stream,stream/text}.rs`):
+  - Adds `--loop-guard`, `--loop-guard-close-ratio RATIO` (default `0.85`, `[0.50, 0.95]`),
+    `--effort-elasticity`, and `--effort-default LEVEL` (`none|off|minimal|low|medium|high|max`)
+    to standalone `serve`, repeated `-m` router mode, `--models-config` JSON (`loop_guard`,
+    `loop_guard_close_ratio`, `effort_elasticity`, `effort_default` under `defaults` or `models[]`),
+    and pre-spawn / pre-stop `daemon` passthrough validation, refusing `--embeddings` and
+    bidirectional encoders pre-load (`exit 2`).
+  - Resolves per-request Anthropic `thinking.budget_tokens`, explicit off switches, and effort
+    precedence across OpenAI, Anthropic, Responses (including `/v1/responses/input_tokens`), and
+    Ollama generation endpoints; forces protocol closes and bit-preserving `-inf` opener
+    suppression across contiguous, `--paged-kv`, GPU batch presampling, grammar-masked, and
+    speculative (MTP / sidecar / draft-model / n-gram) decode while discarding post-trigger
+    verified draft tails; drops duplicate same-turn and unchanged-output cross-turn tool calls
+    before streaming; and exposes `X-RustyMetal-LoopGuard` (via `Access-Control-Expose-Headers`)
+    and Prometheus `rustymetal_loop_guard_triggers_total{reason="..."}`.
+  - Pins `--models-config` mixed-flag CLI refusals to exit code `2` with literal-quoted field hints.
+    [Serving reference](docs/SERVE_REFERENCE.md#reasoning-and-tool-loop-guard) ·
+    [Router config](docs/SERVE_ROUTER.md#--models-config-json) ·
+    [Loop-guard contract](docs/FP_CONTRACT_GRAMMAR_MASK.md#serving-loop-guard)
 - Crash-safe in-process periodic checkpointing (`--save-every N`, `--keep-last-checkpoints K`) for
   `rustymetal lora-train` and `rustymetal dpo-train`
   (`crates/rustymetal/src/lora/checkpoint/{periodic,fs,mod,schema}.rs`,
@@ -115,8 +137,8 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
     device_vram_peak_bytes}`, public `alloc::Storage` (`byte_len`, `read_bytes`),
     `preflight::assess_with_staging`, and `preflight::check_vram_and_staging_budget`.
     [Mapped weights & transport](docs/MAPPED_WEIGHTS.md#weight-transport-substrate-rustymetaltransport)
-- Pure host-side `rustymetal::serve::loop_guard` core and stream/parser hooks (library substrate,
-  not yet wired to `serve` CLI/HTTP flags; `crates/rustymetal/src/serve/loop_guard.rs`,
+- Pure host-side `rustymetal::serve::loop_guard` core and stream/parser hooks (library substrate;
+  `crates/rustymetal/src/serve/loop_guard.rs`,
   `loop_guard/{cycle,tool_dedup}.rs`, `serve/stream.rs`, `serve/stream/text.rs`,
   `serve/tools/parser.rs`):
   - Adds `LoopGuardConfig`, `LoopGuardState`, `GuardPhase`, `LoopGuardTrigger` (`header_tag` /
