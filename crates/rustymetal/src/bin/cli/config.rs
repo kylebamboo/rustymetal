@@ -133,6 +133,41 @@ pub fn try_config_path() -> Result<PathBuf, String> {
     optional_config_path().ok_or_else(|| WINDOWS_CONFIG_PATH_ERR.to_string())
 }
 
+/// Pure resolver for the per-user state directory (never falls back to CWD on Windows).
+pub fn resolve_state_dir_from(
+    windows: bool,
+    xdg_state_home: Option<&Path>,
+    home: Option<&Path>,
+    windows_local_app_data: Option<&Path>,
+) -> Option<PathBuf> {
+    let valid = |p: &Path| !p.as_os_str().is_empty() && (!windows || p.is_absolute());
+    if let Some(xdg) = xdg_state_home.filter(|p| valid(p)) {
+        return Some(xdg.join("rustymetal"));
+    }
+    if let Some(h) = home.filter(|p| valid(p)) {
+        return Some(h.join(".local").join("state").join("rustymetal"));
+    }
+    if windows {
+        return windows_local_app_data
+            .filter(|p| valid(p))
+            .map(|l| l.join("rustymetal").join("state"));
+    }
+    Some(PathBuf::from(".local").join("state").join("rustymetal"))
+}
+
+/// Optional per-user state directory for read-only callers (`None` on Windows when no absolute
+/// per-user root is available, never falling back to CWD).
+pub fn optional_state_dir() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty());
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty());
+    let local = windows_local_app_data_root();
+    resolve_state_dir_from(cfg!(windows), xdg.as_deref(), home.as_deref(), local.as_deref())
+}
+
 #[cfg(test)]
 pub fn config_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> PathBuf {
     resolve_config_path_from(false, xdg_config_home, home, None)

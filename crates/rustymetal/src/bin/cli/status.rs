@@ -110,7 +110,7 @@ where
 
 fn discover_managed_pid() -> Option<i32> {
     let state_dir = if cfg!(windows) {
-        crate::cli::daemon::optional_state_dir()?
+        config::optional_state_dir()?
     } else {
         std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)

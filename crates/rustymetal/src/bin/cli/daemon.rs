@@ -7,9 +7,7 @@ use crate::cli::config::{self, CliOverrides};
 use crate::cli::models;
 use kernels::metal::host::{self, HostError, PidRusage};
 use rustymetal::json::Json;
-use kernels::metal::sys::fs::{
-    OpenNofollowOptions, create_dir_private, set_file_mode, set_mode, windows_local_app_data_root,
-};
+use kernels::metal::sys::fs::{OpenNofollowOptions, create_dir_private, set_file_mode, set_mode};
 use rustymetal::preflight;
 use std::fs;
 use std::io::Write;
@@ -140,25 +138,9 @@ enum LoadedState {
 
 pub const WINDOWS_STATE_DIR_ERR: &str = "daemon: cannot determine per-user state directory on Windows (set LOCALAPPDATA, USERPROFILE, XDG_STATE_HOME, or HOME to an absolute path)";
 
-/// Pure resolver for the daemon state directory (never falls back to CWD on Windows).
-pub fn resolve_state_dir_from(
-    windows: bool, xdg_state_home: Option<&Path>, home: Option<&Path>, windows_local_app_data: Option<&Path>,
-) -> Option<PathBuf> {
-    let valid = |p: &Path| !p.as_os_str().is_empty() && (!windows || p.is_absolute());
-    if let Some(xdg) = xdg_state_home.filter(|p| valid(p)) { return Some(xdg.join("rustymetal")); }
-    if let Some(h) = home.filter(|p| valid(p)) { return Some(h.join(".local").join("state").join("rustymetal")); }
-    if windows {
-        return windows_local_app_data.filter(|p| valid(p)).map(|l| l.join("rustymetal").join("state"));
-    }
-    Some(PathBuf::from(".local").join("state").join("rustymetal"))
-}
-
-pub fn optional_state_dir() -> Option<PathBuf> {
-    let xdg = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
-    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
-    let local = windows_local_app_data_root();
-    resolve_state_dir_from(cfg!(windows), xdg.as_deref(), home.as_deref(), local.as_deref())
-}
+pub use crate::cli::config::optional_state_dir;
+#[cfg(test)]
+pub use crate::cli::config::resolve_state_dir_from;
 
 pub fn try_state_dir() -> Result<PathBuf, String> {
     optional_state_dir().ok_or_else(|| WINDOWS_STATE_DIR_ERR.to_string())
