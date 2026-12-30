@@ -765,3 +765,29 @@ fn no_model_names_in_kv_policy() {
     }
     report(violations, "no model-family string literals in KV load policy / topology");
 }
+
+/// Production code under `crates/rustymetal/src/**` must stay OS-portable: zero `std::os::unix`
+/// or `std::os::fd` imports outside `#[cfg(test)]` (confine OS primitives to `crates/metal::sys`).
+#[test]
+fn no_unix_os_imports_in_rustymetal_src() {
+    let hit = |l: &str| l.contains("std::os::unix") || l.contains("std::os::fd");
+    assert!(hit("use std::os::unix::fs::FileExt;") && hit("use std::os::fd::AsRawFd;"));
+    assert!(!hit("use kernels::metal::sys::fs::read_at;"));
+    let mut rs = vec![];
+    files(&root().join("crates/rustymetal/src"), "rs", &mut rs);
+    assert!(!rs.is_empty(), "expected rustymetal source files");
+    let mut bad = vec![];
+    for p in rs {
+        if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n == "tests.rs" || n.ends_with("_tests.rs") || n.starts_with("tests_")
+        }) {
+            continue;
+        }
+        for (n, l) in non_test_lines(&p) {
+            if hit(&l) {
+                bad.push(format!("{}:{n}: {l}", rel(&p)));
+            }
+        }
+    }
+    report(bad, "crates/rustymetal/src/** must not import std::os::unix or std::os::fd");
+}

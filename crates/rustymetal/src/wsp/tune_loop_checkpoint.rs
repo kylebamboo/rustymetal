@@ -5,7 +5,8 @@ use super::identity::{MAX_W0_CONFIG_BYTES, MAX_W0_INDEX_BYTES};
 use super::lowrank_mount::{hash_open_file, stream_file_sha256_bytes};
 use super::stream_ring::{ShardCatalog, discover_shard_filenames_from_snapshot, same_file_stamp};
 use crate::{Error, Result};
-use std::fs::{File, Metadata};
+use kernels::metal::sys::fs::{FileStamp, file_stamp};
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ pub(super) struct ScoredCheckpoint {
     pub index: Option<Vec<u8>>,
     pub tokenizer: File,
     pub tokenizer_digest: String,
-    tokenizer_initial: Metadata,
+    tokenizer_initial: FileStamp,
 }
 
 fn index_snapshot(source: &Path) -> Result<Option<Vec<u8>>> {
@@ -47,13 +48,13 @@ impl ScoredCheckpoint {
         let path = source.join(TOKENIZER);
         let io = |e| Error::Io(format!("{}: {e}", path.display()));
         let tokenizer = crate::filemap::open_file_nonblocking(&path).map_err(io)?;
-        let tokenizer_initial = tokenizer.metadata().map_err(io)?;
-        if !tokenizer_initial.is_file() {
+        if !tokenizer.metadata().map_err(io)?.is_file() {
             return Err(Error::InvalidArgument(format!(
                 "wsp lowrank-edit: {} is not a regular file",
                 path.display()
             )));
         }
+        let tokenizer_initial = file_stamp(&tokenizer).map_err(io)?;
         let tokenizer_digest = crate::sha256::format_hex(&hash_open_file(&tokenizer, &path)?);
         let checkpoint = Self {
             catalog,
@@ -69,9 +70,7 @@ impl ScoredCheckpoint {
 
     pub(super) fn verify_descriptors(&self, source: &Path) -> Result<()> {
         self.catalog.verify_open_shards_unchanged()?;
-        let current = self
-            .tokenizer
-            .metadata()
+        let current = file_stamp(&self.tokenizer)
             .map_err(|e| Error::Io(format!("{}: {e}", source.join(TOKENIZER).display())))?;
         if !same_file_stamp(&current, &self.tokenizer_initial) {
             return Err(checkpoint_changed());

@@ -8,10 +8,15 @@ pub use crate::dir_ops::{
 };
 pub use crate::file_lock::{FileLock, FileLockKind, nofile_limit};
 pub use crate::file_nocache::set_file_nocache;
+pub use crate::fs_ops as fs;
+pub use crate::fs_ops::{is_nofollow_err, sync_dir};
 pub use crate::posix_consts::*;
 pub use crate::power_thermal::{PowerSource, ThermalState, power_source, thermal_state};
 use core::ffi::{CStr, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, RawFd};
+
+/// Cross-platform socket handle used by [`Poller`] (`RawFd` on Unix).
+pub type SocketHandle = RawFd;
 
 #[link(name = "System")]
 unsafe extern "C" {
@@ -258,6 +263,11 @@ pub fn vm_page_size() -> Option<usize> {
     }
 }
 
+/// The kernel's VM allocation granularity (equal to [`vm_page_size`] on macOS).
+pub fn vm_alloc_granularity() -> Option<usize> {
+    vm_page_size()
+}
+
 /// Physical memory in bytes (`hw.memsize`). `None` if unavailable.
 pub fn physical_memory() -> Option<u64> {
     let mut v: u64 = 0;
@@ -448,24 +458,24 @@ pub(crate) fn map_anon_aligned(len: usize, align: usize) -> Option<*mut u8> {
     if (p as usize).is_multiple_of(align) {
         return Some(p);
     }
-    unmap(p, len);
+    unmap_anon(p, len);
     map_anon_over(len, align)
 }
 
 /// Map `len + align` anonymous bytes and unmap the unaligned head and the tail, leaving `len`
 /// bytes that start at a multiple of `align` (for a VM page smaller than `align`, e.g. 4 KiB
 /// pages: an Intel Mac or Rosetta). Head and tail are whole VM pages (`align` and the mapping's
-/// start are multiples of the page). Released with [`unmap`]`(ptr, len)`.
+/// start are multiples of the page). Released with [`unmap_anon`]`(ptr, len)`.
 pub(crate) fn map_anon_over(len: usize, align: usize) -> Option<*mut u8> {
     let span = len.checked_add(align)?;
     let base = map_anon(span)?;
     let head = (base as usize).next_multiple_of(align) - base as usize;
     let tail = span - head - len;
     if head > 0 {
-        unmap(base, head);
+        unmap_anon(base, head);
     }
     if tail > 0 {
-        unmap(base.wrapping_add(head + len), tail);
+        unmap_anon(base.wrapping_add(head + len), tail);
     }
     Some(base.wrapping_add(head))
 }
@@ -543,11 +553,15 @@ pub(crate) fn protect_read_only(ptr: *mut u8, len: usize) -> Result<()> {
     Ok(())
 }
 
-/// Release a mapping created by [`map_private`] or [`map_anon`] (or part of one). Never panics (also used from the
-/// deallocator block, across FFI); a failure leaks the mapping.
-pub(crate) fn unmap(ptr: *mut u8, len: usize) {
-    // SAFETY: (ptr, len) is exactly a live mapping from `map_private` / `map_anon`, released once; no
-    // references into it outlive this call (HostMem / the buffer that owned it is gone).
+/// Release an anonymous mapping created by [`map_anon`] (or part of one). Never panics.
+pub(crate) fn unmap_anon(ptr: *mut u8, len: usize) {
+    // SAFETY: (ptr, len) is a live mapping from `map_anon`, released once.
+    let _ = unsafe { munmap(ptr.cast(), len) };
+}
+
+/// Release a file mapping created by [`map_private`] or [`map_readonly`]. Never panics.
+pub(crate) fn unmap_file(ptr: *mut u8, len: usize) {
+    // SAFETY: (ptr, len) is a live mapping from `map_private` / `map_readonly`, released once.
     let _ = unsafe { munmap(ptr.cast(), len) };
 }
 
@@ -651,6 +665,13 @@ impl Poller {
             }
             return Err(Error::Io(format!("kevent register_read: {err}")));
         }
+    }
+
+    /// Register `stream` for edge-triggered read / peer-disconnect events, returning its [`SocketHandle`].
+    pub fn register_tcp_read(&self, stream: &std::net::TcpStream, token: usize) -> std::io::Result<SocketHandle> {
+        let fd = stream.as_raw_fd();
+        self.register_read(fd, token).map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(fd)
     }
 
     /// Remove `fd` from the poller (ignores `ENOENT` if the fd was already closed/removed).

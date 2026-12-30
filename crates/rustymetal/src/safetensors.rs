@@ -514,7 +514,6 @@ pub fn rewrite_file_streaming(
     replacements: &HashMap<String, Vec<u8>>,
 ) -> Result<u64> {
     use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
-    use std::os::unix::fs::OpenOptionsExt as _;
     use std::sync::atomic::Ordering;
 
     let (data_start, tensors, metadata) = parse_header_from_file(src)?;
@@ -574,10 +573,9 @@ pub fn rewrite_file_streaming(
         tmp_name.push(dst_name);
         tmp_name.push(format!(".tmp-{pid}-{seq}"));
         let tmp = dst.with_file_name(tmp_name);
-        match std::fs::OpenOptions::new()
+        match kernels::metal::sys::fs::OpenNofollowOptions::new()
             .write(true)
             .create_new(true)
-            .custom_flags(kernels::metal::sys::O_NOFOLLOW)
             .open(&tmp)
         {
             Ok(f) => {
@@ -619,20 +617,18 @@ pub fn rewrite_file_streaming(
     writer.get_ref().sync_all().map_err(io_dst)?;
     drop(writer);
 
-    std::fs::rename(&tmp_path, dst).map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
+    std::fs::rename(&tmp_path, dst)
+        .map_err(|e| kernels::metal::sys::fs::format_replace_io_err(dst, e))?;
     guard.0 = None;
-    match std::fs::File::open(parent).and_then(|f| f.sync_all()) {
+    match kernels::metal::sys::sync_dir(parent) {
         Ok(()) => {}
         Err(e)
             if matches!(
-                e.raw_os_error(),
-                Some(1 | 13 | 22) | Some(kernels::metal::sys::ERRNO_ENOTSUP)
-            ) || matches!(
                 e.kind(),
                 std::io::ErrorKind::PermissionDenied
                     | std::io::ErrorKind::InvalidInput
                     | std::io::ErrorKind::Unsupported
-            ) => {}
+            ) || kernels::metal::sys::fs::is_clone_fallback_err(&e) => {}
         Err(e) => return Err(Error::Io(format!("{}: {e}", parent.display()))),
     }
     Ok(8u64 + (hbytes.len() as u64) + out_offset)

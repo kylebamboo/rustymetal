@@ -21,64 +21,31 @@
 pub mod cache;
 pub mod command;
 pub mod compile;
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+pub(crate) mod dynlib;
 pub mod ffi;
 pub mod slot;
 
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 mod buffer;
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 mod device;
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 mod graph;
 
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use buffer::{Buffer, PinnedHostBuf, RegisteredHostMem};
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use command::{
     CaptureMode, CaptureStatus, CommandBuffer, CommandQueue, ComputeEncoder, CudaEvent, CudaGraph,
     CudaGraphExec,
 };
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use compile::{CompileOptions, ComputePipeline, Function, Library, NvrtcCompiler};
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use device::{BinaryArchive, Device, PipelineArchive};
 
 pub use cache::{CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_VERSION, PtxCache, PtxCacheKey};
@@ -93,38 +60,17 @@ pub use ffi::{
 };
 pub use slot::{InlineSlot, MAX_INLINE_BYTES, MAX_SLOTS, SlotArg, SlotTable};
 
-#[cfg(any(
-    all(
-        target_os = "linux",
-        feature = "cuda",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    test
-))]
+#[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
 use crate::{Error, Pod, Result};
 
-/// Pass-through autorelease pool on Linux CUDA (no Objective-C runtime).
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+/// Pass-through autorelease pool on non-macOS CUDA (no Objective-C runtime).
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub fn autorelease_pool<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
 /// Checked `[offset, offset + len)` byte range validation against `capacity`.
-#[cfg(any(
-    all(
-        target_os = "linux",
-        feature = "cuda",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    test
-))]
+#[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
 pub(crate) fn check_range(offset: usize, len: usize, capacity: usize) -> Result<()> {
     match offset.checked_add(len) {
         Some(end) if end <= capacity => Ok(()),
@@ -133,15 +79,7 @@ pub(crate) fn check_range(offset: usize, len: usize, capacity: usize) -> Result<
 }
 
 /// Checked element-indexed range validation returning `(byte_offset, byte_len)`.
-#[cfg(any(
-    all(
-        target_os = "linux",
-        feature = "cuda",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    test
-))]
+#[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
 pub(crate) fn checked_elem_range<T: Pod>(
     elem_offset: usize,
     elems: usize,

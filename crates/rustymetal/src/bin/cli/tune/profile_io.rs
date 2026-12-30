@@ -6,15 +6,14 @@
 //! - Written atomically via `O_CREAT | O_EXCL` sibling temp file + `sync_all` + `rename`
 //! - Refuses symlinks and enforces `0o700` dir / `0o600` file permissions and the `4 MiB` cap.
 
-use kernels::metal::sys::{O_NOFOLLOW, O_NONBLOCK};
+use kernels::metal::sys::fs::{OpenNofollowOptions, create_dir_private, open_nofollow, set_file_mode};
 use rustymetal::T1Thresholds;
 use rustymetal::json::{self, Json};
 use rustymetal::preflight::autotune::{
     TUNE_PROFILE_MAX_BYTES, TUNE_PROFILE_SCHEMA_VERSION, TuneProfileKey,
 };
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -204,10 +203,7 @@ fn check_parent_dir(path: &Path) -> Result<&Path, String> {
 fn ensure_private_parent(path: &Path) -> Result<&Path, String> {
     let parent = check_parent_dir(path)?;
     if fs::symlink_metadata(parent).is_err() {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
+        create_dir_private(parent, true)
             .map_err(|e| format!("tune: failed creating {}: {e}", parent.display()))?;
     }
     Ok(parent)
@@ -227,11 +223,7 @@ pub fn validate_output_paths(out_path: &Path, ledger_path: &Path) -> Result<(), 
 }
 
 fn read_existing_profile_entries(path: &Path, key: &TuneProfileKey) -> Result<Vec<Json>, String> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(path)
-    {
+    let file = match open_nofollow(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
@@ -302,15 +294,14 @@ pub fn write_tune_profile_atomic(path: &Path, entry: &TuneProfileEntry) -> Resul
 
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!("tune_profile.json.tmp.{}.{seq}", std::process::id()));
-    let mut f = OpenOptions::new()
+    let mut f = OpenNofollowOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .custom_flags(O_NOFOLLOW)
         .open(&tmp)
         .map_err(|e| format!("tune: create temp {}: {e}", tmp.display()))?;
     let write_res = (|| -> Result<(), String> {
-        f.set_permissions(fs::Permissions::from_mode(0o600))
+        set_file_mode(&f, 0o600)
             .map_err(|e| format!("tune: chmod temp {}: {e}", tmp.display()))?;
         f.write_all(payload.as_bytes())
             .map_err(|e| format!("tune: write temp {}: {e}", tmp.display()))?;
@@ -333,11 +324,11 @@ pub fn write_tune_profile_atomic(path: &Path, entry: &TuneProfileEntry) -> Resul
 pub fn append_ledger_entry(path: &Path, entry: &LedgerEntry) -> Result<(), String> {
     reject_non_regular_target(path)?;
     let _ = ensure_private_parent(path)?;
-    let mut f = OpenOptions::new()
+    let mut f = OpenNofollowOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .nonblock(true)
         .open(path)
         .map_err(|e| format!("tune: open ledger {}: {e}", path.display()))?;
     let meta = f
@@ -346,7 +337,7 @@ pub fn append_ledger_entry(path: &Path, entry: &LedgerEntry) -> Result<(), Strin
     if !meta.is_file() {
         return Err(format!("tune: refusing non-regular ledger path {}", path.display()));
     }
-    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+    let _ = set_file_mode(&f, 0o600);
     let mut line = entry.to_json_line();
     line.push('\n');
     f.write_all(line.as_bytes())

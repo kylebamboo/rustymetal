@@ -268,12 +268,7 @@ impl CompileOptions {
 // ---------------------------------------------------------------------------------------
 // Linux `--features cuda`: dynamic `libnvrtc.so`, `Library`, `Function`, `ComputePipeline`
 
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 mod runtime {
     use super::*;
     use crate::SpillFlags;
@@ -285,11 +280,12 @@ mod runtime {
         check_cuda,
     };
     use crate::cuda::slot::MAX_SLOTS;
-    use core::ffi::{CStr, c_char};
+    use core::ffi::c_char;
     use std::ffi::CString;
     use std::sync::Arc;
 
     struct NvrtcApi {
+        _lib: DynLib,
         nvrtc_version: unsafe extern "C" fn(*mut c_int, *mut c_int) -> NvrtcResult,
         nvrtc_create_program: unsafe extern "C" fn(
             *mut NvrtcProgram,
@@ -310,7 +306,8 @@ mod runtime {
         nvrtc_get_cubin: Option<unsafe extern "C" fn(NvrtcProgram, *mut c_char) -> NvrtcResult>,
     }
 
-    // SAFETY: `NvrtcApi` stores immutable function pointers from a permanently loaded `libnvrtc.so`.
+    // SAFETY: `NvrtcApi` stores immutable function pointers and its retained `DynLib` inside a
+    // process-lifetime `OnceLock<Result<Arc<NvrtcApi>>>`.
     unsafe impl Send for NvrtcApi {}
     // SAFETY: Same as `Send`.
     unsafe impl Sync for NvrtcApi {}
@@ -321,40 +318,51 @@ mod runtime {
         }
     }
 
-    fn load_nvrtc_api() -> Result<NvrtcApi> {
-        let candidates: [&CStr; 3] = [c"libnvrtc.so.12", c"libnvrtc.so.13", c"libnvrtc.so"];
-        let lib = candidates
-            .iter()
-            .find_map(|name| DynLib::open(name))
-            .ok_or(Error::NoDevice)?;
-        let resolve = || -> Option<NvrtcApi> {
-            // SAFETY: `lib` is an open `libnvrtc.so*` DSO and each signature matches `nvrtc.h`.
+    fn load_nvrtc_api() -> Result<Arc<NvrtcApi>> {
+        let lib = DynLib::open_nvrtc()?;
+        let resolve = |lib: DynLib| -> Option<NvrtcApi> {
+            // SAFETY: `lib` is an open NVRTC DSO/DLL and each signature matches `nvrtc.h`.
             unsafe {
+                let nvrtc_version = lib.sym(c"nvrtcVersion")?;
+                let nvrtc_create_program = lib.sym(c"nvrtcCreateProgram")?;
+                let nvrtc_destroy_program = lib.sym(c"nvrtcDestroyProgram")?;
+                let nvrtc_compile_program = lib.sym(c"nvrtcCompileProgram")?;
+                let nvrtc_get_program_log_size = lib.sym(c"nvrtcGetProgramLogSize")?;
+                let nvrtc_get_program_log = lib.sym(c"nvrtcGetProgramLog")?;
+                let nvrtc_get_ptx_size = lib.sym(c"nvrtcGetPTXSize")?;
+                let nvrtc_get_ptx = lib.sym(c"nvrtcGetPTX")?;
+                let nvrtc_get_cubin_size = lib.sym(c"nvrtcGetCUBINSize");
+                let nvrtc_get_cubin = lib.sym(c"nvrtcGetCUBIN");
                 Some(NvrtcApi {
-                    nvrtc_version: lib.sym(c"nvrtcVersion")?,
-                    nvrtc_create_program: lib.sym(c"nvrtcCreateProgram")?,
-                    nvrtc_destroy_program: lib.sym(c"nvrtcDestroyProgram")?,
-                    nvrtc_compile_program: lib.sym(c"nvrtcCompileProgram")?,
-                    nvrtc_get_program_log_size: lib.sym(c"nvrtcGetProgramLogSize")?,
-                    nvrtc_get_program_log: lib.sym(c"nvrtcGetProgramLog")?,
-                    nvrtc_get_ptx_size: lib.sym(c"nvrtcGetPTXSize")?,
-                    nvrtc_get_ptx: lib.sym(c"nvrtcGetPTX")?,
-                    nvrtc_get_cubin_size: lib.sym(c"nvrtcGetCUBINSize"),
-                    nvrtc_get_cubin: lib.sym(c"nvrtcGetCUBIN"),
+                    _lib: lib,
+                    nvrtc_version,
+                    nvrtc_create_program,
+                    nvrtc_destroy_program,
+                    nvrtc_compile_program,
+                    nvrtc_get_program_log_size,
+                    nvrtc_get_program_log,
+                    nvrtc_get_ptx_size,
+                    nvrtc_get_ptx,
+                    nvrtc_get_cubin_size,
+                    nvrtc_get_cubin,
                 })
             }
         };
-        let Some(api) = resolve() else {
+        let Some(api) = resolve(lib) else {
+            #[cfg(target_os = "windows")]
+            return Err(Error::Unsupported(
+                crate::win32_abi::WINDOWS_NVRTC_MISSING_MSG.into(),
+            ));
+            #[cfg(not(target_os = "windows"))]
             return Err(Error::NoDevice);
         };
-        lib.leak();
-        Ok(api)
+        Ok(Arc::new(api))
     }
 
     fn nvrtc_api() -> Result<&'static NvrtcApi> {
-        static API: std::sync::OnceLock<Result<NvrtcApi>> = std::sync::OnceLock::new();
+        static API: std::sync::OnceLock<Result<Arc<NvrtcApi>>> = std::sync::OnceLock::new();
         match API.get_or_init(load_nvrtc_api) {
-            Ok(api) => Ok(api),
+            Ok(api) => Ok(api.as_ref()),
             Err(e) => Err(e.clone()),
         }
     }
@@ -706,17 +714,7 @@ mod runtime {
     }
 }
 
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub(crate) use runtime::ModuleInner;
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use runtime::{ComputePipeline, Function, Library, NvrtcCompiler};

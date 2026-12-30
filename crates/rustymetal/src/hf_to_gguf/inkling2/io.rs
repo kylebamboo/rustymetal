@@ -10,7 +10,6 @@ use crate::inkling2::safetensors::{
 use crate::{Error, Result};
 use reference::gguf::{KVALUES_MXFP4, nvfp4_value};
 use std::fs::File;
-use std::os::unix::fs::FileExt as _;
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
@@ -55,8 +54,7 @@ pub(super) enum InkSource {
 }
 
 fn read_at(files: &[File], shard: usize, off: u64, buf: &mut [u8], name: &str) -> Result<()> {
-    files[shard]
-        .read_exact_at(buf, off)
+    kernels::metal::sys::fs::read_exact_at(&files[shard], buf, off)
         .map_err(|e| Error::Io(format!("HF conversion: reading {name:?} at offset {off}: {e}")))
 }
 

@@ -37,12 +37,14 @@ use header::{
 };
 #[cfg(not(test))]
 use staging::{CowStageOutcome, StagedGuard, open_staged_file, stage_cow_clone_with, stage_symlink_with};
-use staging::{O_NOFOLLOW, random_hex};
+use staging::random_hex;
+use kernels::metal::sys::fs::{
+    OpenNofollowOptions, create_symlink_io, ensure_writable, format_replace_io_err, write_all_at,
+};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
-use std::fs::{File, OpenOptions, Permissions};
+use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Single reusable streaming buffer size (8 MiB).
@@ -298,11 +300,8 @@ where
     if !md.file_type().is_file() || md.file_type().is_symlink() {
         return Err(Error::Io(format!("{}: cloned temporary path is not a regular file", tmp.display())));
     }
-    let mode = md.permissions().mode();
-    if mode & 0o200 == 0 {
-        std::fs::set_permissions(&tmp, Permissions::from_mode(mode | 0o200)).map_err(io_dst)?;
-    }
-    let file = OpenOptions::new().write(true).custom_flags(O_NOFOLLOW).open(&tmp).map_err(io_dst)?;
+    ensure_writable(&tmp).map_err(io_dst)?;
+    let file = OpenNofollowOptions::new().write(true).open(&tmp).map_err(io_dst)?;
     let cloned_len = file.metadata().map_err(io_dst)?.len();
     if cloned_len != src_len {
         return Err(Error::Io(format!("{}: cloned shard length {cloned_len} != source length {src_len}", tmp.display())));
@@ -522,7 +521,7 @@ pub fn save_patched_safetensors_with_metadata(
 ) -> Result<PatchedReport> {
     save_patched_safetensors_inner(
         src_dir.as_ref(), out_dir.as_ref(), patches, opts, extra_metadata,
-        kernels::metal::sys::clone_file_exclusive, |file, slice, off| file.write_all_at(slice, off),
+        kernels::metal::sys::clone_file_exclusive, write_all_at,
     ).map(|(rep, _)| rep)
 }
 
@@ -531,7 +530,7 @@ pub(crate) fn save_patched_safetensors_with_paths(
 ) -> Result<(PatchedReport, Vec<PathBuf>)> {
     save_patched_safetensors_inner(
         src_dir, out_dir, patches, opts, &[],
-        kernels::metal::sys::clone_file_exclusive, |file, slice, off| file.write_all_at(slice, off),
+        kernels::metal::sys::clone_file_exclusive, write_all_at,
     )
 }
 
@@ -633,7 +632,7 @@ where
                 &dst_path,
                 true,
                 &mut guard,
-                |src, dst| std::os::unix::fs::symlink(src, dst),
+                create_symlink_io,
             )?;
             shards_linked += 1;
             staged_shards.push((tmp, dst_path.clone()));
@@ -686,7 +685,7 @@ where
                 &dst,
                 false,
                 &mut guard,
-                |src, dst_tmp| std::os::unix::fs::symlink(src, dst_tmp),
+                create_symlink_io,
             )?;
             staged_meta.push((tmp, dst));
         }
@@ -697,18 +696,15 @@ where
     // single atomic commit point, then rename metadata files, then unlink stale shards.
     if let Some((idx_tmp, idx_dst)) = staged_index {
         for (tmp, dst) in staged_shards.iter().rev() {
-            std::fs::rename(tmp, dst)
-                .map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
+            std::fs::rename(tmp, dst).map_err(|e| format_replace_io_err(dst, e))?;
             guard.disarm_tmp(tmp);
             guard.record_pre_commit_dst(dst.clone());
         }
-        std::fs::rename(&idx_tmp, &idx_dst)
-            .map_err(|e| Error::Io(format!("{}: {e}", idx_dst.display())))?;
+        std::fs::rename(&idx_tmp, &idx_dst).map_err(|e| format_replace_io_err(&idx_dst, e))?;
         guard.disarm_tmp(&idx_tmp);
         guard.mark_weights_committed();
     } else if let Some((tmp, dst)) = staged_shards.first() {
-        std::fs::rename(tmp, dst)
-            .map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
+        std::fs::rename(tmp, dst).map_err(|e| format_replace_io_err(dst, e))?;
         guard.disarm_tmp(tmp);
         if out_state == DirState::Indexed {
             let old_idx = out_dir.join(INDEX_FILE);

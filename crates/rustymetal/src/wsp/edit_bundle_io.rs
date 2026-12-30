@@ -4,15 +4,17 @@
 use crate::json::{self, Json};
 use crate::safetensors::parse_header_from_file;
 use crate::{Dtype, Error, Result};
-use kernels::metal::sys::{O_NOFOLLOW};
+use kernels::metal::sys::fs::{
+    OpenNofollowOptions, file_id, open_dir_nofollow, path_file_id, path_file_id_nofollow,
+    write_all_at,
+};
 use reference::mxfp8::{Mxfp8FeedbackAudit, patch_bf16_in_place};
 use reference::ops::sqrt_f64;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -116,16 +118,14 @@ pub(super) fn create_stage_dir(
                         stage_path.display()
                     )));
                 }
-                let stage_id = (md.dev(), md.ino());
-                let dir_fd = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(O_NOFOLLOW)
-                    .open(&stage_path)
+                let stage_fid = path_file_id_nofollow(&stage_path)
                     .map_err(|e| Error::Io(format!("{}: {e}", stage_path.display())))?;
-                let fd_md = dir_fd
-                    .metadata()
+                let stage_id = (stage_fid.dev, stage_fid.ino);
+                let dir_fd = open_dir_nofollow(&stage_path)
                     .map_err(|e| Error::Io(format!("{}: {e}", stage_path.display())))?;
-                if (fd_md.dev(), fd_md.ino()) != stage_id {
+                let fd_fid = file_id(&dir_fd)
+                    .map_err(|e| Error::Io(format!("{}: {e}", stage_path.display())))?;
+                if (fd_fid.dev, fd_fid.ino) != stage_id {
                     guard.disarm();
                     return Err(Error::Io(format!(
                         "{}: staged directory changed after creation",
@@ -145,14 +145,9 @@ pub(super) fn create_stage_dir(
 }
 
 pub(super) fn sync_staged_file(path: &Path, writable: bool) -> Result<()> {
-    let mut opts = OpenOptions::new();
-    if writable {
-        opts.write(true);
-    } else {
-        opts.read(true);
-    }
-    let f = opts
-        .custom_flags(O_NOFOLLOW)
+    let f = OpenNofollowOptions::new()
+        .write(writable)
+        .read(!writable)
         .open(path)
         .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     f.sync_all()
@@ -185,11 +180,10 @@ pub(super) fn stage_sidecar_file(
         std::fs::remove_file(&dst)
             .map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
     }
-    let mut file = OpenOptions::new()
+    let mut file = OpenNofollowOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .custom_flags(O_NOFOLLOW)
         .open(&dst)
         .map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
     let io_dst = |e: std::io::Error| Error::Io(format!("{}: {e}", dst.display()));
@@ -232,9 +226,10 @@ pub(super) fn publish_stage_dir(
 ) -> Result<()> {
     let cur_md = std::fs::symlink_metadata(stage_dir)
         .map_err(|e| Error::Io(format!("{}: {e}", stage_dir.display())))?;
+    let cur_fid = path_file_id_nofollow(stage_dir).ok();
     let still_ours = !cur_md.file_type().is_symlink()
         && cur_md.file_type().is_dir()
-        && (cur_md.dev(), cur_md.ino()) == stage_id;
+        && cur_fid.is_some_and(|fid| (fid.dev, fid.ino) == stage_id);
     if !still_ours {
         stage_guard.disarm();
         return Err(Error::Io(format!(
@@ -356,12 +351,10 @@ pub(in crate::wsp) fn check_distinct_dirs(src_dir: &Path, out_dir: &Path) -> Res
     }
     let canon_src = std::fs::canonicalize(src_dir)
         .map_err(|e| Error::Io(format!("{}: {e}", src_dir.display())))?;
-    let src_md = std::fs::metadata(&canon_src)
+    let src_id = path_file_id(&canon_src)
         .map_err(|e| Error::Io(format!("{}: {e}", src_dir.display())))?;
     let resolved_out = resolve_path_no_create(out_dir)?;
-    let same_ino = std::fs::metadata(&resolved_out)
-        .ok()
-        .is_some_and(|m| (m.dev(), m.ino()) == (src_md.dev(), src_md.ino()));
+    let same_ino = path_file_id(&resolved_out).ok().is_some_and(|id| id == src_id);
     if resolved_out == canon_src || same_ino {
         return Err(Error::InvalidArgument(format!(
             "refusing in-place checkpoint overwrite: out_dir ({}) resolves to src_dir ({})",
@@ -521,13 +514,12 @@ pub(super) fn index_shards_and_map(j: &Json, idx_path: &Path) -> Result<(Vec<Str
 
 pub(super) fn write_staged_tensor_bytes(path: &Path, mut offset: u64, bytes: &[u8]) -> Result<()> {
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    let file = OpenOptions::new()
+    let file = OpenNofollowOptions::new()
         .write(true)
-        .custom_flags(O_NOFOLLOW)
         .open(path)
         .map_err(io)?;
     for chunk in bytes.chunks(STREAM_CHUNK_BYTES) {
-        file.write_all_at(chunk, offset).map_err(io)?;
+        write_all_at(&file, chunk, offset).map_err(io)?;
         offset = offset
             .checked_add(chunk.len() as u64)
             .ok_or_else(|| Error::Io(format!("{}: write offset overflow", path.display())))?;

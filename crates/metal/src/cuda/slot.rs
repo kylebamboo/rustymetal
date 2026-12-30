@@ -10,25 +10,9 @@ use super::ffi::CUdeviceptr;
 use crate::{Error, Pod, Result};
 use core::ffi::c_void;
 
-#[cfg(any(
-    all(
-        target_os = "linux",
-        feature = "cuda",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    test
-))]
+#[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
 use crate::CommandBufferStatus;
-#[cfg(any(
-    all(
-        target_os = "linux",
-        feature = "cuda",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    test
-))]
+#[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
 use core::cell::{Cell, RefCell};
 
 /// Maximum indexed argument slots supported by [`SlotTable`] (matches Metal's 31 buffer slots + headroom).
@@ -264,15 +248,7 @@ impl SlotTable {
 
 /// Shared lifecycle, encoding-open gate, and first-error latch between a `CommandBuffer`
 /// and every `ComputeEncoder` created from it (shared via `Rc<CommandState>`).
-#[cfg(any(
-    all(
-        target_os = "linux",
-        feature = "cuda",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    test
-))]
+#[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
 pub(crate) struct CommandState {
     status: Cell<CommandBufferStatus>,
     encoding_open: Cell<bool>,
@@ -282,15 +258,7 @@ pub(crate) struct CommandState {
     error_latch: RefCell<Option<String>>,
 }
 
-#[cfg(any(
-    all(
-        target_os = "linux",
-        feature = "cuda",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    test
-))]
+#[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
 impl CommandState {
     pub(crate) fn new() -> Self {
         Self {
@@ -427,15 +395,7 @@ impl CommandState {
 /// Release retained GPU resource owners ONLY when `confirm_drain()` confirms GPU completion;
 /// otherwise intentionally leak them via `core::mem::forget` rather than unloading/unmapping
 /// live GPU memory. Returns `true` when owners were dropped (or already empty), `false` if leaked.
-#[cfg(any(
-    all(
-        target_os = "linux",
-        feature = "cuda",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    test
-))]
+#[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
 pub(crate) fn drain_or_leak<M, B>(
     modules: &mut Vec<M>,
     buffers: &mut Vec<B>,

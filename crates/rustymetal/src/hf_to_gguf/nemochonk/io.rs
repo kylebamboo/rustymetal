@@ -8,7 +8,6 @@ use crate::gguf::GgmlType;
 use crate::nemochonk::WIDE_RESIDUAL_STREAMS;
 use crate::{Error, Result};
 use std::fs::File;
-use std::os::unix::fs::FileExt as _;
 
 /// Maximum peak slab buffer size (`<= 1.5 GiB`; capped at `128 MiB` per slab for tight RSS).
 const SLAB_BUDGET_BYTES: usize = 128 * 1024 * 1024;
@@ -99,8 +98,7 @@ fn check_raw_finite_at(raw: &[u8], dtype: &str, name: &str, base_idx: usize) -> 
 
 fn read_exact_entry(files: &[File], e: &ShardEntry, name: &str) -> Result<Vec<u8>> {
     let mut raw = vec![0u8; e.nbytes];
-    files[e.shard]
-        .read_exact_at(&mut raw, e.file_offset)
+    kernels::metal::sys::fs::read_exact_at(&files[e.shard], &mut raw, e.file_offset)
         .map_err(|err| Error::Io(format!("HF conversion: reading {name:?} at offset {}: {err}", e.file_offset)))?;
     check_raw_finite(&raw, &e.dtype, name)?;
     Ok(raw)
@@ -190,7 +188,7 @@ fn visit_direct(
             .file_offset
             .checked_add(off as u64)
             .ok_or_else(|| ferr("offset overflow"))?;
-        files[e.shard].read_exact_at(slice, file_pos).map_err(|err| {
+        kernels::metal::sys::fs::read_exact_at(&files[e.shard], slice, file_pos).map_err(|err| {
             Error::Io(format!("HF conversion: reading {:?} at offset {file_pos}: {err}", pt.hf_name))
         })?;
         check_raw_finite_at(slice, &e.dtype, &pt.hf_name, off / src_elem)?;
@@ -303,7 +301,7 @@ pub(super) fn visit_source(
                     crate::gguf_write::check_interrupt()?;
                     let entry = &experts[expert];
                     raw.resize((stop - start) * src_row, 0);
-                    files[shard].read_exact_at(&mut raw, pos)
+                    kernels::metal::sys::fs::read_exact_at(&files[shard], &mut raw, pos)
                         .map_err(|err| Error::Io(format!("HF conversion: reading expert {expert} at {pos}: {err}")))?;
                     check_raw_finite_at(&raw, &entry.dtype, &pt.name, (start - expert * plane_rows) * cols)?;
                     let dst = &mut slab[(start - first) * out_row..(stop - first) * out_row];

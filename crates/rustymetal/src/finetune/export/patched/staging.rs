@@ -2,16 +2,16 @@
 //! cleanup for [`super::save_patched_safetensors`].
 
 use crate::{Error, Result};
+use kernels::metal::sys::fs::{
+    OpenNofollowOptions, is_clone_fallback_err, open_dir_nofollow, path_file_id,
+};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, OsString};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(super) use kernels::metal::sys::O_NOFOLLOW;
-use kernels::metal::sys::{ERRNO_ENOSYS, ERRNO_ENOTSUP};
 /// Maximum symlink hops resolved when canonicalizing `out_dir`.
 const MAX_LINKS: usize = 32;
 
@@ -85,10 +85,9 @@ pub(in crate::finetune::export) fn open_staged_file(
     for _ in 0..64 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = out_dir.join(format!(".rxst-{tag}-{rand}-{pid}-{seq}.tmp"));
-        match OpenOptions::new()
+        match OpenNofollowOptions::new()
             .write(true)
             .create_new(true)
-            .custom_flags(O_NOFOLLOW)
             .open(&tmp)
         {
             Ok(file) => {
@@ -126,7 +125,7 @@ where
 {
     let src_file =
         File::open(canon_src).map_err(|e| Error::Io(format!("{}: {e}", canon_src.display())))?;
-    let out_dir_fd = match File::open(out_dir) {
+    let out_dir_fd = match open_dir_nofollow(out_dir) {
         Ok(f) => f,
         Err(e)
             if matches!(e.raw_os_error(), Some(1 | 13))
@@ -159,12 +158,7 @@ where
                 return Ok(CowStageOutcome::Cloned(tmp));
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(1 | 13 | 18 | 22) | Some(ERRNO_ENOTSUP) | Some(ERRNO_ENOSYS)
-                ) =>
-            {
+            Err(e) if is_clone_fallback_err(&e) => {
                 return Ok(CowStageOutcome::FallbackToStream);
             }
             Err(e) => return Err(Error::Io(format!("{}: {e}", tmp.display()))),
@@ -216,6 +210,11 @@ where
                 return Ok(tmp);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(os_err) if os_err.kind() == ErrorKind::Unsupported => {
+                return Err(Error::Unsupported(
+                    "exporting symbolic links is unsupported on Windows".into(),
+                ));
+            }
             Err(os_err) => {
                 let kind = if is_shard { "untouched shard" } else { "metadata file" };
                 return Err(Error::Io(format!(
@@ -336,12 +335,10 @@ pub fn check_patched_export_dirs(src_dir: &Path, out_dir: &Path) -> Result<(Path
     }
     let canon_src = std::fs::canonicalize(src_dir)
         .map_err(|e| Error::Io(format!("{}: {e}", src_dir.display())))?;
-    let src_md = std::fs::metadata(&canon_src)
+    let src_id = path_file_id(&canon_src)
         .map_err(|e| Error::Io(format!("{}: {e}", src_dir.display())))?;
     let canon_out = resolve_out_dir_path(out_dir)?;
-    let same_ino = std::fs::metadata(&canon_out)
-        .ok()
-        .is_some_and(|m| (m.dev(), m.ino()) == (src_md.dev(), src_md.ino()));
+    let same_ino = path_file_id(&canon_out).ok().is_some_and(|id| id == src_id);
     if canon_out == canon_src || same_ino {
         return Err(Error::InvalidArgument(format!(
             "refusing in-place checkpoint overwrite: out_dir ({}) resolves to src_dir ({})",

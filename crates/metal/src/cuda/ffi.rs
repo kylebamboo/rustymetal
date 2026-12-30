@@ -8,8 +8,10 @@
 use crate::{CommandBufferStatus, Error, Result};
 use core::ffi::{c_int, c_uint, c_void};
 use core::mem::offset_of;
-#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 use core::ffi::c_char;
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+pub(crate) use super::dynlib::DynLib;
 
 // ---------------------------------------------------------------------------------------
 // Opaque CUDA Driver API handles (64-bit LP64 Linux ABI)
@@ -407,7 +409,7 @@ pub fn prepare_ptx_bytes(ptx: &str) -> Result<Vec<u8>> {
 /// # Safety
 /// `sym` must be a valid non-null function address whose C ABI exactly matches `F`, and `F`
 /// must be a `Copy` function pointer type with the same size and alignment as `*mut c_void`.
-#[cfg(any(all(target_os = "linux", feature = "cuda"), test))]
+#[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
 pub(crate) unsafe fn cast_fn_ptr<F: Copy>(sym: *mut c_void) -> F {
     const {
         assert!(size_of::<F>() == size_of::<*mut c_void>());
@@ -419,126 +421,68 @@ pub(crate) unsafe fn cast_fn_ptr<F: Copy>(sym: *mut c_void) -> F {
 }
 
 // ---------------------------------------------------------------------------------------
-// OS-abstracted `DynLib` loader (`dlopen`/`dlsym`/`dlclose` on Linux; ready for Win32 LoadLibrary)
+// Dynamically resolved CUDA Driver API table (`libcuda.so.1` / `nvcuda.dll`)
 
-#[cfg(all(target_os = "linux", feature = "cuda"))]
-pub(crate) struct DynLib {
-    handle: *mut c_void,
-}
-
-#[cfg(all(target_os = "linux", feature = "cuda"))]
-impl DynLib {
-    const RTLD_NOW: c_int = 0x0002;
-    const RTLD_LOCAL: c_int = 0x0000;
-
-    /// Open a dynamic library by soname/filename without searching global symbol tables.
-    pub(crate) fn open(name: &core::ffi::CStr) -> Option<Self> {
-        #[link(name = "dl")]
-        unsafe extern "C" {
-            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-        }
-        // SAFETY: `name` is a valid NUL-terminated C string; `RTLD_NOW | RTLD_LOCAL` are valid
-        // POSIX `dlopen` flags. Returns null if the shared object cannot be loaded.
-        let handle = unsafe { dlopen(name.as_ptr(), Self::RTLD_NOW | Self::RTLD_LOCAL) };
-        (!handle.is_null()).then_some(Self { handle })
-    }
-
-    /// Resolve a symbol from this library and cast it to C-ABI function pointer `F`.
-    ///
-    /// # Safety
-    /// `F` must match the exact C ABI signature of `name` in the loaded shared library.
-    pub(crate) unsafe fn sym<F: Copy>(&self, name: &core::ffi::CStr) -> Option<F> {
-        #[link(name = "dl")]
-        unsafe extern "C" {
-            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-        }
-        // SAFETY: `self.handle` is a live `dlopen` handle and `name` is a valid C string.
-        let raw = unsafe { dlsym(self.handle, name.as_ptr()) };
-        if raw.is_null() {
-            return None;
-        }
-        // SAFETY: `raw` is non-null and caller guarantees `F` matches its C ABI signature.
-        Some(unsafe { cast_fn_ptr::<F>(raw) })
-    }
-
-    /// Retain the loaded library for the lifetime of the process without running `Drop`.
-    pub(crate) fn leak(self) {
-        core::mem::forget(self);
-    }
-}
-
-#[cfg(all(target_os = "linux", feature = "cuda"))]
-impl Drop for DynLib {
-    fn drop(&mut self) {
-        #[link(name = "dl")]
-        unsafe extern "C" {
-            fn dlclose(handle: *mut c_void) -> c_int;
-        }
-        if !self.handle.is_null() {
-            // SAFETY: `self.handle` was opened by `DynLib::open` and not leaked; closing on
-            // partial-resolve or init failure before any function pointers are exposed.
-            let _ = unsafe { dlclose(self.handle) };
-        }
-    }
-}
-
-/// Dynamically resolved `libcuda.so.1` entry points. Kept loaded for process lifetime.
-#[cfg(all(target_os = "linux", feature = "cuda"))]
+/// Dynamically resolved CUDA Driver API entry points (`extern "system"` matching `CUDAAPI`).
+/// Holds `_lib: DynLib` inside the process-lifetime `OnceLock<Result<Arc<CudaDriverApi>>>`
+/// so `dlclose`/`FreeLibrary` never unmaps live function pointers.
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub(crate) struct CudaDriverApi {
-    pub cu_init: unsafe extern "C" fn(c_uint) -> CUresult,
-    pub cu_driver_get_version: unsafe extern "C" fn(*mut c_int) -> CUresult,
-    pub cu_device_get_count: unsafe extern "C" fn(*mut c_int) -> CUresult,
-    pub cu_device_get: unsafe extern "C" fn(*mut CUdevice, c_int) -> CUresult,
-    pub cu_device_get_name: unsafe extern "C" fn(*mut c_char, c_int, CUdevice) -> CUresult,
-    pub cu_device_total_mem: unsafe extern "C" fn(*mut usize, CUdevice) -> CUresult,
-    pub cu_device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, CUdevice) -> CUresult,
-    pub cu_device_primary_ctx_retain: unsafe extern "C" fn(*mut CUcontext, CUdevice) -> CUresult,
-    pub cu_device_primary_ctx_release: unsafe extern "C" fn(CUdevice) -> CUresult,
-    pub cu_ctx_set_current: unsafe extern "C" fn(CUcontext) -> CUresult,
-    pub cu_ctx_synchronize: unsafe extern "C" fn() -> CUresult,
-    pub cu_mem_alloc: unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult,
-    pub cu_mem_free: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
-    pub cu_mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> CUresult,
-    pub cu_memset_d8_async: unsafe extern "C" fn(CUdeviceptr, u8, usize, CUstream) -> CUresult,
-    pub cu_memcpy_htod: unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUresult,
-    pub cu_memcpy_dtoh: unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult,
+    _lib: DynLib,
+    pub cu_init: unsafe extern "system" fn(c_uint) -> CUresult,
+    pub cu_driver_get_version: unsafe extern "system" fn(*mut c_int) -> CUresult,
+    pub cu_device_get_count: unsafe extern "system" fn(*mut c_int) -> CUresult,
+    pub cu_device_get: unsafe extern "system" fn(*mut CUdevice, c_int) -> CUresult,
+    pub cu_device_get_name: unsafe extern "system" fn(*mut c_char, c_int, CUdevice) -> CUresult,
+    pub cu_device_total_mem: unsafe extern "system" fn(*mut usize, CUdevice) -> CUresult,
+    pub cu_device_get_attribute: unsafe extern "system" fn(*mut c_int, c_int, CUdevice) -> CUresult,
+    pub cu_device_primary_ctx_retain: unsafe extern "system" fn(*mut CUcontext, CUdevice) -> CUresult,
+    pub cu_device_primary_ctx_release: unsafe extern "system" fn(CUdevice) -> CUresult,
+    pub cu_ctx_set_current: unsafe extern "system" fn(CUcontext) -> CUresult,
+    pub cu_ctx_synchronize: unsafe extern "system" fn() -> CUresult,
+    pub cu_mem_alloc: unsafe extern "system" fn(*mut CUdeviceptr, usize) -> CUresult,
+    pub cu_mem_free: unsafe extern "system" fn(CUdeviceptr) -> CUresult,
+    pub cu_mem_get_info: unsafe extern "system" fn(*mut usize, *mut usize) -> CUresult,
+    pub cu_memset_d8_async: unsafe extern "system" fn(CUdeviceptr, u8, usize, CUstream) -> CUresult,
+    pub cu_memcpy_htod: unsafe extern "system" fn(CUdeviceptr, *const c_void, usize) -> CUresult,
+    pub cu_memcpy_dtoh: unsafe extern "system" fn(*mut c_void, CUdeviceptr, usize) -> CUresult,
     pub cu_memcpy_htod_async:
-        unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult,
+        unsafe extern "system" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult,
     pub cu_memcpy_dtoh_async:
-        unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUresult,
+        unsafe extern "system" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUresult,
     pub cu_memcpy_dtod_async:
-        unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUresult,
-    pub cu_mem_alloc_host: unsafe extern "C" fn(*mut *mut c_void, usize) -> CUresult,
-    pub cu_mem_free_host: unsafe extern "C" fn(*mut c_void) -> CUresult,
-    pub cu_mem_host_register: unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CUresult,
-    pub cu_mem_host_unregister: unsafe extern "C" fn(*mut c_void) -> CUresult,
+        unsafe extern "system" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUresult,
+    pub cu_mem_alloc_host: unsafe extern "system" fn(*mut *mut c_void, usize) -> CUresult,
+    pub cu_mem_free_host: unsafe extern "system" fn(*mut c_void) -> CUresult,
+    pub cu_mem_host_register: unsafe extern "system" fn(*mut c_void, usize, c_uint) -> CUresult,
+    pub cu_mem_host_unregister: unsafe extern "system" fn(*mut c_void) -> CUresult,
     pub cu_mem_host_get_device_pointer:
-        unsafe extern "C" fn(*mut CUdeviceptr, *mut c_void, c_uint) -> CUresult,
-    pub cu_stream_create: unsafe extern "C" fn(*mut CUstream, c_uint) -> CUresult,
-    pub cu_stream_destroy: unsafe extern "C" fn(CUstream) -> CUresult,
-    pub cu_stream_synchronize: unsafe extern "C" fn(CUstream) -> CUresult,
-    pub cu_stream_query: unsafe extern "C" fn(CUstream) -> CUresult,
-    pub cu_stream_wait_event: unsafe extern "C" fn(CUstream, CUevent, c_uint) -> CUresult,
-    pub cu_event_create: unsafe extern "C" fn(*mut CUevent, c_uint) -> CUresult,
-    pub cu_event_destroy: unsafe extern "C" fn(CUevent) -> CUresult,
-    pub cu_event_record: unsafe extern "C" fn(CUevent, CUstream) -> CUresult,
-    pub cu_event_synchronize: unsafe extern "C" fn(CUevent) -> CUresult,
-    pub cu_event_query: unsafe extern "C" fn(CUevent) -> CUresult,
-    pub cu_event_elapsed_time: unsafe extern "C" fn(*mut f32, CUevent, CUevent) -> CUresult,
-    pub cu_module_load_data_ex: unsafe extern "C" fn(
+        unsafe extern "system" fn(*mut CUdeviceptr, *mut c_void, c_uint) -> CUresult,
+    pub cu_stream_create: unsafe extern "system" fn(*mut CUstream, c_uint) -> CUresult,
+    pub cu_stream_destroy: unsafe extern "system" fn(CUstream) -> CUresult,
+    pub cu_stream_synchronize: unsafe extern "system" fn(CUstream) -> CUresult,
+    pub cu_stream_query: unsafe extern "system" fn(CUstream) -> CUresult,
+    pub cu_stream_wait_event: unsafe extern "system" fn(CUstream, CUevent, c_uint) -> CUresult,
+    pub cu_event_create: unsafe extern "system" fn(*mut CUevent, c_uint) -> CUresult,
+    pub cu_event_destroy: unsafe extern "system" fn(CUevent) -> CUresult,
+    pub cu_event_record: unsafe extern "system" fn(CUevent, CUstream) -> CUresult,
+    pub cu_event_synchronize: unsafe extern "system" fn(CUevent) -> CUresult,
+    pub cu_event_query: unsafe extern "system" fn(CUevent) -> CUresult,
+    pub cu_event_elapsed_time: unsafe extern "system" fn(*mut f32, CUevent, CUevent) -> CUresult,
+    pub cu_module_load_data_ex: unsafe extern "system" fn(
         *mut CUmodule,
         *const c_void,
         c_uint,
         *mut c_int,
         *mut *mut c_void,
     ) -> CUresult,
-    pub cu_module_unload: unsafe extern "C" fn(CUmodule) -> CUresult,
+    pub cu_module_unload: unsafe extern "system" fn(CUmodule) -> CUresult,
     pub cu_module_get_function:
-        unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
-    pub cu_func_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, CUfunction) -> CUresult,
+        unsafe extern "system" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
+    pub cu_func_get_attribute: unsafe extern "system" fn(*mut c_int, c_int, CUfunction) -> CUresult,
     pub cu_func_get_param_info:
-        Option<unsafe extern "C" fn(CUfunction, usize, *mut usize, *mut usize) -> CUresult>,
-    pub cu_launch_kernel: unsafe extern "C" fn(
+        Option<unsafe extern "system" fn(CUfunction, usize, *mut usize, *mut usize) -> CUresult>,
+    pub cu_launch_kernel: unsafe extern "system" fn(
         CUfunction,
         c_uint,
         c_uint,
@@ -553,97 +497,148 @@ pub(crate) struct CudaDriverApi {
     ) -> CUresult,
     // Reserved for graph capture once graph resource retention lands (disabled in Slice C2).
     #[allow(dead_code)]
-    pub cu_stream_begin_capture: unsafe extern "C" fn(CUstream, c_int) -> CUresult,
+    pub cu_stream_begin_capture: unsafe extern "system" fn(CUstream, c_int) -> CUresult,
     #[allow(dead_code)]
-    pub cu_stream_end_capture: unsafe extern "C" fn(CUstream, *mut CUgraph) -> CUresult,
-    pub cu_stream_is_capturing: unsafe extern "C" fn(CUstream, *mut c_int) -> CUresult,
-    pub cu_graph_create: unsafe extern "C" fn(*mut CUgraph, c_uint) -> CUresult,
-    pub cu_graph_destroy: unsafe extern "C" fn(CUgraph) -> CUresult,
+    pub cu_stream_end_capture: unsafe extern "system" fn(CUstream, *mut CUgraph) -> CUresult,
+    pub cu_stream_is_capturing: unsafe extern "system" fn(CUstream, *mut c_int) -> CUresult,
+    pub cu_graph_create: unsafe extern "system" fn(*mut CUgraph, c_uint) -> CUresult,
+    pub cu_graph_destroy: unsafe extern "system" fn(CUgraph) -> CUresult,
     pub cu_graph_instantiate_with_flags:
-        Option<unsafe extern "C" fn(*mut CUgraphExec, CUgraph, u64) -> CUresult>,
+        Option<unsafe extern "system" fn(*mut CUgraphExec, CUgraph, u64) -> CUresult>,
     pub cu_graph_instantiate_v2: Option<
-        unsafe extern "C" fn(*mut CUgraphExec, CUgraph, *mut CUgraphNode, *mut c_char, usize) -> CUresult,
+        unsafe extern "system" fn(*mut CUgraphExec, CUgraph, *mut CUgraphNode, *mut c_char, usize) -> CUresult,
     >,
-    pub cu_graph_launch: unsafe extern "C" fn(CUgraphExec, CUstream) -> CUresult,
-    pub cu_graph_exec_destroy: unsafe extern "C" fn(CUgraphExec) -> CUresult,
+    pub cu_graph_launch: unsafe extern "system" fn(CUgraphExec, CUstream) -> CUresult,
+    pub cu_graph_exec_destroy: unsafe extern "system" fn(CUgraphExec) -> CUresult,
 }
 
-#[cfg(all(target_os = "linux", feature = "cuda"))]
-// SAFETY: `CudaDriverApi` contains only immutable C function pointers into a permanently loaded
-// `libcuda.so.1` shared object; CUDA Driver API entry points are safe to invoke from any thread.
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+// SAFETY: `CudaDriverApi` holds only immutable function pointers and its retained `DynLib`
+// inside a process-lifetime `OnceLock<Result<Arc<CudaDriverApi>>>`.
 unsafe impl Send for CudaDriverApi {}
 
-#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 // SAFETY: Same as `Send` above: immutable function-pointer table with no interior mutability.
 unsafe impl Sync for CudaDriverApi {}
 
-#[cfg(all(target_os = "linux", feature = "cuda"))]
-fn load_driver_api() -> Result<CudaDriverApi> {
-    let lib = DynLib::open(c"libcuda.so.1").ok_or(Error::NoDevice)?;
-    let resolve = || -> Option<CudaDriverApi> {
-        // SAFETY: `lib` is an open `libcuda.so.1` handle and each signature matches CUDA
-        // Driver API (`cuda.h` v12+ LP64 Linux ABI).
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+fn load_driver_api() -> Result<std::sync::Arc<CudaDriverApi>> {
+    let lib = DynLib::open_cuda_driver().ok_or(Error::NoDevice)?;
+    let resolve = |lib: DynLib| -> Option<CudaDriverApi> {
+        // SAFETY: `lib` is an open `libcuda.so.1` / `nvcuda.dll` handle and each signature matches
+        // the CUDA Driver API (`cuda.h` v12+ 64-bit ABI, `extern "system"`).
         unsafe {
-            let api = CudaDriverApi {
-                cu_init: lib.sym(c"cuInit")?,
-                cu_driver_get_version: lib.sym(c"cuDriverGetVersion")?,
-                cu_device_get_count: lib.sym(c"cuDeviceGetCount")?,
-                cu_device_get: lib.sym(c"cuDeviceGet")?,
-                cu_device_get_name: lib.sym(c"cuDeviceGetName")?,
-                cu_device_total_mem: lib.sym(c"cuDeviceTotalMem_v2")?,
-                cu_device_get_attribute: lib.sym(c"cuDeviceGetAttribute")?,
-                cu_device_primary_ctx_retain: lib.sym(c"cuDevicePrimaryCtxRetain")?,
-                cu_device_primary_ctx_release: lib.sym(c"cuDevicePrimaryCtxRelease_v2")?,
-                cu_ctx_set_current: lib.sym(c"cuCtxSetCurrent")?,
-                cu_ctx_synchronize: lib.sym(c"cuCtxSynchronize")?,
-                cu_mem_alloc: lib.sym(c"cuMemAlloc_v2")?,
-                cu_mem_free: lib.sym(c"cuMemFree_v2")?,
-                cu_mem_get_info: lib.sym(c"cuMemGetInfo_v2")?,
-                cu_memset_d8_async: lib.sym(c"cuMemsetD8Async")?,
-                cu_memcpy_htod: lib.sym(c"cuMemcpyHtoD_v2")?,
-                cu_memcpy_dtoh: lib.sym(c"cuMemcpyDtoH_v2")?,
-                cu_memcpy_htod_async: lib.sym(c"cuMemcpyHtoDAsync_v2")?,
-                cu_memcpy_dtoh_async: lib.sym(c"cuMemcpyDtoHAsync_v2")?,
-                cu_memcpy_dtod_async: lib.sym(c"cuMemcpyDtoDAsync_v2")?,
-                cu_mem_alloc_host: lib.sym(c"cuMemAllocHost_v2")?,
-                cu_mem_free_host: lib.sym(c"cuMemFreeHost")?,
-                cu_mem_host_register: lib.sym(c"cuMemHostRegister_v2")?,
-                cu_mem_host_unregister: lib.sym(c"cuMemHostUnregister")?,
-                cu_mem_host_get_device_pointer: lib.sym(c"cuMemHostGetDevicePointer_v2")?,
-                cu_stream_create: lib.sym(c"cuStreamCreate")?,
-                cu_stream_destroy: lib.sym(c"cuStreamDestroy_v2")?,
-                cu_stream_synchronize: lib.sym(c"cuStreamSynchronize")?,
-                cu_stream_query: lib.sym(c"cuStreamQuery")?,
-                cu_stream_wait_event: lib.sym(c"cuStreamWaitEvent")?,
-                cu_event_create: lib.sym(c"cuEventCreate")?,
-                cu_event_destroy: lib.sym(c"cuEventDestroy_v2")?,
-                cu_event_record: lib.sym(c"cuEventRecord")?,
-                cu_event_synchronize: lib.sym(c"cuEventSynchronize")?,
-                cu_event_query: lib.sym(c"cuEventQuery")?,
-                cu_event_elapsed_time: lib.sym(c"cuEventElapsedTime")?,
-                cu_module_load_data_ex: lib.sym(c"cuModuleLoadDataEx")?,
-                cu_module_unload: lib.sym(c"cuModuleUnload")?,
-                cu_module_get_function: lib.sym(c"cuModuleGetFunction")?,
-                cu_func_get_attribute: lib.sym(c"cuFuncGetAttribute")?,
-                cu_func_get_param_info: lib.sym(c"cuFuncGetParamInfo"),
-                cu_launch_kernel: lib.sym(c"cuLaunchKernel")?,
-                cu_stream_begin_capture: lib.sym(c"cuStreamBeginCapture_v2")?,
-                cu_stream_end_capture: lib.sym(c"cuStreamEndCapture")?,
-                cu_stream_is_capturing: lib.sym(c"cuStreamIsCapturing")?,
-                cu_graph_create: lib.sym(c"cuGraphCreate")?,
-                cu_graph_destroy: lib.sym(c"cuGraphDestroy")?,
-                cu_graph_instantiate_with_flags: lib.sym(c"cuGraphInstantiateWithFlags"),
-                cu_graph_instantiate_v2: lib.sym(c"cuGraphInstantiate_v2"),
-                cu_graph_launch: lib.sym(c"cuGraphLaunch")?,
-                cu_graph_exec_destroy: lib.sym(c"cuGraphExecDestroy")?,
-            };
-            if api.cu_graph_instantiate_with_flags.is_none() && api.cu_graph_instantiate_v2.is_none() {
+            let cu_init = lib.sym(c"cuInit")?;
+            let cu_driver_get_version = lib.sym(c"cuDriverGetVersion")?;
+            let cu_device_get_count = lib.sym(c"cuDeviceGetCount")?;
+            let cu_device_get = lib.sym(c"cuDeviceGet")?;
+            let cu_device_get_name = lib.sym(c"cuDeviceGetName")?;
+            let cu_device_total_mem = lib.sym(c"cuDeviceTotalMem_v2")?;
+            let cu_device_get_attribute = lib.sym(c"cuDeviceGetAttribute")?;
+            let cu_device_primary_ctx_retain = lib.sym(c"cuDevicePrimaryCtxRetain")?;
+            let cu_device_primary_ctx_release = lib.sym(c"cuDevicePrimaryCtxRelease_v2")?;
+            let cu_ctx_set_current = lib.sym(c"cuCtxSetCurrent")?;
+            let cu_ctx_synchronize = lib.sym(c"cuCtxSynchronize")?;
+            let cu_mem_alloc = lib.sym(c"cuMemAlloc_v2")?;
+            let cu_mem_free = lib.sym(c"cuMemFree_v2")?;
+            let cu_mem_get_info = lib.sym(c"cuMemGetInfo_v2")?;
+            let cu_memset_d8_async = lib.sym(c"cuMemsetD8Async")?;
+            let cu_memcpy_htod = lib.sym(c"cuMemcpyHtoD_v2")?;
+            let cu_memcpy_dtoh = lib.sym(c"cuMemcpyDtoH_v2")?;
+            let cu_memcpy_htod_async = lib.sym(c"cuMemcpyHtoDAsync_v2")?;
+            let cu_memcpy_dtoh_async = lib.sym(c"cuMemcpyDtoHAsync_v2")?;
+            let cu_memcpy_dtod_async = lib.sym(c"cuMemcpyDtoDAsync_v2")?;
+            let cu_mem_alloc_host = lib.sym(c"cuMemAllocHost_v2")?;
+            let cu_mem_free_host = lib.sym(c"cuMemFreeHost")?;
+            let cu_mem_host_register = lib.sym(c"cuMemHostRegister_v2")?;
+            let cu_mem_host_unregister = lib.sym(c"cuMemHostUnregister")?;
+            let cu_mem_host_get_device_pointer = lib.sym(c"cuMemHostGetDevicePointer_v2")?;
+            let cu_stream_create = lib.sym(c"cuStreamCreate")?;
+            let cu_stream_destroy = lib.sym(c"cuStreamDestroy_v2")?;
+            let cu_stream_synchronize = lib.sym(c"cuStreamSynchronize")?;
+            let cu_stream_query = lib.sym(c"cuStreamQuery")?;
+            let cu_stream_wait_event = lib.sym(c"cuStreamWaitEvent")?;
+            let cu_event_create = lib.sym(c"cuEventCreate")?;
+            let cu_event_destroy = lib.sym(c"cuEventDestroy_v2")?;
+            let cu_event_record = lib.sym(c"cuEventRecord")?;
+            let cu_event_synchronize = lib.sym(c"cuEventSynchronize")?;
+            let cu_event_query = lib.sym(c"cuEventQuery")?;
+            let cu_event_elapsed_time = lib.sym(c"cuEventElapsedTime")?;
+            let cu_module_load_data_ex = lib.sym(c"cuModuleLoadDataEx")?;
+            let cu_module_unload = lib.sym(c"cuModuleUnload")?;
+            let cu_module_get_function = lib.sym(c"cuModuleGetFunction")?;
+            let cu_func_get_attribute = lib.sym(c"cuFuncGetAttribute")?;
+            let cu_func_get_param_info = lib.sym(c"cuFuncGetParamInfo");
+            let cu_launch_kernel = lib.sym(c"cuLaunchKernel")?;
+            let cu_stream_begin_capture = lib.sym(c"cuStreamBeginCapture_v2")?;
+            let cu_stream_end_capture = lib.sym(c"cuStreamEndCapture")?;
+            let cu_stream_is_capturing = lib.sym(c"cuStreamIsCapturing")?;
+            let cu_graph_create = lib.sym(c"cuGraphCreate")?;
+            let cu_graph_destroy = lib.sym(c"cuGraphDestroy")?;
+            let cu_graph_instantiate_with_flags = lib.sym(c"cuGraphInstantiateWithFlags");
+            let cu_graph_instantiate_v2 = lib.sym(c"cuGraphInstantiate_v2");
+            let cu_graph_launch = lib.sym(c"cuGraphLaunch")?;
+            let cu_graph_exec_destroy = lib.sym(c"cuGraphExecDestroy")?;
+            if cu_graph_instantiate_with_flags.is_none() && cu_graph_instantiate_v2.is_none() {
                 return None;
             }
-            Some(api)
+            Some(CudaDriverApi {
+                _lib: lib,
+                cu_init,
+                cu_driver_get_version,
+                cu_device_get_count,
+                cu_device_get,
+                cu_device_get_name,
+                cu_device_total_mem,
+                cu_device_get_attribute,
+                cu_device_primary_ctx_retain,
+                cu_device_primary_ctx_release,
+                cu_ctx_set_current,
+                cu_ctx_synchronize,
+                cu_mem_alloc,
+                cu_mem_free,
+                cu_mem_get_info,
+                cu_memset_d8_async,
+                cu_memcpy_htod,
+                cu_memcpy_dtoh,
+                cu_memcpy_htod_async,
+                cu_memcpy_dtoh_async,
+                cu_memcpy_dtod_async,
+                cu_mem_alloc_host,
+                cu_mem_free_host,
+                cu_mem_host_register,
+                cu_mem_host_unregister,
+                cu_mem_host_get_device_pointer,
+                cu_stream_create,
+                cu_stream_destroy,
+                cu_stream_synchronize,
+                cu_stream_query,
+                cu_stream_wait_event,
+                cu_event_create,
+                cu_event_destroy,
+                cu_event_record,
+                cu_event_synchronize,
+                cu_event_query,
+                cu_event_elapsed_time,
+                cu_module_load_data_ex,
+                cu_module_unload,
+                cu_module_get_function,
+                cu_func_get_attribute,
+                cu_func_get_param_info,
+                cu_launch_kernel,
+                cu_stream_begin_capture,
+                cu_stream_end_capture,
+                cu_stream_is_capturing,
+                cu_graph_create,
+                cu_graph_destroy,
+                cu_graph_instantiate_with_flags,
+                cu_graph_instantiate_v2,
+                cu_graph_launch,
+                cu_graph_exec_destroy,
+            })
         }
     };
-    let Some(api) = resolve() else {
+    let Some(api) = resolve(lib) else {
         return Err(Error::NoDevice);
     };
     // SAFETY: `cuInit(0)` has no pointer arguments and initializes the CUDA Driver API.
@@ -651,16 +646,16 @@ fn load_driver_api() -> Result<CudaDriverApi> {
     if status != CUDA_SUCCESS {
         return Err(Error::NoDevice);
     }
-    lib.leak();
-    Ok(api)
+    Ok(std::sync::Arc::new(api))
 }
 
 /// Access the lazily initialized CUDA Driver API table (process-wide singleton).
-#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub(crate) fn driver() -> Result<&'static CudaDriverApi> {
-    static DRIVER: std::sync::OnceLock<Result<CudaDriverApi>> = std::sync::OnceLock::new();
+    static DRIVER: std::sync::OnceLock<Result<std::sync::Arc<CudaDriverApi>>> =
+        std::sync::OnceLock::new();
     match DRIVER.get_or_init(load_driver_api) {
-        Ok(api) => Ok(api),
+        Ok(api) => Ok(api.as_ref()),
         Err(e) => Err(e.clone()),
     }
 }

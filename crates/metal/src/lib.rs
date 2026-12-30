@@ -33,27 +33,36 @@
 
 #[cfg(not(any(
     target_os = "macos",
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))
+    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")
 )))]
-compile_error!("the Linux CPU stub requires glibc on x86_64 or aarch64");
+compile_error!("supported targets: macOS, glibc Linux (x86_64/aarch64), and Windows x86_64-msvc");
 
 #[cfg(target_os = "macos")]
 mod block;
 #[cfg(target_os = "macos")]
 mod clonefile;
 pub mod cuda;
+#[cfg(unix)]
 mod dir_ops;
+#[cfg(unix)]
 mod file_lock;
 #[cfg(target_os = "macos")]
 mod file_nocache;
+#[doc(hidden)]
+pub mod fs_ops;
 #[cfg(target_os = "macos")]
 pub mod host;
 #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[path = "host_linux.rs"]
 pub mod host;
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[path = "host_windows.rs"]
+pub mod host;
 mod neon;
 #[cfg(target_os = "macos")]
 mod objc;
+#[cfg(unix)]
 mod posix_consts;
 #[cfg(target_os = "macos")]
 mod power_thermal;
@@ -65,12 +74,17 @@ pub mod test_alloc;
 #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[path = "sys_linux.rs"]
 pub mod sys;
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[path = "sys_windows.rs"]
+pub mod sys;
+#[cfg(any(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"), test))]
+mod win32_abi;
 
-pub use file_lock::{FileLock, FileLockKind, nofile_limit};
 pub use neon::xor_popcount;
+pub use sys::{FileLock, FileLockKind, nofile_limit};
 #[cfg(target_os = "macos")]
 pub use file_nocache::set_file_nocache;
-#[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(target_os = "macos"))]
 pub use sys::set_file_nocache;
 
 #[cfg(target_os = "macos")]
@@ -436,15 +450,15 @@ mod command;
 mod compile;
 #[cfg(target_os = "macos")]
 mod device;
-#[cfg(all(target_os = "linux", not(feature = "cuda"), target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 mod linux_stub;
 
 pub use buffer::{HOSTMEM_LIVE, HOSTMEM_MAPPED_LIVE, HostMem, ReadOnlyMap};
 #[cfg(target_os = "macos")]
 pub use device::PipelineArchive;
-#[cfg(all(target_os = "linux", not(feature = "cuda"), target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 pub use linux_stub::*;
-#[cfg(all(target_os = "linux", feature = "cuda", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use cuda::{
     BinaryArchive, Buffer, CommandBuffer, CommandQueue, CompileOptions, ComputeEncoder,
     ComputePipeline, Device, Function, Library, PipelineArchive, autorelease_pool,

@@ -7,11 +7,11 @@ use crate::cli::config::{self, CliOverrides};
 use crate::cli::models;
 use kernels::metal::host::{self, HostError, PidRusage};
 use rustymetal::json::Json;
+use kernels::metal::sys::fs::{OpenNofollowOptions, create_dir_private, set_file_mode, set_mode};
 use rustymetal::preflight;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +26,6 @@ use state_json::state_json_fields;
 pub const EXPECTED_PROC_NAME: &str = "rustymetal";
 const DEFAULT_STOP_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_LOG_LINES: usize = 50;
-use kernels::metal::sys::O_NOFOLLOW;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -231,13 +230,10 @@ fn ensure_state_dir(dir: &Path) -> Result<(), String> {
             return Err(format!("daemon: unsafe state directory {}", dir.display()));
         }
     } else {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
+        create_dir_private(dir, true)
             .map_err(|e| format!("daemon: cannot create {}: {e}", dir.display()))?;
     }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+    set_mode(dir, 0o700)
         .map_err(|e| format!("daemon: cannot chmod 0700 {}: {e}", dir.display()))
 }
 
@@ -249,9 +245,9 @@ fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
     let tmp = parent.join(format!(".{name}.tmp.{}.{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
-    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(O_NOFOLLOW).open(&tmp)
+    let mut f = OpenNofollowOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)
         .map_err(|e| format!("daemon: cannot create {}: {e}", tmp.display()))?;
-    let res = f.set_permissions(fs::Permissions::from_mode(0o600)).and_then(|()| f.write_all(bytes)).and_then(|()| f.sync_all());
+    let res = set_file_mode(&f, 0o600).and_then(|()| f.write_all(bytes)).and_then(|()| f.sync_all());
     drop(f);
     if let Err(e) = res {
         let _ = fs::remove_file(&tmp);
@@ -267,9 +263,9 @@ pub fn open_log_file(dir: &Path) -> Result<fs::File, String> {
     if fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!("daemon: refusing symlink log file {}", log_path.display()));
     }
-    let f = OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(O_NOFOLLOW).open(&log_path)
+    let f = OpenNofollowOptions::new().create(true).append(true).mode(0o600).open(&log_path)
         .map_err(|e| format!("daemon: cannot open {}: {e}", log_path.display()))?;
-    f.set_permissions(fs::Permissions::from_mode(0o600))
+    set_file_mode(&f, 0o600)
         .map_err(|e| format!("daemon: cannot chmod 0600 {}: {e}", log_path.display()))?;
     Ok(f)
 }

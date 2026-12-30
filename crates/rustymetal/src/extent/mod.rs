@@ -114,10 +114,9 @@ pub use trainer::{
 
 use crate::sha256::Sha256;
 use crate::{Error, Result};
-use kernels::metal::sys::{ERRNO_ELOOP, O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK};
-use std::fs::{File, OpenOptions};
+use kernels::metal::sys::fs::{is_nofollow_err, open_nofollow};
+use std::fs::File;
 use std::io::Read as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 /// Domain-separated document SHA-256 (`Sha256("rustymetal.extent.doc.v1" || len_u64_le || raw_utf8)`).
@@ -311,17 +310,13 @@ pub fn open_nofollow_regular(path: &Path) -> Result<File> {
     if sm.file_type().is_symlink() || !sm.file_type().is_file() {
         return Err(unsafe_path_err(path));
     }
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        .open(path)
-        .map_err(|e| {
-            if e.raw_os_error() == Some(ERRNO_ELOOP) {
-                unsafe_path_err(path)
-            } else {
-                Error::Io(format!("extent: {}: {e}", path.display()))
-            }
-        })?;
+    let f = open_nofollow(path).map_err(|e| {
+        if is_nofollow_err(&e) {
+            unsafe_path_err(path)
+        } else {
+            Error::Io(format!("extent: {}: {e}", path.display()))
+        }
+    })?;
     let fm = f
         .metadata()
         .map_err(|e| Error::Io(format!("extent: {}: {e}", path.display())))?;

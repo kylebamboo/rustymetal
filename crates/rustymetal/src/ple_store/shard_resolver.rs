@@ -8,7 +8,6 @@ use crate::gguf::{ArrayValue, GgmlType, Gguf, TensorInfo, Value};
 use crate::offload::{OffloadOptions, OffloadWeightFormat};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
-use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
 const DEFAULT_ENGRAM_MULTIPLIERS: [u64; 9] = [
@@ -81,7 +80,7 @@ pub fn validate_ple_scale(g: &Gguf, scale_name: &str, weight_ty: GgmlType) -> Re
             let (_, shard_path, abs_off) = g.tensor_file_offset(scale_name)?;
             let f = std::fs::File::open(shard_path).map_err(|e| Error::Io(format!("{}: {e}", shard_path.display())))?;
             let mut buf = [0u8; 4];
-            f.read_exact_at(&mut buf, abs_off as u64).map_err(|e| Error::Io(format!("{}: {e}", shard_path.display())))?;
+            kernels::metal::sys::fs::read_exact_at(&f, &mut buf, abs_off as u64).map_err(|e| Error::Io(format!("{}: {e}", shard_path.display())))?;
             let sc = f32::from_le_bytes(buf);
             if !sc.is_finite() {
                 return Err(Error::Format(format!("{scale_name} must be finite F32 [1], got {:?} {}", st.shape(), st.ty.name())));

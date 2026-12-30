@@ -13,12 +13,15 @@ use crate::nn::encoder_wsp::feed_gguf_header_provenance;
 use crate::nn::{EncoderWspArch, EncoderWspModel, EncoderWspTargetKind};
 use crate::sha256::Sha256;
 use crate::{Dtype, Error, Result};
-use kernels::metal::sys::{ERRNO_ENOSYS, ERRNO_ENOTSUP, O_NOFOLLOW};
+use kernels::metal::sys::fs::{
+    FileId, OpenNofollowOptions, ensure_writable, file_id, is_clone_fallback_err,
+    open_dir_nofollow, path_file_id, path_file_id_nofollow, rename_replacing, sync_dir,
+    write_all_at,
+};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::CString;
-use std::fs::{File, Metadata, OpenOptions, Permissions};
+use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,15 +31,14 @@ static ENC_PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct StagedGuard {
     path: PathBuf,
-    dev: u64,
-    ino: u64,
+    id: FileId,
     armed: bool,
 }
 
 impl StagedGuard {
-    fn new(path: PathBuf, md: &Metadata) -> Self { Self { path, dev: md.dev(), ino: md.ino(), armed: true } }
+    fn new(path: PathBuf, id: FileId) -> Self { Self { path, id, armed: true } }
     fn still_ours(&self) -> bool {
-        std::fs::symlink_metadata(&self.path).is_ok_and(|md| md.dev() == self.dev && md.ino() == self.ino)
+        path_file_id_nofollow(&self.path).is_ok_and(|id| id == self.id)
     }
     fn disarm(&mut self) { self.armed = false; }
 }
@@ -55,10 +57,6 @@ struct EncoderPatchSpan {
     storage: Arc<Storage>,
     narrow_f32_to_f16: bool,
     disk_bytes: usize,
-}
-
-fn is_cow_fallback_errno(err: &std::io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(1 | 13 | 18 | 22) | Some(ERRNO_ENOTSUP) | Some(ERRNO_ENOSYS))
 }
 
 fn random_hex() -> String {
@@ -143,7 +141,7 @@ fn write_narrowed_f16_span(file: &File, sp: &EncoderPatchSpan, io_staged: impl F
         let take = (sp.elem_count - done).min(f32_buf.len());
         sp.storage.buffer().read::<u32>(sp.w_byte_off + done * 4, &mut f32_buf[..take])?;
         narrow_f32_chunk_to_f16(&sp.name, done, &f32_buf[..take], &mut f16_bytes)?;
-        file.write_all_at(&f16_bytes, f_off).map_err(&io_staged)?;
+        write_all_at(file, &f16_bytes, f_off).map_err(&io_staged)?;
         f_off += f16_bytes.len() as u64;
         written += f16_bytes.len() as u64;
         done += take;
@@ -169,7 +167,7 @@ fn stream_copy_8mib(src: &mut File, src_path: &Path, expected_len: u64, dst: &mu
 fn open_and_validate_export_paths(base_gguf: &Path, out_gguf: &Path) -> Result<(PathBuf, File, PathBuf, PathBuf)> {
     let base_canon = std::fs::canonicalize(base_gguf).map_err(|e| Error::Io(format!("{}: {e}", base_gguf.display())))?;
     let src_file = crate::filemap::open_file_nonblocking(&base_canon).map_err(|e| Error::Io(format!("{}: {e}", base_canon.display())))?;
-    let base_md = src_file.metadata().map_err(|e| Error::Io(format!("{}: {e}", base_canon.display())))?;
+    let base_id = file_id(&src_file).map_err(|e| Error::Io(format!("{}: {e}", base_canon.display())))?;
     if out_gguf.to_string_lossy().ends_with('/') {
         return Err(Error::InvalidArgument(format!("save_patched_encoder_gguf_cow: out_gguf ({}) is a directory, expected a file path", out_gguf.display())));
     }
@@ -187,7 +185,7 @@ fn open_and_validate_export_paths(base_gguf: &Path, out_gguf: &Path) -> Result<(
         if out_md.is_dir() {
             return Err(Error::InvalidArgument(format!("save_patched_encoder_gguf_cow: out_gguf ({}) is a directory, expected a file path", out_gguf.display())));
         }
-        if base_md.dev() == out_md.dev() && base_md.ino() == out_md.ino() {
+        if path_file_id(&out_resolved).is_ok_and(|id| id == base_id) {
             return Err(Error::InvalidArgument(format!("save_patched_encoder_gguf_cow: refusing in-place overwrite: out_gguf ({}) resolves to base_gguf ({})", out_gguf.display(), base_gguf.display())));
         }
     }
@@ -338,7 +336,7 @@ pub fn save_patched_encoder_gguf_cow_with_hook<M: EncoderWspModel>(
         hook()?;
     }
 
-    let out_dir_fd = File::open(&out_parent);
+    let out_dir_fd = open_dir_nofollow(&out_parent);
     let rand16 = random_hex();
     let pid = std::process::id();
     let mut scratch = vec![0u8; CHUNK_BYTES];
@@ -349,7 +347,7 @@ pub fn save_patched_encoder_gguf_cow_with_hook<M: EncoderWspModel>(
         let fname = format!(".rxwsp-enc-{rand16}-{pid}-{seq}.partial");
         let staged = out_parent.join(&fname);
         let cow_attempt: std::io::Result<()> = if force_stream_fallback {
-            Err(std::io::Error::from_raw_os_error(ERRNO_ENOTSUP))
+            Err(std::io::Error::new(ErrorKind::Unsupported, "forced stream fallback"))
         } else {
             match &out_dir_fd {
                 Ok(dir_fd) => {
@@ -358,14 +356,17 @@ pub fn save_patched_encoder_gguf_cow_with_hook<M: EncoderWspModel>(
                     })?;
                     kernels::metal::sys::clone_file_exclusive(&src_file, dir_fd, &c_fname)
                 }
-                Err(e) if is_cow_fallback_errno(e) => Err(std::io::Error::from_raw_os_error(e.raw_os_error().unwrap_or(13))),
+                Err(e) if is_clone_fallback_err(e) => {
+                    Err(std::io::Error::new(ErrorKind::Unsupported, e.to_string()))
+                }
                 Err(e) => return Err(Error::Io(format!("{}: {e}", out_parent.display()))),
             }
         };
         match cow_attempt {
             Ok(()) => {
                 let md = std::fs::symlink_metadata(&staged).map_err(|e| Error::Io(format!("{}: {e}", staged.display())))?;
-                let guard = StagedGuard::new(staged.clone(), &md);
+                let fid = path_file_id_nofollow(&staged).map_err(|e| Error::Io(format!("{}: {e}", staged.display())))?;
+                let guard = StagedGuard::new(staged.clone(), fid);
                 if !md.file_type().is_file() || md.file_type().is_symlink() {
                     return Err(Error::Io(format!("{}: cloned partial is not a regular file", staged.display())));
                 }
@@ -376,17 +377,17 @@ pub fn save_patched_encoder_gguf_cow_with_hook<M: EncoderWspModel>(
                 break;
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(os_err) if is_cow_fallback_errno(&os_err) => {
+            Err(os_err) if is_clone_fallback_err(&os_err) => {
                 eprintln!(
                     "warning: save_patched_encoder_gguf_cow: APFS CoW clone unavailable ({os_err}); falling back to 8 MiB streaming copy"
                 );
-                let mut f = match OpenOptions::new().write(true).create_new(true).custom_flags(O_NOFOLLOW).open(&staged) {
+                let mut f = match OpenNofollowOptions::new().write(true).create_new(true).open(&staged) {
                     Ok(f) => f,
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(Error::Io(format!("{}: {e}", staged.display()))),
                 };
-                let md = f.metadata().map_err(|e| Error::Io(format!("{}: {e}", staged.display())))?;
-                let guard = StagedGuard::new(staged.clone(), &md);
+                let fid = file_id(&f).map_err(|e| Error::Io(format!("{}: {e}", staged.display())))?;
+                let guard = StagedGuard::new(staged.clone(), fid);
                 stream_copy_8mib(&mut src_file, &base_canon, src_len, &mut f, &staged, &mut scratch)?;
                 drop(f);
                 staged_opt = Some((staged, guard, false));
@@ -402,11 +403,8 @@ pub fn save_patched_encoder_gguf_cow_with_hook<M: EncoderWspModel>(
     drop(out_dir_fd);
 
     let io_staged = |e: std::io::Error| Error::Io(format!("{}: {e}", staged.display()));
-    let mode = std::fs::symlink_metadata(&staged).map_err(io_staged)?.mode();
-    if mode & 0o200 == 0 {
-        std::fs::set_permissions(&staged, Permissions::from_mode(mode | 0o200)).map_err(io_staged)?;
-    }
-    let file = OpenOptions::new().read(true).write(true).custom_flags(O_NOFOLLOW).open(&staged).map_err(io_staged)?;
+    ensure_writable(&staged).map_err(io_staged)?;
+    let file = OpenNofollowOptions::new().read(true).write(true).open(&staged).map_err(io_staged)?;
     if !guard.still_ours() {
         return Err(Error::Io(format!("{}: staged partial was replaced", staged.display())));
     }
@@ -422,7 +420,7 @@ pub fn save_patched_encoder_gguf_cow_with_hook<M: EncoderWspModel>(
             while rem > 0 {
                 let take = rem.min(scratch.len());
                 sp.storage.buffer().read::<u8>(w_off, &mut scratch[..take])?;
-                file.write_all_at(&scratch[..take], f_off).map_err(io_staged)?;
+                write_all_at(&file, &scratch[..take], f_off).map_err(io_staged)?;
                 w_off += take;
                 f_off += take as u64;
                 rem -= take;
@@ -435,13 +433,9 @@ pub fn save_patched_encoder_gguf_cow_with_hook<M: EncoderWspModel>(
     if !guard.still_ours() {
         return Err(Error::Io(format!("{}: staged partial was replaced before publish", staged.display())));
     }
-    std::fs::rename(&staged, &out_resolved).map_err(|e| {
-        Error::Io(format!("{} -> {}: {e}", staged.display(), out_resolved.display()))
-    })?;
+    rename_replacing(&staged, &out_resolved)?;
     guard.disarm();
-    if let Ok(dir_fd) = File::open(&out_parent) {
-        let _ = dir_fd.sync_all();
-    }
+    let _ = sync_dir(&out_parent);
 
     Ok(CowGgufExportSummary { used_cow, bytes_written, tensors_patched })
 }

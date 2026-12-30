@@ -6,9 +6,8 @@ use crate::lora::{CONFIG_FILE, LoraAdapter, OPTIMIZER_STATE_FILE, TRAINER_STATE_
 use crate::safetensors::{MAX_HEADER_BYTES, dtype_name};
 use crate::sha256::Sha256;
 use crate::{Array, Error, Result};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufWriter, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,7 +17,10 @@ pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 /// Streaming `BufWriter` buffer size (`<= 8 MiB`, eliminating 2x host-RAM spikes).
 const STREAM_BUF_BYTES: usize = 4 * 1024 * 1024;
 
-use kernels::metal::sys::{ERRNO_ELOOP, O_NOFOLLOW};
+use kernels::metal::sys::fs::{
+    OpenNofollowOptions, file_id, is_nofollow_err, open_dir_nofollow, open_nofollow,
+    path_file_id_nofollow, rename_replacing, sync_dir_file,
+};
 
 static STAGED_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -41,18 +43,18 @@ pub(super) fn normalize_lexical_path(path: &Path) -> PathBuf {
     PathBuf::from_iter(path.components())
 }
 
-/// Open an existing real directory (`O_NOFOLLOW`, verified `is_dir()`) and call `sync_all()`.
+/// Open an existing real directory (`O_NOFOLLOW`, verified `is_dir()`) and flush directory metadata.
 pub(super) fn sync_dir(dir: &Path) -> Result<()> {
     let dir = normalize_lexical_path(dir);
     ensure_safe_existing_dir(&dir)?;
-    let dir_fd = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(&dir).map_err(|e| {
-        if e.raw_os_error() == Some(ERRNO_ELOOP) { unsafe_dir(&dir) } else { io_err(&dir, e) }
+    let dir_fd = open_dir_nofollow(&dir).map_err(|e| {
+        if is_nofollow_err(&e) { unsafe_dir(&dir) } else { io_err(&dir, e) }
     })?;
     let fmd = dir_fd.metadata().map_err(|e| io_err(&dir, e))?;
     if !fmd.is_dir() {
         return Err(unsafe_dir(&dir));
     }
-    dir_fd.sync_all().map_err(|e| io_err(&dir, e))
+    sync_dir_file(&dir_fd).map_err(|e| io_err(&dir, e))
 }
 
 /// Verify an existing directory is a real directory (not a symlink or non-directory).
@@ -127,9 +129,9 @@ pub(super) fn open_safe_regular_file(path: &Path) -> Result<File> {
     if md.file_type().is_symlink() || !md.is_file() {
         return Err(unsafe_file(path));
     }
-    let file = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(path).map_err(|e| {
-        if e.raw_os_error() == Some(ERRNO_ELOOP) {
-            // ELOOP from O_NOFOLLOW race
+    let file = open_nofollow(path).map_err(|e| {
+        if is_nofollow_err(&e) {
+            // ELOOP / reparse refusal from O_NOFOLLOW race
             unsafe_file(path)
         } else {
             io_err(path, e)
@@ -200,10 +202,6 @@ pub fn unlink_stale_sidecars(dir: &Path) -> Result<()> {
     sync_dir(dir)
 }
 
-pub(super) fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
-}
-
 fn tag8(name: &str) -> String {
     crate::sha256::sha256(name.as_bytes())[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -236,7 +234,7 @@ impl StagedGuard {
         for _ in 0..64 {
             let seq = STAGED_SEQ.fetch_add(1, Ordering::Relaxed);
             let partial = dir.join(format!(".rmx-ckpt-{tag}-{rand}-{pid}-{seq}.partial"));
-            match OpenOptions::new().write(true).create_new(true).custom_flags(O_NOFOLLOW).open(&partial) {
+            match OpenNofollowOptions::new().write(true).create_new(true).open(&partial) {
                 Ok(file) => return Ok(StagedGuard { target, partial, file, committed: false }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(io_err(&partial, e)),
@@ -250,8 +248,8 @@ impl StagedGuard {
     }
 
     pub(super) fn still_ours(&self) -> bool {
-        match (self.file.metadata(), std::fs::symlink_metadata(&self.partial)) {
-            (Ok(open), Ok(path)) => same_file(&open, &path),
+        match (file_id(&self.file), path_file_id_nofollow(&self.partial)) {
+            (Ok(open), Ok(path)) => open == path,
             _ => false,
         }
     }
@@ -365,9 +363,7 @@ pub(super) fn commit_staged_files(dir: &Path, mut staged: Vec<StagedGuard>) -> R
                 s.partial.display()
             )));
         }
-        std::fs::rename(&s.partial, &s.target).map_err(|e| {
-            Error::Io(format!("{} -> {}: {e}", s.partial.display(), s.target.display()))
-        })?;
+        rename_replacing(&s.partial, &s.target)?;
         s.committed = true;
     }
     sync_dir(dir)

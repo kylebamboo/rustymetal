@@ -3,15 +3,18 @@
 use super::io::{STREAM_CHUNK_BYTES, random_hex_16, sync_staged_file};
 use crate::wsp::atomic_io::sync_parent_dir_with;
 use crate::{Error, Result};
+use kernels::metal::sys::fs::{
+    OpenNofollowOptions, ensure_writable, file_id, is_clone_fallback_err, is_nofollow_err,
+    open_dir_nofollow, read_at,
+};
 use kernels::metal::sys::{
-    ERRNO_ELOOP, ERRNO_ENOSYS, ERRNO_ENOTSUP, O_DIRECTORY, O_NOFOLLOW, clone_file_exclusive,
-    create_dir_at_private, open_dir_at_nofollow, remove_empty_dir_at, rename_exclusive_at, unlink_at,
+    clone_file_exclusive, create_dir_at_private, open_dir_at_nofollow, remove_empty_dir_at,
+    rename_exclusive_at, unlink_at,
 };
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
-use std::fs::{File, OpenOptions, Permissions};
+use std::fs::File;
 use std::io::{self, BufWriter, ErrorKind, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,16 +24,15 @@ fn stream_copy_exclusive(
     dst_path: &Path,
     copy_buf: &mut [u8],
 ) -> Result<PathBuf> {
-    let dst_file = OpenOptions::new()
+    let dst_file = OpenNofollowOptions::new()
         .write(true)
         .create_new(true)
-        .custom_flags(O_NOFOLLOW)
         .open(dst_path)
         .map_err(|ioe| Error::Io(format!("{}: {ioe}", dst_path.display())))?;
     let mut writer = BufWriter::with_capacity(STREAM_CHUNK_BYTES, dst_file);
     let mut offset = 0;
     loop {
-        let n = match reader.read_at(copy_buf, offset) {
+        let n = match read_at(reader, copy_buf, offset) {
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             result => result,
         }
@@ -111,11 +113,8 @@ pub(super) fn stage_fd_cow_or_copy(
                 )));
             }
             if writable {
-                let mode = md.permissions().mode();
-                if mode & 0o200 == 0 {
-                    std::fs::set_permissions(&dst_path, Permissions::from_mode(mode | 0o200))
-                        .map_err(|e| Error::Io(format!("{}: {e}", dst_path.display())))?;
-                }
+                ensure_writable(&dst_path)
+                    .map_err(|e| Error::Io(format!("{}: {e}", dst_path.display())))?;
             } else {
                 sync_staged_file(&dst_path, false)?;
             }
@@ -129,10 +128,7 @@ pub(super) fn stage_fd_cow_or_copy(
 }
 
 fn cow_copy_warning(src: &Path, staged: &Path, err: &std::io::Error) -> Result<String> {
-    if matches!(
-        err.raw_os_error(),
-        Some(1 | 13 | 18 | 22) | Some(ERRNO_ENOTSUP) | Some(ERRNO_ENOSYS)
-    ) {
+    if is_clone_fallback_err(err) {
         Ok(format!(
             "warning: wsp: APFS CoW clone unavailable for {} ({err}); falling back to streaming copy",
             src.display()
@@ -147,14 +143,22 @@ fn cow_copy_warning(src: &Path, staged: &Path, err: &std::io::Error) -> Result<S
 fn cow_clone_fallback_errno_allowlist_and_terminal_errors() {
     let src = Path::new("model/shard.safetensors");
     let staged = Path::new("stage/shard.safetensors");
-    for errno in [1, 13, 18, 22, ERRNO_ENOTSUP, ERRNO_ENOSYS] {
-        let err = std::io::Error::from_raw_os_error(errno);
-        assert_eq!(
-            cow_copy_warning(src, staged, &err).ok(),
-            Some(format!(
-                "warning: wsp: APFS CoW clone unavailable for model/shard.safetensors ({err}); falling back to streaming copy"
-            ))
-        );
+    for kind in [ErrorKind::Unsupported, ErrorKind::PermissionDenied] {
+        let err = std::io::Error::new(kind, "unavailable");
+        assert!(cow_copy_warning(src, staged, &err).is_ok());
+    }
+    #[cfg(unix)]
+    {
+        use kernels::metal::sys::{ERRNO_ENOSYS, ERRNO_ENOTSUP};
+        for errno in [1, 13, 18, 22, ERRNO_ENOTSUP, ERRNO_ENOSYS] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert_eq!(
+                cow_copy_warning(src, staged, &err).ok(),
+                Some(format!(
+                    "warning: wsp: APFS CoW clone unavailable for model/shard.safetensors ({err}); falling back to streaming copy"
+                ))
+            );
+        }
     }
     for errno in [5, 28] {
         // EIO, ENOSPC.
@@ -215,10 +219,7 @@ fn rollback_publication(
     const IDENTITY_CHANGED: &str = "published directory identity changed";
     let leaf_name = publish_target.file_name().ok_or("invalid publication target name")?;
     let leaf_name = CString::new(leaf_name.as_encoded_bytes()).map_err(|err| err.to_string())?;
-    let parent_fd = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_DIRECTORY | O_NOFOLLOW)
-        .open(parent)
+    let parent_fd = open_dir_nofollow(parent)
         .map_err(|err| format!("{}: {err}", parent.display()))?;
     match open_dir_at_nofollow(&parent_fd, &leaf_name) {
         Ok(dir) => {
@@ -227,7 +228,7 @@ fn rollback_publication(
             }
         }
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotADirectory || err.raw_os_error() == Some(ERRNO_ELOOP) => {
+        Err(err) if err.kind() == ErrorKind::NotADirectory || is_nofollow_err(&err) => {
             return Err(IDENTITY_CHANGED.into());
         }
         Err(err) => return Err(err.to_string()),
@@ -270,7 +271,8 @@ fn rollback_publication(
 
 fn matches_directory(dir: &File, id: (u64, u64)) -> io::Result<bool> {
     let md = dir.metadata()?;
-    Ok(md.is_dir() && (md.dev(), md.ino()) == id)
+    let fid = file_id(dir)?;
+    Ok(md.is_dir() && (fid.dev, fid.ino) == id)
 }
 
 fn remove_captured(
@@ -321,8 +323,13 @@ fn create_rollback_dir(parent: &Path, parent_fd: &File) -> io::Result<(CString, 
             Ok(()) => {
                 let dir = open_dir_at_nofollow(parent_fd, &component).map_err(context)?;
                 let md = dir.metadata().map_err(context)?;
-                if md.is_dir() && md.mode() & 0o077 == 0 {
-                    return Ok((component, dir, (md.dev(), md.ino())));
+                let fid = file_id(&dir).map_err(context)?;
+                #[cfg(unix)]
+                let private_ok = kernels::metal::sys::fs::permissions_mode(&md) & 0o077 == 0;
+                #[cfg(not(unix))]
+                let private_ok = true;
+                if md.is_dir() && private_ok {
+                    return Ok((component, dir, (fid.dev, fid.ino)));
                 }
                 return Err(io::Error::other(format!("{}: rollback directory is not private", path.display())));
             }
@@ -364,13 +371,13 @@ mod rollback_tests {
         for name in &staged_names {
             fs::write(target.join(name), b"staged")?;
         }
-        let stage_fd = File::open(&target)?;
-        let md = stage_fd.metadata()?;
+        let stage_fd = open_dir_nofollow(&target)?;
+        let fid = file_id(&stage_fd)?;
         let sync_err = io::Error::from_raw_os_error(5);
         let original = format!("{}: {sync_err}", parent.display());
         let mut replacement = None;
         let result = sync_publication_with(
-            &parent, &target, (md.dev(), md.ino()), &staged_names, |_| Err(sync_err),
+            &parent, &target, (fid.dev, fid.ino), &staged_names, |_| Err(sync_err),
             |boundary, rollback_dir| {
                 if matches!(boundary, RollbackBoundary::BeforeRemoveCaptured) {
                     replacement = Some(rollback_dir.to_path_buf());
@@ -403,14 +410,14 @@ mod rollback_tests {
         fs::create_dir(&target)?;
         fs::write(target.join("known"), b"staged")?;
         fs::write(target.join("unlisted"), b"keep")?;
-        let stage_fd = File::open(&target)?;
-        let md = stage_fd.metadata()?;
+        let stage_fd = open_dir_nofollow(&target)?;
+        let fid = file_id(&stage_fd)?;
         let names = BTreeSet::from(["known".into(), "missing".into()]);
         let sync_err = io::Error::from_raw_os_error(5);
         let original = format!("{}: {sync_err}", parent.display());
         let mut rollback = None;
         let result = sync_publication_with(
-            &parent, &target, (md.dev(), md.ino()), &names, |_| Err(sync_err),
+            &parent, &target, (fid.dev, fid.ino), &names, |_| Err(sync_err),
             |boundary, rollback_dir| {
                 if matches!(boundary, RollbackBoundary::BeforeRemoveCaptured) {
                     rollback = Some(rollback_dir.to_path_buf());
@@ -437,9 +444,9 @@ mod rollback_tests {
         let moved = parent.join("original-stage");
         fs::create_dir(&target)?;
         fs::write(target.join("staged"), b"staged")?;
-        let stage_fd = File::open(&target)?;
-        let md = stage_fd.metadata()?;
-        let stage_id = (md.dev(), md.ino());
+        let stage_fd = open_dir_nofollow(&target)?;
+        let fid = file_id(&stage_fd)?;
+        let stage_id = (fid.dev, fid.ino);
         let sync_err = io::Error::from_raw_os_error(5);
         let original = format!("{}: {sync_err}", parent.display());
 
@@ -479,7 +486,11 @@ mod rollback_tests {
         );
         if reoccupy {
             assert_eq!(rollback_dirs.len(), 1);
-            assert_eq!(fs::symlink_metadata(&rollback_dirs[0])?.mode() & 0o777, 0o700);
+            #[cfg(unix)]
+            assert_eq!(
+                kernels::metal::sys::fs::permissions_mode(&fs::symlink_metadata(&rollback_dirs[0])?) & 0o777,
+                0o700
+            );
             let captured = rollback_dirs[0].join("target");
             assert_eq!(fs::read(captured.join("payload"))?, b"captured foreign");
             assert_eq!(fs::read(target.join("payload"))?, b"new foreign");

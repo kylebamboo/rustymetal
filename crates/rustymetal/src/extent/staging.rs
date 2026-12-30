@@ -8,13 +8,10 @@ use super::{
 };
 use crate::json::{self, Json, json_quote};
 use crate::{Error, Result};
-use kernels::metal::sys::{
-    ERRNO_ELOOP, FileLock, O_CLOEXEC, O_NOFOLLOW, clone_file_exclusive,
-};
+use kernels::metal::sys::fs::{OpenNofollowOptions, is_nofollow_err, sync_dir};
+use kernels::metal::sys::{FileLock, clone_file_exclusive};
 use std::ffi::CString;
-use std::fs::{File, OpenOptions};
 use std::io::{Cursor, ErrorKind, Read};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -87,11 +84,10 @@ fn atomic_write_reader(dir: &Path, rel_name: &str, reader: &mut impl Read) -> Re
             .map_or(0, |d| d.as_nanos() & 0xffff_ffff)
     );
     let tmp_path = dir.join(&tmp_name);
-    let mut f = OpenOptions::new()
+    let mut f = OpenNofollowOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .custom_flags(O_NOFOLLOW | O_CLOEXEC)
         .open(&tmp_path)
         .map_err(|e| Error::Io(format!("extent atomic write {}: {e}", tmp_path.display())))?;
     let mut guard = PartialGuard(Some(tmp_path.clone()));
@@ -108,10 +104,7 @@ fn atomic_write_reader(dir: &Path, rel_name: &str, reader: &mut impl Read) -> Re
         ))
     })?;
     guard.0 = None;
-    let dir_fd = File::open(dir)
-        .map_err(|e| Error::Io(format!("extent open dir {}: {e}", dir.display())))?;
-    dir_fd
-        .sync_all()
+    sync_dir(dir)
         .map_err(|e| Error::Io(format!("extent dir fsync {}: {e}", dir.display())))?;
     Ok(copied)
 }
@@ -131,13 +124,12 @@ pub fn snapshot_for_rollback(src_path: &Path, dst_dir: &Path, dst_name: &str) ->
     validate_safe_rel_name(dst_name, &dst_path)?;
     verify_no_symlink_dir(dst_dir)?;
     let mut src = open_nofollow_regular(src_path)?;
-    let dst_dir_fd = File::open(dst_dir)
+    let dst_dir_fd = kernels::metal::sys::fs::open_dir_nofollow(dst_dir)
         .map_err(|e| Error::Io(format!("extent rollback dir {}: {e}", dst_dir.display())))?;
     let cname = CString::new(dst_name).map_err(|_| unsafe_path_err(&dst_path))?;
     match clone_file_exclusive(&src, &dst_dir_fd, &cname) {
         Ok(()) => {
-            dst_dir_fd
-                .sync_all()
+            kernels::metal::sys::fs::sync_dir_file(&dst_dir_fd)
                 .map_err(|e| Error::Io(format!("extent rollback dir fsync: {e}")))?;
             Ok(None)
         }
@@ -389,7 +381,7 @@ fn map_lock_err(dir: &Path, lock_path: &Path, err: std::io::Error) -> Error {
             "extent: REFUSED: staging directory '{}' is locked by another process",
             dir.display()
         ))
-    } else if err.raw_os_error() == Some(ERRNO_ELOOP) {
+    } else if is_nofollow_err(&err) {
         unsafe_path_err(lock_path)
     } else {
         Error::Io(format!("extent lock {}: {err}", lock_path.display()))
@@ -588,10 +580,7 @@ impl StagingDir {
                     pending_path.display()
                 ))
             })?;
-            let rb_fd = File::open(&rb_dir)
-                .map_err(|e| Error::Io(format!("extent rollback open dir {}: {e}", rb_dir.display())))?;
-            rb_fd
-                .sync_all()
+            sync_dir(&rb_dir)
                 .map_err(|e| Error::Io(format!("extent rollback dir fsync {}: {e}", rb_dir.display())))?;
             recovered_msg = Some(format!(
                 "extent: recovered interrupted step from rollback gen-{}",

@@ -52,19 +52,7 @@ pub fn map_weight_files() -> bool {
 
 /// Open `path` read-only without blocking on writer-less FIFOs (`O_NONBLOCK` on Unix, zero `unsafe`).
 pub(crate) fn open_file_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        #[cfg(target_os = "macos")]
-        const O_NONBLOCK: i32 = 0x0004;
-        #[cfg(not(target_os = "macos"))]
-        const O_NONBLOCK: i32 = 0x0800;
-        std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::File::open(path)
-    }
+    kernels::metal::sys::fs::open_read_nonblock(path)
 }
 
 /// `path`'s identity for the fingerprint: canonical path, byte size and modification time of
@@ -555,13 +543,13 @@ fn shared(
 
 fn should_fallback_mapped_page(is_macos: bool, page_size: usize) -> bool { is_macos && page_size != PAGE_SIZE }
 
-/// Active OS VM page size for file-mapping windows (`PAGE_SIZE` on macOS Metal; runtime
-/// `sys::vm_page_size()` on Linux so 4 KiB and 64 KiB pages align cleanly).
+/// Active OS VM offset granularity for file-mapping windows (`PAGE_SIZE` on macOS Metal;
+/// `sys::vm_alloc_granularity()` on Linux/Windows so 4 KiB / 64 KiB offsets align cleanly).
 fn mapping_page_size() -> usize {
     #[cfg(target_os = "macos")]
     { PAGE_SIZE }
     #[cfg(not(target_os = "macos"))]
-    { kernels::metal::sys::vm_page_size().filter(|&p| p.is_power_of_two() && p >= 4096).unwrap_or(PAGE_SIZE) }
+    { kernels::metal::sys::vm_alloc_granularity().filter(|&p| p.is_power_of_two() && p >= 4096).unwrap_or(PAGE_SIZE) }
 }
 
 /// Largest window for `page`: page multiple `<= min(max_buffer, 2 * u32::MAX)` (~8 GiB).
@@ -657,10 +645,11 @@ fn absolute_spans(data_start: usize, file_len: usize, spans: &[(usize, usize)]) 
     out
 }
 
-fn map_windows(file: &std::fs::File, plans: &[(usize, usize)]) -> Result<Vec<Window>> {
+fn map_windows(file: &std::fs::File, file_len: usize, plans: &[(usize, usize)]) -> Result<Vec<Window>> {
     let mut windows = Vec::with_capacity(plans.len());
     for &(off, len) in plans {
-        let mem = HostMem::map_file_range(file, u64::try_from(off).map_err(|_| Error::Unsupported("map offset does not fit in u64".into()))?, len)?;
+        let req = len.min(file_len.saturating_sub(off));
+        let mem = HostMem::map_file_range(file, u64::try_from(off).map_err(|_| Error::Unsupported("map offset does not fit in u64".into()))?, req)?;
         let mapped_len = mem.len();
         let storage = Arc::new(Storage::from_mapped_file(mem)?);
         windows.push(Window { storage, origin: off, len: mapped_len });
@@ -726,7 +715,7 @@ fn finish_mapped(
         let abs_barriers = absolute_spans(data_start, file_len, &barrier_spans);
         let plans = plan_windows_with_barriers(file_len, max, &abs_spans, &abs_barriers);
         if !plans.is_empty() {
-            return Ok(shared(map_windows(file, &plans)?, data_start, data_start, ro, true, skip_ranges));
+            return Ok(shared(map_windows(file, file_len, &plans)?, data_start, data_start, ro, true, skip_ranges));
         }
         if abs_spans.is_empty() && !abs_barriers.is_empty() {
             return Ok(shared(Vec::new(), data_start, data_start, ro, true, skip_ranges));

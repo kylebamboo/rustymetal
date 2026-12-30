@@ -1,8 +1,7 @@
 use super::*;
 use crate::image::Format;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 fn unreadable() -> Error {
@@ -14,10 +13,7 @@ fn incomplete() -> Error {
 }
 
 fn open_nonblocking(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(kernels::metal::sys::O_NONBLOCK)
-        .open(path)
+    kernels::metal::sys::fs::open_read_nonblock(path)
 }
 
 fn open(path: &Path) -> Result<(File, u64)> {
@@ -236,7 +232,7 @@ mod tests {
         replacement
             .set_len(MAX_ENCODED as u64 + 1)
             .expect("oversize replacement");
-        let mut original = OpenOptions::new()
+        let mut original = std::fs::OpenOptions::new()
             .write(true)
             .open(&displaced)
             .expect("open original");

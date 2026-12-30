@@ -9,6 +9,8 @@ pub use crate::dir_ops::{
     create_dir_at_private, open_dir_at_nofollow, remove_empty_dir_at, rename_exclusive_at, unlink_at,
 };
 pub use crate::file_lock::{FileLock, FileLockKind, nofile_limit};
+pub use crate::fs_ops as fs;
+pub use crate::fs_ops::{is_nofollow_err, sync_dir};
 pub use crate::posix_consts::*;
 use core::ffi::{CStr, c_int, c_long, c_void};
 use core::mem::offset_of;
@@ -17,6 +19,9 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Instant;
+
+/// Cross-platform socket handle used by [`Poller`] (`RawFd` on Unix).
+pub type SocketHandle = RawFd;
 
 unsafe extern "C" {
     fn atexit(cb: extern "C" fn()) -> c_int;
@@ -255,6 +260,10 @@ pub fn vm_page_size() -> Option<usize> {
     usize::try_from(r).ok().filter(|&p| p > 0)
 }
 
+pub fn vm_alloc_granularity() -> Option<usize> {
+    vm_page_size()
+}
+
 pub fn physical_memory() -> Option<u64> {
     let page = u64::try_from(vm_page_size()?).ok()?;
     // SAFETY: `sysconf(_SC_PHYS_PAGES)` has no pointer arguments and returns page count or -1.
@@ -394,7 +403,7 @@ pub(crate) fn map_anon_aligned(len: usize, align: usize) -> Option<*mut u8> {
     if (p as usize).is_multiple_of(align) {
         return Some(p);
     }
-    unmap(p, len);
+    unmap_anon(p, len);
     map_anon_over(len, align)
 }
 
@@ -404,10 +413,10 @@ pub(crate) fn map_anon_over(len: usize, align: usize) -> Option<*mut u8> {
     let head = (base as usize).next_multiple_of(align) - base as usize;
     let tail = span - head - len;
     if head > 0 {
-        unmap(base, head);
+        unmap_anon(base, head);
     }
     if tail > 0 {
-        unmap(base.wrapping_add(head + len), tail);
+        unmap_anon(base.wrapping_add(head + len), tail);
     }
     Some(base.wrapping_add(head))
 }
@@ -468,8 +477,13 @@ pub(crate) fn protect_read_only(ptr: *mut u8, len: usize) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn unmap(ptr: *mut u8, len: usize) {
-    // SAFETY: `(ptr, len)` is an owned live mapping from `map_private`/`map_anon`/`map_readonly`.
+pub(crate) fn unmap_anon(ptr: *mut u8, len: usize) {
+    // SAFETY: `(ptr, len)` is an owned live mapping from `map_anon`.
+    let _ = unsafe { munmap(ptr.cast(), len) };
+}
+
+pub(crate) fn unmap_file(ptr: *mut u8, len: usize) {
+    // SAFETY: `(ptr, len)` is an owned live mapping from `map_private`/`map_readonly`.
     let _ = unsafe { munmap(ptr.cast(), len) };
 }
 
@@ -571,6 +585,12 @@ impl Poller {
             return Err(Error::Io(format!("epoll_ctl MOD: {}", std::io::Error::last_os_error())));
         }
         Err(Error::Io(format!("epoll_ctl ADD: {err}")))
+    }
+
+    pub fn register_tcp_read(&self, stream: &std::net::TcpStream, token: usize) -> std::io::Result<SocketHandle> {
+        let fd = stream.as_raw_fd();
+        self.register_read(fd, token).map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(fd)
     }
 
     pub fn deregister_read(&self, fd: RawFd) {

@@ -26,6 +26,27 @@ mod poller_tests {
         assert!(events[0].eof, "expected EV_EOF on peer disconnect");
         poller.deregister_read(server.as_raw_fd());
     }
+
+    #[test]
+    fn register_tcp_read_detects_peer_disconnect_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+
+        let poller = Poller::new().expect("poller");
+        let handle = poller.register_tcp_read(&server, 99).expect("register_tcp_read");
+
+        let mut events = Vec::new();
+        assert_eq!(poller.poll(&mut events, Some(5)).expect("poll idle"), 0);
+
+        drop(client);
+        let n = poller.poll(&mut events, Some(200)).expect("poll eof");
+        assert_eq!(n, 1);
+        assert_eq!(events[0].token, 99);
+        assert!(events[0].eof, "expected eof on peer disconnect");
+        poller.deregister_read(handle);
+    }
 }
 
 mod interrupt_tests {

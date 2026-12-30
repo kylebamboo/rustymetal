@@ -4,10 +4,9 @@
 //! `FIN`/`RST` sets `job.cancelled = true` within `< 20 us` — aborting queued, prefilling, and
 //! `stream: false` GPU jobs immediately instead of burning full `max_tokens`.
 
-use kernels::metal::sys::{PollEvent, Poller};
+use kernels::metal::sys::{PollEvent, Poller, SocketHandle};
 use std::collections::HashMap;
 use std::net::TcpStream;
-use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -21,7 +20,7 @@ pub(crate) struct DisconnectWatcher {
 /// RAII guard that deregisters a connection's fd from `kqueue` when the request finishes.
 pub(crate) struct DisconnectGuard {
     watcher: Arc<DisconnectWatcher>,
-    fd: RawFd,
+    handle: SocketHandle,
     token: usize,
 }
 
@@ -30,7 +29,7 @@ impl Drop for DisconnectGuard {
         if let Ok(mut map) = self.watcher.entries.lock() {
             map.remove(&self.token);
         }
-        self.watcher.poller.deregister_read(self.fd);
+        self.watcher.poller.deregister_read(self.handle);
     }
 }
 
@@ -46,20 +45,19 @@ impl DisconnectWatcher {
 
     /// Register `stream` for immediate peer-EOF cancellation until the returned guard is dropped.
     pub(crate) fn watch(self: &Arc<Self>, stream: &TcpStream, cancelled: &Arc<AtomicBool>) -> Option<DisconnectGuard> {
-        let fd = stream.as_raw_fd();
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut map) = self.entries.lock() {
             map.insert(token, Arc::clone(cancelled));
         } else {
             return None;
         }
-        if self.poller.register_read(fd, token).is_err() {
+        let Ok(handle) = self.poller.register_tcp_read(stream, token) else {
             if let Ok(mut map) = self.entries.lock() {
                 map.remove(&token);
             }
             return None;
-        }
-        Some(DisconnectGuard { watcher: Arc::clone(self), fd, token })
+        };
+        Some(DisconnectGuard { watcher: Arc::clone(self), handle, token })
     }
 
     /// Run the `kqueue` event loop until `is_shutdown()` returns `true`.

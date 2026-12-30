@@ -8,7 +8,6 @@ use std::fmt;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -280,7 +279,7 @@ impl Samples {
             let (file, path, (offset, len)) =
                 window.ok_or_else(|| Error::Format("checkpoint has no nonempty tensors".into()))?;
             let data = &mut sample[..len];
-            file.read_exact_at(data, offset as u64)
+            kernels::metal::sys::fs::read_exact_at(&file, data, offset as u64)
                 .map_err(|e| io(&path, e))?;
             hash.update_len_prefixed(data);
         }

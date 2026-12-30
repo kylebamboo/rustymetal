@@ -11,21 +11,16 @@
 //!   in full via streaming `Sha256::update_file` (1 MiB chunks), unlinked on SHA-256 mismatch, and
 //!   committed via `sync_all()` + atomic `fs::rename`.
 
+use kernels::metal::sys::fs::{OpenNofollowOptions, create_dir_private, is_nofollow_err};
 use rustymetal::sha256::Sha256;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::net::Ipv4Addr;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const CURL_BIN: &str = "/usr/bin/curl";
 pub const MAX_REDIRECT_HOPS: usize = 5;
-
-/// OS/arch `O_NOFOLLOW` (`<fcntl.h>`).
-pub const O_NOFOLLOW: i32 = kernels::metal::sys::O_NOFOLLOW;
-/// OS `ELOOP` returned when `O_NOFOLLOW` encounters a symlink.
-const ELOOP_ERRNO: i32 = kernels::metal::sys::ERRNO_ELOOP;
 
 pub const DOWNLOAD_ALLOWLIST: &[&str] = &[
     "huggingface.co",
@@ -425,10 +420,7 @@ pub fn ensure_safe_dir(dir: &Path) -> Result<(), CurlError> {
             }
             Ok(())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_dir_private(dir, true)
             .map_err(|err| {
                 CurlError::Runtime(format!("models pull: cannot create {}: {err}", dir.display()))
             }),
@@ -459,15 +451,14 @@ pub fn guard_non_symlink(path: &Path) -> Result<bool, CurlError> {
 /// Open `part_path` with `O_NOFOLLOW` (`0x0100`), refusing symlinks atomically.
 pub fn open_part_nofollow(part_path: &Path, create: bool) -> Result<fs::File, CurlError> {
     guard_non_symlink(part_path)?;
-    OpenOptions::new()
+    OpenNofollowOptions::new()
         .read(true)
         .write(true)
         .create(create)
         .mode(0o600)
-        .custom_flags(O_NOFOLLOW)
         .open(part_path)
         .map_err(|e| {
-            if e.raw_os_error() == Some(ELOOP_ERRNO) {
+            if is_nofollow_err(&e) {
                 refused_path(&part_path.display().to_string())
             } else {
                 CurlError::Runtime(format!(

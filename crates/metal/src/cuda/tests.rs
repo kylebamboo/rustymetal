@@ -49,6 +49,7 @@ use crate::{CommandBufferStatus, Error, MathMode};
 use core::ffi::{c_int, c_void};
 use core::mem::offset_of;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 
 // ---------------------------------------------------------------------------------------
@@ -777,18 +778,22 @@ fn ptx_cache_roundtrip_self_heal_and_symlink_hygiene() -> crate::Result<()> {
     assert_eq!(healed.bytes, b"healed\0");
     assert_eq!(cache.get(&key)?.map(|a| a.bytes), Some(b"healed\0".to_vec()));
 
-    let sym_dir = root.join("sym-cache");
-    symlink(&cache_dir, &sym_dir).map_err(|e| Error::Io(e.to_string()))?;
-    assert!(matches!(PtxCache::open(&sym_dir), Err(Error::Io(_))));
     assert!(matches!(PtxCache::open(""), Err(Error::InvalidArgument(_))));
 
-    let key2 = PtxCacheKey::compute("other", &[], "sm_90", (12, 4), CompiledArtifactKind::Cubin);
-    let target_file = root.join("outside.bin");
-    fs::write(&target_file, encode_entry(CompiledArtifactKind::Cubin, b"x"))
-        .map_err(|e| Error::Io(e.to_string()))?;
-    symlink(&target_file, cache_dir.join(key2.file_name()))
-        .map_err(|e| Error::Io(e.to_string()))?;
-    assert!(matches!(cache.get(&key2), Err(Error::Io(_))));
+    #[cfg(unix)]
+    {
+        let sym_dir = root.join("sym-cache");
+        symlink(&cache_dir, &sym_dir).map_err(|e| Error::Io(e.to_string()))?;
+        assert!(matches!(PtxCache::open(&sym_dir), Err(Error::Io(_))));
+
+        let key2 = PtxCacheKey::compute("other", &[], "sm_90", (12, 4), CompiledArtifactKind::Cubin);
+        let target_file = root.join("outside.bin");
+        fs::write(&target_file, encode_entry(CompiledArtifactKind::Cubin, b"x"))
+            .map_err(|e| Error::Io(e.to_string()))?;
+        symlink(&target_file, cache_dir.join(key2.file_name()))
+            .map_err(|e| Error::Io(e.to_string()))?;
+        assert!(matches!(cache.get(&key2), Err(Error::Io(_))));
+    }
 
     Ok(())
 }

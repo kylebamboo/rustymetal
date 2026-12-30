@@ -105,13 +105,18 @@ pub fn format_yield_log(completed_steps: usize, total_steps: usize, path: &Path)
     format!("[yield] step={completed_steps}/{total_steps} yielded cleanly on {}", path.display())
 }
 
-#[cfg(all(test, unix))]
-#[test]
-fn device_node_does_not_signal_yield() {
-    use std::os::unix::fs::FileTypeExt;
+#[cfg(test)]
+mod unix_tests {
+    use super::*;
 
-    let path = Path::new("/dev/null");
-    let meta = std::fs::metadata(path).unwrap_or_else(|err| panic!("{err}"));
-    assert!(meta.file_type().is_char_device());
-    assert!(!YieldController::path_signals_yield(path));
+    #[cfg(unix)]
+    #[test]
+    fn device_node_does_not_signal_yield() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let path = Path::new("/dev/null");
+        let meta = std::fs::metadata(path).unwrap_or_else(|err| panic!("{err}"));
+        assert!(meta.file_type().is_char_device());
+        assert!(!YieldController::path_signals_yield(path));
+    }
 }

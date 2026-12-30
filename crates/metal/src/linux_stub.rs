@@ -312,7 +312,6 @@ impl Buffer {
         file_off: u64,
         len: usize,
     ) -> Result<()> {
-        use std::os::unix::fs::FileExt;
         if self.is_read_only() {
             return Err(Error::Unsupported(
                 "cannot write to shared read-only host buffer".into(),
@@ -323,23 +322,7 @@ impl Buffer {
             return Ok(());
         }
         let dst = &mut self.bytes_mut()?[dst_off..dst_off + len];
-        let mut done = 0usize;
-        while done < len {
-            let off = file_off
-                .checked_add(done as u64)
-                .ok_or_else(|| Error::Io(format!("read offset overflow at {file_off} + {done}")))?;
-            let chunk = (len - done).min(1 << 30);
-            match file.read_at(&mut dst[done..done + chunk], off) {
-                Ok(0) => {
-                    return Err(Error::Io(format!(
-                        "unexpected EOF at offset {off} (read {done} of {len} bytes)"
-                    )));
-                }
-                Ok(n) => done += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(Error::Io(e.to_string())),
-            }
-        }
+        crate::sys::fs::read_exact_at(file, dst, file_off).map_err(|e| Error::Io(e.to_string()))?;
         Ok(())
     }
 }

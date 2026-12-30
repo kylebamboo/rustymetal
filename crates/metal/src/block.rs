@@ -92,7 +92,7 @@ pub(crate) fn unregister_shared_hostmem(ptr: *mut u8) {
 unsafe extern "C" fn hostmem_unmap(_blk: *const GlobalBlock, ptr: *mut c_void, len: NSUInteger) {
     // Metal passes back exactly the (pointer, length) of a file-backed HostMem mapping, whose
     // ownership was transferred to this block when the buffer was created.
-    crate::sys::unmap(ptr.cast(), len);
+    crate::sys::unmap_file(ptr.cast(), len);
     HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);
     crate::HOSTMEM_MAPPED_LIVE.fetch_sub(1, Ordering::Relaxed);
 }
@@ -100,7 +100,7 @@ unsafe extern "C" fn hostmem_unmap(_blk: *const GlobalBlock, ptr: *mut c_void, l
 unsafe extern "C" fn hostmem_unmap_anon(_blk: *const GlobalBlock, ptr: *mut c_void, len: NSUInteger) {
     // Metal passes back exactly the (pointer, length) of a HostMem::zeroed mapping, whose
     // ownership was transferred to this block when the buffer was created.
-    crate::sys::unmap(ptr.cast(), len);
+    crate::sys::unmap_anon(ptr.cast(), len);
     HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);
 }
 

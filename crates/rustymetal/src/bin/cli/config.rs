@@ -2,10 +2,10 @@
 //! `schema_version: 1` validation, `0o700`/`0o600` atomic writes, `api_key` masking, and
 //! deterministic precedence (`CLI > RUSTYMETAL_* > config.json > defaults`).
 
+use kernels::metal::sys::fs::{OpenNofollowOptions, create_dir_private, set_file_mode, set_mode};
 use rustymetal::json::{self, Json};
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const SCHEMA_VERSION: u64 = 1;
@@ -355,13 +355,10 @@ pub fn save_config_to(path: &Path, cfg: &ConfigFile) -> Result<(), String> {
             return Err(format!("config: parent is not a directory: {}", parent.display()));
         }
     } else {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
+        create_dir_private(parent, true)
             .map_err(|e| format!("config: cannot create {}: {e}", parent.display()))?;
     }
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+    set_mode(parent, 0o700)
         .map_err(|e| format!("config: cannot chmod 0700 {}: {e}", parent.display()))?;
 
     if let Ok(meta) = fs::symlink_metadata(path)
@@ -372,7 +369,7 @@ pub fn save_config_to(path: &Path, cfg: &ConfigFile) -> Result<(), String> {
 
     let tmp = parent.join(format!(".config.json.tmp.{}", std::process::id()));
     let content = format_config_json(cfg);
-    let mut f = OpenOptions::new()
+    let mut f = OpenNofollowOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -380,7 +377,7 @@ pub fn save_config_to(path: &Path, cfg: &ConfigFile) -> Result<(), String> {
         .map_err(|e| format!("config: cannot create temp file {}: {e}", tmp.display()))?;
 
     let write_res = (|| -> std::io::Result<()> {
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        set_file_mode(&f, 0o600)?;
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
         Ok(())

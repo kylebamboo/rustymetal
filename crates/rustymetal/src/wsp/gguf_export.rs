@@ -15,16 +15,18 @@ use crate::alloc::Storage;
 use crate::gguf::Gguf;
 use crate::nn::{LlamaModel, Mixer};
 use crate::{Device, Error, Result};
+use kernels::metal::sys::fs::{
+    FileId, OpenNofollowOptions, ensure_writable, file_id, is_clone_fallback_err,
+    open_dir_nofollow, path_file_id, path_file_id_nofollow, rename_replacing, write_all_at,
+};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::ffi::{CStr, CString, OsString};
-use std::fs::{File, Metadata, OpenOptions, Permissions};
+use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kernels::metal::sys::{ERRNO_ENOSYS, ERRNO_ENOTSUP, O_NOFOLLOW};
 /// Maximum symlink hops resolved when canonicalizing `out_gguf`.
 const MAX_LINKS: usize = 32;
 /// Streaming copy & `write_all_at` chunk size (`8 MiB`).
@@ -42,19 +44,17 @@ pub struct CowGgufExportSummary {
 
 struct StagedGuard {
     path: PathBuf,
-    dev: u64,
-    ino: u64,
+    id: FileId,
     armed: bool,
 }
 
 impl StagedGuard {
-    fn new(path: PathBuf, md: &Metadata) -> Self {
-        Self { path, dev: md.dev(), ino: md.ino(), armed: true }
+    fn new(path: PathBuf, id: FileId) -> Self {
+        Self { path, id, armed: true }
     }
 
     fn still_ours(&self) -> bool {
-        std::fs::symlink_metadata(&self.path)
-            .is_ok_and(|md| md.dev() == self.dev && md.ino() == self.ino)
+        path_file_id_nofollow(&self.path).is_ok_and(|id| id == self.id)
     }
 
     fn disarm(&mut self) {
@@ -68,10 +68,6 @@ impl Drop for StagedGuard {
             let _ = std::fs::remove_file(&self.path);
         }
     }
-}
-
-fn same_file(a: &Metadata, b: &Metadata) -> bool {
-    a.dev() == b.dev() && a.ino() == b.ino()
 }
 
 fn random_hex() -> String {
@@ -240,7 +236,7 @@ fn write_retiled_ssm_out(
             let chunk_bytes = chunk_rows * row_bytes;
             sp.storage.buffer().read::<u8>(w_off, &mut raw_buf[..chunk_bytes])?;
             retile_ssm_out_rows(&raw_buf[..chunk_bytes], &mut tiled_buf[..chunk_bytes], chunk_rows, rt);
-            file.write_all_at(&tiled_buf[..chunk_bytes], f_off).map_err(&io_staged)?;
+            write_all_at(file, &tiled_buf[..chunk_bytes], f_off).map_err(&io_staged)?;
             w_off += chunk_bytes;
             f_off += chunk_bytes as u64;
             row_done += chunk_rows;
@@ -252,7 +248,7 @@ fn write_retiled_ssm_out(
         while row_done < rt.rows {
             sp.storage.buffer().read::<u8>(w_off, &mut raw_row)?;
             retile_ssm_out_rows(&raw_row, &mut tiled_row, 1, rt);
-            file.write_all_at(&tiled_row, f_off).map_err(&io_staged)?;
+            write_all_at(file, &tiled_row, f_off).map_err(&io_staged)?;
             w_off += row_bytes;
             f_off += row_bytes as u64;
             row_done += 1;
@@ -260,13 +256,6 @@ fn write_retiled_ssm_out(
         }
     }
     Ok(written)
-}
-
-fn is_cow_fallback_errno(err: &std::io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(1 | 13 | 18 | 22) | Some(ERRNO_ENOTSUP) | Some(ERRNO_ENOSYS)
-    )
 }
 
 fn stream_copy_8mib(src_path: &Path, dst: &mut File, dst_path: &Path, buf: &mut [u8]) -> Result<()> {
@@ -328,6 +317,8 @@ where
         .map_err(|e| Error::Io(format!("{}: {e}", base_gguf.display())))?;
     let base_md = std::fs::metadata(&base_canon)
         .map_err(|e| Error::Io(format!("{}: {e}", base_canon.display())))?;
+    let base_id = path_file_id(&base_canon)
+        .map_err(|e| Error::Io(format!("{}: {e}", base_canon.display())))?;
     let src_len = base_md.len();
 
     let out_raw = out_gguf.to_string_lossy();
@@ -345,7 +336,7 @@ where
                 out_gguf.display()
             )));
         }
-        if same_file(&base_md, &out_md) {
+        if path_file_id(&out_resolved).is_ok_and(|id| id == base_id) {
             return Err(Error::InvalidArgument(format!(
                 "save_patched_gguf_cow: refusing in-place overwrite: out_gguf ({}) resolves to base_gguf ({})",
                 out_gguf.display(), base_gguf.display()
@@ -535,7 +526,7 @@ where
     // 4. Stage `.rxwsp-<tag8>-<rand16>-<pid>-<seq>.partial` in `out_parent`.
     let src_file =
         File::open(&base_canon).map_err(|e| Error::Io(format!("{}: {e}", base_canon.display())))?;
-    let out_dir_fd = File::open(out_parent);
+    let out_dir_fd = open_dir_nofollow(out_parent);
     let tag8 = tag8_hex(&out_fname.to_string_lossy());
     let rand16 = random_hex();
     let pid = std::process::id();
@@ -555,9 +546,9 @@ where
                 })?;
                 clone_fn(&src_file, dir_fd, &c_fname)
             }
-            Err(e) if is_cow_fallback_errno(e) => Err(std::io::Error::from_raw_os_error(
-                e.raw_os_error().unwrap_or(13),
-            )),
+            Err(e) if is_clone_fallback_err(e) => {
+                Err(std::io::Error::new(ErrorKind::Unsupported, e.to_string()))
+            }
             Err(e) => return Err(Error::Io(format!("{}: {e}", out_parent.display()))),
         };
 
@@ -565,7 +556,9 @@ where
             Ok(()) => {
                 let md = std::fs::symlink_metadata(&staged)
                     .map_err(|e| Error::Io(format!("{}: {e}", staged.display())))?;
-                let guard = StagedGuard::new(staged.clone(), &md);
+                let fid = path_file_id_nofollow(&staged)
+                    .map_err(|e| Error::Io(format!("{}: {e}", staged.display())))?;
+                let guard = StagedGuard::new(staged.clone(), fid);
                 if !md.file_type().is_file() || md.file_type().is_symlink() {
                     return Err(Error::Io(format!(
                         "{}: cloned partial path is not a regular file",
@@ -576,24 +569,22 @@ where
                 break;
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(os_err) if is_cow_fallback_errno(&os_err) => {
+            Err(os_err) if is_clone_fallback_err(&os_err) => {
                 eprintln!(
                     "warning: save_patched_gguf_cow: APFS CoW clone unavailable ({os_err}); falling back to 8 MiB streaming copy"
                 );
-                let mut f = match OpenOptions::new()
+                let mut f = match OpenNofollowOptions::new()
                     .write(true)
                     .create_new(true)
-                    .custom_flags(O_NOFOLLOW)
                     .open(&staged)
                 {
                     Ok(f) => f,
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(Error::Io(format!("{}: {e}", staged.display()))),
                 };
-                let md = f
-                    .metadata()
+                let fid = file_id(&f)
                     .map_err(|e| Error::Io(format!("{}: {e}", staged.display())))?;
-                let guard = StagedGuard::new(staged.clone(), &md);
+                let guard = StagedGuard::new(staged.clone(), fid);
                 stream_copy_8mib(&base_canon, &mut f, &staged, &mut scratch)?;
                 drop(f);
                 staged_opt = Some((staged, guard, false));
@@ -617,18 +608,14 @@ where
             staged.display()
         )));
     }
-    let mode = md.permissions().mode();
-    if mode & 0o200 == 0 {
-        std::fs::set_permissions(&staged, Permissions::from_mode(mode | 0o200))
-            .map_err(io_staged)?;
-    }
+    ensure_writable(&staged).map_err(io_staged)?;
 
-    let file = OpenOptions::new()
+    let file = OpenNofollowOptions::new()
         .write(true)
-        .custom_flags(O_NOFOLLOW)
         .open(&staged)
         .map_err(io_staged)?;
     let fmd = file.metadata().map_err(io_staged)?;
+    let fid = file_id(&file).map_err(io_staged)?;
     if fmd.len() != src_len {
         return Err(Error::Io(format!(
             "{}: cloned length {} != source length {src_len}",
@@ -636,13 +623,13 @@ where
             fmd.len()
         )));
     }
-    if same_file(&base_md, &fmd) {
+    if fid == base_id {
         return Err(Error::Io(format!(
             "{}: staged partial aliases base GGUF",
             staged.display()
         )));
     }
-    if (fmd.dev(), fmd.ino()) != (guard.dev, guard.ino) {
+    if fid != guard.id {
         guard.disarm();
         return Err(Error::Io(format!(
             "{}: partial replaced; output unchanged",
@@ -669,7 +656,7 @@ where
         while rem > 0 {
             let take = rem.min(scratch.len());
             sp.storage.buffer().read::<u8>(w_off, &mut scratch[..take])?;
-            file.write_all_at(&scratch[..take], f_off).map_err(io_staged)?;
+            write_all_at(&file, &scratch[..take], f_off).map_err(io_staged)?;
             w_off += take;
             f_off += take as u64;
             rem -= take;
@@ -689,9 +676,7 @@ where
             staged.display()
         )));
     }
-    std::fs::rename(&staged, &out_resolved).map_err(|e| {
-        Error::Io(format!("{} -> {}: {e}", staged.display(), out_resolved.display()))
-    })?;
+    rename_replacing(&staged, &out_resolved)?;
     guard.disarm();
 
     Ok(CowGgufExportSummary {

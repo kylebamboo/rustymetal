@@ -11,7 +11,6 @@ use crate::hf_to_gguf::nemochonk::{NemoChonkSource, is_nemochonk_dir};
 use crate::hf_to_gguf::{Conversion, ConvertOptions, input_files};
 use crate::{Error, Result};
 use std::fs::File;
-use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
 /// A model to quantise: metadata, a tensor directory, and each tensor's bytes on demand.
@@ -154,7 +153,7 @@ impl QuantSource for DiskGguf {
         while offset < t.nbytes {
             let chunk = &mut buf[..slab.min(t.nbytes - offset)];
             let pos = start + offset;
-            file.read_exact_at(chunk, pos as u64)
+            kernels::metal::sys::fs::read_exact_at(file, chunk, pos as u64)
                 .map_err(|e| Error::Io(format!("{}: reading {:?} at {pos}: {e}", path.display(), t.name)))?;
             visit(chunk)?;
             offset += chunk.len();

@@ -6,14 +6,16 @@ use super::low_rank::{decode_f64_hex, encode_f64_hex};
 use crate::json::{self, Json};
 use crate::sha256::{Sha256, format_hex};
 use crate::{Error, Result};
+use kernels::metal::sys::fs::{
+    OpenNofollowOptions, file_id, format_replace_io_err, path_file_id_nofollow, read_exact_at,
+    sync_dir,
+};
 use reference::cholesky::{NB, PackedTileCholesky};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const O_NOFOLLOW: i32 = 0x0100;
 static COV_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const COV_MAGIC: &[u8; 8] = b"RMXWCOV\0";
@@ -125,12 +127,11 @@ fn open_sibling_tmp(parent: &Path, tag: &str) -> Result<(PathBuf, File, TmpUnlin
     for _ in 0..64 {
         let seq = COV_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let p = parent.join(format!(".rxwsp-{tag}-{rand}-{pid}-{seq}.tmp"));
-        match OpenOptions::new()
+        match OpenNofollowOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(O_NOFOLLOW)
             .open(&p)
         {
             Ok(f) => return Ok((p.clone(), f, TmpUnlink(Some(p)))),
@@ -305,8 +306,7 @@ impl CovStreamingWriter {
 
         let (tmp_path, mut out_file, mut out_guard) = open_sibling_tmp(&self.parent, "cov")?;
         let io_out = |e: std::io::Error| Error::Io(format!("{}: {e}", tmp_path.display()));
-        let open_md = out_file.metadata().map_err(io_out)?;
-        let expected_id = (open_md.dev(), open_md.ino());
+        let expected_id = file_id(&out_file).map_err(io_out)?;
 
         out_file.write_all(COV_MAGIC).map_err(io_out)?;
         out_file.write_all(&COV_VERSION.to_le_bytes()).map_err(io_out)?;
@@ -321,8 +321,7 @@ impl CovStreamingWriter {
         let mut pos = 0u64;
         while pos < self.body_offset {
             let take = ((self.body_offset - pos) as usize).min(copy_buf.len());
-            self.body_file
-                .read_exact_at(&mut copy_buf[..take], pos)
+            read_exact_at(&self.body_file, &mut copy_buf[..take], pos)
                 .map_err(|e| Error::Io(format!("{}: {e}", self.body_path.display())))?;
             out_file.write_all(&copy_buf[..take]).map_err(io_out)?;
             pos += take as u64;
@@ -335,7 +334,7 @@ impl CovStreamingWriter {
         let cur_md = std::fs::symlink_metadata(&tmp_path).map_err(io_out)?;
         let still_ours = !cur_md.file_type().is_symlink()
             && cur_md.file_type().is_file()
-            && (cur_md.dev(), cur_md.ino()) == expected_id;
+            && path_file_id_nofollow(&tmp_path).is_ok_and(|id| id == expected_id);
         if !still_ours {
             out_guard.0 = None;
             return Err(Error::Io(format!(
@@ -343,9 +342,9 @@ impl CovStreamingWriter {
                 tmp_path.display()
             )));
         }
-        std::fs::rename(&tmp_path, dst).map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
+        std::fs::rename(&tmp_path, dst).map_err(|e| format_replace_io_err(dst, e))?;
         out_guard.0 = None;
-        let _ = sync_parent_dir_with(&self.parent, |d| File::open(d).and_then(|f| f.sync_all()))?;
+        let _ = sync_parent_dir_with(&self.parent, sync_dir)?;
 
         let entries = self
             .entries
@@ -491,8 +490,7 @@ impl CovCacheReader {
         }
 
         let mut raw = vec![0u8; entry.byte_len as usize];
-        self.file
-            .read_exact_at(&mut raw, entry.byte_offset)
+        read_exact_at(&self.file, &mut raw, entry.byte_offset)
             .map_err(|_| cov_integrity_err(&self.path, layer, target_kind, "truncated payload"))?;
 
         let mut h = Sha256::new();

@@ -591,7 +591,7 @@ impl PatchEditBundleOpts {
 
     let stage_sync_res = Self::sync_stage_dir_fd_with(&stage_dir, &stage_dir_fd, |fd| {
         match on_stage_event("stage_dir_sync") {
-            Ok(()) => fd.sync_all(),
+            Ok(()) => kernels::metal::sys::fs::sync_dir_file(fd),
             Err(Error::Io(msg)) => {
                 Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))
             }
@@ -614,7 +614,7 @@ impl PatchEditBundleOpts {
                 other => std::io::Error::other(other.to_string()),
             })?;
         }
-        File::open(dir).and_then(|f| f.sync_all())
+        kernels::metal::sys::sync_dir(dir)
     })?;
 
     Ok(report)

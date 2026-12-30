@@ -6,13 +6,12 @@
 //! sibling file + atomic exclusive rename via [`crate::dir_ops`], rejecting symlinks.
 
 use crate::cuda::compile::{CompiledArtifact, CompiledArtifactKind};
-use crate::dir_ops::{open_dir_at_nofollow, rename_exclusive_at, unlink_at};
-use crate::posix_consts::{O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW};
+use crate::sys::fs::{OpenNofollowOptions, create_dir_private, open_dir_nofollow as sys_open_dir_nofollow, open_nofollow};
+use crate::sys::{open_dir_at_nofollow, rename_exclusive_at, unlink_at};
 use crate::{Error, Result};
 use std::ffi::CString;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -295,10 +294,7 @@ impl Drop for TempFileGuard<'_> {
 }
 
 fn open_dir_nofollow(dir: &Path) -> Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        .open(dir)
+    sys_open_dir_nofollow(dir)
         .map_err(|e| Error::Io(format!("open CUDA cache dir {}: {e}", dir.display())))
 }
 
@@ -325,10 +321,7 @@ impl PtxCache {
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&dir)
+                create_dir_private(&dir, true)
                     .map_err(|e| Error::Io(format!("create CUDA cache dir {}: {e}", dir.display())))?;
             }
             Err(e) => {
@@ -357,22 +350,39 @@ impl PtxCache {
         {
             return PathBuf::from(custom);
         }
-        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-            && !xdg.is_empty()
+        #[cfg(windows)]
         {
-            return PathBuf::from(xdg).join("rustymetal").join("cuda-cache");
+            if let Ok(local) = std::env::var("LOCALAPPDATA")
+                && !local.is_empty()
+            {
+                return PathBuf::from(local).join("rustymetal").join("cuda-cache");
+            }
+            if let Ok(profile) = std::env::var("USERPROFILE")
+                && !profile.is_empty()
+            {
+                return PathBuf::from(profile).join(".cache").join("rustymetal").join("cuda-cache");
+            }
+            std::env::temp_dir().join("rustymetal-cuda-cache")
         }
-        if let Ok(home) = std::env::var("HOME")
-            && !home.is_empty()
+        #[cfg(unix)]
         {
-            return PathBuf::from(home).join(".cache").join("rustymetal").join("cuda-cache");
+            if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+                && !xdg.is_empty()
+            {
+                return PathBuf::from(xdg).join("rustymetal").join("cuda-cache");
+            }
+            if let Ok(home) = std::env::var("HOME")
+                && !home.is_empty()
+            {
+                return PathBuf::from(home).join(".cache").join("rustymetal").join("cuda-cache");
+            }
+            unsafe extern "C" {
+                fn geteuid() -> u32;
+            }
+            // SAFETY: POSIX `geteuid()` takes no arguments and always succeeds.
+            let uid = unsafe { geteuid() };
+            std::env::temp_dir().join(format!("rustymetal-cuda-cache-{uid}"))
         }
-        unsafe extern "C" {
-            fn geteuid() -> u32;
-        }
-        // SAFETY: POSIX `geteuid()` takes no arguments and always succeeds.
-        let uid = unsafe { geteuid() };
-        std::env::temp_dir().join(format!("rustymetal-cuda-cache-{uid}"))
     }
 
     pub fn dir(&self) -> &Path {
@@ -383,7 +393,7 @@ impl PtxCache {
     /// hit, and `Err(Error::Format(_))` if the on-disk entry is corrupted or has the wrong kind.
     pub fn get(&self, key: &PtxCacheKey) -> Result<Option<CompiledArtifact>> {
         let path = self.dir.join(key.file_name());
-        let mut file = match OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(&path) {
+        let mut file = match open_nofollow(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Error::Io(format!("open CUDA cache entry {}: {e}", path.display()))),
@@ -421,10 +431,9 @@ impl PtxCache {
             .map_err(|_| Error::InvalidArgument("temp filename contains NUL".into()))?;
         let tmp_path = self.dir.join(&tmp_name);
 
-        let mut tmp_file = OpenOptions::new()
+        let mut tmp_file = OpenNofollowOptions::new()
             .write(true)
             .create_new(true)
-            .custom_flags(O_NOFOLLOW)
             .open(&tmp_path)
             .map_err(|e| Error::Io(format!("create temp cache file {}: {e}", tmp_path.display())))?;
         let mut guard = TempFileGuard { dir_fd: &dir_fd, name: c_tmp, armed: true };

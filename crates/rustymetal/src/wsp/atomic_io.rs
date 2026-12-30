@@ -6,13 +6,14 @@
 //! `EPERM | EACCES | EINVAL | ENOTSUP`). Zero `unsafe`, zero external crates.
 
 use crate::{Error, Result};
-use std::fs::{File, OpenOptions};
+use kernels::metal::sys::fs::{
+    OpenNofollowOptions, file_id, format_replace_io_err, is_clone_fallback_err, path_file_id,
+    path_file_id_nofollow, sync_dir,
+};
+use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-use kernels::metal::sys::{ERRNO_ENOTSUP, O_NOFOLLOW};
 
 /// Maximum byte size allowed for `session.json` and `--wsp-patch` files (`256 MiB`).
 pub const MAX_WSP_JSON_BYTES: u64 = 256 * 1024 * 1024;
@@ -181,9 +182,12 @@ fn paths_alias(dst: &Path, input: &Path) -> bool {
     if dst == input {
         return true;
     }
-    if let (Ok(dm), Ok(im)) = (std::fs::symlink_metadata(dst), std::fs::metadata(input))
-        && !dm.file_type().is_symlink()
-        && (dm.dev(), dm.ino()) == (im.dev(), im.ino())
+    if let (Ok(dm), Ok(di), Ok(ii)) = (
+        std::fs::symlink_metadata(dst),
+        path_file_id_nofollow(dst),
+        path_file_id(input),
+    ) && !dm.file_type().is_symlink()
+        && di == ii
     {
         return true;
     }
@@ -231,7 +235,7 @@ where
     match sync_fn(parent) {
         Ok(()) => Ok(None),
         Err(os_err)
-            if matches!(os_err.raw_os_error(), Some(1 | 13 | 22) | Some(ERRNO_ENOTSUP))
+            if is_clone_fallback_err(&os_err)
                 || matches!(
                     os_err.kind(),
                     ErrorKind::PermissionDenied | ErrorKind::InvalidInput | ErrorKind::Unsupported
@@ -249,7 +253,7 @@ where
 }
 
 fn sync_parent_dir(parent: &Path) -> Result<()> {
-    let _ = sync_parent_dir_with(parent, |dir| File::open(dir).and_then(|f| f.sync_all()))?;
+    let _ = sync_parent_dir_with(parent, sync_dir)?;
     Ok(())
 }
 
@@ -278,11 +282,10 @@ pub fn write_atomic_file(
     for _ in 0..64 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".rxwsp-{tag}-{rand}-{pid}-{seq}.tmp"));
-        match OpenOptions::new()
+        match OpenNofollowOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(O_NOFOLLOW)
             .open(&tmp)
         {
             Ok(file) => {
@@ -298,8 +301,7 @@ pub fn write_atomic_file(
     let mut guard = TmpFileGuard::new(tmp_path.clone());
 
     let io_tmp = |e: std::io::Error| Error::Io(format!("{}: {e}", tmp_path.display()));
-    let open_md = file.metadata().map_err(io_tmp)?;
-    let expected_id = (open_md.dev(), open_md.ino());
+    let expected_id = file_id(&file).map_err(io_tmp)?;
 
     file.write_all(bytes).map_err(io_tmp)?;
     file.flush().map_err(io_tmp)?;
@@ -311,7 +313,7 @@ pub fn write_atomic_file(
     let cur_md = std::fs::symlink_metadata(&tmp_path).map_err(io_tmp)?;
     let still_ours = !cur_md.file_type().is_symlink()
         && cur_md.file_type().is_file()
-        && (cur_md.dev(), cur_md.ino()) == expected_id;
+        && path_file_id_nofollow(&tmp_path).is_ok_and(|id| id == expected_id);
     if !still_ours {
         guard.disarm();
         return Err(Error::Io(format!(
@@ -320,7 +322,7 @@ pub fn write_atomic_file(
         )));
     }
 
-    std::fs::rename(&tmp_path, dst).map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
+    std::fs::rename(&tmp_path, dst).map_err(|e| format_replace_io_err(dst, e))?;
     guard.disarm();
     sync_parent_dir(parent)?;
     Ok(())

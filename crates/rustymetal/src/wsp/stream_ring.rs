@@ -16,9 +16,9 @@ use crate::wsp::atomic_io::read_bounded_file;
 use crate::wsp::identity::MAX_W0_INDEX_BYTES;
 use crate::wsp::{maybe_cap_wsp_metal_pool, metal_wired_headroom_bytes};
 use crate::{Array, Device, Error, Result};
+use kernels::metal::sys::fs::{FileStamp, file_stamp, path_file_stamp, read_exact_at};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
-use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -129,16 +129,15 @@ pub(super) fn discover_shard_filenames_from_snapshot(dir: &Path, index: Option<&
     Ok(shards)
 }
 
-pub(super) fn same_file_stamp(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    let stamp = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
-    stamp(a) == stamp(b)
+pub(super) fn same_file_stamp(a: &FileStamp, b: &FileStamp) -> bool {
+    a == b
 }
 
 fn shard_changed(path: &Path) -> Error {
     Error::InvalidArgument(format!("wsp tune-loop: checkpoint shard changed: {}", path.display()))
 }
 
-struct OpenedShard { path: PathBuf, file: File, f_nocache: bool, file_len: u64, initial: std::fs::Metadata, metadata: Vec<(String, String)> }
+struct OpenedShard { path: PathBuf, file: File, f_nocache: bool, file_len: u64, initial: FileStamp, metadata: Vec<(String, String)> }
 
 /// Byte location and header metadata of one tensor inside a [`ShardCatalog`].
 #[derive(Clone, Debug)]
@@ -181,6 +180,7 @@ impl ShardCatalog {
             if !md.is_file() {
                 return Err(Error::InvalidArgument(format!("{}: expected a regular shard file", path.display())));
             }
+            let initial = file_stamp(&file).map_err(io)?;
             let file_len = md.len();
             let (data_start, infos, metadata) = parse_header_from_fd(&mut file, path)?;
             let data_start_u64 = u64::try_from(data_start)
@@ -213,7 +213,7 @@ impl ShardCatalog {
                 eprintln!("{w}");
                 first_nocache_warning = Some(w);
             }
-            shards.push(OpenedShard { path: path.clone(), file, f_nocache, file_len, initial: md, metadata });
+            shards.push(OpenedShard { path: path.clone(), file, f_nocache, file_len, initial, metadata });
         }
 
         Ok(Self { shards, tensors, first_nocache_warning })
@@ -221,7 +221,7 @@ impl ShardCatalog {
 
     pub(super) fn verify_paths_unchanged(&self) -> Result<()> {
         for shard in &self.shards {
-            let current = std::fs::metadata(&shard.path)
+            let current = path_file_stamp(&shard.path)
                 .map_err(|e| Error::Io(format!("{}: {e}", shard.path.display())))?;
             if !same_file_stamp(&current, &shard.initial) {
                 return Err(shard_changed(&shard.path));
@@ -232,7 +232,7 @@ impl ShardCatalog {
 
     pub(super) fn verify_open_shards_unchanged(&self) -> Result<()> {
         for shard in &self.shards {
-            let current = shard.file.metadata()
+            let current = file_stamp(&shard.file)
                 .map_err(|e| Error::Io(format!("{}: {e}", shard.path.display())))?;
             if !same_file_stamp(&current, &shard.initial) {
                 return Err(shard_changed(&shard.path));
@@ -253,7 +253,7 @@ impl ShardCatalog {
         let ct = self.get(name).ok_or_else(|| Error::Format(format!("wsp: missing tensor {name:?}")))?;
         let shard = &self.shards[ct.shard_idx];
         let mut buf = vec![0; ct.byte_len];
-        shard.file.read_exact_at(&mut buf, ct.file_offset).map_err(|e| {
+        read_exact_at(&shard.file, &mut buf, ct.file_offset).map_err(|e| {
             if e.kind() == std::io::ErrorKind::UnexpectedEof {
                 truncated_read_error(&shard.path, ct.file_offset, ct.byte_len)
             } else {
@@ -673,16 +673,19 @@ mod tests {
 
     #[test]
     fn nocache_warning_and_slot_and_wired_limit_strings_exact() {
-        let (reader, _writer) = std::io::pipe().unwrap();
-        let pipe_file = File::from(std::os::fd::OwnedFd::from(reader));
-        let (ok, warn) = try_enable_wsp_nocache(&pipe_file, Path::new("/tmp/shard-00001.safetensors"));
-        assert!(!ok);
-        let msg = warn.expect("expected warning on pipe fd");
-        assert!(
-            msg.starts_with("warning: wsp: F_NOCACHE unavailable for /tmp/shard-00001.safetensors (")
-                && msg.ends_with("); continuing with OS page cache"),
-            "unexpected F_NOCACHE warning: {msg}"
-        );
+        #[cfg(unix)]
+        {
+            let (reader, _writer) = std::io::pipe().unwrap();
+            let pipe_file = File::from(std::os::fd::OwnedFd::from(reader));
+            let (ok, warn) = try_enable_wsp_nocache(&pipe_file, Path::new("/tmp/shard-00001.safetensors"));
+            assert!(!ok);
+            let msg = warn.expect("expected warning on pipe fd");
+            assert!(
+                msg.starts_with("warning: wsp: F_NOCACHE unavailable for /tmp/shard-00001.safetensors (")
+                    && msg.ends_with("); continuing with OS page cache"),
+                "unexpected F_NOCACHE warning: {msg}"
+            );
+        }
 
         let slot_err = check_slot_buffer_limit(5_000_000_000, 4_294_967_296).unwrap_err();
         assert_eq!(

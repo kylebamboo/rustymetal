@@ -8,15 +8,7 @@
 //! disabled in Slice C2, and all encoder/commit failures latch onto `CommandState`.
 
 pub use super::slot::{InlineSlot, MAX_INLINE_BYTES, MAX_SLOTS, SlotArg, SlotTable};
-#[cfg(any(
-    all(
-        target_os = "linux",
-        feature = "cuda",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    test
-))]
+#[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
 pub(crate) use super::slot::{CommandState, drain_or_leak};
 
 /// Stream graph capture mode (`CUstreamCaptureMode`).
@@ -38,12 +30,7 @@ pub enum CaptureStatus {
 // ---------------------------------------------------------------------------------------
 // Linux CUDA CommandQueue, CommandBuffer, ComputeEncoder, Events, and Graphs
 
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 mod runtime {
     use super::*;
     use crate::CommandBufferStatus;
@@ -693,17 +680,7 @@ mod runtime {
     }
 }
 
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use super::graph::{CudaEvent, CudaGraph, CudaGraphExec};
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use runtime::{CommandBuffer, CommandQueue, ComputeEncoder};

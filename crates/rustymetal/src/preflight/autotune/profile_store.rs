@@ -5,11 +5,13 @@ use super::tune_profile::{parse_serve_knobs, parse_thresholds, read_profile_docu
 use super::{KvChoice, TunedServeKnobs, default_tune_profile_path};
 use crate::json::Json;
 use crate::{AttnImpl, Device, Error, ExecMode, Result, T1Thresholds};
-use kernels::metal::sys::{O_NOFOLLOW, O_NONBLOCK};
+use kernels::metal::sys::fs::{
+    FileId, OpenNofollowOptions, create_dir_private, file_id, open_dir_nofollow, open_nofollow,
+    path_file_id_nofollow, sync_dir_file,
+};
 use reference::kvcache::Quant as KvQuant;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -162,10 +164,7 @@ impl UnifiedProfileStore {
         self.check_directory()?;
         self.check_file()?;
         let path = self.path();
-        let open = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-            .open(&path);
+        let open = open_nofollow(&path);
         let file = match open {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -277,24 +276,16 @@ impl UnifiedProfileStore {
             return Err(Error::Format("profile exceeds byte limit".into()));
         }
         self.check_write_target()?;
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
-            .map_err(|e| io(&self.dir, e))?;
-        let dir = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NOFOLLOW | O_NONBLOCK | kernels::metal::sys::O_DIRECTORY)
-            .open(&self.dir)
-            .map_err(|e| io(&self.dir, e))?;
+        create_dir_private(&self.dir, true).map_err(|e| io(&self.dir, e))?;
+        let dir = open_dir_nofollow(&self.dir).map_err(|e| io(&self.dir, e))?;
         let (mut file, mut temp) = open_temp(&self.dir)?;
         file.write_all(payload.as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(|e| io(&temp.path, e))?;
         self.check_write_target()?;
-        let open_dir = dir.metadata().map_err(|e| io(&self.dir, e))?;
-        let current_dir = fs::symlink_metadata(&self.dir).map_err(|e| io(&self.dir, e))?;
-        if (open_dir.dev(), open_dir.ino()) != (current_dir.dev(), current_dir.ino()) {
+        let open_dir = file_id(&dir).map_err(|e| io(&self.dir, e))?;
+        let current_dir = path_file_id_nofollow(&self.dir).map_err(|e| io(&self.dir, e))?;
+        if open_dir != current_dir {
             return Err(Error::Io(format!(
                 "{}: profile directory changed before rename",
                 self.dir.display()
@@ -309,7 +300,7 @@ impl UnifiedProfileStore {
         let path = self.path();
         fs::rename(&temp.path, &path).map_err(|e| io(&path, e))?;
         temp.renamed = true;
-        dir.sync_all().map_err(|e| io(&self.dir, e))
+        sync_dir_file(&dir).map_err(|e| io(&self.dir, e))
     }
 
     pub fn document(&self, profile: &UnifiedProfile) -> Result<Json> {
@@ -450,14 +441,14 @@ fn io(path: &Path, error: std::io::Error) -> Error {
 
 struct StagedProfile {
     path: PathBuf,
-    inode: (u64, u64),
+    inode: FileId,
     renamed: bool,
 }
 
 impl StagedProfile {
     fn still_ours(&self) -> bool {
-        fs::symlink_metadata(&self.path)
-            .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == self.inode)
+        fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file())
+            && path_file_id_nofollow(&self.path).is_ok_and(|id| id == self.inode)
     }
 }
 
@@ -473,20 +464,19 @@ fn open_temp(dir: &Path) -> Result<(File, StagedProfile)> {
     for _ in 0..64 {
         let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!(".profile-{}-{seq}.tmp", std::process::id()));
-        match OpenOptions::new()
+        match OpenNofollowOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(O_NOFOLLOW)
             .open(&path)
         {
             Ok(file) => {
-                let m = file.metadata().map_err(|e| io(&path, e))?;
+                let inode = file_id(&file).map_err(|e| io(&path, e))?;
                 return Ok((
                     file,
                     StagedProfile {
                         path,
-                        inode: (m.dev(), m.ino()),
+                        inode,
                         renamed: false,
                     },
                 ));

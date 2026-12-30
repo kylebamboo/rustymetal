@@ -621,11 +621,13 @@ impl PagedSpillRuntime {
     }
 }
 
-#[cfg(unix)]
 fn io_at(file: &File, mut offset: u64, mut buf: &mut [u8], write: bool) -> Result<()> {
-    use std::os::unix::fs::FileExt as _;
     while !buf.is_empty() {
-        let res = if write { file.write_at(buf, offset) } else { file.read_at(buf, offset) };
+        let res = if write {
+            kernels::metal::sys::fs::write_at(file, buf, offset)
+        } else {
+            kernels::metal::sys::fs::read_at(file, buf, offset)
+        };
         match res {
             Ok(0) => return Err(Error::Io("kv spill io returned 0 bytes".into())),
             Ok(n) => { buf = &mut buf[n..]; offset += n as u64; }

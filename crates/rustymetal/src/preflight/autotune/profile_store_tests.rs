@@ -1,7 +1,8 @@
 use super::*;
 use crate::preflight::autotune::compute_checkpoint_fingerprint;
 use crate::tmp_path::TmpPath;
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::fs::OpenOptions;
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::process::Command;
 
 fn identity() -> CheckpointProfileIdentity {

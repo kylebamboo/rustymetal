@@ -5,17 +5,18 @@
 use crate::cli::config::{self, CliOverrides};
 use crate::cli::daemon;
 use crate::cli::launch_agents::{self, AGENTS, ToolKind};
+use kernels::metal::sys::fs::{
+    OpenNofollowOptions, create_dir_private, permissions_mode, set_file_mode, set_mode,
+};
 use rustymetal::json::{self, Json};
 use rustymetal::sha256::sha256_hex;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MANIFEST_SCHEMA_VERSION: u64 = 1;
-use kernels::metal::sys::O_NOFOLLOW;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -117,13 +118,10 @@ fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
             return Err(format!("launch: unsafe directory {}", dir.display()));
         }
     } else {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
+        create_dir_private(dir, true)
             .map_err(|e| format!("launch: cannot create {}: {e}", dir.display()))?;
     }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+    set_mode(dir, 0o700)
         .map_err(|e| format!("launch: cannot chmod 0700 {}: {e}", dir.display()))
 }
 
@@ -133,15 +131,14 @@ fn atomic_write_mode(path: &Path, tmp_name: &str, bytes: &[u8], mode: u32) -> Re
         return Err(format!("refusing to overwrite symlink {}", path.display()));
     }
     let tmp = parent.join(tmp_name);
-    let mut f = OpenOptions::new()
+    let mut f = OpenNofollowOptions::new()
         .write(true)
         .create_new(true)
         .mode(mode)
-        .custom_flags(O_NOFOLLOW)
         .open(&tmp)
         .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
     let res = (|| -> std::io::Result<()> {
-        f.set_permissions(fs::Permissions::from_mode(mode))?;
+        set_file_mode(&f, mode)?;
         f.write_all(bytes)?;
         f.sync_all()
     })();
@@ -243,7 +240,7 @@ pub fn apply_config_launch(
                 return Err(format!("launch {tool}: refusing symlink target {}", target_path.display()));
             }
             let bytes = fs::read(&target_path).map_err(|e| format!("launch {tool}: cannot read {}: {e}", target_path.display()))?;
-            (true, bytes, m.permissions().mode() & 0o777)
+            (true, bytes, permissions_mode(&m) & 0o777)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, Vec::new(), 0o600),
         Err(e) => return Err(format!("launch {tool}: cannot stat {}: {e}", target_path.display())),
@@ -595,13 +592,16 @@ mod tests {
         let target = cfg_dir.join("opencode.json");
         let orig = "{\"theme\":\"dark\"}\n";
         fs::write(&target, orig).unwrap_or_else(|e| panic!("write: {e}"));
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap_or_else(|e| panic!("chmod: {e}"));
+        set_mode(&target, 0o640).unwrap_or_else(|e| panic!("chmod: {e}"));
 
         let r1 = apply_config_launch("opencode", &cfg_dir, "opencode.json", &bdir, "127.0.0.1", 8080, "qwen3-8b", None, false).unwrap_or_else(|e| panic!("r1: {e}"));
         assert!(!r1.preserved_existing_backup);
-        assert_eq!(fs::metadata(&bdir).map(|m| m.permissions().mode() & 0o777).ok(), Some(0o700));
-        assert_eq!(fs::metadata(bdir.join("manifest.json")).map(|m| m.permissions().mode() & 0o777).ok(), Some(0o600));
-        assert_eq!(fs::metadata(bdir.join("opencode.orig.json")).map(|m| m.permissions().mode() & 0o777).ok(), Some(0o600));
+        #[cfg(unix)]
+        {
+            assert_eq!(fs::metadata(&bdir).map(|m| permissions_mode(&m) & 0o777).ok(), Some(0o700));
+            assert_eq!(fs::metadata(bdir.join("manifest.json")).map(|m| permissions_mode(&m) & 0o777).ok(), Some(0o600));
+            assert_eq!(fs::metadata(bdir.join("opencode.orig.json")).map(|m| permissions_mode(&m) & 0o777).ok(), Some(0o600));
+        }
 
         let r2 = apply_config_launch("opencode", &cfg_dir, "opencode.json", &bdir, "127.0.0.1", 9090, "gemma4-e4b", None, false).unwrap_or_else(|e| panic!("r2: {e}"));
         assert!(r2.preserved_existing_backup);
@@ -615,7 +615,8 @@ mod tests {
         assert_eq!(recs[0].action, "restored");
         assert!(recs[0].forced);
         assert_eq!(fs::read_to_string(&target).ok().as_deref(), Some(orig));
-        assert_eq!(fs::metadata(&target).map(|m| m.permissions().mode() & 0o777).ok(), Some(0o640));
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(&target).map(|m| permissions_mode(&m) & 0o777).ok(), Some(0o640));
         assert!(!bdir.join("opencode.orig.json").exists());
         let _ = fs::remove_dir_all(&root);
     }

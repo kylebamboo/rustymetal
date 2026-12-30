@@ -92,6 +92,7 @@ fn zeroed_host_memory_is_not_malloc_owned() {
 /// 4 (breaking `read_file` and GGUF repacking there). That path over-maps and trims instead:
 /// forced here at 4x and 1x PAGE_SIZE, it must give aligned, zeroed, writable memory that
 /// Metal can wrap and that is released (by the deallocator, and by a plain drop).
+#[cfg(unix)]
 #[test]
 fn over_mapped_host_memory_is_aligned_zeroed_and_releasable() {
     let _serial = HOSTMEM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());

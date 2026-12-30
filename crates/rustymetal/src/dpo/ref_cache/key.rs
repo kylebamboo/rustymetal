@@ -5,8 +5,8 @@ use super::super::{PreferencePair, RefPolicyMode};
 use crate::json::{self, Json};
 use crate::sha256::{STREAM_CHUNK_BYTES, Sha256, format_hex};
 use crate::{Error, Result};
+use kernels::metal::sys::fs::create_dir_private;
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -50,7 +50,7 @@ impl InitAdapterSnapshot {
         let path = loop {
             let seq = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = tmp.join(format!("rustymetal-dpo-init-{}-{seq}", std::process::id()));
-            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            match create_dir_private(&path, false) {
                 Ok(()) => break path,
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(Error::Io(format!("{}: {e}", path.display()))),

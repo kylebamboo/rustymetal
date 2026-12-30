@@ -421,11 +421,7 @@ pub struct OsWeightShard {
 impl OsWeightShard {
     /// Open `path` without faulting tensor pages, probing `fstatfs` on its fd.
     pub fn open(path: &Path, streaming_bypass_cache: bool, try_map_ro: bool) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(sys::O_NONBLOCK)
-            .open(path)
+        let file = sys::fs::open_read_nonblock(path)
             .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
         let meta = file
             .metadata()
@@ -458,7 +454,6 @@ impl WeightShard for OsWeightShard {
         self.ram_backed
     }
     fn read_exact_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<()> {
-        use std::os::unix::fs::FileExt;
         let len = dst.len();
         let end = file_offset
             .checked_add(len as u64)
@@ -469,22 +464,13 @@ impl WeightShard for OsWeightShard {
                 self.byte_len
             )));
         }
-        let mut done = 0usize;
-        while done < len {
-            let off = file_offset + done as u64;
-            let chunk = (len - done).min(1 << 30);
-            match self.file.read_at(&mut dst[done..done + chunk], off) {
-                Ok(0) => {
-                    return Err(Error::Io(format!(
-                        "unexpected EOF at offset {off} (read {done} of {len} bytes)"
-                    )));
-                }
-                Ok(n) => done += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(Error::Io(format!("{}: {e}", self.path.display()))),
+        sys::fs::read_exact_at(&self.file, dst, file_offset).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                Error::Io(format!("unexpected EOF at offset {file_offset} (requested {len} bytes)"))
+            } else {
+                Error::Io(format!("{}: {e}", self.path.display()))
             }
-        }
-        Ok(())
+        })
     }
     fn read_only_map(&self) -> Option<&Arc<ReadOnlyMap>> {
         self.ro_map.as_ref()

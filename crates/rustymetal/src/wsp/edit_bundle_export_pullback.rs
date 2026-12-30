@@ -13,7 +13,6 @@ use crate::{Error, Result};
 use reference::fp::{bf16_to_f32, f16_to_f32};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 
 /// Verified residual-stream pullback family for header-only `ProjectColumns` export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,7 +465,7 @@ fn read_float_tensor_opt(
             let mut raw = vec![0u8; n_bytes];
             let file = File::open(shard_path)
                 .map_err(|e| Error::Io(format!("{}: {e}", shard_path.display())))?;
-            file.read_exact_at(&mut raw, data_base as u64)
+            kernels::metal::sys::fs::read_exact_at(&file, &mut raw, data_base as u64)
                 .map_err(|e| Error::Io(format!("{}: {e}", shard_path.display())))?;
             let vals = decode_float_bytes_f32(dt_label, &raw, name)?;
             Ok(Some((info.dims.clone(), vals)))

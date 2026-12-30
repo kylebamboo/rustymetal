@@ -9,7 +9,6 @@ use super::{PleStoreError, RandomAccessBlob};
 use crate::{Array, Device, Dtype, Error, Result};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -67,7 +66,7 @@ impl PreadFile {
 
 impl RandomAccessBlob for PreadFile {
     fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
-        self.file.read_exact_at(dst, offset).map_err(|e| Error::Io(if e.kind() == std::io::ErrorKind::UnexpectedEof {
+        kernels::metal::sys::fs::read_exact_at(&self.file, dst, offset).map_err(|e| Error::Io(if e.kind() == std::io::ErrorKind::UnexpectedEof {
             format!("offload: external shard {}: truncated read at offset {offset} (expected {} bytes)", self.path.display(), dst.len())
         } else { format!("offload: external shard {}: {e}", self.path.display()) }))
     }

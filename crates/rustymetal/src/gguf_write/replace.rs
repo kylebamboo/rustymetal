@@ -30,8 +30,11 @@
 //!   opening it for writing would be).
 
 use crate::{Error, Result};
-use std::fs::{File, OpenOptions, Permissions};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use kernels::metal::sys::fs::{
+    OpenNofollowOptions, file_id, path_file_id_nofollow, permissions_mode, rename_replacing,
+    set_file_mode,
+};
+use std::fs::{File, OpenOptions};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
 
@@ -50,7 +53,7 @@ fn io(path: &Path, e: std::io::Error) -> Error {
 /// canonical directory and its name), and the existing file's permissions. Refuses a directory,
 /// a path ending in a separator, a missing directory, a target that is not a regular file and one
 /// this process may not write. Changes nothing.
-fn resolve(output: &Path) -> Result<(PathBuf, Option<Permissions>)> {
+fn resolve(output: &Path) -> Result<(PathBuf, Option<u32>)> {
     if output.as_os_str().as_encoded_bytes().last() == Some(&b'/') {
         return Err(bad(output, "names a directory (ends with '/')"));
     }
@@ -83,7 +86,7 @@ fn resolve(output: &Path) -> Result<(PathBuf, Option<Permissions>)> {
         // the old in-place write's permission check, without truncating anything
         OpenOptions::new().write(true).open(&p).map_err(|e| io(output, e))?;
         let target = std::fs::canonicalize(&p).map_err(|e| io(&p, e))?;
-        return Ok((target, Some(md.permissions())));
+        return Ok((target, Some(permissions_mode(&md) & 0o7777)));
     }
     Err(bad(output, "has too many levels of symbolic links"))
 }
@@ -115,8 +118,6 @@ pub(crate) fn leftover_partials(target: &Path) -> Vec<PathBuf> {
     v.sort();
     v
 }
-
-use kernels::metal::sys::O_NOFOLLOW;
 
 /// Make the first SIGINT / SIGTERM request a stop that [`check_interrupt`] reports (a second one
 /// ends the process). Only command-line tools install it; library callers are unaffected.
@@ -193,18 +194,13 @@ fn open_new(dir: &Path, prefix: &str, rand: &str, counter: &AtomicU64, mode: u32
     for _ in 0..64 {
         let n = counter.fetch_add(1, Ordering::Relaxed);
         let partial = dir.join(format!("{prefix}{rand}-{}-{n}.partial", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).mode(mode).custom_flags(O_NOFOLLOW).open(&partial) {
+        match OpenNofollowOptions::new().write(true).create_new(true).mode(mode).open(&partial) {
             Ok(file) => return Ok((partial, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(io(&partial, e)),
         }
     }
     Err(Error::Io(format!("{}: no free partial file name", dir.display())))
-}
-
-/// Whether two `stat` results name the same file (device and inode).
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
 }
 
 /// A new file that replaces an output when complete (module docs). Dropped without
@@ -232,11 +228,11 @@ impl ReplacingFile {
                 names.join(", ")
             );
         }
-        let (partial, file) = open_new(dir, &prefix(name), &random_hex(), &COUNTER, permissions.as_ref().map_or(0o666, |p| p.mode() & 0o7777))?;
+        let (partial, file) = open_new(dir, &prefix(name), &random_hex(), &COUNTER, permissions.unwrap_or(0o666))?;
         let r = ReplacingFile { target, partial, file, done: false };
-        if let Some(p) = permissions {
+        if let Some(mode) = permissions {
             // the exact bits (creation applied the umask), before any data
-            r.file.set_permissions(p).map_err(|e| io(&r.partial, e))?;
+            set_file_mode(&r.file, mode).map_err(|e| io(&r.partial, e))?;
         }
         Ok(r)
     }
@@ -249,8 +245,8 @@ impl ReplacingFile {
     /// Whether the partial path still names this run's file (not a file swapped in meanwhile):
     /// both ids read now.
     fn still_ours(&self) -> bool {
-        match (self.file.metadata(), std::fs::symlink_metadata(&self.partial)) {
-            (Ok(open), Ok(path)) => same_file(&open, &path),
+        match (file_id(&self.file), path_file_id_nofollow(&self.partial)) {
+            (Ok(open), Ok(path)) => open == path,
             _ => false,
         }
     }
@@ -264,7 +260,7 @@ impl ReplacingFile {
             self.done = true; // not ours to remove either
             return Err(Error::Io(format!("{}: the partial file was replaced during the run; output left unchanged", self.partial.display())));
         }
-        std::fs::rename(&self.partial, &self.target).map_err(|e| Error::Io(format!("{} -> {}: {e}", self.partial.display(), self.target.display())))?;
+        rename_replacing(&self.partial, &self.target)?;
         self.done = true;
         Ok(v)
     }
@@ -282,6 +278,10 @@ impl Drop for ReplacingFile {
 mod tests {
     use super::*;
     use crate::tmp_path::TmpPath;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn listing(d: &Path) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
@@ -363,13 +363,13 @@ mod tests {
         std::fs::write(&a, b"").unwrap();
         std::fs::write(&b, b"").unwrap();
         let fa = File::open(&a).unwrap();
-        let md = |p: &Path| std::fs::symlink_metadata(p).unwrap();
-        assert!(same_file(&fa.metadata().unwrap(), &md(&a)));
-        assert!(!same_file(&fa.metadata().unwrap(), &md(&b)));
+        let fid = |p: &Path| path_file_id_nofollow(p).unwrap();
+        assert_eq!(file_id(&fa).unwrap(), fid(&a));
+        assert_ne!(file_id(&fa).unwrap(), fid(&b));
         // ids are read when checking, after the data is written (exFAT gives an empty file
         // another id than the same file with data)
         std::fs::write(&a, b"data").unwrap();
-        assert!(same_file(&fa.metadata().unwrap(), &md(&a)));
+        assert_eq!(file_id(&fa).unwrap(), fid(&a));
     }
 
     #[test]

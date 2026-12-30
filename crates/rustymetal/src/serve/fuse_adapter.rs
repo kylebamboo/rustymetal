@@ -21,10 +21,9 @@ use crate::offload::OffloadMode;
 use crate::sha256::Sha256;
 use crate::wsp::WspPatchKind;
 use crate::{Device, Error, Result};
-use kernels::metal::sys::{ERRNO_ELOOP, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
-use std::fs::{File, OpenOptions};
+use kernels::metal::sys::fs::{is_nofollow_err, open_dir_nofollow};
+use std::fs::File;
 use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 /// Maximum accepted `adapter_config.json` byte size (`16 MiB`).
@@ -87,20 +86,16 @@ fn open_adapter_dir_nofollow(dir: &Path) -> Result<()> {
         Error::Io(msg) => Error::Io(msg.replace("extent: ", "--fuse-adapter: ")),
         other => other,
     })?;
-    let dir_f = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_DIRECTORY | O_CLOEXEC)
-        .open(dir)
-        .map_err(|e| {
-            if e.raw_os_error() == Some(ERRNO_ELOOP) || e.kind() == ErrorKind::NotADirectory {
-                Error::InvalidArgument(format!(
-                    "--fuse-adapter: refusing symlink or non-directory '{}'",
-                    dir.display()
-                ))
-            } else {
-                Error::Io(format!("--fuse-adapter: '{}': {e}", dir.display()))
-            }
-        })?;
+    let dir_f = open_dir_nofollow(dir).map_err(|e| {
+        if is_nofollow_err(&e) || e.kind() == ErrorKind::NotADirectory {
+            Error::InvalidArgument(format!(
+                "--fuse-adapter: refusing symlink or non-directory '{}'",
+                dir.display()
+            ))
+        } else {
+            Error::Io(format!("--fuse-adapter: '{}': {e}", dir.display()))
+        }
+    })?;
     let dir_meta = dir_f
         .metadata()
         .map_err(|e| Error::Io(format!("--fuse-adapter: '{}': {e}", dir.display())))?;
