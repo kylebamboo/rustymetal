@@ -5,8 +5,14 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-30
+
 ### Added
 
+- `rustymetal tune --dry-run --json` emits structured JSON (`dry_run`, `arch`, `chip`, `os`, `sha`, `candidates`, `out`) instead of plain text (`crates/rustymetal/src/bin/cli/tune/mod.rs`).
+- `rustymetal bench` and `doctor` map GGUF `general.file_type` codes `40` (`Q1_0`) and `41` (`Q2_0`) explicitly and fall back to `"unknown(<id>)"` for unmapped IDs rather than reading 1D `F32` norm tensors (`crates/rustymetal/src/bin/cli/doctor.rs`, `bench.rs`).
+- `scripts/bench_matrix.py` uses a baseline-relative swap ceiling (`max(30 GB, start_swap + 16 GB)`) so static pre-existing cold swap on hosts with abundant free RAM does not false-kill runs.
+- Verified v0.5.4 M3 Ultra 14-model benchmark matrix (`3a2544c4` vs `llama-bench b13368`: `6/14 >= 1.00x tg64`, `11/14 >= 0.90x`, `8/14 >= 1.00x pp4096`, `13/14 >= 0.90x`, zero regressions `> 2.7%` vs v0.5.3) published in `README.md` and `site/leaderboard/` feeds.
 - Dense unquantised paged KV (`serve --paged-kv`, router key `paged_kv`) for Llama 4 GGUF
   (`general.architecture = "llama4"`, Scout & Maverick) across `ExecMode::Exact` (GPU and CPU) and
   `ExecMode::Fast` (Metal GPU) (`crates/rustymetal/src/llama4/paged_forward.rs`,
