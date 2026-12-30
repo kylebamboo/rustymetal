@@ -172,10 +172,14 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   - `MediaStore` request planning and preparation (`plan`, `prepare`, `plan_audio`, `prepare_audio`)
     stay weight-free; the first encode (`ensure`, `encode_image`, `ensure_audio`, `encode_audio_pcm`,
     `encode_audio_mel`) materializes projector weights via retryable single-flight `LazySlot` loading
-    (`vision/lazy.rs`, `MappedWeights`), fails closed if on-disk projector configuration changed
-    after attach (`"mmproj: vision configuration changed after attach"` /
-    `"mmproj: audio configuration changed after attach"`), and matches eager `VisionModel::load` /
-    `AudioModel::load` at `0 ULP` in Exact mode. Adds `MediaStore::{is_vision_loaded, vision_resident_bytes, is_audio_loaded, audio_resident_bytes}`.
+    (`vision/lazy.rs`, `MappedWeights`), fails closed without marking the slot loaded if, after
+    eager reload and reapplying any vision token limits, the compared `VisionConfig` (with
+    `mean`/`std` compared by `f32::to_bits`) or `AudioConfig` plus positional row count differs
+    from attach (`"mmproj: vision configuration changed after attach"` /
+    `"mmproj: audio configuration changed after attach"`), and matches eager encodes at `0 ULP`
+    (`to_bits()`) in Exact mode for matching projector files, backend, inputs, token limits, and
+    host separator rows where applicable (pinned for tiny Qwen3-VL and Whisper on GPU in
+    `tests/multimodal/lazy_mmproj.rs`). Adds `MediaStore::{is_vision_loaded, vision_resident_bytes, is_audio_loaded, audio_resident_bytes}`.
     [Vision notes](docs/VISION.md#54-prompt--prefix-cache-persistence-and-request-limits) ·
     [Serving reference](docs/SERVE_REFERENCE.md#image-and-audio-input---mmproj) ·
     [Mapped weights](docs/MAPPED_WEIGHTS.md#loading-flags) ·

@@ -18,12 +18,21 @@ and tensor shapes/dtypes/data-section bounds from unmapped GGUF headers
 projector-output LRU and materialize projector weights lazily on the first vision or
 audio encode (`ensure`, `encode_image`, `ensure_audio`, `encode_audio_pcm`,
 `encode_audio_mel`) via retryable single-flight `LazySlot` loading
-([`vision/lazy.rs`](../crates/rustymetal/src/vision/lazy.rs)). Materialization fails
-closed without marking the slot loaded if on-disk projector configuration changed after
-attach (`"mmproj: vision configuration changed after attach"` /
-`"mmproj: audio configuration changed after attach"`), and lazy first-use encodes match
-eager `VisionModel::load` / `AudioModel::load` at **0 ULP** (`to_bits()`) in
-`ExecMode::Exact`. The handle lookup uses both modality and content digest, so
+([`vision/lazy.rs`](../crates/rustymetal/src/vision/lazy.rs)). After eager reload
+(`VisionModel::load` / `AudioModel::load`) and reapplying any configured vision token
+limits succeed, materialization checks the compared configuration fields and fails
+closed without marking the slot loaded on a mismatch: `VisionConfig` (with
+`mean`/`std` compared by `f32::to_bits`) returns
+`"mmproj: vision configuration changed after attach"`, and `AudioConfig` plus
+positional table row count (`enc.position_rows()`) returns
+`"mmproj: audio configuration changed after attach"` (metadata outside those compared
+fields, such as a valid `clip.use_gelu_erf` change, is not checked by that guard).
+With matching projector files, backend, inputs, token limits, and host separator rows
+where applicable (Llama 4 full-image encode uses host separator rows captured at
+attach, which a bare `VisionModel::load` lacks), lazy first-use encodes match eager
+encodes at **0 ULP** (`to_bits()`) in `ExecMode::Exact` (pinned for tiny Qwen3-VL and
+Whisper on GPU in [`tests/multimodal/lazy_mmproj.rs`](../crates/rustymetal/tests/multimodal/lazy_mmproj.rs)).
+The handle lookup uses both modality and content digest, so
 audio and vision with the same digest use distinct handles and projected rows.
 Audio handles and continuation IDs carry `AUDIO_BIT = 1 << 29`. KV state with
 media handles is in-memory only.

@@ -427,10 +427,15 @@ prefix past it. The model sees the placeholder id (PLE) and the projector rows.
   `prepare`, `plan_audio`, `prepare_audio`) weight-free. Projector weights map and materialize on the first
   encode (`ensure`, `encode_image`, `ensure_audio`, `encode_audio_pcm`, `encode_audio_mel`) via retryable
   single-flight `LazySlot` loading (`vision/lazy.rs`), preserving the existing pre-load admission budget.
-  Materialization re-checks configuration equality and fails closed (`"mmproj: vision configuration changed
-  after attach"` / `"mmproj: audio configuration changed after attach"`) without marking the slot loaded on
-  drift; residency is observable via `MediaStore::{is_vision_loaded, vision_resident_bytes, is_audio_loaded,
-  audio_resident_bytes}`. Direct `VisionModel::load` / `AudioModel::load` remain eager.
+  After eager reload and reapplying any vision token limits succeed, materialization checks the compared
+  `VisionConfig` (with `mean`/`std` compared by `f32::to_bits`) or `AudioConfig` plus positional row count
+  (`enc.position_rows()`) and fails closed without marking the slot loaded on a mismatch
+  (`"mmproj: vision configuration changed after attach"` / `"mmproj: audio configuration changed after
+  attach"`; metadata outside those compared fields, such as a valid `clip.use_gelu_erf` change, is not
+  checked by that guard). Residency is observable via `MediaStore::{is_vision_loaded,
+  vision_resident_bytes, is_audio_loaded, audio_resident_bytes}`. Direct `VisionModel::load` /
+  `AudioModel::load` remain eager (bare `VisionModel::load` lacks Llama 4 host separator rows captured at
+  `vision::attach`).
 
 ## 6. FP contract (T2 vs T1)
 
