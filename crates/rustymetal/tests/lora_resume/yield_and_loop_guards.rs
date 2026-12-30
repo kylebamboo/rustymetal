@@ -9,7 +9,7 @@
 //! - Early abort + last-passing checkpoint preservation on loop-depth trajectory violation.
 
 use crate::inkling2_and_quant::write_synth_inkling2_loop_gguf;
-use crate::{TmpPath, write_disk_model};
+use crate::{TmpPath, alloc_guard, write_disk_model};
 use rustymetal::dpo::chat::ChatDelimiters;
 use rustymetal::dpo::ref_cache::{NONE_SHA256, model_and_tokenizer_sha256};
 use rustymetal::dpo::{
@@ -70,6 +70,7 @@ fn run_until_yield(args: &[&str], yield_file: &Path, trigger_substr: Option<&str
 
 #[test]
 fn yield_resume_0_4_8_12_zero_ulp_for_lora_w0_w005_and_dpo_auto_ref_cache() {
+    let _g = alloc_guard();
     let tmp = TmpPath::dir("rustymetal_yield_resume", "0-4-8-12");
 
     // 1. Exact `0->4->8->12` yield-resume for `LoraTrainer` on synthetic looped Inkling-2
@@ -280,6 +281,7 @@ fn yield_resume_0_4_8_12_zero_ulp_for_lora_w0_w005_and_dpo_auto_ref_cache() {
 
 #[test]
 fn cli_yield_exit_75_preflight_exit_2_and_loop_depth_guard_abort_preservation() {
+    let _g = alloc_guard();
     let tmp = TmpPath::dir("rustymetal_yield_cli", "e2e");
     let loop_gguf = tmp.join("loop.gguf");
     write_synth_inkling2_loop_gguf(&loop_gguf);
@@ -519,6 +521,7 @@ fn cli_yield_exit_75_preflight_exit_2_and_loop_depth_guard_abort_preservation() 
 
 #[test]
 fn dpo_init_adapter_yield_resume_fail_closed_and_cli_preload_matrix() {
+    let _g = alloc_guard();
     let tmp = TmpPath::dir("rustymetal_yield_cli", "fix-packet");
     let dense_dir = tmp.join("dense");
     write_disk_model(&dense_dir, 42);
