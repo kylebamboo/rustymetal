@@ -1,52 +1,108 @@
-//! Safe RAII CUDA Driver API + NVRTC wrapper scaffold (zero external dependencies).
+//! Zero-dependency CUDA Driver API + NVRTC backend for `crates/metal` (Option C).
 //!
-//! Dynamically resolves `libcuda.so.1` and `libnvrtc.so` at runtime on Linux with zero
-//! compile-time CUDA SDK link requirement. On macOS or on Linux hosts without `libcuda.so.1` /
-//! an NVIDIA GPU, device discovery and creation fail closed with [`Error::NoDevice`] while all
-//! ABI layout, error-mapping, NVRTC flag, and PTX/CUBIN disk-cache types remain usable and
-//! unit-tested across platforms.
+//! Activated on glibc Linux (`x86_64` / `aarch64`) when `--features cuda` is enabled, dropping
+//! the 11 GPU handle types (`Device`, `CommandQueue`, `Buffer`, `Library`, `Function`,
+//! `ComputePipeline`, `BinaryArchive`, `PipelineArchive`, `CommandBuffer`, `ComputeEncoder`,
+//! `CompileOptions`) and `autorelease_pool` directly into `metal::*` in place of `linux_stub.rs`.
+//!
+//! Pure-Rust ABI layouts, `SlotArg` argument packing, error mapping, NVRTC option builders, and
+//! the content-addressed PTX/CUBIN disk cache also compile and run under `#[cfg(test)]` on macOS
+//! and non-CUDA Linux builds.
 //!
 //! # Thread-safety audit (`Send`/`Sync` impls in submodules)
-//! - CUDA Driver API primary contexts, streams, events, modules, functions, and device pointers
-//!   are thread-safe once a context is bound on the calling thread (`cuCtxSetCurrent`); every
-//!   operation binds its [`CudaDevice`]'s primary context before invoking the driver.
-//! - [`CudaBuffer`], [`PinnedHostBuf`], and [`RegisteredHostMem`] mirror [`crate::Buffer`]:
-//!   immutable reads take `&self` and mutations take `&mut self`. As with Metal, callers must
-//!   synchronize streams before CPU access to buffers touched by asynchronous GPU transfers.
-//! - [`CudaGraph`] and [`CudaGraphExec`] are `Send` (exclusive ownership movable across threads)
-//!   and intentionally not `Sync` so graph mutation/launch requires external synchronization.
+//! - CUDA primary contexts, streams, events, modules, functions, and device buffers are
+//!   thread-safe once the primary context is bound on the calling thread (`cuCtxSetCurrent`);
+//!   every driver operation binds its [`Device`]'s primary context first.
+//! - [`Buffer`], [`PinnedHostBuf`], and [`RegisteredHostMem`] mirror macOS `Buffer`: `&self`
+//!   only reads, `&mut self` mutates, and callers synchronize before CPU access to async DMA.
+//! - [`CommandBuffer`] and [`ComputeEncoder`] are `!Send` and `!Sync` (matching macOS Metal).
+//! - [`CudaGraph`] and [`CudaGraphExec`] are `Send` and intentionally `!Sync`.
 
 pub mod cache;
-mod device;
-mod exec;
+pub mod command;
+pub mod compile;
 pub mod ffi;
-mod memory;
-pub mod nvrtc;
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "cuda",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod buffer;
+#[cfg(all(
+    target_os = "linux",
+    feature = "cuda",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod device;
+#[cfg(all(
+    target_os = "linux",
+    feature = "cuda",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod graph;
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(
+    target_os = "linux",
+    feature = "cuda",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use buffer::{Buffer, PinnedHostBuf, RegisteredHostMem};
+#[cfg(all(
+    target_os = "linux",
+    feature = "cuda",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use command::{
+    CaptureMode, CaptureStatus, CommandBuffer, CommandQueue, ComputeEncoder, CudaEvent, CudaGraph,
+    CudaGraphExec,
+};
+#[cfg(all(
+    target_os = "linux",
+    feature = "cuda",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use compile::{CompileOptions, ComputePipeline, Function, Library, NvrtcCompiler};
+#[cfg(all(
+    target_os = "linux",
+    feature = "cuda",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use device::{BinaryArchive, Device, PipelineArchive};
+
 pub use cache::{CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_VERSION, PtxCache, PtxCacheKey};
-pub use device::CudaDevice;
-pub use exec::{CudaEvent, CudaFunction, CudaGraph, CudaGraphExec, CudaModule, CudaStream};
+pub use command::{MAX_INLINE_BYTES, MAX_SLOTS, SlotArg, SlotTable};
+pub use compile::{
+    CompiledArtifact, CompiledArtifactKind, NvrtcCompileOptions, NvrtcResult, check_nvrtc,
+    nvrtc_error_name,
+};
 pub use ffi::{
     CUcontext, CUdevice, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec, CUmodule,
     CUresult, CUstream, CUuuid, CudaDeviceProps, Dim3, check_cuda, cuda_error_name,
 };
-pub use memory::{CudaBuffer, PinnedHostBuf, RegisteredHostMem};
-pub use nvrtc::{
-    CompiledArtifact, CompiledArtifactKind, NvrtcCompileOptions, NvrtcCompiler, NvrtcResult,
-    check_nvrtc, nvrtc_error_name,
-};
 
 use crate::{Error, Pod, Result};
-#[cfg(target_os = "linux")]
-use core::ffi::c_void;
-#[cfg(target_os = "linux")]
-use ffi::CudaDriverApi;
 
-// ---------------------------------------------------------------------------------------
-// Bounds-check & safe kernel argument packing helpers (shared on macOS + Linux)
+/// Pass-through autorelease pool on Linux CUDA (no Objective-C runtime).
+#[cfg(all(
+    target_os = "linux",
+    feature = "cuda",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub fn autorelease_pool<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
 
 /// Checked `[offset, offset + len)` byte range validation against `capacity`.
 pub(crate) fn check_range(offset: usize, len: usize, capacity: usize) -> Result<()> {
@@ -56,6 +112,7 @@ pub(crate) fn check_range(offset: usize, len: usize, capacity: usize) -> Result<
     }
 }
 
+/// Checked element-indexed range validation returning `(byte_offset, byte_len)`.
 pub(crate) fn checked_elem_range<T: Pod>(
     elem_offset: usize,
     elems: usize,
@@ -69,139 +126,4 @@ pub(crate) fn checked_elem_range<T: Pod>(
         .ok_or(Error::OutOfBounds { offset: elem_offset, len: bytes, capacity })?;
     check_range(byte_off, bytes, capacity)?;
     Ok((byte_off, bytes))
-}
-
-/// Stream graph capture mode (`CUstreamCaptureMode`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum CaptureMode {
-    Global,
-    ThreadLocal,
-    Relaxed,
-}
-
-/// Stream graph capture status (`CUstreamCaptureStatus`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum CaptureStatus {
-    None,
-    Active,
-    Invalidated,
-}
-
-/// Safe builder for `cuLaunchKernel` `kernelParams` without exposing raw pointers to callers.
-///
-/// Each pushed argument is stored in an 8-byte-aligned backing buffer; calling
-/// [`CudaStream::launch`] constructs a temporary `*mut c_void` pointer table pointing into the
-/// stored slots for the duration of the driver launch call.
-#[derive(Clone, Debug, Default)]
-pub struct KernelArgs {
-    storage: Vec<u64>,
-    offsets: Vec<usize>,
-}
-
-impl KernelArgs {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn clear(&mut self) {
-        self.storage.clear();
-        self.offsets.clear();
-    }
-
-    pub fn len(&self) -> usize {
-        self.offsets.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.offsets.is_empty()
-    }
-
-    /// Append a device buffer pointer (`CUdeviceptr` + byte offset) as a kernel argument.
-    pub fn push_buffer(&mut self, buf: &CudaBuffer, byte_offset: usize) -> Result<&mut Self> {
-        check_range(byte_offset, 0, buf.len())?;
-        let addr = buf.device_ptr().checked_add(byte_offset as u64).ok_or_else(|| {
-            Error::OutOfBounds { offset: byte_offset, len: 0, capacity: buf.len() }
-        })?;
-        self.push_value(addr);
-        Ok(self)
-    }
-
-    /// Append a plain-old-data scalar value as a kernel argument.
-    pub fn push_value<T: Pod>(&mut self, value: T) -> &mut Self {
-        let size = size_of::<T>();
-        let words = size.div_ceil(size_of::<u64>()).max(1);
-        let word_offset = self.storage.len();
-        self.storage.resize(word_offset + words, 0u64);
-        if size > 0 {
-            let dst = self.storage[word_offset..].as_mut_ptr().cast::<u8>();
-            let src = core::ptr::from_ref(&value).cast::<u8>();
-            // SAFETY: `dst` points to `words * 8 >= size` zero-initialized writable bytes inside
-            // `self.storage`, `src` points to `size` initialized bytes (`T: Pod` has no padding),
-            // and the stack local `value` cannot alias heap storage.
-            unsafe { core::ptr::copy_nonoverlapping(src, dst, size) };
-        }
-        self.offsets.push(word_offset);
-        self
-    }
-
-    /// Read back the raw bytes of slot `index` (used by unit tests to verify packing).
-    pub fn slot_bytes(&self, index: usize) -> Option<&[u8]> {
-        let &start = self.offsets.get(index)?;
-        let end = self.offsets.get(index + 1).copied().unwrap_or(self.storage.len());
-        let ptr = self.storage[start..end].as_ptr().cast::<u8>();
-        let byte_len = (end - start) * size_of::<u64>();
-        // SAFETY: `ptr` points to `byte_len` initialized bytes owned by `self.storage`.
-        Some(unsafe { core::slice::from_raw_parts(ptr, byte_len) })
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn as_param_ptrs(&mut self) -> Vec<*mut c_void> {
-        let base = self.storage.as_mut_ptr();
-        self.offsets
-            .iter()
-            .map(|&word_off| {
-                // SAFETY: Every recorded `word_off` is strictly `< self.storage.len()`.
-                unsafe { base.add(word_off) }.cast::<c_void>()
-            })
-            .collect()
-    }
-}
-
-// ---------------------------------------------------------------------------------------
-// Internal primary-context owner (keeps CUcontext alive while any child resource lives)
-
-#[cfg(target_os = "linux")]
-pub(crate) struct DeviceInner {
-    pub api: &'static CudaDriverApi,
-    pub device: CUdevice,
-    pub ctx: CUcontext,
-    pub props: CudaDeviceProps,
-}
-
-#[cfg(target_os = "linux")]
-impl DeviceInner {
-    pub fn make_current(&self) -> Result<()> {
-        // SAFETY: `self.ctx` is a retained primary context valid for the lifetime of `DeviceInner`.
-        check_cuda(unsafe { (self.api.cu_ctx_set_current)(self.ctx) }, "cuCtxSetCurrent")
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for DeviceInner {
-    fn drop(&mut self) {
-        // SAFETY: Releases the single primary-context retain acquired in `CudaDevice::new`.
-        let _ = unsafe { (self.api.cu_device_primary_ctx_release)(self.device) };
-    }
-}
-
-#[cfg(target_os = "linux")]
-// SAFETY: Primary contexts in CUDA are thread-safe when bound via `cuCtxSetCurrent`.
-unsafe impl Send for DeviceInner {}
-#[cfg(target_os = "linux")]
-// SAFETY: Same as `Send`; `DeviceInner` exposes no interior mutability.
-unsafe impl Sync for DeviceInner {}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) struct DeviceInner {
-    pub props: CudaDeviceProps,
 }

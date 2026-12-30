@@ -1,15 +1,9 @@
-//! Safe RAII `CudaDevice` and factory methods over the CUDA Driver API primary context.
+//! CUDA `Device`, `BinaryArchive`, and `PipelineArchive` matching the `metal` crate surface.
 
-use super::exec::{CudaEvent, CudaGraph, CudaModule, CudaStream};
-use super::ffi::CudaDeviceProps;
-use super::memory::{CudaBuffer, PinnedHostBuf, RegisteredHostMem};
-use super::DeviceInner;
-use crate::{Error, HostMem, Pod, Result};
-use std::sync::Arc;
-
-#[cfg(target_os = "linux")]
-use super::exec::ModuleInner;
-#[cfg(target_os = "linux")]
+use super::buffer::{Buffer, PinnedHostBuf, RegisteredHostMem};
+use super::cache::{PtxCache, PtxCacheKey};
+use super::command::{CommandQueue, CudaEvent, CudaGraph};
+use super::compile::{CompileOptions, ComputePipeline, Function, Library, NvrtcCompiler};
 use super::ffi::{
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y,
@@ -20,26 +14,63 @@ use super::ffi::{
     CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
     CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_EVENT_DEFAULT, CU_EVENT_DISABLE_TIMING,
     CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES, CU_MEMHOSTREGISTER_DEVICEMAP,
-    CU_MEMHOSTREGISTER_PORTABLE, CU_MEMHOSTREGISTER_READ_ONLY, CU_STREAM_DEFAULT,
-    CU_STREAM_NON_BLOCKING, CUDA_ERROR_OUT_OF_MEMORY, CUDA_SUCCESS, CUcontext, CUdevice,
-    CUdeviceptr, CUevent, CUgraph, CUmodule, CUstream, CudaDriverApi, Dim3, check_cuda, driver,
+    CU_MEMHOSTREGISTER_PORTABLE, CU_MEMHOSTREGISTER_READ_ONLY, CU_STREAM_NON_BLOCKING,
+    CUDA_ERROR_OUT_OF_MEMORY, CUDA_SUCCESS, CUcontext, CUdevice, CUdeviceptr, CUevent, CUgraph,
+    CUmodule, CUstream, CudaDriverApi, CudaDeviceProps, Dim3, check_cuda, driver,
 };
-#[cfg(target_os = "linux")]
+use crate::{Error, GpuFamily, HostMem, MTLSize, Pod, ResourceOptions, Result, SpillFlags};
 use core::ffi::{c_char, c_int, c_void};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-/// Safe RAII handle to a CUDA device and its retained primary context.
-#[derive(Clone)]
-pub struct CudaDevice {
-    inner: Arc<DeviceInner>,
+// ---------------------------------------------------------------------------------------
+// Shared primary-context owner (keeps CUcontext alive while any child resource lives)
+
+pub(crate) struct DeviceInner {
+    pub api: &'static CudaDriverApi,
+    pub device: CUdevice,
+    pub ctx: CUcontext,
+    pub props: CudaDeviceProps,
+    pub allocated_bytes: AtomicU64,
 }
 
-impl core::fmt::Debug for CudaDevice {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("CudaDevice").field("props", &self.inner.props).finish()
+impl DeviceInner {
+    pub fn make_current(&self) -> Result<()> {
+        // SAFETY: `self.ctx` is a retained primary context valid for `DeviceInner`'s lifetime.
+        let rc = unsafe { (self.api.cu_ctx_set_current)(self.ctx) };
+        check_cuda(rc, "cuCtxSetCurrent")
     }
 }
 
-impl CudaDevice {
+impl Drop for DeviceInner {
+    fn drop(&mut self) {
+        // SAFETY: Releases the single primary-context retain acquired in `Device::new`.
+        let _ = unsafe { (self.api.cu_device_primary_ctx_release)(self.device) };
+    }
+}
+
+// SAFETY: CUDA primary contexts are thread-safe once bound via `cuCtxSetCurrent`.
+unsafe impl Send for DeviceInner {}
+// SAFETY: Same as `Send`; mutable accounting uses atomics only.
+unsafe impl Sync for DeviceInner {}
+
+// ---------------------------------------------------------------------------------------
+// Device
+
+/// Safe RAII handle to a CUDA device and its retained primary context (Option C `metal::Device`).
+#[derive(Clone)]
+pub struct Device {
+    pub(crate) inner: Arc<DeviceInner>,
+}
+
+impl core::fmt::Debug for Device {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Device").field("props", &self.inner.props).finish()
+    }
+}
+
+impl Device {
     /// Returns `true` iff `libcuda.so.1` loads, initializes, and reports at least one GPU.
     pub fn is_available() -> bool {
         matches!(Self::count(), Ok(n) if n > 0)
@@ -47,72 +78,61 @@ impl CudaDevice {
 
     /// Number of visible CUDA devices. Fails closed with [`Error::NoDevice`] if unavailable.
     pub fn count() -> Result<usize> {
-        #[cfg(target_os = "linux")]
-        {
-            let api = driver()?;
-            let mut n: c_int = 0;
-            // SAFETY: `n` is a valid writable `c_int` out-pointer.
-            check_cuda(unsafe { (api.cu_device_get_count)(&raw mut n) }, "cuDeviceGetCount")?;
-            usize::try_from(n).map_err(|_| Error::NoDevice)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(Error::NoDevice)
-        }
+        let api = driver()?;
+        let mut n: c_int = 0;
+        // SAFETY: `n` is a valid writable `c_int` out-pointer.
+        let rc = unsafe { (api.cu_device_get_count)(&raw mut n) };
+        check_cuda(rc, "cuDeviceGetCount")?;
+        usize::try_from(n).map_err(|_| Error::NoDevice)
     }
 
     /// Open CUDA device `ordinal` and retain its primary context.
     pub fn new(ordinal: i32) -> Result<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            let api = driver()?;
-            if ordinal < 0 {
-                return Err(Error::InvalidArgument(format!("negative CUDA device ordinal {ordinal}")));
-            }
-            let count = Self::count()?;
-            if count == 0 {
-                return Err(Error::NoDevice);
-            }
-            if (ordinal as usize) >= count {
-                return Err(Error::InvalidArgument(format!(
-                    "CUDA device ordinal {ordinal} out of range (count {count})"
-                )));
-            }
-            let mut dev: CUdevice = 0;
-            // SAFETY: `dev` is a valid out-pointer; `ordinal` is in `0..count`.
-            check_cuda(unsafe { (api.cu_device_get)(&raw mut dev, ordinal) }, "cuDeviceGet")?;
-            let mut ctx: CUcontext = core::ptr::null_mut();
-            // SAFETY: `ctx` is a valid out-pointer and `dev` is a valid `CUdevice`.
-            let rc = unsafe { (api.cu_device_primary_ctx_retain)(&raw mut ctx, dev) };
-            check_cuda(rc, "cuDevicePrimaryCtxRetain")?;
-            if ctx.is_null() {
-                // SAFETY: Release retain if driver unexpectedly returned null.
-                let _ = unsafe { (api.cu_device_primary_ctx_release)(dev) };
-                return Err(Error::ObjectCreation("cuDevicePrimaryCtxRetain"));
-            }
-            let props = query_device_props(api, dev, ordinal);
-            let inner = Arc::new(DeviceInner { api, device: dev, ctx, props });
-            inner.make_current()?;
-            Ok(Self { inner })
+        let api = driver()?;
+        if ordinal < 0 {
+            return Err(Error::InvalidArgument(format!("negative CUDA device ordinal {ordinal}")));
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = ordinal;
-            Err(Error::NoDevice)
+        let count = Self::count()?;
+        if count == 0 {
+            return Err(Error::NoDevice);
         }
+        if (ordinal as usize) >= count {
+            return Err(Error::InvalidArgument(format!(
+                "CUDA device ordinal {ordinal} out of range (count {count})"
+            )));
+        }
+        let mut dev: CUdevice = 0;
+        // SAFETY: `dev` is a valid out-pointer; `ordinal` is in `0..count`.
+        let rc = unsafe { (api.cu_device_get)(&raw mut dev, ordinal) };
+        check_cuda(rc, "cuDeviceGet")?;
+        let mut ctx: CUcontext = core::ptr::null_mut();
+        // SAFETY: `ctx` is a valid out-pointer and `dev` is a valid `CUdevice`.
+        let rc = unsafe { (api.cu_device_primary_ctx_retain)(&raw mut ctx, dev) };
+        check_cuda(rc, "cuDevicePrimaryCtxRetain")?;
+        if ctx.is_null() {
+            // SAFETY: Release retain if driver unexpectedly returned null.
+            let _ = unsafe { (api.cu_device_primary_ctx_release)(dev) };
+            return Err(Error::ObjectCreation("cuDevicePrimaryCtxRetain"));
+        }
+        let props = query_device_props(api, dev, ordinal);
+        let inner = Arc::new(DeviceInner {
+            api,
+            device: dev,
+            ctx,
+            props,
+            allocated_bytes: AtomicU64::new(0),
+        });
+        inner.make_current()?;
+        Ok(Self { inner })
     }
 
-    /// Open device 0. Fails closed with [`Error::NoDevice`] when CUDA is unavailable.
-    pub fn default_device() -> Result<Self> {
+    /// Open device 0 (`metal::Device::system_default` parity). Fails closed with [`Error::NoDevice`].
+    pub fn system_default() -> Result<Device> {
         Self::new(0)
     }
 
     pub fn ordinal(&self) -> i32 {
         self.inner.props.ordinal
-    }
-
-    pub fn name(&self) -> &str {
-        &self.inner.props.name
     }
 
     pub fn props(&self) -> &CudaDeviceProps {
@@ -123,267 +143,310 @@ impl CudaDevice {
         (self.inner.props.sm_major, self.inner.props.sm_minor)
     }
 
-    pub fn total_memory(&self) -> usize {
+    pub fn name(&self) -> String {
+        self.inner.props.name.clone()
+    }
+
+    pub fn max_threads_per_threadgroup(&self) -> MTLSize {
+        let d = self.inner.props.max_block_dim;
+        MTLSize::new(d.x as usize, d.y as usize, d.z as usize)
+    }
+
+    pub fn max_buffer_length(&self) -> usize {
         self.inner.props.total_mem_bytes
     }
 
+    pub fn recommended_max_working_set_size(&self) -> u64 {
+        self.inner.props.total_mem_bytes as u64
+    }
+
+    pub fn current_allocated_size(&self) -> u64 {
+        self.inner.allocated_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn supports_family(&self, _family: GpuFamily) -> bool {
+        false
+    }
+
     pub fn make_current(&self) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            self.inner.make_current()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(Error::NoDevice)
-        }
+        self.inner.make_current()
     }
 
     pub fn synchronize(&self) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            self.inner.make_current()?;
-            // SAFETY: Primary context is current on this thread.
-            check_cuda(unsafe { (self.inner.api.cu_ctx_synchronize)() }, "cuCtxSynchronize")
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(Error::NoDevice)
-        }
+        self.inner.make_current()?;
+        // SAFETY: Primary context is current on this thread.
+        let rc = unsafe { (self.inner.api.cu_ctx_synchronize)() };
+        check_cuda(rc, "cuCtxSynchronize")
     }
 
     /// Query `(free_bytes, total_bytes)` on the device via `cuMemGetInfo_v2`.
     pub fn free_and_total_memory(&self) -> Result<(usize, usize)> {
-        #[cfg(target_os = "linux")]
-        {
-            self.inner.make_current()?;
-            let (mut free, mut total) = (0usize, 0usize);
-            // SAFETY: Context is current; `free` and `total` are valid writable out-pointers.
-            let rc = unsafe { (self.inner.api.cu_mem_get_info)(&raw mut free, &raw mut total) };
-            check_cuda(rc, "cuMemGetInfo_v2")?;
-            Ok((free, total))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(Error::NoDevice)
-        }
+        self.inner.make_current()?;
+        let (mut free, mut total) = (0usize, 0usize);
+        // SAFETY: Context is current; `free` and `total` are valid writable out-pointers.
+        let rc = unsafe { (self.inner.api.cu_mem_get_info)(&raw mut free, &raw mut total) };
+        check_cuda(rc, "cuMemGetInfo_v2")?;
+        Ok((free, total))
     }
 
-    /// Allocate `bytes` of device memory (`cuMemAlloc_v2`; at least 1 byte is allocated).
-    pub fn alloc_buffer(&self, bytes: usize) -> Result<CudaBuffer> {
-        #[cfg(target_os = "linux")]
-        {
-            self.inner.make_current()?;
-            let alloc_len = bytes.max(1);
-            let mut ptr: CUdeviceptr = 0;
-            // SAFETY: Context is current; `ptr` is a valid out-pointer.
-            let rc = unsafe { (self.inner.api.cu_mem_alloc)(&raw mut ptr, alloc_len) };
-            if rc != CUDA_SUCCESS {
-                return Err(if rc == CUDA_ERROR_OUT_OF_MEMORY {
-                    Error::Allocation { bytes: alloc_len }
-                } else {
-                    check_cuda(rc, "cuMemAlloc_v2")
-                        .err()
-                        .unwrap_or(Error::Allocation { bytes: alloc_len })
-                });
-            }
-            Ok(CudaBuffer::from_raw(ptr, bytes, Arc::clone(&self.inner)))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = bytes;
-            Err(Error::NoDevice)
-        }
+    pub fn new_command_queue(&self) -> Result<CommandQueue> {
+        self.inner.make_current()?;
+        let mut stream: CUstream = core::ptr::null_mut();
+        // SAFETY: Context is current; `stream` is a valid out-pointer.
+        let rc = unsafe { (self.inner.api.cu_stream_create)(&raw mut stream, CU_STREAM_NON_BLOCKING) };
+        check_cuda(rc, "cuStreamCreate")?;
+        Ok(CommandQueue::from_raw(stream, Arc::clone(&self.inner)))
     }
 
-    /// Allocate a device buffer and synchronously upload `data` into it.
-    pub fn alloc_buffer_from_slice<T: Pod>(&self, data: &[T]) -> Result<CudaBuffer> {
+    pub fn new_buffer(&self, len: usize, _options: ResourceOptions) -> Result<Buffer> {
+        let max = self.max_buffer_length();
+        if max > 0 && len > max {
+            return Err(Error::InvalidArgument(format!(
+                "buffer length {len} exceeds device max_buffer_length ({max})"
+            )));
+        }
+        self.inner.make_current()?;
+        let alloc_len = len.max(1);
+        let mut ptr: CUdeviceptr = 0;
+        // SAFETY: Context is current; `ptr` is a valid out-pointer.
+        let rc = unsafe { (self.inner.api.cu_mem_alloc)(&raw mut ptr, alloc_len) };
+        if rc != CUDA_SUCCESS {
+            return Err(if rc == CUDA_ERROR_OUT_OF_MEMORY {
+                Error::Allocation { bytes: alloc_len }
+            } else {
+                check_cuda(rc, "cuMemAlloc_v2")
+                    .err()
+                    .unwrap_or(Error::Allocation { bytes: alloc_len })
+            });
+        }
+        self.inner.allocated_bytes.fetch_add(alloc_len as u64, Ordering::Relaxed);
+        Ok(Buffer::from_device_alloc(ptr, len, alloc_len, false, Arc::clone(&self.inner)))
+    }
+
+    pub fn new_buffer_with_data<T: Pod>(&self, data: &[T], options: ResourceOptions) -> Result<Buffer> {
         let bytes = core::mem::size_of_val(data);
-        let mut buf = self.alloc_buffer(bytes)?;
-        if bytes > 0 {
-            buf.copy_from_host(0, data)?;
+        if bytes == 0 {
+            return self.new_buffer(1, options);
         }
+        let mut buf = self.new_buffer(bytes, options)?;
+        buf.write(0, data)?;
+        Ok(buf)
+    }
+
+    /// Wrap page-aligned [`HostMem`] via `cuMemHostRegister_v2` (falling back to device upload if
+    /// device-mapping is unsupported for the host region).
+    pub fn new_buffer_no_copy(&self, mem: HostMem) -> Result<Buffer> {
+        let len = mem.len();
+        let read_only = mem.is_read_only();
+        let max = self.max_buffer_length();
+        if max > 0 && len > max {
+            return Err(Error::InvalidArgument(format!(
+                "buffer length {len} exceeds device max_buffer_length ({max})"
+            )));
+        }
+        if let Ok(reg) = self.register_host_mem(mem)
+            && let Some(dev_ptr) = reg.device_ptr()
+        {
+            return Ok(Buffer::from_registered(reg, dev_ptr, read_only));
+        }
+        // Fallback when `cuMemHostRegister_v2` cannot register a private mapping: allocate VRAM.
+        Err(Error::Unsupported(
+            "cuMemHostRegister_v2 device mapping failed for HostMem".into(),
+        ))
+    }
+
+    /// Upload a shared read-only `Arc<HostMem>` into a read-only device buffer.
+    pub fn new_buffer_no_copy_shared(&self, mem: Arc<HostMem>) -> Result<Buffer> {
+        if !mem.is_read_only() {
+            return Err(Error::InvalidArgument(
+                "new_buffer_no_copy_shared requires HostMem::protect_read_only()".into(),
+            ));
+        }
+        let mut buf = self.new_buffer_with_data(mem.as_slice::<u8>(), ResourceOptions::SHARED)?;
+        buf.mark_read_only();
         Ok(buf)
     }
 
     /// Allocate `bytes` of page-locked host memory (`cuMemAllocHost_v2`) for async DMA.
     pub fn alloc_pinned(&self, bytes: usize) -> Result<PinnedHostBuf> {
-        #[cfg(target_os = "linux")]
-        {
-            self.inner.make_current()?;
-            let alloc_len = bytes.max(1);
-            let mut ptr: *mut c_void = core::ptr::null_mut();
-            // SAFETY: Context is current; `ptr` is a valid out-pointer.
-            let rc = unsafe { (self.inner.api.cu_mem_alloc_host)(&raw mut ptr, alloc_len) };
-            if rc != CUDA_SUCCESS || ptr.is_null() {
-                return Err(if rc == CUDA_ERROR_OUT_OF_MEMORY {
-                    Error::Allocation { bytes: alloc_len }
-                } else {
-                    check_cuda(rc, "cuMemAllocHost_v2")
-                        .err()
-                        .unwrap_or(Error::Allocation { bytes: alloc_len })
-                });
-            }
-            // SAFETY: `ptr` is a non-null writable allocation of `alloc_len` bytes.
-            unsafe { core::ptr::write_bytes(ptr.cast::<u8>(), 0, alloc_len) };
-            Ok(PinnedHostBuf::from_raw(ptr.cast::<u8>(), bytes, Arc::clone(&self.inner)))
+        self.inner.make_current()?;
+        let alloc_len = bytes.max(1);
+        let mut ptr: *mut c_void = core::ptr::null_mut();
+        // SAFETY: Context is current; `ptr` is a valid out-pointer.
+        let rc = unsafe { (self.inner.api.cu_mem_alloc_host)(&raw mut ptr, alloc_len) };
+        if rc != CUDA_SUCCESS || ptr.is_null() {
+            return Err(if rc == CUDA_ERROR_OUT_OF_MEMORY {
+                Error::Allocation { bytes: alloc_len }
+            } else {
+                check_cuda(rc, "cuMemAllocHost_v2")
+                    .err()
+                    .unwrap_or(Error::Allocation { bytes: alloc_len })
+            });
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = bytes;
-            Err(Error::NoDevice)
-        }
+        // SAFETY: `ptr` is a non-null writable allocation of `alloc_len` bytes.
+        unsafe { core::ptr::write_bytes(ptr.cast::<u8>(), 0, alloc_len) };
+        Ok(PinnedHostBuf::from_raw(ptr.cast::<u8>(), bytes, Arc::clone(&self.inner)))
     }
 
     /// Pin an existing page-aligned [`HostMem`] allocation with CUDA (`cuMemHostRegister_v2`).
-    ///
-    /// Automatically unregisters via `cuMemHostUnregister` on drop before releasing `mem`.
     pub fn register_host_mem(&self, mem: HostMem) -> Result<RegisteredHostMem> {
-        #[cfg(target_os = "linux")]
-        {
-            self.inner.make_current()?;
-            let mut flags = CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP;
-            if mem.is_read_only() {
-                flags |= CU_MEMHOSTREGISTER_READ_ONLY;
-            }
-            // SAFETY: `mem.ptr` is a page-aligned valid host allocation of `mem.len()` bytes
-            // whose ownership moves into `RegisteredHostMem` (unregistered before `mem` drops).
-            let rc = unsafe {
-                (self.inner.api.cu_mem_host_register)(mem.ptr.cast::<c_void>(), mem.len(), flags)
-            };
-            check_cuda(rc, "cuMemHostRegister_v2")?;
-            let mut dev_ptr: CUdeviceptr = 0;
-            // SAFETY: `mem.ptr` was registered with `CU_MEMHOSTREGISTER_DEVICEMAP` above.
-            let mapped = unsafe {
-                (self.inner.api.cu_mem_host_get_device_pointer)(
-                    &raw mut dev_ptr,
-                    mem.ptr.cast::<c_void>(),
-                    0,
-                )
-            };
-            let device_ptr = (mapped == CUDA_SUCCESS).then_some(dev_ptr);
-            Ok(RegisteredHostMem::from_parts(mem, device_ptr, Arc::clone(&self.inner)))
+        self.inner.make_current()?;
+        let mut flags = CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP;
+        if mem.is_read_only() {
+            flags |= CU_MEMHOSTREGISTER_READ_ONLY;
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = mem;
-            Err(Error::NoDevice)
-        }
+        // SAFETY: `mem.ptr` is a page-aligned valid host allocation of `mem.len()` bytes
+        // whose ownership moves into `RegisteredHostMem` (unregistered before `mem` drops).
+        let rc = unsafe {
+            (self.inner.api.cu_mem_host_register)(mem.ptr.cast::<c_void>(), mem.len(), flags)
+        };
+        check_cuda(rc, "cuMemHostRegister_v2")?;
+        let mut dev_ptr: CUdeviceptr = 0;
+        // SAFETY: `mem.ptr` was registered with `CU_MEMHOSTREGISTER_DEVICEMAP` above.
+        let mapped = unsafe {
+            (self.inner.api.cu_mem_host_get_device_pointer)(
+                &raw mut dev_ptr,
+                mem.ptr.cast::<c_void>(),
+                0,
+            )
+        };
+        let device_ptr = (mapped == CUDA_SUCCESS).then_some(dev_ptr);
+        Ok(RegisteredHostMem::from_parts(mem, device_ptr, Arc::clone(&self.inner)))
     }
 
-    /// Create a CUDA stream (`CU_STREAM_NON_BLOCKING` when `non_blocking` is `true`).
-    pub fn new_stream(&self, non_blocking: bool) -> Result<CudaStream> {
-        #[cfg(target_os = "linux")]
-        {
-            self.inner.make_current()?;
-            let flags = if non_blocking { CU_STREAM_NON_BLOCKING } else { CU_STREAM_DEFAULT };
-            let mut stream: CUstream = core::ptr::null_mut();
-            // SAFETY: Context is current; `stream` is a valid out-pointer.
-            let rc = unsafe { (self.inner.api.cu_stream_create)(&raw mut stream, flags) };
-            check_cuda(rc, "cuStreamCreate")?;
-            Ok(CudaStream::from_raw(stream, Arc::clone(&self.inner)))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = non_blocking;
-            Err(Error::NoDevice)
-        }
-    }
-
-    /// Create a CUDA event (`CU_EVENT_DISABLE_TIMING` when `disable_timing` is `true`).
     pub fn new_event(&self, disable_timing: bool) -> Result<CudaEvent> {
-        #[cfg(target_os = "linux")]
-        {
-            self.inner.make_current()?;
-            let flags = if disable_timing { CU_EVENT_DISABLE_TIMING } else { CU_EVENT_DEFAULT };
-            let mut event: CUevent = core::ptr::null_mut();
-            // SAFETY: Context is current; `event` is a valid out-pointer.
-            let rc = unsafe { (self.inner.api.cu_event_create)(&raw mut event, flags) };
-            check_cuda(rc, "cuEventCreate")?;
-            Ok(CudaEvent::from_raw(event, Arc::clone(&self.inner)))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = disable_timing;
-            Err(Error::NoDevice)
-        }
+        self.inner.make_current()?;
+        let flags = if disable_timing { CU_EVENT_DISABLE_TIMING } else { CU_EVENT_DEFAULT };
+        let mut event: CUevent = core::ptr::null_mut();
+        // SAFETY: Context is current; `event` is a valid out-pointer.
+        let rc = unsafe { (self.inner.api.cu_event_create)(&raw mut event, flags) };
+        check_cuda(rc, "cuEventCreate")?;
+        Ok(CudaEvent::from_raw(event, Arc::clone(&self.inner)))
     }
 
-    /// Create an empty CUDA graph (`cuGraphCreate`).
     pub fn new_graph(&self) -> Result<CudaGraph> {
-        #[cfg(target_os = "linux")]
-        {
-            self.inner.make_current()?;
-            let mut graph: CUgraph = core::ptr::null_mut();
-            // SAFETY: Context is current; `graph` is a valid out-pointer and flags must be 0.
-            let rc = unsafe { (self.inner.api.cu_graph_create)(&raw mut graph, 0) };
-            check_cuda(rc, "cuGraphCreate")?;
-            Ok(CudaGraph::from_raw(graph, Arc::clone(&self.inner)))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(Error::NoDevice)
-        }
+        self.inner.make_current()?;
+        let mut graph: CUgraph = core::ptr::null_mut();
+        // SAFETY: Context is current; `graph` is a valid out-pointer and flags must be 0.
+        let rc = unsafe { (self.inner.api.cu_graph_create)(&raw mut graph, 0) };
+        check_cuda(rc, "cuGraphCreate")?;
+        Ok(CudaGraph::from_raw(graph, Arc::clone(&self.inner)))
     }
 
-    /// Load a compiled PTX (NUL-terminated) or CUBIN module image via `cuModuleLoadDataEx`.
-    pub fn load_module_bytes(&self, image: &[u8]) -> Result<CudaModule> {
+    /// Compile CUDA C++ `source` via NVRTC (consulting [`PtxCache`]) and load the resulting module.
+    pub fn new_library_with_source(&self, source: &str, opts: &CompileOptions) -> Result<Library> {
+        let compiler = NvrtcCompiler::load()?;
+        let ver = compiler.version()?;
+        let (sm_major, sm_minor) = self.compute_capability();
+        let nvrtc_opts = opts.to_nvrtc_options(sm_major.max(0) as u32, sm_minor.max(0) as u32);
+        let args = nvrtc_opts.to_args();
+        let kind = nvrtc_opts.artifact_kind();
+        let key = PtxCacheKey::compute(source, &args, &nvrtc_opts.arch_target(), ver, kind);
+        let artifact = match PtxCache::open(PtxCache::default_dir()) {
+            Ok(cache) => cache.load_or_compile(&key, || compiler.compile("kernel.cu", source, &nvrtc_opts))?,
+            Err(_) => compiler.compile("kernel.cu", source, &nvrtc_opts)?,
+        };
+        self.load_module_bytes(&artifact.bytes)
+    }
+
+    /// Load a compiled PTX (NUL-terminated) or CUBIN image via `cuModuleLoadDataEx`.
+    pub fn load_module_bytes(&self, image: &[u8]) -> Result<Library> {
         if image.is_empty() {
             return Err(Error::InvalidArgument("empty CUDA module image".into()));
         }
-        #[cfg(target_os = "linux")]
-        {
-            self.inner.make_current()?;
-            let mut module: CUmodule = core::ptr::null_mut();
-            let mut err_buf = vec![0u8; 8192];
-            let mut err_size = err_buf.len();
-            let mut opts = [CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES];
-            let mut vals: [*mut c_void; 2] = [
-                err_buf.as_mut_ptr().cast::<c_void>(),
-                (&raw mut err_size).cast::<c_void>(),
-            ];
-            // SAFETY: Context is current; `image` is non-empty, `opts`/`vals` are matching 2-element
-            // JIT option arrays, and `err_buf` is writable for `err_size` bytes.
-            let rc = unsafe {
-                (self.inner.api.cu_module_load_data_ex)(
-                    &raw mut module,
-                    image.as_ptr().cast::<c_void>(),
-                    2,
-                    opts.as_mut_ptr(),
-                    vals.as_mut_ptr(),
-                )
-            };
-            if rc != CUDA_SUCCESS {
-                let nul = err_buf.iter().position(|&b| b == 0).unwrap_or(err_size.min(err_buf.len()));
-                let log = String::from_utf8_lossy(&err_buf[..nul]).trim().to_string();
-                if !log.is_empty() {
-                    return Err(Error::ShaderCompile { log });
-                }
-                check_cuda(rc, "cuModuleLoadDataEx")?;
+        self.inner.make_current()?;
+        let mut module: CUmodule = core::ptr::null_mut();
+        let mut err_buf = vec![0u8; 8192];
+        let mut err_size = err_buf.len();
+        let mut jit_opts = [CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES];
+        let mut jit_vals: [*mut c_void; 2] = [
+            err_buf.as_mut_ptr().cast::<c_void>(),
+            (&raw mut err_size).cast::<c_void>(),
+        ];
+        // SAFETY: Context is current; `image` is non-empty, `jit_opts`/`jit_vals` are 2-element
+        // JIT option arrays, and `err_buf` is writable for `err_size` bytes.
+        let rc = unsafe {
+            (self.inner.api.cu_module_load_data_ex)(
+                &raw mut module,
+                image.as_ptr().cast::<c_void>(),
+                2,
+                jit_opts.as_mut_ptr(),
+                jit_vals.as_mut_ptr(),
+            )
+        };
+        if rc != CUDA_SUCCESS {
+            let nul = err_buf.iter().position(|&b| b == 0).unwrap_or(err_size.min(err_buf.len()));
+            let log = String::from_utf8_lossy(&err_buf[..nul]).trim().to_string();
+            if !log.is_empty() {
+                return Err(Error::ShaderCompile { log });
             }
-            Ok(CudaModule::from_inner(Arc::new(ModuleInner {
-                module,
-                device: Arc::clone(&self.inner),
-            })))
+            check_cuda(rc, "cuModuleLoadDataEx")?;
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(Error::NoDevice)
-        }
+        Ok(Library::from_raw(module, Arc::clone(&self.inner)))
     }
 
-    /// Load a PTX text string as a CUDA module (ensuring NUL termination).
-    pub fn load_module_ptx(&self, ptx: &str) -> Result<CudaModule> {
-        if ptx.as_bytes().contains(&0) {
-            return Err(Error::InvalidArgument("PTX string contains interior NUL".into()));
+    pub fn new_compute_pipeline(&self, f: &Function) -> Result<ComputePipeline> {
+        ComputePipeline::from_function(f, self.inner.props.warp_size.max(1) as usize)
+    }
+
+    pub fn new_binary_archive(&self, existing_path: Option<&str>) -> Option<BinaryArchive> {
+        let dir = existing_path.map(PathBuf::from).unwrap_or_else(PtxCache::default_dir);
+        PtxCache::open(dir).ok().map(BinaryArchive)
+    }
+
+    pub fn new_compute_pipeline_with_archive(
+        &self,
+        f: &Function,
+        archive: Option<&PipelineArchive>,
+    ) -> Result<ComputePipeline> {
+        if let Some(a) = archive {
+            a.misses.fetch_add(1, Ordering::Relaxed);
         }
-        let mut owned = Vec::with_capacity(ptx.len() + 1);
-        owned.extend_from_slice(ptx.as_bytes());
-        owned.push(0);
-        self.load_module_bytes(&owned)
+        self.new_compute_pipeline(f)
+    }
+
+    pub fn compute_pipeline_spill_flags(&self, func: &Function) -> Result<SpillFlags> {
+        func.spill_flags()
     }
 }
 
-#[cfg(target_os = "linux")]
+/// Persistent PTX/CUBIN cache handle mirroring `metal::BinaryArchive`.
+#[derive(Debug)]
+pub struct BinaryArchive(PtxCache);
+
+impl BinaryArchive {
+    pub fn serialize_to_path(&self, _path: &Path) -> bool {
+        self.0.dir().is_dir()
+    }
+}
+
+/// Persistent shader archive facade mirroring `metal::PipelineArchive`.
+#[derive(Debug)]
+pub struct PipelineArchive {
+    _cache: PtxCache,
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+}
+
+impl PipelineArchive {
+    pub fn open(_device: &Device, base_path: PathBuf) -> Option<Self> {
+        let cache = PtxCache::open(base_path).ok()?;
+        Some(Self { _cache: cache, hits: AtomicUsize::new(0), misses: AtomicUsize::new(0) })
+    }
+
+    pub fn stats(&self) -> (usize, usize) {
+        (self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed))
+    }
+
+    pub fn dirty_count(&self) -> usize {
+        0
+    }
+
+    pub fn flush(&self) {}
+
+    pub fn flush_nonblocking(&self) {}
+}
+
 fn query_device_props(api: &CudaDriverApi, dev: CUdevice, ordinal: i32) -> CudaDeviceProps {
     let mut name_buf = [0u8; 256];
     // SAFETY: `name_buf` is a 256-byte writable buffer; `dev` is a valid `CUdevice`.

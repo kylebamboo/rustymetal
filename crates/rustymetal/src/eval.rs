@@ -116,7 +116,7 @@ pub struct EvalOptions {
 
 impl Default for EvalOptions {
     fn default() -> Self {
-        EvalOptions { fuse: true }
+        EvalOptions { fuse: !cfg!(all(target_os = "linux", feature = "cuda")) }
     }
 }
 
@@ -358,7 +358,11 @@ fn run_submit(
     batch.pinned_mapped = collect_pinned_mapped(ctx, &order, pos);
 
     // Fusion plan (`plan::regions`): regions run as one generated dispatch at their first member
-    let (region_of, mut regions) = if opts.fuse { plan::regions(ctx, &order, pos, roots)? } else { (vec![None; order.len()], vec![]) };
+    let (region_of, mut regions) = if opts.fuse && !cfg!(all(target_os = "linux", feature = "cuda")) {
+        plan::regions(ctx, &order, pos, roots)?
+    } else {
+        (vec![None; order.len()], vec![])
+    };
     #[cfg(test)]
     region_tests::before_dispatch(&regions);
 

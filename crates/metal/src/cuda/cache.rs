@@ -5,7 +5,7 @@
 //! (`RXCU` magic + version + kind + payload length + payload SHA-256). Writes use a temporary
 //! sibling file + atomic exclusive rename via [`crate::dir_ops`], rejecting symlinks.
 
-use crate::cuda::nvrtc::{CompiledArtifact, CompiledArtifactKind};
+use crate::cuda::compile::{CompiledArtifact, CompiledArtifactKind};
 use crate::dir_ops::{open_dir_at_nofollow, rename_exclusive_at, unlink_at};
 use crate::posix_consts::O_NOFOLLOW;
 use crate::{Error, Result};

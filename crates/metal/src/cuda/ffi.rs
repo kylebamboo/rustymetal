@@ -1,14 +1,14 @@
 //! Zero-dependency CUDA Driver API (`libcuda.so.1`) C-ABI definitions and runtime `dlopen` loader.
 //!
-//! ABI types, constants, struct layouts, and error mappings compile on both macOS and Linux with
-//! zero compile-time CUDA SDK link dependency. On Linux, [`driver`] lazily loads `libcuda.so.1`
-//! via `dlopen`/`dlsym` and initializes the driver (`cuInit(0)`); on macOS or whenever
-//! `libcuda.so.1` / a GPU is absent, it fails closed with [`Error::NoDevice`].
+//! ABI types, constants, struct layouts, and error mappings compile on both macOS (under tests)
+//! and Linux with zero compile-time CUDA SDK link dependency. On Linux with `--features cuda`,
+//! [`driver`] lazily loads `libcuda.so.1` via `dlopen`/`dlsym` and calls `cuInit(0)`; whenever
+//! `libcuda.so.1` or a GPU is absent, it fails closed with [`Error::NoDevice`].
 
 use crate::{CommandBufferStatus, Error, Result};
 use core::ffi::{c_int, c_uint, c_void};
 use core::mem::offset_of;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cuda"))]
 use core::ffi::c_char;
 
 // ---------------------------------------------------------------------------------------
@@ -282,14 +282,12 @@ pub fn check_cuda(code: CUresult, op: &'static str) -> Result<()> {
     }
 }
 
-/// Convert a non-null symbol address returned by `dlsym` to a C-ABI function pointer `F`.
-///
-/// Uses `ptr::read` over a const-checked pointer cast instead of reinterpretation intrinsics.
+/// Reinterpret a non-null `dlsym` address as a typed C-ABI function pointer `F`.
 ///
 /// # Safety
 /// `sym` must be a valid non-null function address whose C ABI exactly matches `F`, and `F`
 /// must be a `Copy` function pointer type with the same size and alignment as `*mut c_void`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", feature = "cuda"), test))]
 pub(crate) unsafe fn cast_fn_ptr<F: Copy>(sym: *mut c_void) -> F {
     const {
         assert!(size_of::<F>() == size_of::<*mut c_void>());
@@ -297,13 +295,13 @@ pub(crate) unsafe fn cast_fn_ptr<F: Copy>(sym: *mut c_void) -> F {
     }
     // SAFETY: Caller guarantees `sym` is a valid C function pointer matching `F`, and the
     // compile-time assertions verify identical size and alignment to `*mut c_void`.
-    unsafe { core::ptr::read((&raw const sym).cast::<F>()) }
+    unsafe { core::mem::transmute_copy::<*mut c_void, F>(&sym) }
 }
 
 // ---------------------------------------------------------------------------------------
-// Runtime `dlopen("libcuda.so.1")` loader (Linux) + fail-closed stub (non-Linux)
+// Runtime `dlopen("libcuda.so.1")` loader (Linux `--features cuda`)
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cuda"))]
 pub(crate) mod dl {
     use super::cast_fn_ptr;
     use core::ffi::{CStr, c_char, c_int, c_void};
@@ -328,8 +326,7 @@ pub(crate) mod dl {
     /// Close a handle previously returned by [`open_library`].
     ///
     /// # Safety
-    /// `handle` must be an open DSO handle returned by `dlopen` that is no longer referenced by
-    /// any live function pointer or CUDA object.
+    /// `handle` must be an open DSO handle returned by `dlopen` that is no longer referenced.
     pub(crate) unsafe fn close_library(handle: *mut c_void) {
         // SAFETY: Forwarded caller precondition.
         let _ = unsafe { dlclose(handle) };
@@ -352,7 +349,7 @@ pub(crate) mod dl {
 }
 
 /// Dynamically resolved `libcuda.so.1` entry points. Kept loaded for process lifetime.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cuda"))]
 pub(crate) struct CudaDriverApi {
     pub cu_init: unsafe extern "C" fn(c_uint) -> CUresult,
     pub cu_driver_get_version: unsafe extern "C" fn(*mut c_int) -> CUresult,
@@ -432,16 +429,16 @@ pub(crate) struct CudaDriverApi {
     pub cu_graph_exec_destroy: unsafe extern "C" fn(CUgraphExec) -> CUresult,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cuda"))]
 // SAFETY: `CudaDriverApi` contains only immutable C function pointers into a permanently loaded
 // `libcuda.so.1` shared object; CUDA Driver API entry points are safe to invoke from any thread.
 unsafe impl Send for CudaDriverApi {}
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cuda"))]
 // SAFETY: Same as `Send` above: immutable function-pointer table with no interior mutability.
 unsafe impl Sync for CudaDriverApi {}
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cuda"))]
 fn load_driver_api() -> Result<CudaDriverApi> {
     let handle = dl::open_library(c"libcuda.so.1").ok_or(Error::NoDevice)?;
     let resolve = || -> Option<CudaDriverApi> {
@@ -522,10 +519,7 @@ fn load_driver_api() -> Result<CudaDriverApi> {
 }
 
 /// Access the lazily initialized CUDA Driver API table (process-wide singleton).
-///
-/// Fails closed with [`Error::NoDevice`] on macOS or when `libcuda.so.1` cannot be loaded or
-/// initialized on Linux.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cuda"))]
 pub(crate) fn driver() -> Result<&'static CudaDriverApi> {
     static DRIVER: std::sync::OnceLock<Result<CudaDriverApi>> = std::sync::OnceLock::new();
     match DRIVER.get_or_init(load_driver_api) {

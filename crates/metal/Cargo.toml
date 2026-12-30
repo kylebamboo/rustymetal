@@ -18,6 +18,7 @@ name = "metal"
 
 [features]
 test-alloc = []
+cuda = []
 
 [lints]
 workspace = true

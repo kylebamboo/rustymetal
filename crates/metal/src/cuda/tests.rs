@@ -1,10 +1,21 @@
-//! Unit tests for the zero-dependency CUDA Driver / NVRTC FFI scaffold and PTX/CUBIN cache.
+//! Unit tests for the Option C CUDA Driver / NVRTC FFI backend, `[SlotArg; 32]` staging,
+//! and PTX/CUBIN disk cache.
 //!
-//! Runs on both macOS and Linux with zero CUDA SDK or NVIDIA GPU requirement.
+//! Pure-Rust ABI layouts, `SlotArg`/`SlotTable` packing, error mapping, NVRTC compile options,
+//! and disk-cache tests run on both macOS and Linux with zero CUDA SDK or GPU requirement.
 
 use super::cache::{
     CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_VERSION, PtxCache, PtxCacheKey, decode_entry,
     encode_entry, sha256,
+};
+use super::command::{MAX_INLINE_BYTES, MAX_SLOTS, SlotArg, SlotTable};
+use super::compile::{
+    CompileOptions, CompiledArtifact, CompiledArtifactKind, NVRTC_ERROR_BUILTIN_OPERATION_FAILURE,
+    NVRTC_ERROR_COMPILATION, NVRTC_ERROR_INTERNAL_ERROR, NVRTC_ERROR_INVALID_INPUT,
+    NVRTC_ERROR_INVALID_OPTION, NVRTC_ERROR_INVALID_PROGRAM,
+    NVRTC_ERROR_NAME_EXPRESSION_NOT_VALID, NVRTC_ERROR_OUT_OF_MEMORY,
+    NVRTC_ERROR_PROGRAM_CREATION_FAILURE, NVRTC_SUCCESS, NvrtcCompileOptions, NvrtcProgram,
+    NvrtcResult, check_nvrtc, nvrtc_error_name,
 };
 use super::ffi::{
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
@@ -31,24 +42,16 @@ use super::ffi::{
     CUfunction, CUgraph, CUgraphExec, CUmodule, CUresult, CUstream, CUuuid, Dim3, cast_fn_ptr,
     check_cuda, cuda_error_name,
 };
-use super::nvrtc::{
-    CompiledArtifact, CompiledArtifactKind, NVRTC_ERROR_BUILTIN_OPERATION_FAILURE,
-    NVRTC_ERROR_COMPILATION, NVRTC_ERROR_INTERNAL_ERROR, NVRTC_ERROR_INVALID_INPUT,
-    NVRTC_ERROR_INVALID_OPTION, NVRTC_ERROR_INVALID_PROGRAM,
-    NVRTC_ERROR_NAME_EXPRESSION_NOT_VALID, NVRTC_ERROR_OUT_OF_MEMORY,
-    NVRTC_ERROR_PROGRAM_CREATION_FAILURE, NVRTC_SUCCESS, NvrtcCompileOptions, NvrtcCompiler,
-    NvrtcProgram, NvrtcResult, check_nvrtc, nvrtc_error_name,
-};
-use super::{CudaDevice, KernelArgs, check_range, checked_elem_range};
+use super::{check_range, checked_elem_range};
 use crate::tmp_path::TmpPath;
-use crate::{CommandBufferStatus, Error};
+use crate::{CommandBufferStatus, Error, MathMode};
 use core::ffi::{c_int, c_void};
 use core::mem::offset_of;
 use std::fs;
 use std::os::unix::fs::symlink;
 
 // ---------------------------------------------------------------------------------------
-// 1. ABI struct layouts, handle sizes, constants, and zero-transmute function-pointer cast
+// 1. ABI struct layouts, handle sizes, constants, and `dlsym` transmute helper
 
 #[test]
 fn abi_struct_layouts_and_handle_sizes_match_cuda_headers() {
@@ -159,7 +162,62 @@ fn cast_fn_ptr_roundtrips_c_abi_function_pointer() {
 }
 
 // ---------------------------------------------------------------------------------------
-// 2. CUDA Driver & NVRTC error mapping
+// 2. `[SlotArg; 32]` staging & `cuLaunchKernel` `kernelParams` packing
+
+#[test]
+fn slot_table_packs_buffers_values_and_inline_bytes_for_cu_launch_kernel() -> crate::Result<()> {
+    let mut table = SlotTable::new();
+    assert_eq!(table.bound_len(), 0);
+    assert!(table.build_kernel_params()?.is_empty());
+
+    table.set_buffer_addr(0, 0x0000_7f00_1234_5000u64)?;
+    table.set_value(1, 42u32)?;
+    table.set_bytes(2, &[0xde, 0xad, 0xbe, 0xef, 0x77])?;
+    table.set_value(3, -1.5f32)?;
+    assert_eq!(table.bound_len(), 4);
+
+    assert_eq!(
+        table.slot(0).and_then(SlotArg::as_bytes),
+        Some(&0x0000_7f00_1234_5000u64.to_ne_bytes()[..])
+    );
+    assert_eq!(table.slot(1).and_then(SlotArg::as_bytes), Some(&42u32.to_ne_bytes()[..]));
+    assert_eq!(table.slot(2).and_then(SlotArg::as_bytes), Some(&[0xde, 0xad, 0xbe, 0xef, 0x77][..]));
+    assert_eq!(table.slot(3).and_then(SlotArg::as_bytes), Some(&(-1.5f32).to_ne_bytes()[..]));
+    assert_eq!(table.slot(4), Some(&SlotArg::Empty));
+
+    let ptrs = table.build_kernel_params()?;
+    assert_eq!(ptrs.len(), 4);
+    for &p in &ptrs {
+        assert!(!p.is_null());
+        assert_eq!((p as usize) % align_of::<u64>(), 0, "kernel param slot must be 8-byte aligned");
+    }
+    // SAFETY: `ptrs` points directly into `table`'s live slots populated above.
+    unsafe {
+        assert_eq!(ptrs[0].cast::<u64>().read(), 0x0000_7f00_1234_5000u64);
+        assert_eq!(ptrs[1].cast::<u32>().read(), 42u32);
+        assert_eq!(core::slice::from_raw_parts(ptrs[2].cast::<u8>(), 5), &[0xde, 0xad, 0xbe, 0xef, 0x77]);
+        assert_eq!(ptrs[3].cast::<f32>().read().to_bits(), (-1.5f32).to_bits());
+    }
+
+    // Slot hole fails closed instead of handing a null pointer to `cuLaunchKernel`.
+    table.set_value(5, 7u32)?;
+    assert!(matches!(table.build_kernel_params(), Err(Error::InvalidArgument(ref m)) if m.contains("slot 4")));
+
+    // Out-of-range slot index and >4096-byte inline payload fail closed.
+    assert!(matches!(table.set_buffer_addr(MAX_SLOTS, 0), Err(Error::InvalidArgument(_))));
+    let max_ok = vec![0x55u8; MAX_INLINE_BYTES];
+    table.set_bytes(MAX_SLOTS - 1, &max_ok)?;
+    let too_big = vec![0x55u8; MAX_INLINE_BYTES + 1];
+    assert!(matches!(table.set_bytes(0, &too_big), Err(Error::InvalidArgument(_))));
+
+    table.clear();
+    assert_eq!(table.bound_len(), 0);
+    assert_eq!(table.slot(0), Some(&SlotArg::Empty));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// 3. CUDA Driver & NVRTC error mapping and `CompileOptions` flag parity
 
 #[test]
 fn check_cuda_maps_every_error_class_deterministically() {
@@ -256,16 +314,16 @@ fn check_nvrtc_maps_errors_and_propagates_compiler_log() {
 }
 
 #[test]
-fn nvrtc_compile_options_enforce_t2_exact_and_t1_fast_flags() {
-    let mut exact = NvrtcCompileOptions::bit_exact(8, 9);
+fn compile_options_and_nvrtc_flags_enforce_t2_exact_and_t1_fast() -> crate::Result<()> {
+    let co_exact = CompileOptions::bit_exact()?;
+    let mut exact = co_exact.to_nvrtc_options(8, 9);
     assert_eq!(exact.arch_target(), "compute_89");
-    let args = exact.to_args();
     assert_eq!(
-        args,
+        exact.to_args(),
         vec![
             "--gpu-architecture=compute_89",
             "--fmad=false",
-            "--ftz=false",
+            "--ftz=true",
             "--prec-div=true",
             "--prec-sqrt=true",
         ]
@@ -274,84 +332,76 @@ fn nvrtc_compile_options_enforce_t2_exact_and_t1_fast_flags() {
     exact.fast_math = true;
     assert!(!exact.to_args().iter().any(|a| a.contains("fast_math") || a == "--fmad=true"));
 
-    let mut fast = NvrtcCompileOptions::fast_t1(9, 0);
+    let co_fast = CompileOptions::fast_t1()?;
+    let mut fast = co_fast.to_nvrtc_options(9, 0);
     fast.emit_cubin = true;
     fast.extra_flags.push("-DRX_TILE=64".into());
     assert_eq!(fast.arch_target(), "sm_90");
+    assert_eq!(fast.artifact_kind(), CompiledArtifactKind::Cubin);
     assert_eq!(
         fast.to_args(),
         vec!["--gpu-architecture=sm_90", "--fmad=true", "--use_fast_math", "-DRX_TILE=64"]
     );
 
-    let neutral = NvrtcCompileOptions {
-        sm_major: 8,
-        sm_minor: 0,
-        bit_exact: false,
-        fast_math: false,
-        emit_cubin: false,
-        extra_flags: vec![],
-    };
-    assert_eq!(neutral.to_args(), vec!["--gpu-architecture=compute_80", "--fmad=false"]);
-}
+    let co_relaxed = CompileOptions::new()?;
+    co_relaxed.set_math_mode(MathMode::Relaxed);
+    co_relaxed.set_precise_fp_functions(false);
+    assert_eq!(
+        co_relaxed.to_nvrtc_options(8, 0).to_args(),
+        vec!["--gpu-architecture=compute_80", "--fmad=false"]
+    );
 
-// ---------------------------------------------------------------------------------------
-// 3. Fail-closed behavior on macOS + safe helper checks
-
-#[cfg(target_os = "macos")]
-#[test]
-fn macos_fails_closed_with_no_device() {
-    assert!(!CudaDevice::is_available());
-    assert_eq!(CudaDevice::count(), Err(Error::NoDevice));
-    assert_eq!(CudaDevice::default_device().err(), Some(Error::NoDevice));
-    assert_eq!(CudaDevice::new(0).err(), Some(Error::NoDevice));
-    assert_eq!(CudaDevice::new(-1).err(), Some(Error::NoDevice));
-    assert_eq!(NvrtcCompiler::load().err(), Some(Error::NoDevice));
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn linux_probes_fail_closed_cleanly_without_gpu() {
-    let available = CudaDevice::is_available();
-    match CudaDevice::count() {
-        Ok(n) => assert_eq!(available, n > 0),
-        Err(e) => {
-            assert!(!available);
-            assert_eq!(e, Error::NoDevice);
-            assert_eq!(CudaDevice::default_device().err(), Some(Error::NoDevice));
-        }
-    }
-    assert!(matches!(
-        CudaDevice::new(-1),
-        Err(Error::NoDevice) | Err(Error::InvalidArgument(_))
-    ));
-    let _ = NvrtcCompiler::load();
+    assert_eq!(NvrtcCompileOptions::bit_exact(8, 6).to_args()[1..], [
+        "--fmad=false",
+        "--ftz=true",
+        "--prec-div=true",
+        "--prec-sqrt=true",
+    ]);
+    assert_eq!(NvrtcCompileOptions::fast_t1(8, 6).to_args()[1..], [
+        "--fmad=true",
+        "--use_fast_math",
+    ]);
+    Ok(())
 }
 
 #[test]
-fn bounds_and_kernel_args_helpers_validate_and_pack_safely() {
+fn bounds_helpers_validate_ranges_and_overflow() {
     assert_eq!(check_range(0, 16, 16), Ok(()));
     assert_eq!(check_range(16, 0, 16), Ok(()));
-    assert!(matches!(check_range(12, 8, 16), Err(Error::OutOfBounds { offset: 12, len: 8, capacity: 16 })));
+    assert!(matches!(
+        check_range(12, 8, 16),
+        Err(Error::OutOfBounds { offset: 12, len: 8, capacity: 16 })
+    ));
     assert!(matches!(check_range(usize::MAX, 1, 16), Err(Error::OutOfBounds { .. })));
 
     assert_eq!(checked_elem_range::<f32>(2, 4, 32), Ok((8, 16)));
     assert!(matches!(checked_elem_range::<f32>(usize::MAX, 1, 32), Err(Error::OutOfBounds { .. })));
     assert!(matches!(checked_elem_range::<u64>(0, usize::MAX, 32), Err(Error::OutOfBounds { .. })));
+}
 
-    let mut args = KernelArgs::new();
-    assert!(args.is_empty());
-    args.push_value(0x1122_3344_5566_7788u64)
-        .push_value(42u32)
-        .push_value(-1.5f32);
-    assert_eq!(args.len(), 3);
-    assert_eq!(args.slot_bytes(0), Some(&0x1122_3344_5566_7788u64.to_ne_bytes()[..]));
-    let slot1 = args.slot_bytes(1);
-    assert!(slot1.is_some_and(|b| b[..4] == 42u32.to_ne_bytes() && b[4..] == [0; 4]));
-    let slot2 = args.slot_bytes(2);
-    assert!(slot2.is_some_and(|b| b[..4] == (-1.5f32).to_ne_bytes() && b[4..] == [0; 4]));
-    assert!(args.slot_bytes(3).is_none());
-    args.clear();
-    assert!(args.is_empty());
+#[cfg(all(
+    target_os = "linux",
+    feature = "cuda",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn linux_cuda_probes_fail_closed_cleanly_without_gpu() {
+    use super::{Device, NvrtcCompiler};
+    let available = Device::is_available();
+    match Device::count() {
+        Ok(n) => assert_eq!(available, n > 0),
+        Err(e) => {
+            assert!(!available);
+            assert_eq!(e, Error::NoDevice);
+            assert_eq!(Device::system_default().err(), Some(Error::NoDevice));
+        }
+    }
+    assert!(matches!(
+        Device::new(-1),
+        Err(Error::NoDevice) | Err(Error::InvalidArgument(_))
+    ));
+    let _ = NvrtcCompiler::load();
 }
 
 // ---------------------------------------------------------------------------------------
@@ -384,7 +434,7 @@ fn sha256_matches_nist_fips_180_4_vectors() {
 
 #[test]
 fn cache_key_distinguishes_every_input_and_framing_boundary() {
-    let opts = vec!["--fmad=false".to_string(), "--ftz=false".to_string()];
+    let opts = vec!["--fmad=false".to_string(), "--ftz=true".to_string()];
     let base = PtxCacheKey::compute("kernel_a", &opts, "compute_89", (12, 4), CompiledArtifactKind::Ptx);
     assert_eq!(base.digest_hex().len(), 64);
     assert!(base.file_name().ends_with(".ptx.rxcu"));
@@ -399,7 +449,6 @@ fn cache_key_distinguishes_every_input_and_framing_boundary() {
         assert_ne!(&base, other);
     }
 
-    // Length-prefixed framing prevents option-boundary collisions (`["a", "bc"]` != `["ab", "c"]`).
     let k1 = PtxCacheKey::compute("s", &["a".into(), "bc".into()], "sm_80", (12, 0), CompiledArtifactKind::Cubin);
     let k2 = PtxCacheKey::compute("s", &["ab".into(), "c".into()], "sm_80", (12, 0), CompiledArtifactKind::Cubin);
     assert_ne!(k1, k2);
@@ -414,39 +463,30 @@ fn cache_record_codec_rejects_every_corruption_mode() {
     assert_eq!(u32::from_le_bytes([encoded[4], encoded[5], encoded[6], encoded[7]]), CACHE_VERSION);
 
     assert_eq!(decode_entry(&encoded), Ok((CompiledArtifactKind::Ptx, payload.to_vec())));
-
-    // Truncated header
     assert!(matches!(decode_entry(&encoded[..CACHE_HEADER_BYTES - 1]), Err(Error::Format(_))));
 
-    // Bad magic
     let mut bad_magic = encoded.clone();
     bad_magic[0] ^= 0xff;
     assert!(matches!(decode_entry(&bad_magic), Err(Error::Format(_))));
 
-    // Unsupported version
     let mut bad_ver = encoded.clone();
     bad_ver[4..8].copy_from_slice(&(CACHE_VERSION + 1).to_le_bytes());
     assert!(matches!(decode_entry(&bad_ver), Err(Error::Format(_))));
 
-    // Invalid kind tag
     let mut bad_kind = encoded.clone();
     bad_kind[8] = 9;
     assert!(matches!(decode_entry(&bad_kind), Err(Error::Format(_))));
 
-    // Non-zero reserved bytes
     let mut bad_rsv = encoded.clone();
     bad_rsv[9] = 1;
     assert!(matches!(decode_entry(&bad_rsv), Err(Error::Format(_))));
 
-    // Truncated payload
     assert!(matches!(decode_entry(&encoded[..encoded.len() - 1]), Err(Error::Format(_))));
 
-    // Trailing bytes
     let mut extra = encoded.clone();
     extra.push(0xaa);
     assert!(matches!(decode_entry(&extra), Err(Error::Format(_))));
 
-    // Flipped payload bit (SHA-256 mismatch)
     let mut flipped = encoded;
     let last = flipped.len() - 1;
     flipped[last] ^= 0x01;
@@ -461,14 +501,13 @@ fn ptx_cache_roundtrip_self_heal_and_symlink_hygiene() -> crate::Result<()> {
 
     let key = PtxCacheKey::compute(
         "extern \"C\" __global__ void noop() {}",
-        &["--fmad=false".into()],
+        &["--fmad=false".into(), "--ftz=true".into()],
         "compute_89",
         (12, 4),
         CompiledArtifactKind::Ptx,
     );
     assert_eq!(cache.get(&key)?, None);
 
-    // Mismatched kind rejected on put.
     assert!(matches!(
         cache.put(&key, CompiledArtifactKind::Cubin, b"elf"),
         Err(Error::InvalidArgument(_))
@@ -476,12 +515,10 @@ fn ptx_cache_roundtrip_self_heal_and_symlink_hygiene() -> crate::Result<()> {
 
     let ptx_bytes = b".version 8.4\n.entry noop() { ret; }\0".to_vec();
     cache.put(&key, CompiledArtifactKind::Ptx, &ptx_bytes)?;
-    // Idempotent duplicate put succeeds without leaving temp files behind.
     cache.put(&key, CompiledArtifactKind::Ptx, &ptx_bytes)?;
 
-    let hit = cache.get(&key)?;
     assert_eq!(
-        hit,
+        cache.get(&key)?,
         Some(CompiledArtifact {
             kind: CompiledArtifactKind::Ptx,
             bytes: ptx_bytes.clone(),
@@ -489,7 +526,6 @@ fn ptx_cache_roundtrip_self_heal_and_symlink_hygiene() -> crate::Result<()> {
         })
     );
 
-    // Verify no leftover `.tmp-*` files exist.
     let entries: Vec<_> = fs::read_dir(&cache_dir)
         .map_err(|e| Error::Io(e.to_string()))?
         .filter_map(core::result::Result::ok)
@@ -497,7 +533,6 @@ fn ptx_cache_roundtrip_self_heal_and_symlink_hygiene() -> crate::Result<()> {
         .collect();
     assert_eq!(entries, vec![key.file_name()]);
 
-    // `load_or_compile`: hit avoids compiler; corrupted entry triggers self-healing recompile.
     let mut compiles = 0usize;
     let from_hit = cache.load_or_compile(&key, || {
         compiles += 1;
@@ -506,7 +541,6 @@ fn ptx_cache_roundtrip_self_heal_and_symlink_hygiene() -> crate::Result<()> {
     assert_eq!(compiles, 0);
     assert_eq!(from_hit.bytes, ptx_bytes);
 
-    // Corrupt on-disk entry; direct `get` reports Error::Format, `load_or_compile` heals it.
     fs::write(cache_dir.join(key.file_name()), b"corrupt")
         .map_err(|e| Error::Io(e.to_string()))?;
     assert!(matches!(cache.get(&key), Err(Error::Format(_))));
@@ -518,15 +552,11 @@ fn ptx_cache_roundtrip_self_heal_and_symlink_hygiene() -> crate::Result<()> {
     assert_eq!(healed.bytes, b"healed\0");
     assert_eq!(cache.get(&key)?.map(|a| a.bytes), Some(b"healed\0".to_vec()));
 
-    // Symlink cache directory is refused.
     let sym_dir = root.join("sym-cache");
     symlink(&cache_dir, &sym_dir).map_err(|e| Error::Io(e.to_string()))?;
     assert!(matches!(PtxCache::open(&sym_dir), Err(Error::Io(_))));
-
-    // Empty path is refused.
     assert!(matches!(PtxCache::open(""), Err(Error::InvalidArgument(_))));
 
-    // Symlink cache entry file is refused via O_NOFOLLOW.
     let key2 = PtxCacheKey::compute("other", &[], "sm_90", (12, 4), CompiledArtifactKind::Cubin);
     let target_file = root.join("outside.bin");
     fs::write(&target_file, encode_entry(CompiledArtifactKind::Cubin, b"x"))
