@@ -12,6 +12,7 @@
 //! - OOB `expert_id >= E -> u32::MAX` (0 I/O + canonical NaN), training/backward refusal, WSP
 //!   unpinned refusal, and non-equivalent combine-order mutant check.
 
+use super::moe_store_slice2::single_component_decode_store;
 use rustymetal::lora::LoraLayer;
 use rustymetal::moe::{Experts, combine};
 use rustymetal::moe_store::{
@@ -286,6 +287,93 @@ fn parity_0ulp_verbatim_and_repacked_formats_rung2_and_rung3() {
                 let out = dispatch_arch::run_sparse_moe(&h, &hb, &idx, MatmulImpl::Exact, MatmulImpl::Exact, [None, None, None]).unwrap();
                 let got_bits = out.to_bits().unwrap();
                 assert_eq!(got_bits, ref_bits, "0-ULP mismatch for fmt={fmt:?} dev={dev:?} rung={rung:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn q3k_odd_expert_stride_exact_parity_through_eviction_and_reload() {
+    const N: usize = 3;
+    const K: usize = 256;
+    const EXPERTS: usize = 4;
+    let gfmt = GgufFormat::Q3K;
+    let fmt = OffloadWeightFormat::Gguf(gfmt);
+    let spec = ComponentSpec::from_format("down", fmt, N, K).unwrap();
+    assert_eq!(spec.arena_qs_expert_bytes, 330);
+
+    let mut raw = vec![0; EXPERTS * N * 110];
+    for (i, block) in raw.chunks_exact_mut(110).enumerate() {
+        let expert = i / N;
+        block[0] = expert as u8;
+        block[32] = 0x05; // low quant bits are 1 at k=0 and k=32.
+        block[96] = (i + 1) as u8;
+        block[98] = (i + 1) as u8;
+        block[104] = 2; // high scale bits for group 0.
+        block[106] = 2; // high scale bits for group 2 (k=32).
+        block[108..110].copy_from_slice(&0x3c00_u16.to_le_bytes()); // d = 1
+    }
+    let file = TmpBin::write("q3k-odd-expert-stride", &raw);
+    let mut input = vec![0.0_f32; 4 * K];
+    for (lane, x) in input.chunks_exact_mut(K).enumerate() {
+        x[(lane / 2) * 32] = 1.0;
+    }
+    let cpu_input = Array::from_slice(&input, &[2, 2, K], Device::Cpu).unwrap();
+    let cpu_resident = resident_experts_from_raw(fmt, &raw, EXPERTS, N, K, Device::Cpu);
+    let steps = [
+        ([2, 0, 2, 0], [0, 1, 0, 1]),
+        ([0, 2, 0, 2], [1, 0, 1, 0]),
+        ([1, 3, 1, 3], [1, 0, 1, 0]),
+        ([2, 0, 2, 0], [1, 0, 1, 0]),
+    ];
+
+    for device in [Device::Cpu, Device::Gpu] {
+        let blob = Arc::new(PreadFile::open(&file.0, 0, 0).unwrap());
+        let store = single_component_decode_store(spec, blob, EXPERTS, 2, 2, device);
+        let resident = resident_experts_from_raw(fmt, &raw, EXPERTS, N, K, device);
+        let x = Array::from_slice(&input, &[2, 2, K], device).unwrap();
+        for (step, (route, expected_slots)) in steps.into_iter().enumerate() {
+            let cpu_idx = Array::from_indices(&route, &[2, 2], Device::Cpu).unwrap();
+            let cpu_bits = cpu_resident.forward(&cpu_input, &cpu_idx).unwrap().to_bits().unwrap();
+            let ctx = format!("{device:?}, step {step}, route {route:?}");
+            let idx = Array::from_indices(&route, &[2, 2], device).unwrap();
+            let resident_bits = resident.forward(&x, &idx).unwrap().to_bits().unwrap();
+            assert_eq!(resident_bits, cpu_bits, "resident Exact 0 ULP: {ctx}");
+
+            let offloaded = store.eval_layer(0, &idx, &[&x], |views, slots, _, span| {
+                assert_eq!(span, 0..2, "{ctx}");
+                assert_eq!(slots[0].to_bits()?, expected_slots, "{ctx}");
+                let planes = views[0].arrays();
+                let qs = &planes[0];
+                // Bind the whole arena at offset zero. A 110-byte row and a 330-byte
+                // expert both put odd starts at +2 bytes from a four-byte boundary.
+                assert_eq!(qs.dtype(), Dtype::F16, "{ctx}");
+                assert_eq!(qs.shape(), &[2 * N, 55], "{ctx}");
+                assert_eq!(qs.offset(), 0, "{ctx}");
+                assert_eq!(qs.strides(), &[55, 1], "{ctx}");
+                views[0].forward(&x, &slots[0])
+            }).unwrap();
+            assert_eq!(offloaded.shape(), &[2, 2, N], "{ctx}");
+            let offloaded_bits = offloaded.to_bits().unwrap();
+            assert_eq!(offloaded_bits, cpu_bits, "offloaded Exact 0 ULP: {ctx}");
+
+            // Independently decode the selected one-hot weights, including the odd tail column.
+            for (lane, &expert) in route.iter().enumerate() {
+                let q = if expert & (1 << (lane / 2)) == 0 { -3.0 } else { 1.0 };
+                for col in 0..N {
+                    let scale = (expert as usize * N + col + 1) as f32;
+                    assert_eq!(
+                        offloaded_bits[lane * N + col], (q * scale).to_bits(),
+                        "{ctx}, lane {lane}, output column {col}"
+                    );
+                }
+            }
+            let snapshot = store.directory_snapshot();
+            let actual_index = &snapshot[&spec.pool_key()].index;
+            assert_eq!(actual_index.len(), 2, "{ctx}");
+            for (&expert, slot) in route.iter().zip(expected_slots) {
+                let key = rustymetal::offload::ExpertKey { layer: 0, expert: expert as u16 };
+                assert_eq!(actual_index.get(&key), Some(&(slot as usize)), "{ctx}");
             }
         }
     }

@@ -28,6 +28,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod verbatim;
+pub(super) use verbatim::single_component_decode_store;
+
 struct TmpFile(PathBuf);
 impl TmpFile {
     fn write(tag: &str, bytes: &[u8]) -> Self {
@@ -418,6 +421,11 @@ fn gguf_offload_preads_verbatim_into_the_qs_arena() {
         assert!(use_fused_gate_up_arena(arch, OffloadWeightFormat::Gguf(GgufFormat::Q3K), 2, 256));
         assert!(!use_fused_gate_up_arena(arch, OffloadWeightFormat::Gguf(GgufFormat::Q3K), 1, 256));
     }
+}
+
+#[test]
+fn gguf_verbatim_short_pread_leaves_reused_slot_unready_until_retry() {
+    verbatim::check_short_pread_and_retry();
 }
 
 #[test]
