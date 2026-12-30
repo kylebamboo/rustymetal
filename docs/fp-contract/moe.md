@@ -211,15 +211,19 @@ second column's K pass. Both schedules use the same per-row accumulation and
 existing SwiGLU, GeGLU and biased OAI SwiGLU epilogues. Lane 0 rounds the output
 once. An out-of-range expert produces canonical quiet NaN (F32 `0x7fc00000`,
 F16 `0x7e00`, BF16 `0x7fc0`) before weight reads. For valid experts, special-value
-classification also depends on the FP32 dot and selected epilogue. Both bucketed
-pipelines have zero static threadgroup memory and no barriers. The Apple M3 Ultra
-spill baseline records only thread-invariant register spills (`0x10`) for both.
+classification also depends on the FP32 dot and selected epilogue. All three
+specialized pipelines (`t1_moe_gguf_qmv_act_q6_k_f32`,
+`t1_moe_gguf_bucket_qmv_act_q6_k_f16`, and `t1_moe_gguf_bucket_qmv_act_q6_k_bf16`)
+have zero static threadgroup memory and no barriers, and the checked-in Apple M3
+Ultra `spillcheck` baseline records only thread-invariant register spills (`0x10`,
+zero lane-register spills) for all three; direct F16/BF16 and bucketed F32 stay on
+the generic Q6_K gate/up schedules.
 
 The Exact CPU and GPU comparison is 0 ULP. Same-GPU Fast repeat, fused split expert
 views versus separate weights, and the F16 and BF16 buckets' `rem == 1` versus `rem >= 2` use
-`to_bits()` equality. For finite Fast versus Exact results,
-`abs(got - want) <= max(abs_tol, rel_tol * abs(want))`, with `(2e-2, 1e-2)` for
-F32 and `(6e-2, 3e-2)` for F16 and BF16.
+`to_bits()` equality (including multi-iteration `seg >= 32` coverage at `K = 768`). For finite
+Fast versus Exact results, `abs(got - want) <= max(abs_tol, rel_tol * abs(want))`, with
+`(2e-2, 1e-2)` for F32 and `(6e-2, 3e-2)` for F16 and BF16.
 [Direct kernel](../../crates/kernels/src/msl/fast/moe_qmv_t1.metal) ·
 [Bucketed kernel](../../crates/kernels/src/msl/fast/moe_bucket_act_spec_t1.metal) ·
 [Tests](../../crates/rustymetal/tests/fast_t1_profiled/moe_q6k_act.rs)

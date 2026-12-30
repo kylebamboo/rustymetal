@@ -52,7 +52,9 @@ Q6_K rows are also the file's rows verbatim: 105 little-endian `u16`s (210 bytes
 / `T1QRead<T1GgufQ6K>` performing 2-byte-aligned `packed_ushort2/4` loads so every generic T2 and T1 dense/MoE template
 stays structurally unchanged and every T2 hash in `tests/quant_layouts/quant_layout.rs` stays bit-identical (0-ULP). The T1 decode
 kernel (`msl/fast/gguf_q6k_t1.metal`) uses a quarter-per-lane, zero-shuffle `packed_ushort4` schedule over the 105-`ushort`
-super-block (eliminating `t1_q6k_hi_nibbles` and `simd_shuffle`).
+super-block (eliminating `t1_q6k_hi_nibbles` and `simd_shuffle`). Direct F32 (`moe_qmv_t1.metal`) and 4-row
+column-split F16 and BF16 bucketed (`moe_bucket_act_spec_t1.metal`) Q6_K MoE gate/up QMV decode quartets
+directly from the same 105-`ushort` super-blocks ([MoE Q6_K contract](fp-contract/moe.md#fast-q6_k-gateup-qmv)).
 The T1 tile callers use `T1DeqTile<F, BK>` in `gguf_deq_tile_t1.metal`. The `BK = 64` callers
 are `t1_gguf_mm16`, `t1_gguf_mm16_act`, `t1_gguf_mm16_sk`, and `t1_moe_gguf_mm64`.
 The `BK = 32` callers include `t1_gguf_mm32`, `t1_moe_gguf_mm32`, dense

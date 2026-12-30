@@ -427,7 +427,8 @@ Verbatim Q5_K uses 44 little-endian `u32` words per 256 weights for mapped loads
 [Class 1 SSD offload](FP_CONTRACT_SSD_OFFLOAD.md#61-byte-identity--3-way-layout-classification-offloadweightformat).
 The [Q5_K dense decode contract](fp-contract/quant.md#t1-dense-q5_k-decode) covers the eight-lane
 QMV, residual-add, and fused gate/up schedules. The [MoE decode contract](fp-contract/moe.md#fast-gguf-decode-for-q5_k-and-q8_0)
-covers direct and bucketed paths and the recorded lane-register spill flags.
+and [Fast Q6_K gate/up QMV](fp-contract/moe.md#fast-q6_k-gateup-qmv) cover direct and bucketed
+paths and the recorded lane-register spill flags.
 
 The [T1 GGUF tile contract](fp-contract/quant.md#t1-gguf-tile-staging) pins half-operand staging
 for dense and MoE matmul, including the Q5_K rounding order and MXFP4's lookup and single f32

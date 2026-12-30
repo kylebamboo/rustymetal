@@ -157,6 +157,27 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Direct F32 and bucketed F16/BF16 Q6_K MoE gate/up activation spill cleanup
+  (`crates/kernels/src/domains.rs`,
+  `crates/kernels/src/msl/fast/{moe_qmv_t1,moe_bucket_qmv_t1,moe_bucket_act_spec_t1}.metal`,
+  `crates/kernels/tests/fixtures/spillcheck/Apple M3 Ultra__26C62__f16-1_bf16-1_metal4-1_tensor-0.tsv`,
+  `crates/rustymetal/tests/fast_t1_profiled/moe_q6k_act.rs`):
+  - Adds `T1MoeQ6KSegment` / `T1MoeQmvActLoop<float, T1GgufQ6K, false>` (`moe_qmv_t1.metal`) and
+    `moe_bucket_act_spec_t1.metal` (`Domain::FastMoe`: `T1BucketActQ6K<T>`,
+    `T1BucketActQ6KRem1<T>`, `T1BucketActQ6KSplit<T>`, and `T1BucketActMulti<T, T1GgufQ6K>` with
+    `SPLIT_COLS = true` for `half` and `bfloat`) decoding verbatim 210-byte (`105`-`ushort`) Q6_K
+    super-blocks in 16-element segments with `(f32(q) - 32.0f) * (f32(d) * f32(sc))`, keeping the
+    4-row chunk (`ROW_CHUNK = 4`) on F16 and BF16 bucketed gate/up QMV and completing column 0's K
+    pass, `simd_sum`, and lane-0 store before column 1 on multi-row chunks (`rem >= 2`).
+  - Clears lane-register spills (`0x11 -> 0x10`) with zero static threadgroup memory on
+    `t1_moe_gguf_qmv_act_q6_k_f32`, `t1_moe_gguf_bucket_qmv_act_q6_k_f16`, and
+    `t1_moe_gguf_bucket_qmv_act_q6_k_bf16` on the checked-in Apple M3 Ultra `spillcheck` baseline
+    (leaving direct F16/BF16, bucketed F32, and other bucketed candidates on their existing
+    schedules), and pins SwiGLU/GeGLU/OAI SwiGLU parity, split expert views, centered-code outlier
+    masking, signed infinities/NaN/canonical OOB qNaN, and the `seg >= 32` second lane iteration
+    (`K = 768`).
+    [MoE contract](docs/fp-contract/moe.md#fast-q6_k-gateup-qmv)
+
 - Bucketed Fast GGUF MoE activation epilogue spill cleanup & Q4_0 parity pinning
   (`crates/kernels/src/msl/fast/moe_bucket_qmv_t1.metal`,
   `crates/kernels/tests/fixtures/spillcheck/Apple M3 Ultra__26C62__f16-1_bf16-1_metal4-1_tensor-0.tsv`,
