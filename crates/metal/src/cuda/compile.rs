@@ -280,7 +280,7 @@ mod runtime {
     use crate::cuda::ffi::{
         CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
         CU_FUNC_ATTRIBUTE_NUM_REGS, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, CUDA_ERROR_NOT_FOUND,
-        CUfunction, CUmodule, check_cuda, dl,
+        CUfunction, CUmodule, DynLib, check_cuda,
     };
     use core::ffi::{CStr, c_char};
     use std::ffi::CString;
@@ -320,32 +320,31 @@ mod runtime {
 
     fn load_nvrtc_api() -> Result<NvrtcApi> {
         let candidates: [&CStr; 3] = [c"libnvrtc.so.12", c"libnvrtc.so.13", c"libnvrtc.so"];
-        let handle = candidates
+        let lib = candidates
             .iter()
-            .find_map(|name| dl::open_library(name))
+            .find_map(|name| DynLib::open(name))
             .ok_or(Error::NoDevice)?;
         let resolve = || -> Option<NvrtcApi> {
-            // SAFETY: `handle` is an open `libnvrtc.so*` DSO and each signature matches `nvrtc.h`.
+            // SAFETY: `lib` is an open `libnvrtc.so*` DSO and each signature matches `nvrtc.h`.
             unsafe {
                 Some(NvrtcApi {
-                    nvrtc_version: dl::load_sym(handle, c"nvrtcVersion")?,
-                    nvrtc_create_program: dl::load_sym(handle, c"nvrtcCreateProgram")?,
-                    nvrtc_destroy_program: dl::load_sym(handle, c"nvrtcDestroyProgram")?,
-                    nvrtc_compile_program: dl::load_sym(handle, c"nvrtcCompileProgram")?,
-                    nvrtc_get_program_log_size: dl::load_sym(handle, c"nvrtcGetProgramLogSize")?,
-                    nvrtc_get_program_log: dl::load_sym(handle, c"nvrtcGetProgramLog")?,
-                    nvrtc_get_ptx_size: dl::load_sym(handle, c"nvrtcGetPTXSize")?,
-                    nvrtc_get_ptx: dl::load_sym(handle, c"nvrtcGetPTX")?,
-                    nvrtc_get_cubin_size: dl::load_sym(handle, c"nvrtcGetCUBINSize"),
-                    nvrtc_get_cubin: dl::load_sym(handle, c"nvrtcGetCUBIN"),
+                    nvrtc_version: lib.sym(c"nvrtcVersion")?,
+                    nvrtc_create_program: lib.sym(c"nvrtcCreateProgram")?,
+                    nvrtc_destroy_program: lib.sym(c"nvrtcDestroyProgram")?,
+                    nvrtc_compile_program: lib.sym(c"nvrtcCompileProgram")?,
+                    nvrtc_get_program_log_size: lib.sym(c"nvrtcGetProgramLogSize")?,
+                    nvrtc_get_program_log: lib.sym(c"nvrtcGetProgramLog")?,
+                    nvrtc_get_ptx_size: lib.sym(c"nvrtcGetPTXSize")?,
+                    nvrtc_get_ptx: lib.sym(c"nvrtcGetPTX")?,
+                    nvrtc_get_cubin_size: lib.sym(c"nvrtcGetCUBINSize"),
+                    nvrtc_get_cubin: lib.sym(c"nvrtcGetCUBIN"),
                 })
             }
         };
         let Some(api) = resolve() else {
-            // SAFETY: Resolution failed before exposing any function pointers.
-            unsafe { dl::close_library(handle) };
             return Err(Error::NoDevice);
         };
+        lib.leak();
         Ok(api)
     }
 

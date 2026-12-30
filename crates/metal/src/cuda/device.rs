@@ -233,8 +233,8 @@ impl Device {
         Ok(buf)
     }
 
-    /// Wrap page-aligned [`HostMem`] via `cuMemHostRegister_v2` (falling back to device upload if
-    /// device-mapping is unsupported for the host region).
+    /// Wrap page-aligned [`HostMem`] via `cuMemHostRegister_v2` (falling back to VRAM upload if
+    /// host registration or device-mapping is unsupported for the region).
     pub fn new_buffer_no_copy(&self, mem: HostMem) -> Result<Buffer> {
         let len = mem.len();
         let read_only = mem.is_read_only();
@@ -244,15 +244,26 @@ impl Device {
                 "buffer length {len} exceeds device max_buffer_length ({max})"
             )));
         }
-        if let Ok(reg) = self.register_host_mem(mem)
-            && let Some(dev_ptr) = reg.device_ptr()
-        {
-            return Ok(Buffer::from_registered(reg, dev_ptr, read_only));
+        match self.try_register_host_mem(mem) {
+            Ok(reg) => {
+                if let Some(dev_ptr) = reg.device_ptr() {
+                    return Ok(Buffer::from_registered(reg, dev_ptr, read_only));
+                }
+                let mut buf = self.new_buffer_with_data(reg.as_bytes(), ResourceOptions::SHARED)?;
+                if read_only {
+                    buf.mark_read_only();
+                }
+                Ok(buf)
+            }
+            Err((mem, _)) => {
+                let mut buf =
+                    self.new_buffer_with_data(mem.as_slice::<u8>(), ResourceOptions::SHARED)?;
+                if read_only {
+                    buf.mark_read_only();
+                }
+                Ok(buf)
+            }
         }
-        // Fallback when `cuMemHostRegister_v2` cannot register a private mapping: allocate VRAM.
-        Err(Error::Unsupported(
-            "cuMemHostRegister_v2 device mapping failed for HostMem".into(),
-        ))
     }
 
     /// Upload a shared read-only `Arc<HostMem>` into a read-only device buffer.
@@ -290,7 +301,16 @@ impl Device {
 
     /// Pin an existing page-aligned [`HostMem`] allocation with CUDA (`cuMemHostRegister_v2`).
     pub fn register_host_mem(&self, mem: HostMem) -> Result<RegisteredHostMem> {
-        self.inner.make_current()?;
+        self.try_register_host_mem(mem).map_err(|(_, e)| e)
+    }
+
+    fn try_register_host_mem(
+        &self,
+        mem: HostMem,
+    ) -> core::result::Result<RegisteredHostMem, (HostMem, Error)> {
+        if let Err(e) = self.inner.make_current() {
+            return Err((mem, e));
+        }
         let mut flags = CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP;
         if mem.is_read_only() {
             flags |= CU_MEMHOSTREGISTER_READ_ONLY;
@@ -300,7 +320,9 @@ impl Device {
         let rc = unsafe {
             (self.inner.api.cu_mem_host_register)(mem.ptr.cast::<c_void>(), mem.len(), flags)
         };
-        check_cuda(rc, "cuMemHostRegister_v2")?;
+        if let Err(e) = check_cuda(rc, "cuMemHostRegister_v2") {
+            return Err((mem, e));
+        }
         let mut dev_ptr: CUdeviceptr = 0;
         // SAFETY: `mem.ptr` was registered with `CU_MEMHOSTREGISTER_DEVICEMAP` above.
         let mapped = unsafe {
@@ -383,6 +405,13 @@ impl Device {
             check_cuda(rc, "cuModuleLoadDataEx")?;
         }
         Ok(Library::from_raw(module, Arc::clone(&self.inner)))
+    }
+
+    /// Load precompiled PTX text directly via `cuModuleLoadDataEx` without invoking NVRTC.
+    pub fn load_ptx(&self, ptx: &str) -> Result<Library> {
+        let c_ptx = std::ffi::CString::new(ptx)
+            .map_err(|_| Error::InvalidArgument("PTX source contains interior NUL".into()))?;
+        self.load_module_bytes(c_ptx.as_bytes_with_nul())
     }
 
     pub fn new_compute_pipeline(&self, f: &Function) -> Result<ComputePipeline> {

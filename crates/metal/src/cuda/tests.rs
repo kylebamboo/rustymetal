@@ -387,7 +387,9 @@ fn bounds_helpers_validate_ranges_and_overflow() {
 ))]
 #[test]
 fn linux_cuda_probes_fail_closed_cleanly_without_gpu() {
+    use super::ffi::DynLib;
     use super::{Device, NvrtcCompiler};
+    assert!(DynLib::open(c"libnonexistent_rx_cuda_probe.so").is_none());
     let available = Device::is_available();
     match Device::count() {
         Ok(n) => assert_eq!(available, n > 0),

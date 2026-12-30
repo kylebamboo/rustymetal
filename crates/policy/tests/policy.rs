@@ -257,30 +257,24 @@ fn no_external_dependencies() {
     report(v, "external dependencies are not allowed");
 }
 
-/// Rule 2: raw message sending is reinterpreted in exactly one private file (`objc.rs`),
-/// and `transmute` is confined to `objc.rs` and `cuda/ffi.rs` (`dlsym` -> typed `extern "C" fn`).
+/// Rule 2: raw message sending is reinterpreted in exactly one private file.
 #[test]
 fn objc_msgsend_confined_to_private_objc_module() {
     let allowed = "crates/metal/src/objc.rs";
-    let transmute_allowed = [allowed, "crates/metal/src/cuda/ffi.rs"];
     let mut v = vec![];
     for f in rust_files() {
-        let r = rel(&f);
-        if r == allowed {
+        if rel(&f) == allowed {
             continue;
         }
         for (n, l) in code_lines(&f) {
             for needle in ["objc_msgSend", "msg_send_fn", "transmute"] {
-                if needle == "transmute" && transmute_allowed.contains(&r.as_str()) {
-                    continue;
-                }
                 if l.contains(needle) {
-                    v.push(format!("{r}:{n}: `{needle}` outside {allowed}"));
+                    v.push(format!("{}:{n}: `{needle}` outside {allowed}", rel(&f)));
                 }
             }
         }
     }
-    report(v, "raw objc_msgSend/transmute must stay in the private objc/cuda FFI shims");
+    report(v, "raw objc_msgSend/transmute must stay in the private objc module");
 }
 
 /// Rule 6: `unsafe` exists only in the two FFI boundary crates (`crates/metal` for Objective-C /

@@ -91,6 +91,15 @@ pub use ffi::{
     CUresult, CUstream, CUuuid, CudaDeviceProps, Dim3, check_cuda, cuda_error_name,
 };
 
+#[cfg(any(
+    all(
+        target_os = "linux",
+        feature = "cuda",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    test
+))]
 use crate::{Error, Pod, Result};
 
 /// Pass-through autorelease pool on Linux CUDA (no Objective-C runtime).
@@ -105,6 +114,15 @@ pub fn autorelease_pool<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Checked `[offset, offset + len)` byte range validation against `capacity`.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        feature = "cuda",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    test
+))]
 pub(crate) fn check_range(offset: usize, len: usize, capacity: usize) -> Result<()> {
     match offset.checked_add(len) {
         Some(end) if end <= capacity => Ok(()),
@@ -113,6 +131,15 @@ pub(crate) fn check_range(offset: usize, len: usize, capacity: usize) -> Result<
 }
 
 /// Checked element-indexed range validation returning `(byte_offset, byte_len)`.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        feature = "cuda",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    test
+))]
 pub(crate) fn checked_elem_range<T: Pod>(
     elem_offset: usize,
     elems: usize,
