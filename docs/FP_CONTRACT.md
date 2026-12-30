@@ -561,8 +561,11 @@ covers legacy F32 latent appends and token replay on restores targeting BF16.
 attention pool, exact-anchor reuse, recurrent state commit and memory estimates for Qwen3.5
 hybrid and LFM2 / LFM2-MoE.
 [Tiered sealed-page spilling](fp-contract/kvcache.md#tiered-sealed-page-spilling-lagrangian-dual-lru--v4-to-v2-down-tiering)
-specifies the initial and reset price for dual LRU, how selected cold faults reduce the
-deferred-read budget, and the lossless hybrid recall checks. Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.
+specifies the dual-LRU initial and reset price (`DEFAULT_PI_INIT = 0.0`), the per-step cold
+admission cap `A = min(gpu_pages, max(kappa, DEFAULT_COLD_ADMISSION_CAP))`
+(`DEFAULT_COLD_ADMISSION_CAP = 5`) with pure admitted-cold `M_admitted` price feedback and
+pre-encoding full sealed GPU backing check, how selected cold faults reduce the deferred-read
+budget, and the lossless hybrid recall checks. Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.
 
 ## Linear attention (gated delta rule)
 

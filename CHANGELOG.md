@@ -100,6 +100,23 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Lagrangian dual-LRU KV spill cold-admission cap, pure admitted-cold price feedback, and
+  pre-encoding full-backing guard (`crates/rustymetal/src/kvcache/tq4/paged_sealed/lru_dual.rs`,
+  `crates/rustymetal/src/kvcache/pool.rs`, `crates/rustymetal/src/kvcache/pool/attend.rs`,
+  `crates/rustymetal/src/serve/paged/spill.rs`):
+  - Resets `DEFAULT_PI_INIT` from `2.0` to `0.0` (`+0.0f32`, `0x0000_0000`; default
+    `lambda_0 = 0x3e19_999a`), caps per-step `cold_faults` admissions to
+    `A = min(gpu_pages, max(kappa, DEFAULT_COLD_ADMISSION_CAP))` (`DEFAULT_COLD_ADMISSION_CAP = 5`)
+    while retaining full attention selection, `selected_votes`, uncapped `misses` (`M_union`), and
+    full cold-union exclusion from `deferred_prefetch`, and drives `next_pi` strictly from pure
+    admitted cold faults `M_admitted = cold_faults.len()` (`max` default positive `raw_delta` of
+    `0.75`, `0x3f40_0000`, at `A = 5`, `kappa = 2`, `eta = 0.25`).
+  - Verifies full in-place sealed GPU backing (`PagedKvPool::has_full_sealed_gpu_backing`) in
+    `build_spill_routes` before GPU encoding when capped routing is active (`top_k > 0` with
+    sparse metadata), returning
+    `Error::Internal("capped KV spill admissions require full sealed GPU backing")` if absent.
+    [KV contract](docs/fp-contract/kvcache.md#tiered-sealed-page-spilling-lagrangian-dual-lru--v4-to-v2-down-tiering)
+
 - `POST /v1/responses` now rejects `kv_spill_escalate_exact: true` without `previous_response_id`
   with HTTP 400 `"kv_spill_escalate_exact requires previous_response_id"` instead of silently
   ignoring it, and radix prefix exports (`export_shared_prefix` / `export_shared_from_snapshot` /
