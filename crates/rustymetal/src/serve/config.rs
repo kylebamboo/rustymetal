@@ -371,6 +371,8 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--presence-penalty" | "--pres-penalty" => "sampling_defaults.presence_penalty",
         "--lora" | "--adapter" | "--lora-scaled" => "lora",
         "--fuse-adapter" => "models[].fuse_adapter",
+        // Residency and TTL are standalone CLI options with no router-file field.
+        "--vision-residency" | "--vision-idle-ttl" => return None,
         "--wsp-patch" => "wsp_patch",
         "--wsp-scale" => "wsp_scale",
         "--wsp-loop-scale" => "wsp_loop_scale",

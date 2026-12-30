@@ -27,7 +27,13 @@ use std::sync::{Arc, mpsc};
 const CREATED_AT: &str = "2026-01-01T00:00:00Z";
 
 pub fn write_ollama_error(stream: &mut TcpStream, code: u16, msg: &str) {
-    let body = format!("{{\"error\":{}}}", json_quote(msg));
+    let kind = super::media::vision_error_type(code, msg, "");
+    let msg = json_quote(msg);
+    let body = if kind.is_empty() {
+        format!("{{\"error\":{msg}}}")
+    } else {
+        format!("{{\"error\":{msg},\"type\":{}}}", json_quote(kind))
+    };
     let _ = write_json(stream, code, &body);
 }
 

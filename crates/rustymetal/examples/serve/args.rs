@@ -1,5 +1,57 @@
 //! Shared argument parsing for the serve entry point.
 
+use rustymetal::vision::media::VisionResidency;
+use rustymetal::{Error, Result};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct VisionFlags {
+    pub(super) residency: VisionResidency,
+    pub(super) idle_ttl: Duration,
+}
+
+impl VisionFlags {
+    pub(super) fn parse_flag(&mut self, name: &str, value: &str) {
+        let result = if name == "--vision-residency" { self.parse_residency(value) } else { self.parse_idle_ttl(value) };
+        check_vision_flags(result);
+    }
+
+    fn parse_residency(&mut self, value: &str) -> Result<()> {
+        self.residency = match value {
+            "lazy" => VisionResidency::Lazy,
+            "lazy-unreserved" => VisionResidency::LazyUnreserved,
+            "eager" => VisionResidency::Eager,
+            _ => return Err(Error::InvalidArgument(format!(
+                "--vision-residency: expected lazy, lazy-unreserved, or eager, got {value:?}",
+            ))),
+        };
+        Ok(())
+    }
+
+    fn parse_idle_ttl(&mut self, value: &str) -> Result<()> {
+        let seconds = value.parse::<u64>().map_err(|_| Error::InvalidArgument(format!(
+            "--vision-idle-ttl: expected a non-negative integer in seconds, got {value:?}",
+        )))?;
+        self.idle_ttl = Duration::from_secs(seconds);
+        Ok(())
+    }
+
+    pub(super) fn validate(self, routed: bool, flags: &[String]) -> Result<()> {
+        self.residency.validate_idle_ttl(self.idle_ttl)?;
+        if routed && flags.iter().any(|flag| matches!(flag.as_str(), "--vision-residency" | "--vision-idle-ttl")) {
+            return Err(Error::InvalidArgument("--vision-residency and --vision-idle-ttl require a standalone model".into()));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn check_vision_flags(result: Result<()>) {
+    if let Err(error) = result {
+        eprintln!("{error}");
+        usage();
+    }
+}
+
 pub(super) fn usage() -> ! {
     eprintln!(
         "usage: rustymetal serve [--host ADDR] [--port PORT] [--slots N] [--ctx-size N] [--alias NAME] [OPTIONS] <model-dir-or.gguf>\nRun `rustymetal serve --help` for full option details."

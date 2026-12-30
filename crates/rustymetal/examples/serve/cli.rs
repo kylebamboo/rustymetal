@@ -44,6 +44,8 @@ chat, sampling & multimodal options:
                                    refuses chat/completions/messages/rerank with HTTP 400)
   --pooling auto|mean|cls|last|none Default pooling mode for /v1/embeddings (default: auto)
   --image-min-tokens N / --image-max-tokens N  Token budget per image (default: the projector's; cap 8192)
+  --vision-residency lazy|lazy-unreserved|eager  Vision projector loading for standalone models (default: lazy)
+  --vision-idle-ttl SECONDS        Evict an idle vision projector (default: 0, disabled; eager requires 0)
 
 prompt cache options:
   --reasoning-cache-policy <off|rehydrate|excise|auto>

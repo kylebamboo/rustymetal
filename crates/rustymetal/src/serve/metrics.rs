@@ -3,7 +3,9 @@
 
 use super::engine::PrefixBreakReason;
 use super::engine::SharedScheduler;
+use super::media::vision_snapshot;
 use super::radix::ActiveJob;
+use crate::vision::media::VisionResidencySnapshot;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::TcpStream;
@@ -470,7 +472,30 @@ fn render(sched: &SharedScheduler) -> String {
         ld(&m.kv_spill_escalated_exact),
         ld(&m.kv_spill_bytes),
     );
+    write_vision_metrics(&mut out, vision_snapshot(sched.vision()));
     out
+}
+
+const VISION_METRICS: [(&str, &str, &str); 4] = [
+    ("vision_loaded", "gauge", "Whether the vision projector is resident."),
+    ("vision_resident_bytes", "gauge", "Logical bytes of resident vision projector weights."),
+    ("vision_loads_total", "counter", "Successful vision projector loads."),
+    ("vision_evictions_total", "counter", "Idle vision projector evictions."),
+];
+
+fn vision_metric_values(vision: VisionResidencySnapshot) -> [u64; 4] {
+    [
+        u64::from(vision.is_vision_loaded),
+        vision.vision_resident_bytes,
+        vision.vision_loads,
+        vision.vision_evictions,
+    ]
+}
+
+pub(super) fn write_vision_metrics(out: &mut String, vision: VisionResidencySnapshot) {
+    for ((name, kind, help), val) in VISION_METRICS.into_iter().zip(vision_metric_values(vision)) {
+        let _ = writeln!(out, "# HELP rustymetal:{name} {help}\n# TYPE rustymetal:{name} {kind}\nrustymetal:{name} {val}");
+    }
 }
 
 /// `GET /metrics`: Prometheus text exposition, or `501` unless the server runs with `--metrics`.
@@ -520,6 +545,16 @@ fn render_router_metrics(
          rustymetal:router_memory_budget_bytes {memory_budget_bytes}"
     );
     write_prefix_metrics(&mut out, models.iter().filter_map(|model| model.1));
+    let vision: Vec<_> = models.iter().map(|(alias, sched, ..)| {
+        let snapshot = vision_snapshot(sched.and_then(SharedScheduler::vision));
+        (prom_escape(alias), vision_metric_values(snapshot))
+    }).collect();
+    for (i, (name, kind, help)) in VISION_METRICS.into_iter().enumerate() {
+        let _ = writeln!(out, "# HELP rustymetal:model_{name} {help}\n# TYPE rustymetal:model_{name} {kind}");
+        for (label, values) in &vision {
+            let _ = writeln!(out, "rustymetal:model_{name}{{model=\"{label}\"}} {}", values[i]);
+        }
+    }
     let defs: [(&str, &str, &str); 33] = [
         ("model_queue_depth", "gauge", "Pending requests queued for this model."),
         ("model_active_slots", "gauge", "Active processing slots for this model."),
@@ -628,7 +663,7 @@ pub(super) fn handle_router_metrics(
     write_prometheus(stream, &out);
 }
 
-fn write_prometheus(stream: &mut TcpStream, body: &str) {
+pub(super) fn write_prometheus(stream: &mut TcpStream, body: &str) {
     let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}",

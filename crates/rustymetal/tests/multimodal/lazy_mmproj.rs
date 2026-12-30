@@ -1,12 +1,21 @@
+use super::audio_encoder::build_tiny_eurobert;
 use super::audio_fixture::{
-    build_chat_omni_tokenizer, build_tiny_causal, default_audio_opts, encode_24bit_bmp,
-    encode_f32_wav_16k, write_audio_gguf, write_tiny_vis_gguf,
+    b64_bytes, build_chat_omni_tokenizer, build_tiny_causal, default_audio_opts, encode_24bit_bmp,
+    encode_f32_wav_16k, http_req, write_audio_gguf, write_tiny_vis_gguf,
 };
+use super::http_audio_apis::fixture::{CHAT, MESSAGES, RESPONSES, Server, config, request};
 use crate::tmp_path::TmpPath;
 use rustymetal::gguf::{Gguf, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+use rustymetal::serve::{ServeConfig, serve_encoder_with_vision, serve_with_listener};
+use rustymetal::serve::media::configure_vision;
+use rustymetal::vision::media::{VisionResidency, VisionResidencySnapshot};
 use rustymetal::{Device, Error, ExecMode, Result, audio, vision, weight_file_mappings_created};
+use std::net::TcpListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 fn io(error: std::io::Error) -> Error {
     Error::Io(error.to_string())
@@ -385,5 +394,296 @@ fn lazy_mmproj_rejects_configuration_drift_at_materialization() -> Result<()> {
     write_audio_gguf(&aud, &normal, vec![]);
     assert_eq!(store.encode_image(&image)?.embeds.shape()[1], 16);
     assert_eq!(store.encode_audio_mel(&mel, 4)?.shape(), [1, 16]);
+    Ok(())
+}
+
+#[test]
+fn vision_ttl_keeps_pinned_rows_and_reloads_same_handle_at_zero_ulp() -> Result<()> {
+    let dir = TmpPath::dir("lazy_mmproj", "ttl");
+    let path = dir.join("vision.gguf");
+    write_tiny_vis_gguf(&path, 16);
+    let device = Device::Gpu;
+    let store = vision::load_store_for_encoder(
+        &path, device, ExecMode::Exact, (None, None), 16, &build_chat_omni_tokenizer(),
+    )?;
+    let ttl = Duration::from_secs(1);
+    configure_vision(&store, VisionResidency::Lazy, ttl, device, 0)?;
+    assert_eq!(store.vision_residency(), VisionResidencySnapshot::default());
+    let (mut pinned, _) = store.prepare(&encode_24bit_bmp(32, 24))?;
+    store.ensure(&mut pinned)?;
+    let bmp = encode_24bit_bmp(24, 24);
+    let (mut pending, ids) = store.prepare(&bmp)?;
+    store.ensure(&mut pending)?;
+    let handle = pending.handle;
+    let bits = pending.entry.take().unwrap().embeds.to_bits()?;
+    drop(pending);
+    let resident = store.vision_residency();
+    assert!(resident.is_vision_loaded && resident.vision_resident_bytes > 0);
+    assert_eq!((resident.vision_loads, resident.vision_evictions), (1, 0));
+    assert_eq!(store.evict_idle_encoders(Instant::now()), 0);
+    assert!(store.evict_idle_encoders(Instant::now() + ttl) > resident.vision_resident_bytes);
+    assert_eq!(store.vision_residency(), VisionResidencySnapshot {
+        vision_loads: 1,
+        vision_evictions: 1,
+        ..Default::default()
+    });
+    assert!(store.get(pinned.handle).is_ok());
+    assert!(store.get(handle).is_err());
+    let (mut reload, reload_ids) = store.prepare(&bmp)?;
+    assert_eq!(reload.handle, handle);
+    assert_eq!(reload_ids, ids);
+    store.ensure(&mut reload)?;
+    assert_eq!(reload.entry.unwrap().embeds.to_bits()?, bits);
+    assert_eq!(store.vision_residency(), VisionResidencySnapshot {
+        vision_loads: 2,
+        vision_evictions: 1,
+        ..resident
+    });
+    Ok(())
+}
+
+#[test]
+fn vision_queue_lease_blocks_idle_eviction_until_encode_or_cancel() -> Result<()> {
+    let dir = TmpPath::dir("lazy_mmproj", "queue");
+    let path = dir.join("vision.gguf");
+    write_tiny_vis_gguf(&path, 16);
+    let store = vision::load_store_for_encoder(
+        &path, Device::Cpu, ExecMode::Exact, (None, None), 16, &build_chat_omni_tokenizer(),
+    )?;
+    let ttl = Duration::from_secs(1);
+    configure_vision(&store, VisionResidency::Lazy, ttl, Device::Cpu, 0)?;
+    let files = [encode_24bit_bmp(24, 24)];
+    store.encode_image(&rustymetal::image::decode(&files[0])?)?;
+    let (tx, rx) = mpsc::channel();
+    // A request enters the same preparation path used by chat, then waits in the queue.
+    std::thread::scope(|scope| {
+        scope.spawn(|| tx.send(rustymetal::serve::media::prepare(&store, &files, 128).unwrap().images).unwrap());
+    });
+    assert_eq!(store.evict_idle_encoders(Instant::now() + ttl), 0);
+    let mut queued = rx.recv().unwrap();
+    store.ensure(&mut queued[0])?;
+    assert_eq!(store.vision_residency().vision_loads, 1);
+    // A second request is canceled while queued. The encoded first request still holds its rows.
+    tx.send(rustymetal::serve::media::prepare(&store, &files, 128)?.images).unwrap();
+    assert_eq!(store.evict_idle_encoders(Instant::now() + ttl), 0);
+    drop(rx.recv().unwrap());
+    assert!(store.evict_idle_encoders(Instant::now() + ttl) > 0);
+    assert!(store.get(queued[0].handle).is_ok());
+    Ok(())
+}
+
+#[test]
+fn vision_eager_loads_at_startup_and_ttl_zero_keeps_both_modes_resident() -> Result<()> {
+    let dir = TmpPath::dir("lazy_mmproj", "eager");
+    let path = dir.join("vision.gguf");
+    write_tiny_vis_gguf(&path, 16);
+    for residency in [VisionResidency::Eager, VisionResidency::Lazy] {
+        let store = vision::load_store_for_encoder(
+            &path, Device::Cpu, ExecMode::Exact, (None, None), 16, &build_chat_omni_tokenizer(),
+        )?;
+        configure_vision(&store, residency, Duration::ZERO, Device::Cpu, 0)?;
+        assert_eq!(store.is_vision_loaded(), residency == VisionResidency::Eager);
+        let (mut pending, _) = store.prepare(&encode_24bit_bmp(24, 24))?;
+        store.ensure(&mut pending)?;
+        assert_eq!(store.evict_idle_encoders(Instant::now() + Duration::from_secs(3600)), 0);
+        assert_eq!(store.vision_residency().vision_loads, 1);
+    }
+    Ok(())
+}
+
+fn start_vision_server(path: &Path, residency: VisionResidency, ttl: Duration, bytes: u64) -> Result<Server> {
+    let tok = build_chat_omni_tokenizer();
+    let mut model = build_tiny_causal(Device::Cpu, Some(128));
+    let store = vision::attach(&mut model, &tok, path, ExecMode::Exact, (None, None))?;
+    configure_vision(&store, residency, ttl, Device::Cpu, bytes)?;
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(io)?;
+    let (tx, rx) = mpsc::channel();
+    let cfg = ServeConfig { metrics: true, ..config(128) };
+    let thread = std::thread::spawn(move || {
+        serve_with_listener(listener, &model, &tok, cfg, Some(tx)).unwrap().1.unwrap();
+    });
+    let shutdown = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    Ok(Server(shutdown.local_addr(), Box::new(move || shutdown.shutdown()), Some(thread)))
+}
+
+fn image_uri() -> String {
+    format!("data:image/bmp;base64,{}", b64_bytes(&encode_24bit_bmp(24, 24)))
+}
+
+fn await_http_vision_eviction(server: &Server) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !http_req(server.0, "GET", "/metrics", "").1.contains("rustymetal:vision_evictions_total 1\n") {
+        assert!(Instant::now() < deadline, "idle worker did not wake to evict");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn vision_http_props_metrics_and_idle_wake_track_a_reload() -> Result<()> {
+    let dir = TmpPath::dir("lazy_mmproj", "telemetry");
+    let path = dir.join("vision.gguf");
+    write_tiny_vis_gguf(&path, 16);
+    let server = start_vision_server(&path, VisionResidency::Lazy, Duration::from_secs(1), 0)?;
+    let request = format!(r#"{{"input":[{{"type":"image_url","image_url":{{"url":"{}"}}}}]}}"#, image_uri());
+    let assert_snapshot = |loaded, loads, evictions| {
+        let (code, props) = http_req(server.0, "GET", "/props", "");
+        assert_eq!(code, 200, "{props}");
+        let props = rustymetal::json::parse(&props).unwrap();
+        assert_eq!(props.get("is_vision_loaded").and_then(rustymetal::json::Json::as_bool), Some(loaded));
+        assert_eq!(props.get("vision_loads").and_then(rustymetal::json::Json::as_u64), Some(loads));
+        assert_eq!(props.get("vision_evictions").and_then(rustymetal::json::Json::as_u64), Some(evictions));
+        let bytes = props.get("vision_resident_bytes").and_then(rustymetal::json::Json::as_u64).unwrap();
+        assert_eq!(bytes > 0, loaded);
+        let (code, metrics) = http_req(server.0, "GET", "/metrics", "");
+        assert_eq!(code, 200, "{metrics}");
+        for (name, value) in [
+            ("vision_loaded", u64::from(loaded)), ("vision_resident_bytes", bytes),
+            ("vision_loads_total", loads), ("vision_evictions_total", evictions),
+        ] {
+            assert!(metrics.lines().any(|line| line == format!("rustymetal:{name} {value}")), "{metrics}");
+        }
+    };
+    assert_snapshot(false, 0, 0);
+    let (code, body) = http_req(server.0, "POST", "/v1/embeddings", r#"{"input":"hello"}"#);
+    assert_eq!(code, 200, "{body}");
+    assert_snapshot(false, 0, 0);
+    let (code, body) = http_req(server.0, "POST", "/v1/embeddings", &request);
+    assert_eq!(code, 200, "{body}");
+    assert_snapshot(true, 1, 0);
+    await_http_vision_eviction(&server);
+    assert_snapshot(false, 1, 1);
+    let (code, body) = http_req(server.0, "POST", "/v1/embeddings", &request);
+    assert_eq!(code, 200, "{body}");
+    assert_snapshot(true, 2, 1);
+    Ok(())
+}
+
+#[test]
+fn vision_encoder_http_evicts_while_waiting_and_maps_unreserved_refusal() -> Result<()> {
+    let dir = TmpPath::dir("lazy_mmproj", "encoder-http");
+    let path = dir.join("vision.gguf");
+    write_tiny_vis_gguf(&path, 16);
+    let image_req = format!(r#"{{"input":[{{"image_url":"{}"}}]}}"#, image_uri());
+    for (residency, bytes, expected) in [
+        (VisionResidency::Lazy, 0, 200),
+        (VisionResidency::LazyUnreserved, u64::MAX, 503),
+    ] {
+        let tok = build_chat_omni_tokenizer();
+        let store = vision::load_store_for_encoder(&path, Device::Cpu, ExecMode::Exact, (None, None), 16, &tok)?;
+        configure_vision(&store, residency, Duration::from_secs(1), Device::Cpu, bytes)?;
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(io)?;
+        let addr = listener.local_addr().map_err(io)?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
+        let cfg = ServeConfig { alias: "tiny-encoder".into(), metrics: true, ..Default::default() };
+        let thread = std::thread::spawn(move || {
+            let model = rustymetal::encoder::EncoderModel::Bert(build_tiny_eurobert(Device::Cpu, 128));
+            serve_encoder_with_vision(model, tok, cfg, Some(store), listener, worker_shutdown).unwrap();
+        });
+        let server = Server(addr, Box::new(move || shutdown.store(true, Ordering::Release)), Some(thread));
+        let (status, body) = http_req(server.0, "POST", "/v1/embeddings", &image_req);
+        assert_eq!(status, expected, "{body}");
+        if expected == 200 {
+            await_http_vision_eviction(&server);
+            let (code, props) = http_req(server.0, "GET", "/props", "");
+            assert_eq!(code, 200, "{props}");
+            assert!(props.contains(r#""is_vision_loaded":false"#) && props.contains(r#""vision_evictions":1"#), "{props}");
+        } else {
+            let json = rustymetal::json::parse(&body).unwrap();
+            assert_eq!(json.get("error").unwrap().get("type").unwrap().as_str(), Some("vision_projector_oom"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn vision_unreserved_http_refuses_before_open_for_all_generation_wires() -> Result<()> {
+    let dir = TmpPath::dir("lazy_mmproj", "http-oom");
+    let path = dir.join("vision.gguf");
+    write_tiny_vis_gguf(&path, 16);
+    let server = start_vision_server(&path, VisionResidency::LazyUnreserved, Duration::ZERO, u64::MAX)?;
+    // A projector open at this point would report I/O failure, not OOM.
+    std::fs::remove_file(&path).map_err(io)?;
+    let bmp = b64_bytes(&encode_24bit_bmp(24, 24));
+    let uri = image_uri();
+    let image = format!(r#"{{"type":"image_url","image_url":{{"url":"{uri}"}}}}"#);
+    for stream in [false, true] {
+        for (path, body) in [
+            (CHAT, request(CHAT, &image, &format!(r#","stream":{stream}"#))),
+            (RESPONSES, request(RESPONSES, &format!(r#"{{"type":"input_image","image_url":"{uri}"}}"#), &format!(r#","stream":{stream}"#))),
+            (MESSAGES, request(MESSAGES, &format!(r#"{{"type":"image","source":{{"type":"base64","data":"{bmp}"}}}}"#), &format!(r#","stream":{stream}"#))),
+            ("/api/chat", format!(r#"{{"stream":{stream},"messages":[{{"role":"user","content":"hello","images":["{bmp}"]}}]}}"#)),
+            ("/api/generate", format!(r#"{{"stream":{stream},"prompt":"hello","images":["{bmp}"]}}"#)),
+        ] {
+            let (code, reply) = http_req(server.0, "POST", path, &body);
+            assert_eq!(code, 503, "{path} stream={stream}: {reply}");
+            let reply = rustymetal::json::parse(&reply).unwrap();
+            let error = if path.starts_with("/api/") { &reply } else { reply.get("error").unwrap() };
+            let message_key = if path.starts_with("/api/") { "error" } else { "message" };
+            assert_eq!(error.get("type").unwrap().as_str(), Some("vision_projector_oom"), "{path}");
+            let message = error.get(message_key).unwrap().as_str().unwrap();
+            assert!(message.starts_with("mmproj: insufficient vision projector headroom (need 18446744073709551615 bytes, available "), "{path}: {message}");
+        }
+    }
+    let embed = format!(r#"{{"input":[{image}]}}"#);
+    let (code, body) = http_req(server.0, "POST", "/v1/embeddings", &embed);
+    assert_eq!(code, 503, "{body}");
+    let error = rustymetal::json::parse(&body).unwrap();
+    assert_eq!(error.get("error").unwrap().get("type").unwrap().as_str(), Some("vision_projector_oom"));
+    let (_, props) = http_req(server.0, "GET", "/props", "");
+    assert!(props.contains(r#""vision_loads":0"#) && props.contains(r#""is_vision_loaded":false"#));
+    let (code, body) = http_req(server.0, "POST", "/v1/embeddings", r#"{"input":"hello"}"#);
+    assert_eq!(code, 200, "{body}");
+    Ok(())
+}
+
+#[test]
+fn vision_http_lazy_io_error_is_500_even_for_streaming_and_retries() -> Result<()> {
+    let dir = TmpPath::dir("lazy_mmproj", "http-io");
+    let path = dir.join("vision.gguf");
+    let parked = dir.join("parked.gguf");
+    write_tiny_vis_gguf(&path, 16);
+    let server = start_vision_server(&path, VisionResidency::Lazy, Duration::ZERO, 0)?;
+    std::fs::rename(&path, &parked).map_err(io)?;
+    let image = format!(r#"{{"type":"image_url","image_url":{{"url":"{}"}}}}"#, image_uri());
+    let chat = request(CHAT, &image, r#","stream":true"#);
+    let (code, reply) = http_req(server.0, "POST", CHAT, &chat);
+    assert_eq!(code, 500, "{reply}");
+    let error = rustymetal::json::parse(&reply).unwrap();
+    let error = error.get("error").unwrap();
+    assert_eq!(error.get("type").unwrap().as_str(), Some("server_error"));
+    assert!(error.get("message").unwrap().as_str().unwrap().starts_with("I/O error: "));
+    std::fs::rename(&parked, &path).map_err(io)?;
+    let (code, body) = http_req(server.0, "POST", CHAT, &chat);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("chat.completion.chunk") && body.contains("[DONE]"), "{body}");
+    Ok(())
+}
+
+#[test]
+fn vision_cli_rejects_invalid_residency_ttl_and_eager_ttl_with_exit_two() -> Result<()> {
+    for (args, message) in [
+        (&["--vision-residency=warm"][..], r#"invalid argument: --vision-residency: expected lazy, lazy-unreserved, or eager, got "warm""#),
+        (&["--vision-idle-ttl", "-1"][..], r#"invalid argument: --vision-idle-ttl: expected a non-negative integer in seconds, got "-1""#),
+        (&["--vision-idle-ttl", "1", "--vision-residency", "eager"][..], "invalid argument: --vision-idle-ttl > 0 cannot be combined with --vision-residency eager"),
+        (&["--vision-residency", "lazy", "-m", "one=/tmp/one.gguf"][..], "invalid argument: --vision-residency and --vision-idle-ttl require a standalone model"),
+        (&["--vision-idle-ttl", "1", "--models-config", "unused.json"][..], "invalid argument: --vision-residency and --vision-idle-ttl require a standalone model"),
+        (&["--vision-residency"][..], "--vision-residency needs a value"),
+        (&["--vision-idle-ttl"][..], "--vision-idle-ttl needs a value"),
+    ] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+            .arg("serve")
+            .args(args)
+            .output()
+            .map_err(io)?;
+        assert_eq!(result.status.code(), Some(2));
+        assert_eq!(String::from_utf8_lossy(&result.stderr).lines().next(), Some(message));
+    }
+    let help = std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+        .args(["serve", "--help"]).output().map_err(io)?;
+    assert!(help.status.success());
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--vision-residency lazy|lazy-unreserved|eager"));
+    assert!(help.contains("--vision-idle-ttl SECONDS"));
     Ok(())
 }

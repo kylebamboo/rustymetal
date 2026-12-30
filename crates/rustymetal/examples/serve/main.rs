@@ -57,6 +57,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut wsp_scales = rustymetal::wsp::WspScaleArgs::default();
     let mut allow_routed_experts = false;
     let mut mmproj: Vec<std::path::PathBuf> = Vec::new();
+    let mut vision = args::VisionFlags::default();
     let mut allow_mmproj_mismatch = false;
     let mut tq4_protect_explicit = false;
     let mut kv_sparse_delta: Option<rustymetal::kvcache::DyadicDeltaMode> = None;
@@ -222,6 +223,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "--draft-head" => { explicit.draft_model = true; cfg.draft_head = Some(val.into()); }
                 "--spec-max-ctx" => cfg.spec.max_ctx = val.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "-mm" | "--mmproj" => mmproj.push(val.into()),
+                "--vision-residency" | "--vision-idle-ttl" => vision.parse_flag(&name, &val),
                 "--pooling" => {
                     if val.eq_ignore_ascii_case("auto") {
                         cfg.default_pooling = None;
@@ -363,6 +365,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             }
         }
     }
+
+    args::check_vision_flags(vision.validate(models_config_path.is_some() || !multi_models.is_empty(), &seen_flags));
 
     let api_key_cli_set = cfg.api_key.is_some();
     if !api_key_cli_set {
@@ -562,7 +566,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cfg,
             EncoderFlags {
                 has_draft,
-                mmproj: &mmproj, image_tokens: (img_min, img_max), allow_mmproj_mismatch,
+                mmproj: &mmproj, image_tokens: (img_min, img_max), vision, allow_mmproj_mismatch,
                 has_cvecs: !cvecs.is_empty(),
                 f32_residual,
                 attn,
@@ -634,7 +638,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
 
     let (mmproj_weight_bytes, mmproj_modalities) = encoder::attach_causal_mmproj(
-        &mut model, &tok, path, &mmproj, (img_min, img_max), allow_mmproj_mismatch,
+        &mut model, &tok, path, &mmproj, (img_min, img_max), allow_mmproj_mismatch, vision,
     )?;
 
     let draft = if cfg.embeddings_only {

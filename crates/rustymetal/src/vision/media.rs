@@ -12,9 +12,14 @@
 //! and hashes it as the model's image placeholder token (`MediaStore::placeholder`) wherever a
 //! token id is needed (N-gram PLE).
 
+mod residency;
 mod video_handles;
 
-use super::lazy::{AudioLease, AudioSlot, LazyVisionSlot, LazyVisionSpec, VisionLease};
+pub use residency::VisionResidency;
+use residency::{VisionAdmissions, VisionPolicy, VisionRequestLease};
+
+use super::lazy::{AudioLease, AudioSlot, LazyVisionSlot, LazyVisionSpec};
+pub use super::lazy::VisionResidencySnapshot;
 use super::{ImageEmbedding, VisionConfig, VisionModel};
 use crate::image::RgbImage;
 use crate::{Array, Error, Result};
@@ -236,6 +241,7 @@ pub struct PendingImage {
     pub n_tokens: usize,
     /// set by [`MediaStore::ensure`]; keeps the rows alive while the request runs
     pub entry: Option<Arc<MediaEntry>>,
+    pub(super) vision_lease: Option<VisionRequestLease>,
 }
 
 /// The images a model has seen (bounded, least-recently-used entries no request holds are
@@ -248,6 +254,8 @@ pub struct MediaStore {
     vis_end: Option<u32>,
     budget: usize,
     encoder: Option<LazyVisionSlot>,
+    vision_policy: OnceLock<VisionPolicy>,
+    vision_admissions: Arc<VisionAdmissions>,
     config: Option<VisionConfig>,
     audio: OnceLock<AudioSlot>,
 }
@@ -264,6 +272,8 @@ impl MediaStore {
             vis_end: None,
             budget: budget_bytes,
             encoder: None,
+            vision_policy: OnceLock::new(),
+            vision_admissions: Arc::default(),
             config: None,
             audio: OnceLock::new(),
         }
@@ -290,9 +300,6 @@ impl MediaStore {
     pub fn has_vision(&self) -> bool { self.encoder.is_some() }
     pub fn has_audio(&self) -> bool { self.audio.get().is_some() }
 
-    pub fn is_vision_loaded(&self) -> bool { self.encoder.as_ref().is_some_and(LazyVisionSlot::is_loaded) }
-    /// Logical bytes of the loaded projector tensors, excluding cached image rows.
-    pub fn vision_resident_bytes(&self) -> u64 { self.encoder.as_ref().map_or(0, LazyVisionSlot::resident_bytes) }
     pub fn is_audio_loaded(&self) -> bool { self.audio.get().is_some_and(AudioSlot::is_loaded) }
     /// Logical bytes of the loaded GGUF projector tensors, excluding cached audio rows.
     pub fn audio_resident_bytes(&self) -> u64 { self.audio.get().map_or(0, AudioSlot::resident_bytes) }
@@ -342,10 +349,6 @@ impl MediaStore {
         MediaStore { encoder: Some(spec.into_slot()), config, ..MediaStore::new(placeholder, budget_bytes) }
     }
 
-    fn acquire_vision(&self) -> Result<VisionLease<'_>> {
-        self.encoder.as_ref().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?.acquire()
-    }
-
     fn acquire_audio(&self) -> Result<AudioLease<'_>> {
         self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?.acquire()
     }
@@ -358,6 +361,7 @@ impl MediaStore {
     /// Encode an [`RgbImage`] directly through this store's attached [`VisionModel`] without
     /// consulting or mutating the LRU cache (used by uncached benchmarks without reloading weights).
     pub fn encode_image(&self, img: &RgbImage) -> Result<super::ImageEmbedding> {
+        let _request = self.lease_vision_request();
         let lease = self.acquire_vision()?;
         let vm = lease.lock().map_err(|_| Error::Internal("vision encoder lock poisoned".into()))?;
         vm.encode(img)
@@ -504,11 +508,13 @@ impl MediaStore {
         let (image, thumbnail) = super::preprocess::prepare_at(cfg, std::borrow::Cow::Owned(full), tw, th)?;
         let handle = self.reserve(key)?;
         let ids = token_ids(handle, n_tokens);
-        Ok((PendingImage { key, handle, image, thumbnail, n_tokens, entry: None }, ids))
+        let vision_lease = self.lease_vision_request();
+        Ok((PendingImage { key, handle, image, thumbnail, n_tokens, entry: None, vision_lease }, ids))
     }
 
     /// Make sure `p`'s rows are held (encoding the image if needed) and pin them to `p`.
     pub fn ensure(&self, p: &mut PendingImage) -> Result<()> {
+        let request = p.vision_lease.take().or_else(|| self.lease_vision_request());
         if p.entry.is_some() {
             return Ok(());
         }
@@ -522,6 +528,9 @@ impl MediaStore {
             return Err(Error::Internal("image handle or token count changed between prepare and encode".into()));
         }
         p.entry = Some(e);
+        if let Some(request) = request {
+            request.mark_encoded();
+        }
         Ok(())
     }
 

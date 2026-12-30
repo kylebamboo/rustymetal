@@ -299,7 +299,8 @@ pub fn handle_messages(
     };
     drop(clips);
     drop(active);
-    let has_media = !images.is_empty() || !audio.is_empty();
+    let has_images = !images.is_empty();
+    let has_media = has_images || !audio.is_empty();
     let n_prompt = enc.tokens.len();
     if !images.is_empty() && n_prompt >= sched.ctx_size {
         return Err((400, "invalid_request_error", format!("prompt with images ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
@@ -397,7 +398,7 @@ pub fn handle_messages(
 
     let mut admission = AdmissionEvents::wait(&rx, opts.stream);
     if opts.stream {
-        let delay_sse = sched.persist().kv_spill.enabled() || sched.persist().context_shift;
+        let delay_sse = has_images || sched.persist().kv_spill.enabled() || sched.persist().context_shift;
         let cached_at_admission = admission.reused_tokens;
         let cache_creation = cache_creation_tokens(admission.cache_enabled, prompt_len, cached_at_admission);
         let msg_start = format!(
@@ -442,7 +443,10 @@ pub fn handle_messages(
             true
         };
 
-        while let Ok(ev) = admission.recv_with(|| super::tools::stream_delta::recv(&rx, stream, tool_stream, &cancelled)) {
+        while let Ok(ev) = admission.recv_with(|| super::tools::stream_delta::recv(&rx, stream, tool_stream && (!has_images || sse_started), &cancelled)) {
+            if has_images && !sse_started && let JobEvent::Error { code, message } = ev {
+                return Err((code, super::media::vision_error_type(code, &message, "api_error"), message));
+            }
             if !matches!(ev, JobEvent::Admitted { .. })
                 && !start_sse(stream, &admission.header(), spill_state.header().as_deref(), &mut sse_started)
             {
@@ -640,7 +644,7 @@ pub fn handle_messages(
                     return Ok(());
                 }
                 JobEvent::Error { code, message } => {
-                    return Err((code, "api_error", message));
+                    return Err((code, super::media::vision_error_type(code, &message, "api_error"), message));
                 }
             }
         }

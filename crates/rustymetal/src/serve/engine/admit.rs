@@ -63,7 +63,8 @@ pub(in crate::serve) fn admit_jobs(ctx: &EngineCtx<'_>, st: &mut EngineState, ad
                 None => Err(crate::Error::Unsupported(crate::vision::media::NO_PROJECTOR.into())),
             };
             if let Err(e) = res {
-                let _ = job.tx.send(JobEvent::Error { code: 400, message: e.to_string() });
+                let (code, message) = crate::serve::media::vision_worker_error(e);
+                let _ = job.tx.send(JobEvent::Error { code, message });
                 continue;
             }
         }

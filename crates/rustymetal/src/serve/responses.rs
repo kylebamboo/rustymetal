@@ -316,7 +316,8 @@ pub(super) fn handle_responses(
     if escalate_exact && input.linked.previous.is_none() {
         return Err(bad("kv_spill_escalate_exact requires previous_response_id"));
     }
-    let has_media = !images.is_empty() || !audio.is_empty();
+    let has_images = !images.is_empty();
+    let has_media = has_images || !audio.is_empty();
     let n_prompt = enc.tokens.len();
     if !images.is_empty() && n_prompt >= sched.ctx_size {
         return Err((400, "context_length_exceeded", format!("prompt with images ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
@@ -426,7 +427,7 @@ pub(super) fn handle_responses(
 
     let mut asm = Assembler::new(meta, opts.stream);
     let mut admission = AdmissionEvents::wait(&rx, opts.stream);
-    let delay_sse = sched.persist().kv_spill.enabled() || sched.persist().context_shift;
+    let delay_sse = has_images || sched.persist().kv_spill.enabled() || sched.persist().context_shift;
     let mut sse_started = !opts.stream;
     let flush = |asm: &mut Assembler, stream: &mut TcpStream| -> bool {
         let ok = asm.flush_events(stream).is_ok();
@@ -447,7 +448,10 @@ pub(super) fn handle_responses(
         sse_started = true;
     }
     let mut gen_text = String::new();
-    while let Ok(ev) = admission.recv_with(|| super::tools::stream_delta::recv(&rx, stream, tool_stream, &cancelled)) {
+    while let Ok(ev) = admission.recv_with(|| super::tools::stream_delta::recv(&rx, stream, tool_stream && (!has_images || sse_started), &cancelled)) {
+        if has_images && !sse_started && let JobEvent::Error { code, message } = ev {
+            return Err((code, super::media::vision_error_type(code, &message, "server_error"), message));
+        }
         if !matches!(ev, JobEvent::Admitted { .. }) && !sse_started {
             if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
                 cancelled.store(true, Ordering::Relaxed);
@@ -522,7 +526,7 @@ pub(super) fn handle_responses(
             }
             JobEvent::Error { code, message } => {
                 if !opts.stream {
-                    return Err((code, "server_error", message));
+                    return Err((code, super::media::vision_error_type(code, &message, "server_error"), message));
                 }
                 asm.fail(&message);
                 let _ = asm.flush_events(stream);

@@ -1,7 +1,10 @@
 //! Bidirectional encoder startup path and early `503 Loading model` listener helper for `rustymetal serve`.
 
+use super::args::VisionFlags;
 use rustymetal::serve::ServeConfig;
 use rustymetal::serve::http::{read_request, write_error};
+use rustymetal::serve::media::configure_vision;
+use rustymetal::vision::media::VisionResidency;
 use rustymetal::{AttnImpl, Device, Error, ExecMode, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -67,6 +70,7 @@ pub struct EncoderFlags<'a> {
     pub has_draft: bool,
     pub mmproj: &'a [PathBuf],
     pub image_tokens: (Option<usize>, Option<usize>),
+    pub(super) vision: VisionFlags,
     pub allow_mmproj_mismatch: bool,
     pub has_cvecs: bool,
     pub f32_residual: bool,
@@ -132,9 +136,16 @@ pub fn run_encoder_serve(
                 enc_model.hidden_size(),
                 &tok,
             )?;
+            let bytes = if flags.vision.residency == VisionResidency::LazyUnreserved {
+                projector_weight_bytes(&vis.path)?
+            } else {
+                0
+            };
+            configure_vision(&store, flags.vision.residency, flags.vision.idle_ttl, enc_model.device(), bytes)?;
             if let Some(vc) = store.config() {
+                let action = if store.is_vision_loaded() { "loaded" } else { "attached lazy" };
                 eprintln!(
-                    "loaded vision projector {} ({:?}, {} layers) in {:.2?}",
+                    "{action} vision projector {} ({:?}, {} layers) in {:.2?}",
                     vis.path.display(),
                     vc.kind,
                     vc.n_layer,
@@ -194,14 +205,15 @@ pub fn run_encoder_serve(
 }
 
 /// Classify and attach repeatable vision/audio `--mmproj` projectors onto a causal [`LlamaModel`],
-/// returning `(mmproj_weight_bytes, modality_count)`.
-pub fn attach_causal_mmproj(
+/// returning the projector weight bytes and modality count reserved for startup admission.
+pub(super) fn attach_causal_mmproj(
     model: &mut rustymetal::nn::LlamaModel,
     tok: &rustymetal::tokenizer::Tokenizer,
     path: &Path,
     mmproj: &[PathBuf],
     image_tokens: (Option<usize>, Option<usize>),
     allow_mmproj_mismatch: bool,
+    vision: VisionFlags,
 ) -> Result<(u64, usize)> {
     let (img_min, img_max) = image_tokens;
     if mmproj.is_empty() {
@@ -214,22 +226,26 @@ pub fn attach_causal_mmproj(
     let classified = rustymetal::mmproj::classify_and_validate_with_image_limits(
         mmproj, &meta, allow_mmproj_mismatch, image_tokens,
     )?;
-    let modalities = classified.modality_count();
-    let mut weight_bytes: u64 = 0;
-    for p in mmproj {
-        weight_bytes = weight_bytes.saturating_add(
-            rustymetal::preflight::estimate_weight_bytes_with(p, rustymetal::map_weight_files())?,
-        );
-    }
+    let mut modalities = 0;
+    let mut weight_bytes = 0u64;
     let exec = model.exec_mode;
     if let Some(vis) = classified.vision {
+        let bytes = projector_weight_bytes(&vis.path)?;
+        if vision.residency != VisionResidency::LazyUnreserved {
+            modalities += 1;
+            weight_bytes = bytes;
+        }
         let tm = Instant::now();
         let store = rustymetal::vision::attach(model, tok, &vis.path, exec, (img_min, img_max))?;
+        configure_vision(&store, vision.residency, vision.idle_ttl, model.device, bytes)?;
         if let Some(vc) = store.config() {
-            eprintln!("loaded vision projector {} ({:?}, {} layers) in {:.2?}", vis.path.display(), vc.kind, vc.n_layer, tm.elapsed());
+            let action = if store.is_vision_loaded() { "loaded" } else { "attached lazy" };
+            eprintln!("{action} vision projector {} ({:?}, {} layers) in {:.2?}", vis.path.display(), vc.kind, vc.n_layer, tm.elapsed());
         }
     }
     if let Some(aud) = classified.audio {
+        modalities += 1;
+        weight_bytes = weight_bytes.saturating_add(projector_weight_bytes(&aud.path)?);
         let tm = Instant::now();
         let store = rustymetal::audio::attach(model, tok, &aud.path, exec)?;
         if let Some(nl) = store.audio_layers() {
@@ -237,4 +253,8 @@ pub fn attach_causal_mmproj(
         }
     }
     Ok((weight_bytes, modalities))
+}
+
+fn projector_weight_bytes(path: &Path) -> Result<u64> {
+    rustymetal::preflight::estimate_weight_bytes_with(path, rustymetal::map_weight_files())
 }

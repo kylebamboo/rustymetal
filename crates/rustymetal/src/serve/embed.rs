@@ -182,7 +182,7 @@ pub fn handle_embeddings(
             } else {
                 "server_error"
             };
-            return Err((code, kind, msg));
+            return Err((code, super::media::vision_error_type(code, &msg, kind), msg));
         }
         Err(_) => return Err((500, "server_error", "scheduler channel closed unexpectedly".into())),
     };

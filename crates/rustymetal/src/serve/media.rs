@@ -1,14 +1,17 @@
 //! Image input for chat requests (docs/VISION.md §5.1): image references to file bytes, and the
 //! expansion of each rendered image placeholder token into the image's media token ids.
 
+mod residency;
 pub(super) mod tags;
+
+pub use residency::configure_vision;
+pub(super) use residency::{vision_error_type, vision_props, vision_snapshot, vision_worker_error};
 
 use crate::json::Json;
 use crate::vision::media::{MediaStore, NO_AUDIO_PROJECTOR, NO_PROJECTOR, PendingAudio, PendingImage};
 use crate::{Error, Result};
 
 pub(super) const VIDEO_SLOT_ERROR: &str = "encoded video input is supported only in video_frames on embedding endpoints";
-
 fn video_media_type(value: &str) -> bool {
     value.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("video/"))
         || (value.get(..10).is_some_and(|s| s.eq_ignore_ascii_case("image/apng"))

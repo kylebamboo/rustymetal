@@ -77,7 +77,8 @@ pub(super) fn handle_chat_completions(
     let img_files = media.map(|m| m.files).unwrap_or_default();
     let aud_files = audio.map(|a| a.files).unwrap_or_default();
     let (images, audio_clips) = super::media::apply_media(sched, &img_files, &aud_files, &mut enc)?;
-    let has_media = !images.is_empty() || !audio_clips.is_empty();
+    let has_images = !images.is_empty();
+    let has_media = has_images || !audio_clips.is_empty();
     let n_prompt = enc.tokens.len();
     if has_media && n_prompt >= sched.ctx_size {
         let kind = if !images.is_empty() { "images" } else { "audio" };
@@ -161,7 +162,7 @@ pub(super) fn handle_chat_completions(
 
     let mut admission = AdmissionEvents::wait(&rx, opts.stream);
     if opts.stream {
-        let delay_sse = sched.persist().kv_spill.enabled() || sched.persist().context_shift;
+        let delay_sse = has_images || sched.persist().kv_spill.enabled() || sched.persist().context_shift;
         let init_chunk = format!(
             "{{\"id\":{id_q},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_q},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"finish_reason\":null}}]}}"
         );
@@ -178,7 +179,10 @@ pub(super) fn handle_chat_completions(
             cancelled.store(true, Ordering::Relaxed);
             return Ok(());
         }
-        while let Ok(ev) = admission.recv_with(|| super::tools::stream_delta::recv(&rx, stream, tool_stream, &cancelled)) {
+        while let Ok(ev) = admission.recv_with(|| super::tools::stream_delta::recv(&rx, stream, tool_stream && (!has_images || sse_started), &cancelled)) {
+            if has_images && !sse_started && let JobEvent::Error { code, message } = ev {
+                return Err((code, super::media::vision_error_type(code, &message, "server_error"), message));
+            }
             if !matches!(ev, JobEvent::Admitted { .. })
                 && !start_sse(stream, &admission.header(), spill_state.header().as_deref(), &mut sse_started)
             {
@@ -313,7 +317,7 @@ pub(super) fn handle_chat_completions(
                     return Ok(());
                 }
                 JobEvent::Error { code, message } => {
-                    return Err((code, "server_error", message));
+                    return Err((code, super::media::vision_error_type(code, &message, "server_error"), message));
                 }
             }
         }

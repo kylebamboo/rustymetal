@@ -57,10 +57,13 @@ impl MediaStore {
                     hash.finalize()
                 }
             };
-            staged.push(PendingImage { key, image, thumbnail, n_tokens, handle: 0, entry: None });
+            staged.push(PendingImage { key, image, thumbnail, n_tokens, handle: 0, entry: None, vision_lease: None });
             Ok(())
         })?;
         self.reserve_video_handles(&mut staged, clip, reserve_base)?;
+        for frame in &mut staged {
+            frame.vision_lease = self.lease_vision_request();
+        }
         Ok(staged)
     }
 

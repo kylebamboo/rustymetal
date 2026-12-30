@@ -130,6 +130,8 @@ pub enum Error {
     OutOfBounds { offset: usize, len: usize, capacity: usize },
     /// Host allocation failure.
     Allocation { bytes: usize },
+    /// Admission refused because the required resources are unavailable.
+    ResourceExhausted(String),
     /// Valid request that the hardware/pipeline cannot satisfy.
     Unsupported(String),
     /// Caller error (shape mismatch, bad length, ...).
@@ -157,6 +159,7 @@ impl core::fmt::Display for Error {
                 write!(f, "buffer access [{offset}, {offset}+{len}) out of bounds (capacity {capacity} bytes)")
             }
             Error::Allocation { bytes } => write!(f, "host allocation of {bytes} bytes failed"),
+            Error::ResourceExhausted(m) => write!(f, "resource exhausted: {m}"),
             Error::Unsupported(m) => write!(f, "unsupported: {m}"),
             Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
             Error::Internal(m) => write!(f, "internal error: {m}"),

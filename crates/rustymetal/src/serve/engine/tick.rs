@@ -1,6 +1,8 @@
 //! The per-tick scheduler loop behind [`run_engine_loop`]: pop queued work, admit jobs onto slots,
 //! serve embed/rerank requests, then step active slots (batched decode + one fallback prefill).
 
+mod queue;
+
 use super::admit::admit_jobs;
 use super::{GenerationJob, JobEvent, SharedScheduler};
 use crate::grammar::VocabByteTrie;
@@ -19,6 +21,7 @@ use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 /// Startup-resolved, read-only inputs shared by every phase of the loop.
 pub(in crate::serve) struct EngineCtx<'a> {
@@ -99,7 +102,7 @@ pub(in crate::serve) fn run_engine_loop_with_pruned_head(
     }
     let mut st = EngineState::new(&ctx)?;
     loop {
-        let Some(work) = pop_tick_work(ctx.sched, &st.slots)? else {
+        let Some(work) = queue::pop_tick_work(ctx.sched, &st.slots)? else {
             // Shutdown: fail active slots with 503 so HTTP handlers report service-unavailable
             // instead of observing a dropped reply channel (500), matching `coordinator.rs`.
             fail_active_slots(ctx.sched, &mut st, 503, "server is shutting down");
@@ -120,6 +123,9 @@ pub(in crate::serve) fn run_engine_loop_with_pruned_head(
             );
             step_slots(&ctx, &mut st);
             super::aux_lane::release_idle(&ctx, &mut st);
+        }
+        if let Some(store) = ctx.model.media.as_deref() {
+            store.evict_idle_encoders(Instant::now());
         }
         if let Some(disk) = st.disk.as_mut() {
             disk.drain_spills(ctx.model, ctx.kv_cfg, st.radix.take_spills());
@@ -321,49 +327,6 @@ impl EngineState {
     }
 }
 
-/// Phase 1: wait for work (or active slots), then pop this tick's jobs under one brief mutex hold.
-///
-/// Admission/prep runs off-mutex afterwards so HTTP `enqueue()` and `GET /slots` never stall behind
-/// vocab scans or radix lookups. Returns `None` on shutdown.
-fn pop_tick_work(sched: &SharedScheduler, slots: &[EngineSlot]) -> Result<Option<TickWork>> {
-    let idle_slots = slots.iter().take(sched.num_slots).filter(|s| s.active.is_none()).count();
-    let has_active_slots = idle_slots < slots.len();
-    let mut g = sched.inner.lock().map_err(|_| Error::Internal("scheduler mutex poisoned".into()))?;
-    while !g.shutdown
-        && g.pending.is_empty()
-        && (g.pending_bg.is_empty() || g.bg_retry.is_some_and(|at| at > std::time::Instant::now()))
-        && g.pending_embed.is_empty()
-        && g.pending_rerank.is_empty()
-        && g.pending_slot_ops.is_empty()
-        && !has_active_slots
-    {
-        g = if let Some(at) = g.bg_retry.filter(|_| !g.pending_bg.is_empty()) {
-            sched.cv.wait_timeout(g, at.saturating_duration_since(std::time::Instant::now())).map(|(g, _)| g).map_err(|_| ())
-        } else {
-            sched.cv.wait(g).map_err(|_| ())
-        }.map_err(|_| Error::Internal("scheduler condvar poisoned".into()))?;
-    }
-    if g.shutdown {
-        return Ok(None);
-    }
-    let admit = super::aux_lane::pop_generation(&mut g, idle_slots, slots.len() == sched.num_slots, sched.paged_kv());
-    // Interleave at most 1 embed + 1 rerank job per tick when generation slots are active
-    // so bursty embed/rerank traffic never freezes active SSE decode streams.
-    let any_gen = has_active_slots || !admit.is_empty();
-    let embed: Vec<EmbedJob> = if any_gen {
-        g.pending_embed.pop_front().into_iter().collect()
-    } else {
-        g.pending_embed.drain(..).collect()
-    };
-    let rerank: Vec<RerankJob> = if any_gen {
-        g.pending_rerank.pop_front().into_iter().collect()
-    } else {
-        g.pending_rerank.drain(..).collect()
-    };
-    let slot_ops = g.pending_slot_ops.drain(..).collect();
-    Ok(Some(TickWork { admit, embed, rerank, slot_ops }))
-}
-
 /// Phase 3: embed each popped embedding job and reply with the vectors or the first error.
 fn run_embed_jobs(model: &LlamaModel, embed_jobs: Vec<EmbedJob>) {
     for mut ej in embed_jobs {
@@ -377,7 +340,7 @@ fn run_embed_jobs(model: &LlamaModel, embed_jobs: Vec<EmbedJob>) {
                     break;
                 }
                 Err(e) => {
-                    err_out = Some((500, e.to_string()));
+                    err_out = Some(crate::serve::media::vision_worker_error(e));
                     break;
                 }
             }

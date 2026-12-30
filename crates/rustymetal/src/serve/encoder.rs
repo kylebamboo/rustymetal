@@ -19,14 +19,17 @@ use crate::embed::encode_f32_le_base64;
 use crate::encoder::EncoderModel;
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
+use crate::vision::media::MediaStore;
 use crate::{Error, Result};
 use std::fmt::Write as _;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type EncoderReply = std::result::Result<Vec<Vec<f32>>, (u16, String)>;
+
+mod control;
 
 #[path = "encoder_rerank.rs"]
 mod encoder_rerank;
@@ -209,7 +212,20 @@ pub fn serve_encoder_with_limits_and_vision(
     std::thread::scope(|outer| {
         let model_store = vision_store.clone();
         outer.spawn(move || {
-            while let Ok(work) = job_rx.recv() {
+            let idle_interval = model_store.as_deref().and_then(MediaStore::vision_idle_poll_interval);
+            loop {
+                let next = match idle_interval {
+                    Some(interval) => job_rx.recv_timeout(interval),
+                    None => job_rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                };
+                if let Some(store) = model_store.as_deref() {
+                    store.evict_idle_encoders(Instant::now());
+                }
+                let work = match next {
+                    Ok(work) => work,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 match work {
                     EncoderWork::Embed(mut job) => {
                         let res = run_encoder_job(&model, model_store.as_deref(), &mut job, limits.attn_bytes_budget);
@@ -228,6 +244,7 @@ pub fn serve_encoder_with_limits_and_vision(
                 ctx: &ctx,
                 shutdown: &shutdown,
                 read_timeout,
+                metrics: cfg.metrics,
             };
             std::thread::scope(|inner| {
                 let queues = ingress::spawn_dual_lane(inner, listener, spec, &handler);
@@ -247,6 +264,7 @@ struct EncoderIngress<'a> {
     ctx: &'a ConnCtx,
     shutdown: &'a AtomicBool,
     read_timeout: Duration,
+    metrics: bool,
 }
 
 impl IngressHandler for EncoderIngress<'_> {
@@ -271,7 +289,7 @@ impl IngressHandler for EncoderIngress<'_> {
     }
 
     fn handle_control(&self, stream: &mut TcpStream, req: HttpRequest) {
-        handle_encoder_control(stream, &req, self.ctx);
+        control::handle_encoder_control(stream, &req, self.ctx, self.metrics);
     }
 
     fn handle_generation(&self, stream: &mut TcpStream, req: HttpRequest) {
@@ -375,7 +393,11 @@ fn run_encoder_batch(
         let store = vision_store.ok_or_else(|| (400u16, crate::vision::media::NO_PROJECTOR.to_string()))?;
         let mut mat_all = Vec::with_capacity(inputs.len());
         for it in inputs.iter_mut() {
-            mat_all.push(materialize_span_arrays(store, &mut it.spans).map_err(|e| (400, e.to_string()))?);
+            let has_vision = it.spans.iter().any(|span| span.modality == crate::mmproj::Modality::Vision);
+            let arrays = materialize_span_arrays(store, &mut it.spans).map_err(|e| {
+                if has_vision { super::media::vision_worker_error(e) } else { (400, e.to_string()) }
+            })?;
+            mat_all.push(arrays);
         }
         let span_vecs: Vec<Vec<crate::embed::MediaSpan<'_>>> = mat_all.iter().map(|m| as_media_spans(m)).collect();
         if inputs.len() == 1 {
@@ -432,33 +454,6 @@ fn check_request_lengths(lens: &[usize], ctx: &ConnCtx) -> std::result::Result<(
 fn check_request_size(inputs: &[Vec<u32>], ctx: &ConnCtx) -> std::result::Result<(), (u16, &'static str, String)> {
     let lens: Vec<usize> = inputs.iter().map(Vec::len).collect();
     check_request_lengths(&lens, ctx)
-}
-
-fn handle_encoder_control(stream: &mut TcpStream, req: &HttpRequest, ctx: &ConnCtx) {
-    let path = req.path.split('?').next().unwrap_or(&req.path);
-    match (req.method.as_str(), path) {
-        ("GET", "/health" | "/v1/health") => {
-            let _ = write_json(stream, 200, "{\"status\":\"ok\"}");
-        }
-        ("GET", "/v1/models" | "/models") => {
-            let m = json_quote(&ctx.alias);
-            let body = format!(
-                "{{\"object\":\"list\",\"data\":[{{\"id\":{m},\"object\":\"model\",\"owned_by\":\"rustymetal\"}}]}}"
-            );
-            let _ = write_json(stream, 200, &body);
-        }
-        ("POST", "/v1/chat/completions" | "/v1/completions" | "/completion" | "/v1/messages") => {
-            let _ = write_error(
-                stream,
-                400,
-                "invalid_request_error",
-                "loaded model is a bidirectional encoder (use POST /v1/embeddings)",
-            );
-        }
-        _ => {
-            let _ = write_error(stream, 404, "not_found", &format!("unknown endpoint {} {path}", req.method));
-        }
-    }
 }
 
 fn handle_encoder_work(stream: &mut TcpStream, req: &HttpRequest, job_tx: &mpsc::Sender<EncoderWork>, ctx: &ConnCtx) {
@@ -540,7 +535,10 @@ fn handle_openai_embeddings(
         .map_err(|_| (503, "server_error", "encoder worker unavailable".into()))?;
     let vectors = match rx.recv() {
         Ok(Ok(v)) => v,
-        Ok(Err((code, msg))) => return Err((code, if code == 400 { "invalid_request_error" } else { "server_error" }, msg)),
+        Ok(Err((code, msg))) => {
+            let kind = if code == 400 { "invalid_request_error" } else { "server_error" };
+            return Err((code, super::media::vision_error_type(code, &msg, kind), msg));
+        }
         Err(_) => return Err((500, "server_error", "encoder worker channel closed".into())),
     };
 

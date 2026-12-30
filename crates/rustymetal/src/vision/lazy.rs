@@ -5,8 +5,9 @@ use super::{VisionConfig, VisionModel};
 use crate::{Array, Device, Error, ExecMode, Result};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) struct LazyVisionSpec {
     path: PathBuf,
@@ -163,6 +164,17 @@ pub(super) struct LazySlot<T> {
     load: Option<Box<Loader<T>>>,
     state: Mutex<State<T>>,
     ready: Condvar,
+    loads: AtomicU64,
+    evictions: AtomicU64,
+}
+
+/// A consistent snapshot of the vision slot and its successful residency transitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VisionResidencySnapshot {
+    pub is_vision_loaded: bool,
+    pub vision_resident_bytes: u64,
+    pub vision_loads: u64,
+    pub vision_evictions: u64,
 }
 
 enum State<T> {
@@ -182,6 +194,8 @@ impl<T> LazySlot<T> {
             load: Some(Box::new(load)),
             state: Mutex::new(State::Unloaded),
             ready: Condvar::new(),
+            loads: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
         }
     }
 
@@ -196,6 +210,8 @@ impl<T> LazySlot<T> {
             load: None,
             state: Mutex::new(state),
             ready: Condvar::new(),
+            loads: AtomicU64::new(1),
+            evictions: AtomicU64::new(0),
         }
     }
 
@@ -215,6 +231,38 @@ impl<T> LazySlot<T> {
     }
 
     pub(super) fn acquire(&self) -> Result<Lease<'_, T>> {
+        self.acquire_with(|| Ok(()))
+    }
+
+    pub(super) fn vision_residency(&self) -> VisionResidencySnapshot {
+        let state = self.state();
+        VisionResidencySnapshot {
+            is_vision_loaded: matches!(*state, State::Loaded { .. }),
+            vision_resident_bytes: match *state {
+                State::Loaded { resident_bytes, .. } => resident_bytes,
+                _ => 0,
+            },
+            vision_loads: self.loads.load(Ordering::Relaxed),
+            vision_evictions: self.evictions.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Called with the request admission gate held so the idle transition is atomic with admission.
+    pub(super) fn evict_idle(&self, now: Instant, ttl: Duration) -> Option<u64> {
+        let mut state = self.state();
+        match *state {
+            State::Loaded { resident_bytes, last_used, in_flight: 0, .. }
+                if self.load.is_some() && now.saturating_duration_since(last_used) >= ttl =>
+            {
+                *state = State::Unloaded;
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+                Some(resident_bytes)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn acquire_with(&self, before_load: impl FnOnce() -> Result<()>) -> Result<Lease<'_, T>> {
         let mut state = self.state();
         loop {
             match &mut *state {
@@ -227,8 +275,8 @@ impl<T> LazySlot<T> {
                     *in_flight += 1;
                     *last_used = Instant::now();
                     return Ok(Lease {
-                        slot: self,
                         model: Arc::clone(model),
+                        _release: Release(self),
                     });
                 }
                 State::Loading => {
@@ -245,16 +293,20 @@ impl<T> LazySlot<T> {
                     *state = State::Loading;
                     drop(state);
                     let guard = Loading(self);
+                    before_load()?;
                     let (model, resident_bytes) = load()?;
                     let model = Arc::new(Mutex::new(model));
-                    *self.state() = State::Loaded {
+                    let mut state = self.state();
+                    *state = State::Loaded {
                         model: Arc::clone(&model),
                         resident_bytes,
                         last_used: Instant::now(),
                         in_flight: 1,
                     };
+                    self.loads.fetch_add(1, Ordering::Relaxed);
+                    drop(state);
                     drop(guard);
-                    return Ok(Lease { slot: self, model });
+                    return Ok(Lease { model, _release: Release(self) });
                 }
             }
         }
@@ -275,8 +327,9 @@ impl<T> Drop for Loading<'_, T> {
 }
 
 pub(super) struct Lease<'a, T> {
-    slot: &'a LazySlot<T>,
+    // Drop the model reference before making the slot eligible for eviction.
     model: Arc<Mutex<T>>,
+    _release: Release<'a, T>,
 }
 
 impl<T> Deref for Lease<'_, T> {
@@ -286,13 +339,15 @@ impl<T> Deref for Lease<'_, T> {
     }
 }
 
-impl<T> Drop for Lease<'_, T> {
+struct Release<'a, T>(&'a LazySlot<T>);
+
+impl<T> Drop for Release<'_, T> {
     fn drop(&mut self) {
         if let State::Loaded {
             in_flight,
             last_used,
             ..
-        } = &mut *self.slot.state()
+        } = &mut *self.0.state()
         {
             *in_flight -= 1;
             *last_used = Instant::now();
