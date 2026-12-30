@@ -430,7 +430,7 @@ fn run_submit(
                         } else {
                             let ready_unaliased = matches!(
                                 &*inputs[0].0.state(),
-                                State::Ready(st) if Arc::strong_count(st) == 2
+                                State::Ready(st) if Arc::strong_count(st) == 2 && !st.is_immutable_backing()
                             );
                             if shape_ok && !batch.binds(&ins[0]) && node_refs <= 3 && ready_unaliased {
                                 donated_pools.insert(pool_ptr);

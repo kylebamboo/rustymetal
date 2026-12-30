@@ -65,7 +65,7 @@ impl Device {
             owned(msg!(id; self.as_ptr(), "newBufferWithLength:options:",
                 len.max(1) => NSUInteger, options.0 => NSUInteger), "newBufferWithLength:options:")
         }
-        .map(Buffer)
+        .map(|id| Buffer { id, read_only: false })
     }
 
     /// Buffer initialised with a copy of `data`.
@@ -85,14 +85,14 @@ impl Device {
                 data.as_ptr() as *const c_void => *const c_void, bytes => NSUInteger, options.0 => NSUInteger),
                 "newBufferWithBytes:length:options:")
         }
-        .map(Buffer)
+        .map(|id| Buffer { id, read_only: false })
     }
 
     /// Zero-copy wrap of page-aligned host memory. Ownership of `mem` moves to Metal: it is
     /// freed by a deallocator block when the last reference to the buffer (including
     /// in-flight command buffers) is released.
     pub fn new_buffer_no_copy(&self, mem: HostMem) -> Result<Buffer> {
-        let (ptr, len) = (mem.ptr, mem.len);
+        let (ptr, len, read_only) = (mem.ptr, mem.len, mem.read_only);
         let max = self.max_buffer_length();
         if len > max {
             return Err(Error::InvalidArgument(format!("buffer length {len} exceeds device max_buffer_length ({max})")));
@@ -115,14 +115,20 @@ impl Device {
         // Success: the deallocator block now owns the allocation. (On failure we returned
         // above and `mem` is freed normally by its Drop.)
         core::mem::forget(mem);
-        Ok(Buffer(buf))
+        Ok(Buffer { id: buf, read_only })
     }
 
     /// Zero-copy wrap of shared page-aligned host memory (`Arc<HostMem>`). Metal retains one
     /// `Arc<HostMem>` clone until the last reference to the buffer (including in-flight command
     /// buffers) is released, allowing read-only host views and GPU weight windows to share one
-    /// backing allocation without copying. Callers must treat the returned buffer as read-only.
+    /// backing allocation without copying. Requires [`HostMem::protect_read_only`] so the
+    /// returned buffer is strictly read-only.
     pub fn new_buffer_no_copy_shared(&self, mem: std::sync::Arc<HostMem>) -> Result<Buffer> {
+        if !mem.is_read_only() {
+            return Err(Error::InvalidArgument(
+                "new_buffer_no_copy_shared requires HostMem::protect_read_only()".into(),
+            ));
+        }
         let (ptr, len) = (mem.ptr, mem.len);
         let max = self.max_buffer_length();
         if len > max {
@@ -142,7 +148,7 @@ impl Device {
                 "newBufferWithBytesNoCopy")
         };
         match res {
-            Ok(buf) => Ok(Buffer(buf)),
+            Ok(buf) => Ok(Buffer { id: buf, read_only: true }),
             Err(e) => {
                 block::unregister_shared_hostmem(ptr);
                 Err(e)

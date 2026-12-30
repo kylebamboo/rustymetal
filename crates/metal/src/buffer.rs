@@ -72,6 +72,9 @@ impl Buffer {
     /// access; GPU work still in flight on this buffer must be awaited by the caller first
     /// (see the crate-level thread-safety notes).
     pub fn write<T: Pod>(&mut self, offset: usize, src: &[T]) -> Result<()> {
+        if self.read_only {
+            return Err(Error::Unsupported("cannot write to shared read-only host buffer".into()));
+        }
         let bytes = core::mem::size_of_val(src);
         let off = offset.checked_mul(size_of::<T>()).ok_or(Error::OutOfBounds { offset, len: bytes, capacity: self.len() })?;
         self.check(off, bytes)?;
@@ -97,6 +100,9 @@ impl Buffer {
         len: usize,
     ) -> Result<()> {
         use std::os::unix::fs::FileExt;
+        if self.read_only {
+            return Err(Error::Unsupported("cannot write to shared read-only host buffer".into()));
+        }
         self.check(dst_off, len)?;
         if len == 0 {
             return Ok(());
@@ -281,6 +287,11 @@ impl HostMem {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Whether [`Self::protect_read_only`] has write-protected this allocation.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Hardware write-protect this mapping (`mprotect(PROT_READ)`). Once called, [`Self::as_mut_slice`]

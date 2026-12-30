@@ -178,6 +178,7 @@ pub(crate) struct FileImage {
     mapped: bool,
     mmap_fallback: bool,
     barriers_owned: Vec<BarrierSlot>,
+    skip_ranges: Vec<(usize, usize)>,
 }
 
 pub(crate) fn format_err(path: &Path, m: impl std::fmt::Display) -> Error {
@@ -261,12 +262,13 @@ impl FileImage {
             let img = if mmap_fallback {
                 finish_read(image, file_len, max, data_start, true)?
             } else {
-                host_image(image, file_len, data_start, false, Vec::new())
+                host_image(image, file_len, data_start, false, Vec::new(), Vec::new())
             };
             return Ok((img, parsed));
         }
         drop(prefix);
         let mut ple_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut skip_ranges: Vec<(usize, usize)> = Vec::new();
         let mut abs_holes: Vec<(usize, usize)> = Vec::with_capacity(barriers.len());
         for b in barriers {
             let (Some(lo), Some(hi)) = (data_start.checked_add(b.begin), data_start.checked_add(b.end)) else {
@@ -280,7 +282,10 @@ impl FileImage {
             }
             match b.kind {
                 BarrierKind::HostPle => ple_ranges.push((b.begin, b.end)),
-                BarrierKind::Skip => abs_holes.push((lo, hi)),
+                BarrierKind::Skip => {
+                    skip_ranges.push((b.begin, b.end));
+                    abs_holes.push((lo, hi));
+                }
             }
         }
         ple_ranges.sort_unstable();
@@ -311,7 +316,7 @@ impl FileImage {
             file.seek(SeekFrom::Start(cur as u64)).map_err(io)?;
             file.read_exact(&mut image.as_mut_slice::<u8>()[cur..file_len]).map_err(io)?;
         }
-        Ok((host_image(image, file_len, data_start, mmap_fallback, slots), parsed))
+        Ok((host_image(image, file_len, data_start, mmap_fallback, slots, merge_ranges(skip_ranges)), parsed))
     }
 
     /// Metadata-only open when `mmap` is unavailable: read a growing prefix until `parse` succeeds.
@@ -324,7 +329,7 @@ impl FileImage {
         loop {
             let (image, n, file_len) = HostMem::read_prefix(file, want)?;
             match parse(&image.as_slice::<u8>()[..n], file_len) {
-                Ok((ds, parsed)) => return Ok((host_image(image, n, ds.min(n), false, Vec::new()), parsed)),
+                Ok((ds, parsed)) => return Ok((host_image(image, n, ds.min(n), false, Vec::new(), Vec::new()), parsed)),
                 Err(m) if n >= file_len => return Err(format_err(path, m)),
                 Err(_) => want = want.saturating_mul(4),
             }
@@ -367,9 +372,13 @@ impl FileImage {
         (endb / esize <= MAX_ELEMENT).then_some((window, local))
     }
 
+    fn overlaps_skipped(&self, begin: usize, end: usize) -> bool {
+        self.skip_ranges.iter().any(|&(sb, se)| begin < se && end > sb)
+    }
+
     /// Window and buffer-local byte offset of data-section range `[begin, end)`.
     fn locate(&self, begin: usize, end: usize) -> Option<(&Window, usize)> {
-        if end < begin {
+        if end < begin || self.overlaps_skipped(begin, end) {
             return None;
         }
         let Backing::Shared { windows, data_start, .. } = &self.backing else { return None };
@@ -419,6 +428,9 @@ impl FileImage {
     pub(crate) fn slice(&self, begin: usize, end: usize) -> Result<&[u8]> {
         if end < begin {
             return Err(Error::Internal(format!("inverted byte range [{begin}, {end})")));
+        }
+        if self.overlaps_skipped(begin, end) {
+            return Err(Error::Unsupported(format!("cannot read skipped byte range [{begin}, {end})")));
         }
         let (bytes, ds) = match &self.backing {
             Backing::Shared { ro, raw_data_start, .. } => (ro.as_bytes(), *raw_data_start),
@@ -482,6 +494,9 @@ impl FileImage {
         if end < begin {
             return Err(Error::Internal(format!("inverted PLE byte range [{begin}, {end})")));
         }
+        if self.overlaps_skipped(begin, end) {
+            return Err(Error::Unsupported(format!("cannot read skipped byte range [{begin}, {end})")));
+        }
         if let Backing::Shared { ro: ReadOnlyBytes::Mapped(m), raw_data_start, .. } = &self.backing {
             let lo = raw_data_start.checked_add(begin).ok_or_else(|| Error::Internal(format!("PLE byte offset overflow at {begin}")))?;
             let hi = raw_data_start.checked_add(end).ok_or_else(|| Error::Internal(format!("PLE byte offset overflow at {end}")))?;
@@ -502,12 +517,32 @@ fn past_end(path: &Path) -> Error {
     Error::Internal(format!("{}: data section starts past the end of the file", path.display()))
 }
 
-fn host_image(image: HostMem, file_len: usize, data_start: usize, mmap_fallback: bool, slots: Vec<BarrierSlot>) -> FileImage {
-    FileImage { backing: Backing::Host { image, file_len, data_start }, mapped: false, mmap_fallback, barriers_owned: slots }
+fn host_image(
+    image: HostMem,
+    file_len: usize,
+    data_start: usize,
+    mmap_fallback: bool,
+    slots: Vec<BarrierSlot>,
+    skip_ranges: Vec<(usize, usize)>,
+) -> FileImage {
+    FileImage { backing: Backing::Host { image, file_len, data_start }, mapped: false, mmap_fallback, barriers_owned: slots, skip_ranges }
 }
 
-fn shared(windows: Vec<Window>, data_start: usize, raw_data_start: usize, ro: ReadOnlyMap, mapped: bool) -> FileImage {
-    FileImage { backing: Backing::Shared { windows, data_start, ro: ReadOnlyBytes::Mapped(Arc::new(ro)), raw_data_start }, mapped, mmap_fallback: false, barriers_owned: Vec::new() }
+fn shared(
+    windows: Vec<Window>,
+    data_start: usize,
+    raw_data_start: usize,
+    ro: ReadOnlyMap,
+    mapped: bool,
+    skip_ranges: Vec<(usize, usize)>,
+) -> FileImage {
+    FileImage {
+        backing: Backing::Shared { windows, data_start, ro: ReadOnlyBytes::Mapped(Arc::new(ro)), raw_data_start },
+        mapped,
+        mmap_fallback: false,
+        barriers_owned: Vec::new(),
+        skip_ranges,
+    }
 }
 
 /// Largest window: page multiple `<= min(max_buffer, 2 * u32::MAX)` (~8 GiB) so 1-, 2-, and 4-byte element indices fit in `u32`.
@@ -612,6 +647,7 @@ fn finish_read(mut image: HostMem, file_len: usize, max: usize, data_start: usiz
         mapped: false,
         mmap_fallback,
         barriers_owned: Vec::new(),
+        skip_ranges: Vec::new(),
     };
     if shift == 0 && image.len() <= max {
         image.protect_read_only()?;
@@ -634,7 +670,7 @@ fn finish_read(mut image: HostMem, file_len: usize, max: usize, data_start: usiz
             return Ok(share(vec![Window { storage, origin: 0, len }], shift + data_start, data_start, ro));
         }
     }
-    Ok(host_image(image, file_len, data_start, mmap_fallback, Vec::new()))
+    Ok(host_image(image, file_len, data_start, mmap_fallback, Vec::new(), Vec::new()))
 }
 
 /// Mapped windows, or a shifted anonymous copy when unaligned (without barriers) and fitting in `max`.
@@ -647,8 +683,11 @@ fn finish_mapped(
     spans: &[(usize, usize)],
     barriers: &[OpenBarrier],
 ) -> Result<FileImage> {
+    let skip_ranges = merge_ranges(
+        barriers.iter().filter(|b| b.kind == BarrierKind::Skip).map(|b| (b.begin, b.end)).collect(),
+    );
     if spans.is_empty() {
-        return Ok(shared(Vec::new(), data_start, data_start, ro, true));
+        return Ok(shared(Vec::new(), data_start, data_start, ro, true, skip_ranges));
     }
     let shift = (8 - data_start % 8) % 8;
     if shift == 0 {
@@ -657,10 +696,10 @@ fn finish_mapped(
         let abs_barriers = absolute_spans(data_start, file_len, &barrier_spans);
         let plans = plan_windows_with_barriers(file_len, max, &abs_spans, &abs_barriers);
         if !plans.is_empty() {
-            return Ok(shared(map_windows(file, &plans)?, data_start, data_start, ro, true));
+            return Ok(shared(map_windows(file, &plans)?, data_start, data_start, ro, true, skip_ranges));
         }
         if abs_spans.is_empty() && !abs_barriers.is_empty() {
-            return Ok(shared(Vec::new(), data_start, data_start, ro, true));
+            return Ok(shared(Vec::new(), data_start, data_start, ro, true, skip_ranges));
         }
     } else if barriers.is_empty()
         && let Some(n) = shift.checked_add(file_len)
@@ -671,10 +710,10 @@ fn finish_mapped(
             copy.as_mut_slice::<u8>()[shift..shift + file_len].copy_from_slice(ro.as_bytes());
             let len = copy.len();
             let storage = Arc::new(Storage::from_host_mem(copy)?);
-            return Ok(shared(vec![Window { storage, origin: 0, len }], shift + data_start, data_start, ro, false));
+            return Ok(shared(vec![Window { storage, origin: 0, len }], shift + data_start, data_start, ro, false, skip_ranges));
         }
     }
-    Ok(shared(Vec::new(), data_start, data_start, ro, false))
+    Ok(shared(Vec::new(), data_start, data_start, ro, false, skip_ranges))
 }
 
 #[cfg(test)]

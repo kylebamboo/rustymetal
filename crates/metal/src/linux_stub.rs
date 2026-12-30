@@ -164,6 +164,11 @@ impl Device {
     }
 
     pub fn new_buffer_no_copy_shared(&self, mem: std::sync::Arc<HostMem>) -> Result<Buffer> {
+        if !mem.is_read_only() {
+            return Err(Error::InvalidArgument(
+                "new_buffer_no_copy_shared requires HostMem::protect_read_only()".into(),
+            ));
+        }
         let max = self.max_buffer_length();
         if mem.len() > max {
             return Err(Error::InvalidArgument(format!(
@@ -208,9 +213,20 @@ impl Buffer {
         }
     }
 
+    fn is_read_only(&self) -> bool {
+        match &self.backing {
+            BufferBacking::Owned(_) => false,
+            BufferBacking::Host(m) => m.read_only,
+            BufferBacking::SharedHost(_) => true,
+        }
+    }
+
     fn bytes_mut(&mut self) -> Result<&mut [u8]> {
         match &mut self.backing {
             BufferBacking::Owned(v) => Ok(v.as_mut_slice()),
+            BufferBacking::Host(m) if m.read_only => Err(Error::Unsupported(
+                "cannot write to shared read-only host buffer".into(),
+            )),
             BufferBacking::Host(m) => Ok(m.as_mut_slice::<u8>()),
             BufferBacking::SharedHost(_) => Err(Error::Unsupported(
                 "cannot write to shared read-only host buffer".into(),
@@ -265,6 +281,11 @@ impl Buffer {
     }
 
     pub fn write<T: Pod>(&mut self, offset: usize, src: &[T]) -> Result<()> {
+        if self.is_read_only() {
+            return Err(Error::Unsupported(
+                "cannot write to shared read-only host buffer".into(),
+            ));
+        }
         let bytes = core::mem::size_of_val(src);
         let off = offset.checked_mul(size_of::<T>()).ok_or(Error::OutOfBounds {
             offset,
@@ -292,6 +313,11 @@ impl Buffer {
         len: usize,
     ) -> Result<()> {
         use std::os::unix::fs::FileExt;
+        if self.is_read_only() {
+            return Err(Error::Unsupported(
+                "cannot write to shared read-only host buffer".into(),
+            ));
+        }
         self.check(dst_off, len)?;
         if len == 0 {
             return Ok(());

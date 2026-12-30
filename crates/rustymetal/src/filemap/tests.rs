@@ -48,6 +48,7 @@ fn view_at_keeps_bfloat16_elements_in_u32_past_8_gib() {
         mapped: true,
         mmap_fallback: false,
         barriers_owned: Vec::new(),
+        skip_ranges: Vec::new(),
     };
     let begin = cap + (1usize << 30); // past 8 GiB in the file, local offset 1 GiB
     assert!(begin > 8usize << 30, "begin must sit past 8 GiB");
@@ -166,6 +167,21 @@ fn unmapped_barriers_preserve_slices_and_reject_partial_overlap() {
             Ok((ds, (), vec![(0, 128)], vec![OpenBarrier::skip(128, 1024)]))
         })
         .is_err());
+        // Valid Skip barriers leave non-skipped slices intact and fail closed on overlapping reads.
+        let mut f_skip = std::fs::File::open(&path).unwrap();
+        let (skip_img, ()) = FileImage::open_unmapped(&path, &mut f_skip, usize::MAX, fallback, &|_, _| {
+            Ok((ds, (), vec![(0, 128), (384, 512)], vec![OpenBarrier::skip(128, 384)]))
+        })
+        .unwrap();
+        assert_eq!(skip_img.barriers_owned_len(), 0);
+        assert_eq!((skip_img.slice(0, 128).unwrap(), skip_img.slice(384, 512).unwrap()), (pre_b.as_slice(), post_b.as_slice()));
+        for (lo, hi) in [(128, 384), (160, 224), (64, 129), (383, 400)] {
+            assert_eq!(
+                skip_img.slice(lo, hi),
+                Err(Error::Unsupported(format!("cannot read skipped byte range [{lo}, {hi})")))
+            );
+            assert!(skip_img.locate(lo, hi).is_none());
+        }
     }
     std::fs::remove_file(&path).ok();
 }

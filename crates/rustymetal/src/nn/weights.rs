@@ -81,15 +81,28 @@ impl Weights {
         Self::open_shards(&paths, device)
     }
 
+    /// Open every weight shard discovered in `dir` via [`SafeTensors::open`] without excluding
+    /// multimodal shards or tensors (used by checkpoint export passthrough).
+    pub(crate) fn open_dir_all(dir: &Path, device: Device) -> Result<Weights> {
+        let (_, paths) = Self::discover_shards(dir)?;
+        Self::open_shards_with(&paths, device, |p, dev| SafeTensors::open(p, dev))
+    }
+
     pub(crate) fn open_shards(paths: &[PathBuf], device: Device) -> Result<Weights> {
+        Self::open_shards_with(paths, device, |p, dev| {
+            SafeTensors::open_excluding(p, dev, crate::safetensors::is_skipped_multimodal_safetensor)
+        })
+    }
+
+    fn open_shards_with(
+        paths: &[PathBuf],
+        device: Device,
+        open_one: impl Fn(&Path, Device) -> Result<SafeTensors>,
+    ) -> Result<Weights> {
         let mut files = vec![];
         let mut index = HashMap::new();
         for p in paths {
-            let st = SafeTensors::open_excluding(
-                p,
-                device,
-                crate::safetensors::is_skipped_multimodal_safetensor,
-            )?;
+            let st = open_one(p, device)?;
             for name in st.names() {
                 if index.insert(name.to_string(), files.len()).is_some() {
                     return Err(Error::Format(format!("tensor {name:?} appears in more than one file")));

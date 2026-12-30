@@ -316,7 +316,7 @@ pub(super) fn complete_slot(
             slot_idx,
             false,
             ctx.allow_prefix_reuse,
-            act.job.cache_prompt,
+            act.job.cache_prompt && act.job.cache.loop_depth.is_none(),
             ctx.rewind_ring,
             *clock,
             Some(ctx.sched),

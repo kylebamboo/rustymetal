@@ -279,6 +279,7 @@ pub(in crate::serve) fn record_finished(
     excised: bool,
 ) {
     if !act.job.cache_prompt
+        || act.job.cache.loop_depth.is_some()
         || slot.shifted_keep.is_some()
         || act.job.cancelled.load(std::sync::atomic::Ordering::Acquire)
     {

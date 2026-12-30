@@ -106,10 +106,12 @@ fn multimodal_open_excluding_skips_vision_pages_and_no_mmap_reads_while_default_
         );
         assert_eq!(st.get("model.layers.0.pre.weight").unwrap().to_bits().unwrap(), a_pre.to_bits().unwrap());
         assert_eq!(st.get("model.layers.0.post.weight").unwrap().to_bits().unwrap(), a_post.to_bits().unwrap());
+        assert!(matches!(st.raw_bytes("vision_tower.weight"), Err(Error::Unsupported(_))));
+        assert!(matches!(st.get("vision_tower.weight"), Err(Error::Unsupported(_))));
     }
 
     // 2. `--no-mmap` mode (`open_excluding`): vision bytes are left unread (`barriers_owned`
-    //    is empty), while text tensors load bit-identically.
+    //    is empty), text tensors load bit-identically, and reading skipped tensors fails closed.
     {
         let _g = MapFilesGuard(map_weight_files());
         set_map_weight_files(false);
@@ -118,9 +120,8 @@ fn multimodal_open_excluding_skips_vision_pages_and_no_mmap_reads_while_default_
         assert_eq!(st.image.barriers_owned_len(), 0, "Skip barriers must not allocate barriers_owned");
         assert_eq!(st.get("model.layers.0.pre.weight").unwrap().to_bits().unwrap(), a_pre.to_bits().unwrap());
         assert_eq!(st.get("model.layers.0.post.weight").unwrap().to_bits().unwrap(), a_post.to_bits().unwrap());
-        // Skipped range stays zeroed (never read from disk).
-        let skipped = st.raw_bytes("vision_tower.weight").unwrap();
-        assert!(skipped.iter().all(|&b| b == 0), "skipped vision bytes should remain unread zeros");
+        assert!(matches!(st.raw_bytes("vision_tower.weight"), Err(Error::Unsupported(_))));
+        assert!(matches!(st.get("vision_tower.weight"), Err(Error::Unsupported(_))));
     }
 
     // 3. Default public `SafeTensors::open` still reads `vision_tower.weight` intact (protecting `hf_to_gguf`).
@@ -131,22 +132,66 @@ fn multimodal_open_excluding_skips_vision_pages_and_no_mmap_reads_while_default_
         assert_eq!(st.get("vision_tower.weight").unwrap().to_bits().unwrap(), a_vis.to_bits().unwrap());
     }
 
-    // 4. `Weights::open_dir` skips opening indexed shards that are 100% multimodal.
+    // 4. `Weights::open_dir` skips 100%-multimodal indexed shards and refuses skipped mixed-shard
+    //    tensors, while `Weights::open_dir_all` (used by finetune checkpoint export passthrough)
+    //    preserves both 100%-multimodal shards and mixed-shard multimodal raw bytes bit-identically
+    //    under both mmap and `--no-mmap`.
     let dir = crate::tmp_path::TmpPath::new("rmx_mm_weights_dir", "dir");
     std::fs::create_dir_all(&dir).unwrap();
-    let text_shard = dir.join("model-00001-of-00002.safetensors");
-    let vis_shard = dir.join("model-00002-of-00002.safetensors");
-    save(&text_shard, &[("model.layers.0.pre.weight", &a_pre)], &[]).unwrap();
-    save(&vis_shard, &[("vision_tower.weight", &a_vis)], &[]).unwrap();
+    let mixed_shard = dir.join("model-00001-of-00002.safetensors");
+    let mm_only_shard = dir.join("model-00002-of-00002.safetensors");
+    let proj_vals: Vec<f32> = (0..4).map(|i| (i as f32) * 0.75 + 2.0).collect(); // 16 B (sub-page)
+    let a_proj = Array::from_slice(&proj_vals, &[4], Device::Cpu).unwrap();
+    let audio_vals: Vec<f32> = (0..n_text).map(|i| (i as f32) * -0.25 - 1.0).collect();
+    let a_audio = Array::from_slice(&audio_vals, &[n_text], Device::Cpu).unwrap();
+    save(
+        &mixed_shard,
+        &[
+            ("model.layers.0.pre.weight", &a_pre),
+            ("multi_modal_projector.bias", &a_proj),
+            ("vision_tower.weight", &a_vis),
+        ],
+        &[],
+    )
+    .unwrap();
+    save(&mm_only_shard, &[("audio_tower.weight", &a_audio)], &[]).unwrap();
     let idx = r#"{
         "weight_map": {
             "model.layers.0.pre.weight": "model-00001-of-00002.safetensors",
-            "vision_tower.weight": "model-00002-of-00002.safetensors"
+            "multi_modal_projector.bias": "model-00001-of-00002.safetensors",
+            "vision_tower.weight": "model-00001-of-00002.safetensors",
+            "audio_tower.weight": "model-00002-of-00002.safetensors"
         }
     }"#;
     std::fs::write(dir.join("model.safetensors.index.json"), idx).unwrap();
-    let w = crate::nn::Weights::open_dir(&dir, Device::Cpu).unwrap();
-    assert!(w.contains("model.layers.0.pre.weight"));
-    assert!(!w.contains("vision_tower.weight"), "100%-multimodal shard must not be opened");
-    assert_eq!(w.get("model.layers.0.pre.weight").unwrap().to_bits().unwrap(), a_pre.to_bits().unwrap());
+
+    let want_vis_bytes: Vec<u8> = a_vis.to_bits().unwrap().iter().flat_map(|b| b.to_le_bytes()).collect();
+    let want_proj_bytes: Vec<u8> = a_proj.to_bits().unwrap().iter().flat_map(|b| b.to_le_bytes()).collect();
+    let want_audio_bytes: Vec<u8> = a_audio.to_bits().unwrap().iter().flat_map(|b| b.to_le_bytes()).collect();
+
+    for use_mmap in [true, false] {
+        let _g = MapFilesGuard(map_weight_files());
+        set_map_weight_files(use_mmap);
+
+        let w = crate::nn::Weights::open_dir(&dir, Device::Cpu).unwrap();
+        assert!(w.contains("model.layers.0.pre.weight"));
+        assert!(!w.contains("audio_tower.weight"), "100%-multimodal shard must not be opened");
+        assert_eq!(w.get("model.layers.0.pre.weight").unwrap().to_bits().unwrap(), a_pre.to_bits().unwrap());
+        assert!(matches!(w.raw_file_bytes("vision_tower.weight"), Err(Error::Unsupported(_))));
+        assert!(matches!(w.get("vision_tower.weight"), Err(Error::Unsupported(_))));
+        assert!(matches!(w.raw_file_bytes("multi_modal_projector.bias"), Err(Error::Unsupported(_))));
+        assert!(matches!(w.get("multi_modal_projector.bias"), Err(Error::Unsupported(_))));
+
+        let w_all = crate::nn::Weights::open_dir_all(&dir, Device::Cpu).unwrap();
+        assert!(w_all.contains("model.layers.0.pre.weight"));
+        assert!(w_all.contains("multi_modal_projector.bias"));
+        assert!(w_all.contains("vision_tower.weight"));
+        assert!(w_all.contains("audio_tower.weight"));
+        assert_eq!(w_all.raw_file_bytes("audio_tower.weight").unwrap(), want_audio_bytes);
+        assert_eq!(w_all.raw_file_bytes("vision_tower.weight").unwrap(), want_vis_bytes);
+        assert_eq!(w_all.raw_file_bytes("multi_modal_projector.bias").unwrap(), want_proj_bytes);
+        assert_eq!(w_all.get("audio_tower.weight").unwrap().to_bits().unwrap(), a_audio.to_bits().unwrap());
+        assert_eq!(w_all.get("vision_tower.weight").unwrap().to_bits().unwrap(), a_vis.to_bits().unwrap());
+        assert_eq!(w_all.get("multi_modal_projector.bias").unwrap().to_bits().unwrap(), a_proj.to_bits().unwrap());
+    }
 }

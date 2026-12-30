@@ -225,7 +225,7 @@ fn preflight_inner(
     allow_attached_adapter: bool,
 ) -> Result<(Vec<ExportTensor>, DirState)> {
     let src_w = match src_dir {
-        Some(d) => match Weights::open_dir(d, model.device) {
+        Some(d) => match Weights::open_dir_all(d, model.device) {
             Ok(w) => Some(Rc::new(w)),
             Err(Error::InvalidArgument(_)) => None,
             Err(e) => return Err(e),
