@@ -420,22 +420,34 @@ prefix past it. The model sees the placeholder id (PLE) and the projector rows.
   is never applied twice.
 - **M-RoPE sections** are checked when image input is attached (`--mmproj`), not at model load: sections that
   leave rotary pairs without a t / h / w axis (Qwen3-VL-style layouts) still load for text.
-- **Lazy projector materialization.** `vision::attach`, `vision::load_store_for_encoder`, and `audio::attach*`
-  validate projector metadata and tensor shapes/dtypes/bounds across single or split shards from unmapped
-  GGUF headers (`gguf::read_split_tensor_header` + `vision::weights::HeaderWeights`), capture Llama 4 host
-  separator rows once from the host embedding table, and keep `MediaStore` planning and preparation (`plan`,
-  `prepare`, `plan_audio`, `prepare_audio`) weight-free. Projector weights map and materialize on the first
-  encode (`ensure`, `encode_image`, `ensure_audio`, `encode_audio_pcm`, `encode_audio_mel`) via retryable
-  single-flight `LazySlot` loading (`vision/lazy.rs`), preserving the existing pre-load admission budget.
-  After eager reload and reapplying any vision token limits succeed, materialization checks the compared
-  `VisionConfig` (with `mean`/`std` compared by `f32::to_bits`) or `AudioConfig` plus positional row count
-  (`enc.position_rows()`) and fails closed without marking the slot loaded on a mismatch
-  (`"mmproj: vision configuration changed after attach"` / `"mmproj: audio configuration changed after
-  attach"`; metadata outside those compared fields, such as a valid `clip.use_gelu_erf` change, is not
-  checked by that guard). Residency is observable via `MediaStore::{is_vision_loaded,
-  vision_resident_bytes, is_audio_loaded, audio_resident_bytes}`. Direct `VisionModel::load` /
-  `AudioModel::load` remain eager (bare `VisionModel::load` lacks Llama 4 host separator rows captured at
-  `vision::attach`).
+- **Lazy projector materialization, residency policies & idle eviction.** `vision::attach`,
+  `vision::load_store_for_encoder`, and `audio::attach*` validate projector metadata and tensor
+  shapes/dtypes/bounds across single or split shards from unmapped GGUF headers
+  (`gguf::read_split_tensor_header` + `vision::weights::HeaderWeights`), sum each modality's materialized
+  logical tensor bytes (including dense `F32` widening, quantized tensor byte sizes, and generated `F32`
+  tensors) for `MediaStore::vision_projector_bytes()` and `MediaStore::projector_reservation(residency)`,
+  capture Llama 4 host separator rows once from the host embedding table, and keep `MediaStore` planning and
+  preparation (`plan`, `prepare`, `plan_audio`, `prepare_audio`) weight-free. Projector weights map and
+  materialize on the first encode (`ensure`, `encode_image`, `ensure_audio`, `encode_audio_pcm`,
+  `encode_audio_mel`) via retryable single-flight `LazySlot` loading (`vision/lazy.rs`). After eager reload
+  and reapplying any vision token limits succeed, materialization checks the compared `VisionConfig` (with
+  `mean`/`std` compared by `f32::to_bits`) or `AudioConfig` plus positional row count (`enc.position_rows()`)
+  and fails closed without marking the slot loaded on a mismatch (`"mmproj: vision configuration changed after
+  attach"` / `"mmproj: audio configuration changed after attach"`; metadata outside those compared fields,
+  such as a valid `clip.use_gelu_erf` change, is not checked by that guard). Standalone `serve` (causal and
+  bidirectional encoder) exposes `--vision-residency lazy|lazy-unreserved|eager` (default `lazy`;
+  `VisionResidency`) and `--vision-idle-ttl SECONDS` (default `0`, disabled; `eager` requires `0`): `lazy`
+  and `eager` reserve the vision projector bytes plus `256 MiB` at startup (`eager` loads immediately);
+  `lazy-unreserved` omits the vision startup reservation (preserving any audio reservation) and checks live
+  headroom (`vision_projector_bytes() + budget_bytes()`) immediately before opening projector weights, failing
+  closed with `Error::ResourceExhausted` (HTTP `503` `vision_projector_oom`) before opening the file. Prepared
+  and in-flight image requests hold a `VisionRequestLease` until `ensure` finishes; with `--vision-idle-ttl > 0`,
+  `MediaStore::evict_idle_encoders` unloads an idle projector after `ttl`, drops unheld cached media rows
+  while keeping the handle table intact for KV prefix reuse across reloads, and calls `alloc::clear_cache()`.
+  Residency is observable via `MediaStore::{is_vision_loaded, vision_resident_bytes, vision_residency,
+  is_audio_loaded, audio_resident_bytes}` (`VisionResidencySnapshot`), `GET /props`, and `GET /metrics`.
+  Direct `VisionModel::load` / `AudioModel::load` remain eager (bare `VisionModel::load` lacks Llama 4 host
+  separator rows captured at `vision::attach`).
 
 ## 6. FP contract (T2 vs T1)
 

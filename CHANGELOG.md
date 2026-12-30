@@ -5,6 +5,44 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ## [Unreleased]
 
+### Added
+
+- Vision projector residency policies, idle eviction, materialized header-based projector accounting,
+  and vision residency telemetry in `rustymetal serve`
+  (`crates/metal/src/lib.rs`, `crates/rustymetal/examples/serve/{args,cli,encoder,main}.rs`,
+  `crates/rustymetal/src/serve/{anthropic,config,embed,encoder,media,metrics,ollama,openai,responses}.rs`,
+  `crates/rustymetal/src/serve/{encoder/control,engine/admit,engine/tick,engine/tick/queue,media/residency,sampling/io}.rs`,
+  `crates/rustymetal/src/vision/{lazy,media,media/residency,media_frames,weights}.rs`,
+  `crates/rustymetal/src/vision.rs`, `crates/rustymetal/src/audio/{mod,whisper}.rs`,
+  `crates/rustymetal/tests/multimodal/lazy_mmproj.rs`):
+  - Adds standalone `--vision-residency lazy|lazy-unreserved|eager` (default `lazy`; `VisionResidency`)
+    and `--vision-idle-ttl SECONDS` (default `0`, disabled; `eager` requires `0`) for causal and
+    bidirectional-encoder servers with a vision `--mmproj`, validating explicit flags before host
+    startup (`exit 2` in router mode, without a vision `--mmproj`, or on invalid combinations).
+  - Counts each modality's materialized logical tensor bytes from unmapped GGUF headers in
+    `vision::weights::HeaderWeights` (including widened dense `F32` tensors, quantized tensor byte
+    sizes, and generated `F32` tensors), feeding standalone startup admission
+    (`MediaStore::projector_reservation`) and `lazy-unreserved` live headroom checks
+    (`vision_projector_bytes() + budget_bytes()`).
+  - Adds `Error::ResourceExhausted`, refusing unreserved vision loads before opening projector files
+    when live headroom is insufficient or unknown (HTTP `503` `vision_projector_oom` across OpenAI,
+    Anthropic, Responses, Ollama `/api/chat` and `/api/generate`, causal `/v1/embeddings`, and
+    bidirectional encoder `/v1/embeddings` + `/api/embed`), and delays SSE response headers for
+    streaming image requests on `/v1/chat/completions`, `/v1/messages`, and `/v1/responses` until
+    the first post-admission event.
+  - Holds `VisionRequestLease` across queued/in-flight image requests (pruning cancelled queued image
+    jobs even while slots are busy), wakes standalone causal and encoder workers every
+    `min(ttl, 1s)` to evict idle projectors and unheld cached media rows via
+    `MediaStore::evict_idle_encoders` (preserving the handle table for KV prefix reuse and calling
+    `alloc::clear_cache()`), and exposes `is_vision_loaded`, `vision_resident_bytes`, `vision_loads`,
+    and `vision_evictions` in `GET /props` (causal, router, and standalone encoder) plus
+    `rustymetal:vision_*` / `rustymetal:model_vision_*` series in `GET /metrics` (adding `GET /props`
+    and `GET /metrics` to the standalone bidirectional encoder server).
+    [Serving reference](docs/SERVE_REFERENCE.md#image-and-audio-input---mmproj) ·
+    [Router](docs/SERVE_ROUTER.md#telemetry) ·
+    [Vision notes](docs/VISION.md#54-prompt--prefix-cache-persistence-and-request-limits) ·
+    [Audio/multimodal contract](docs/FP_CONTRACT_AUDIO_MULTIMODAL.md)
+
 ## [0.5.4] - 2026-12-30
 
 ### Added

@@ -11,27 +11,47 @@ BERT-family encoder embeddings use `vision::load_store_for_encoder` and
 `audio::attach_to_store`). Attachment validates single and split-shard projector
 metadata, activation/rotary rules, projection width, token limits, tokenizer markers,
 and tensor shapes/dtypes/data-section bounds from unmapped GGUF headers
-(`gguf::read_split_tensor_header` + `vision::weights::HeaderWeights`), keeping
-`MediaStore` request planning and preparation (`plan`, `prepare`, `plan_audio`,
-`prepare_audio`) weight-free. Both towers share a
-[`MediaStore`](../crates/rustymetal/src/vision/media.rs) with one 256 MiB
-projector-output LRU and materialize projector weights lazily on the first vision or
-audio encode (`ensure`, `encode_image`, `ensure_audio`, `encode_audio_pcm`,
+(`gguf::read_split_tensor_header` + `vision::weights::HeaderWeights`), while summing
+each attached modality's materialized logical tensor bytes (including dense `F32`
+widening, quantized tensor byte sizes, and generated `F32` tensors such as Whisper
+sinusoids) for `MediaStore::vision_projector_bytes()` and standalone causal startup
+admission (`MediaStore::projector_reservation`). `MediaStore` request planning and
+preparation (`plan`, `prepare`, `plan_audio`, `prepare_audio`) stay weight-free. Both
+towers share a [`MediaStore`](../crates/rustymetal/src/vision/media.rs) with one 256 MiB
+projector-output LRU and, by default, materialize projector weights lazily on the first
+vision or audio encode (`ensure`, `encode_image`, `ensure_audio`, `encode_audio_pcm`,
 `encode_audio_mel`) via retryable single-flight `LazySlot` loading
-([`vision/lazy.rs`](../crates/rustymetal/src/vision/lazy.rs)). After eager reload
-(`VisionModel::load` / `AudioModel::load`) and reapplying any configured vision token
-limits succeed, materialization checks the compared configuration fields and fails
-closed without marking the slot loaded on a mismatch: `VisionConfig` (with
-`mean`/`std` compared by `f32::to_bits`) returns
+([`vision/lazy.rs`](../crates/rustymetal/src/vision/lazy.rs)), except when standalone
+`serve` configures `VisionResidency::Eager` to materialize the vision projector at
+startup. Standalone `serve` supports `VisionResidency::{Lazy, LazyUnreserved, Eager}`
+(`--vision-residency`) and idle eviction (`--vision-idle-ttl`,
+`MediaStore::evict_idle_encoders`): in standalone causal serving, `LazyUnreserved` omits
+vision from startup reservation (`MediaStore::projector_reservation`) while preserving
+any attached audio reservation (the bidirectional encoder startup path configures vision
+residency without startup reservation). On both standalone causal and bidirectional
+encoder paths, `LazyUnreserved` checks live memory headroom against
+`vision_projector_bytes() + budget_bytes()` immediately before opening vision projector
+weights (`Error::ResourceExhausted` -> HTTP `503` `vision_projector_oom`), and idle
+eviction drops the vision projector and unheld shared cached media rows (leaving any
+loaded audio projector resident) once zero `VisionRequestLease` leases remain and `ttl`
+has elapsed (keeping the handle table intact so reloaded images preserve KV prefix
+reuse). After eager reload (`VisionModel::load` / `AudioModel::load`) and reapplying any
+configured vision token limits succeed, materialization checks the compared
+configuration fields and fails closed without marking the slot loaded on a mismatch:
+`VisionConfig` (with `mean`/`std` compared by `f32::to_bits`) returns
 `"mmproj: vision configuration changed after attach"`, and `AudioConfig` plus
 positional table row count (`enc.position_rows()`) returns
 `"mmproj: audio configuration changed after attach"` (metadata outside those compared
 fields, such as a valid `clip.use_gelu_erf` change, is not checked by that guard).
 With matching projector files, backend, inputs, token limits, and host separator rows
 where applicable (Llama 4 full-image encode uses host separator rows captured at
-attach, which a bare `VisionModel::load` lacks), lazy first-use encodes match eager
-encodes at **0 ULP** (`to_bits()`) in `ExecMode::Exact` (pinned for tiny Qwen3-VL and
-Whisper on GPU in [`tests/multimodal/lazy_mmproj.rs`](../crates/rustymetal/tests/multimodal/lazy_mmproj.rs)).
+attach, which a bare `VisionModel::load` lacks), first-use lazy vision and audio
+encodes match eager encodes at **0 ULP** (`to_bits()`) in `ExecMode::Exact` (pinned for
+tiny Qwen3-VL and Whisper on GPU in [`tests/multimodal/lazy_mmproj.rs`](../crates/rustymetal/tests/multimodal/lazy_mmproj.rs)).
+Under the same matching-input and configuration conditions, post-eviction vision reload
+matches its own pre-eviction lazy output at **0 ULP** (`to_bits()`) with the same handle
+and token IDs in `ExecMode::Exact` (pinned for vision-only tiny Qwen3-VL on GPU in
+[`tests/multimodal/lazy_mmproj.rs`](../crates/rustymetal/tests/multimodal/lazy_mmproj.rs)).
 The handle lookup uses both modality and content digest, so
 audio and vision with the same digest use distinct handles and projected rows.
 Audio handles and continuation IDs carry `AUDIO_BIT = 1 << 29`. KV state with

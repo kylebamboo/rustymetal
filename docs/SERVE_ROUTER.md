@@ -31,7 +31,7 @@ go to that model.
 `DIR/<alias>` per model. `--mtp-model`, `--fuse-adapter`, `--draft-head`, `--draft-model`, `--wsp-patch`, the WSP scale flags, and `--allow-routed-experts` are refused at startup (also with a single
 `-m ALIAS=PATH`). Set `mtp_model`, `fuse_adapter`, `draft_head`, `draft_model`, `wsp_patch`, and `wsp_allow_routed_experts` in `--models-config`. Other refused flags include `--mmproj` (use `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`),
 `--image-min-tokens` / `--image-max-tokens` (use the
-`--models-config` fields), `--alias`,
+`--models-config` fields), `--vision-residency` / `--vision-idle-ttl` (standalone-only, refused with exit `2` as `"--vision-residency and --vision-idle-ttl require a standalone model"` and having no `--models-config` equivalent), `--alias`,
 `--control-vector*` (including `--control-vector-layer-range`), the single-model sizing
 presets `--low-mem` and `--slots auto` (give `--slots N`, or per-model fields in a config file),
 and the single-model SSD offload flags `--offload`, `--mem-budget` / `--mem-budget-mib`, `--moe-cache-mib`,
@@ -122,7 +122,8 @@ preparation pool; routed non-embedding routes (including `/api/embed` and `/api/
 resolve the target model and apply embeddings-only generation refusals first, then refuse
 structured encoded video inputs with the video-specific HTTP 400 in the route's native error
 format. Decoder `GET /props` reports the selected model's
-`modalities.vision` and `modalities.audio`. Routed Responses audio requires an explicit boolean
+`modalities.vision`, `modalities.audio`, `is_vision_loaded`, `vision_resident_bytes`,
+`vision_loads`, and `vision_evictions`. Routed Responses audio requires an explicit boolean
 `store`. A continuation can replay audio from the selected loaded model's response history.
 Both token-count routes reject audio. See [chat image and audio input](SERVE_REFERENCE.md#image-and-audio-input---mmproj) and [multimodal embeddings](SERVE_REFERENCE.md#multimodal-embeddings).
 
@@ -208,7 +209,8 @@ Resolution: the exact alias; with no model given, `default_model`, else the only
   `radix_trunk_mma_dispatches_total`, `radix_trunk_queries_batched_total`,
   `radix_trunk_kv_bytes_saved_total`, `radix_trunk_resident_bytes`,
   `kv_spill_events_total`, `kv_spill_page_ins_total`, `kv_spill_page_outs_total`,
-  `kv_spill_transcoded_v2b_total`, `kv_spill_escalated_exact_total`, and `kv_spill_bytes`. The radix-trunk series are
+  `kv_spill_transcoded_v2b_total`, `kv_spill_escalated_exact_total`, `kv_spill_bytes`,
+  `vision_loaded`, `vision_resident_bytes`, `vision_loads_total`, and `vision_evictions_total`. The radix-trunk series are
   scoped to the loaded model's scheduler, including trunks from disk prompt-cache promotion.
   See [metric definitions](SERVE_REFERENCE.md#prefill-and-decode-metrics). With exactly one configured model, loaded,
   the single-model unlabelled `rustymetal:` / `llamacpp:` series come first.
