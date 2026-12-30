@@ -6,7 +6,7 @@
 
 use super::estimate::{hdr_emb_dt, hdr_get};
 use crate::gguf::{Header, Value};
-use crate::kvcache::pool::{
+use crate::kvcache::pool::geom::{
     ERR_LOCAL_KV_BUDGET_OVERFLOW, ERR_MUSE_DENSE_ONLY, ERR_MUSE_LLAMA4_DYNAMIC_ROPE,
     ERR_MUSE_NO_GLOBAL_NOPE, muse_paged_exact_global_workspace_bytes_checked,
     muse_paged_local_bytes_checked,

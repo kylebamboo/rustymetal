@@ -14,7 +14,7 @@ use super::{MuseExtra, norm_pair};
 use crate::kvcache::pool::swa::{
     can_swa_fast_decode_batch, swa_append_raw, swa_attend_fast_decode_batch, swa_attend_slot,
 };
-use crate::kvcache::pool::{ERR_MUSE_LLAMA4_DYNAMIC_ROPE, ERR_MUSE_NO_GLOBAL_NOPE};
+use crate::kvcache::pool::geom::{ERR_MUSE_LLAMA4_DYNAMIC_ROPE, ERR_MUSE_NO_GLOBAL_NOPE};
 use crate::kvcache::{PagedKvPool, PagedPoolGeometry, PagedSeq, SlotQkv};
 use crate::linear::sigmoid_f32;
 use crate::nn::{LlamaModel, Mixer, RmsNorm};

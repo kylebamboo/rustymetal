@@ -137,7 +137,7 @@ pub(crate) fn estimate_model_bytes(
     };
     if cfg.serve.paged_kv && crate::serve::paged::is_muse_paged_header(path) {
         let total = weight_bytes.checked_add(kv_bytes).ok_or_else(|| {
-            Error::InvalidArgument(crate::kvcache::pool::ERR_LOCAL_KV_BUDGET_OVERFLOW.into())
+            Error::InvalidArgument(crate::kvcache::pool::geom::ERR_LOCAL_KV_BUDGET_OVERFLOW.into())
         })?;
         return Ok((total, tune));
     }

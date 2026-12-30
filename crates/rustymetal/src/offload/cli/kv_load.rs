@@ -110,7 +110,7 @@ fn resolve_kv_impl(
                 cfg
             }
         } else if model.muse.is_some() {
-            crate::kvcache::pool::check_and_resolve_muse_paged_kv(model, cfg)?
+            crate::kvcache::pool::geom::check_and_resolve_muse_paged_kv(model, cfg)?
         } else {
             cfg
         };

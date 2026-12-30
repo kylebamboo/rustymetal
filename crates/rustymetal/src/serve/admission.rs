@@ -181,7 +181,7 @@ pub fn precheck_muse_paged(
     let weights = crate::preflight::estimate_weight_bytes_with(path, crate::filemap::map_weight_files())?;
     let total = weights
         .checked_add(cache)
-        .ok_or_else(|| Error::InvalidArgument(crate::kvcache::pool::ERR_LOCAL_KV_BUDGET_OVERFLOW.into()))?;
+        .ok_or_else(|| Error::InvalidArgument(crate::kvcache::pool::geom::ERR_LOCAL_KV_BUDGET_OVERFLOW.into()))?;
     let facts = if device == Device::Cpu { crate::preflight::probe_cpu() } else { crate::preflight::probe() };
     let host_limit = super::slots::usable_memory(facts.physical_memory, facts.effective_wired_limit());
     let user_limit = offload.mem_budget_mib.map(|mib| mib.saturating_mul(1 << 20));
@@ -228,7 +228,7 @@ pub fn precheck_router_muse_paged_preload(
             Err(_) => continue,
         };
         let total = used.checked_add(est).ok_or_else(|| {
-            Error::InvalidArgument(crate::kvcache::pool::ERR_LOCAL_KV_BUDGET_OVERFLOW.into())
+            Error::InvalidArgument(crate::kvcache::pool::geom::ERR_LOCAL_KV_BUDGET_OVERFLOW.into())
         })?;
         if is_muse && total > limit {
             return Err(Error::InvalidArgument(format!(
