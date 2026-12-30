@@ -286,6 +286,7 @@ impl Gguf {
             wsp_edit_epoch: 0,
             f32_residual: opts.f32_residual,
             checkpoint_every: 0,
+            checkpoint_mask: None,
         })
     }
 }

@@ -45,22 +45,28 @@ pub fn log1mexp_neg_f32(a: &Array) -> Result<Array> {
     Array::try_where(&small, &approx, &exact)
 }
 
-/// RAII guard suspending `model.adapter` and any installed `modules_to_save` weights for a
-/// zero-extra-RAM `no_grad` reference forward pass (`docs/FP_CONTRACT_DPO.md` §1).
+/// RAII guard suspending `model.adapter`, any installed `modules_to_save` weights, and the
+/// checkpoint schedule for a zero-extra-RAM `no_grad` reference forward pass (`docs/FP_CONTRACT_DPO.md` §1).
 struct DetachedRefGuard<'a> {
     model: &'a mut LlamaModel,
     state: Option<SuspendedRef>,
+    checkpoint_every: usize,
+    checkpoint_mask: Option<Vec<bool>>,
 }
 
 impl<'a> DetachedRefGuard<'a> {
     fn enter(model: &'a mut LlamaModel) -> Result<Self> {
         let state = LoraAdapter::suspend_for_ref(model)?;
-        Ok(DetachedRefGuard { model, state })
+        let checkpoint_every = std::mem::take(&mut model.checkpoint_every);
+        let checkpoint_mask = model.checkpoint_mask.take();
+        Ok(DetachedRefGuard { model, state, checkpoint_every, checkpoint_mask })
     }
 }
 
 impl Drop for DetachedRefGuard<'_> {
     fn drop(&mut self) {
+        self.model.checkpoint_every = self.checkpoint_every;
+        self.model.checkpoint_mask = self.checkpoint_mask.take();
         let st = self.state.take();
         LoraAdapter::resume_from_ref(self.model, st);
     }
@@ -155,6 +161,7 @@ pub enum RefPolicyMode {
 struct AttachedRefGuard<'a> {
     model: &'a mut LlamaModel,
     checkpoint_every: usize,
+    checkpoint_mask: Option<Vec<bool>>,
 }
 
 impl<'a> AttachedRefGuard<'a> {
@@ -163,13 +170,15 @@ impl<'a> AttachedRefGuard<'a> {
             return Err(Error::InvalidArgument("attached init-adapter reference requires an installed adapter".into()));
         }
         let checkpoint_every = std::mem::take(&mut model.checkpoint_every);
-        Ok(Self { model, checkpoint_every })
+        let checkpoint_mask = model.checkpoint_mask.take();
+        Ok(Self { model, checkpoint_every, checkpoint_mask })
     }
 }
 
 impl Drop for AttachedRefGuard<'_> {
     fn drop(&mut self) {
         self.model.checkpoint_every = self.checkpoint_every;
+        self.model.checkpoint_mask = self.checkpoint_mask.take();
     }
 }
 

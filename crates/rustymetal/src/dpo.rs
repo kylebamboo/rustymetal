@@ -27,7 +27,11 @@ pub use ref_cache::{
     check_cached_dynamic_ntk_schedule, check_dpo_init_adapter_anchor, compute_ref_nlls,
     compute_ref_nlls_with_mode, load_ref_cache, save_ref_cache_atomic,
 };
-pub use trainer::{DpoAccumulationEvent, DpoMicroBatchMetrics, DpoTrainer};
+pub use trainer::{
+    DpoAccumulationEvent, DpoMicroBatchMetrics, DpoProbeStepMetrics, DpoTrainer,
+    build_synthetic_dpo_batch, requires_sequential_backward,
+    requires_sequential_backward_for_active,
+};
 
 /// Preference optimization objective (`docs/FP_CONTRACT_DPO.md` §3).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

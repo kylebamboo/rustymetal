@@ -248,6 +248,11 @@ pub fn parse_offload_flag(
     }
 }
 
+/// True if `name` is the shared `--mem-budget` flag (owned here for CLI hygiene).
+pub fn is_mem_budget_flag(name: &str) -> bool {
+    name == "--mem-budget"
+}
+
 /// PLE-only offload options shared by training and surgery commands.
 pub fn is_ple_offload_flag(name: &str) -> bool {
     let name = name.split_once('=').map_or(name, |(flag, _)| flag);

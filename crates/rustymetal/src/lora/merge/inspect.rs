@@ -1,9 +1,13 @@
 //! LoRA / QLoRA memory estimation and dense-float base model inspection for `merge_into`.
 
+use super::training_memory::{
+    DpoMemoryMode, ScheduleTrainShape, TrainingMemorySpec, chunked_logit_bytes,
+    estimate_exact_activations_and_logits,
+};
 use crate::lora::saved;
 use crate::lora::{LoraConfig, Module};
 use crate::moe::Experts;
-use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections, RmsNorm};
+use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections, RmsNorm, TrainingCheckpointSchedule};
 use crate::{Dtype, Error, Result};
 
 /// Upfront parameter and buffer-footprint estimate for [`crate::lora::LoraAdapter`] + [`crate::lora::LoraTrainer`].
@@ -89,6 +93,53 @@ pub fn estimate_memory_for(
     checkpoint_every: usize,
     shape: TrainShape,
 ) -> Result<LoraMemoryEstimate> {
+    let schedule = TrainingCheckpointSchedule::Interval(checkpoint_every);
+    let dpo = if !shape.is_dpo {
+        DpoMemoryMode::None
+    } else if model.supports_selective_checkpoint() && schedule.is_active() {
+        DpoMemoryMode::Sequential {
+            chosen_seq_len: shape.seq_len,
+            rejected_seq_len: shape.seq_len,
+            retained_grad_bytes: 0,
+            needs_online_ref: false,
+        }
+    } else {
+        DpoMemoryMode::Joint {
+            chosen_seq_len: shape.seq_len,
+            rejected_seq_len: shape.seq_len,
+        }
+    };
+    estimate_memory_for_schedule(
+        model,
+        config,
+        &schedule,
+        ScheduleTrainShape { seq_len: shape.seq_len, batch: shape.batch, dpo },
+    )
+}
+
+/// Schedule-aware and mask-aware Phase B memory estimator (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1.5).
+///
+/// On proven-Exact stacks (`model.supports_selective_checkpoint()`), replaces the legacy phantom
+/// `O(L * B * T^2)` square attention-mask term with exact `ATTN_BWD_CHUNK_ROWS = 256` tile
+/// scratch and per-layer mixed selective tape accounting. Unqualified/specialized architectures
+/// retain their existing interval estimator and Qwen4 84 GiB residency guard.
+pub fn estimate_memory_for_schedule(
+    model: &LlamaModel,
+    config: &LoraConfig,
+    schedule: &TrainingCheckpointSchedule,
+    shape: ScheduleTrainShape,
+) -> Result<LoraMemoryEstimate> {
+    if let TrainingCheckpointSchedule::Mask(mask) = schedule {
+        model.check_selective_checkpoint_supported(None)?;
+        if mask.is_empty() || mask.len() != model.config.num_layers {
+            return Err(Error::InvalidArgument(format!(
+                "checkpoint_mask length {} does not match model layer count {}",
+                mask.len(),
+                model.config.num_layers
+            )));
+        }
+    }
+    let checkpoint_every = schedule.checkpoint_every();
     let hc_count = if let Some(q4) = &model.qwen4 {
         crate::qwen4::check_ple_residency(q4)?;
         if checkpoint_every == 0 {
@@ -139,112 +190,135 @@ pub fn estimate_memory_for(
         .saturating_add(qwen4_ple);
     let n = total as u64;
     let s = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
-    let tokens = s(shape.batch).saturating_mul(s(shape.seq_len));
-    let max_inter = c
-        .layer_attn
-        .as_ref()
-        .and_then(|v| v.iter().filter_map(|la| la.intermediate_size).max())
-        .unwrap_or(c.intermediate_size)
-        .max(c.intermediate_size);
-    let dpo_mult = if shape.is_dpo { 2 } else { 1 };
-    let activation_bytes = if let Some(ink) = model.inkling2.as_deref() {
-        let n_slots = ink.config.cache_slots();
-        let layers_live = if checkpoint_every == 0 { n_slots } else { 1 };
-        let act_dt = s(model.activation_dtype().size().max(1));
-        let max_ext = ink
-            .config
-            .is_swa
-            .iter()
-            .map(|&swa| if swa { ink.config.sliding_window } else { ink.config.relative_extent })
-            .max()
-            .unwrap_or(ink.config.relative_extent);
-        let rel_table = s(layers_live)
-            .saturating_mul(tokens)
-            .saturating_mul(s(c.num_heads))
-            .saturating_mul(s(max_ext.saturating_add(1)))
-            .saturating_mul(4);
-        let boundary = 2u64
-            .saturating_mul(s(n_slots))
-            .saturating_mul(tokens)
-            .saturating_mul(s(c.hidden_size))
-            .saturating_mul(act_dt);
-        let blk = ink.config.attn_res_block_size.max(1);
-        let n_phys = ink.config.is_swa.len().max(c.num_layers);
-        let n_blocks = match &ink.config.loop_cfg {
-            None => (0..n_phys).filter(|ip| ip.is_multiple_of(blk)).count(),
-            Some(lp) => {
-                let pre_coda = (0..lp.core_start.min(n_phys))
-                    .chain(lp.core_end.min(n_phys)..n_phys)
-                    .filter(|ip| ip.is_multiple_of(blk))
-                    .count();
-                let core_blks = (lp.core_start.min(n_phys)..lp.core_end.min(n_phys))
-                    .filter(|ip| ip.is_multiple_of(blk))
-                    .count();
-                pre_coda
-                    .saturating_add(lp.num_passes.saturating_mul(core_blks))
-                    .saturating_add(lp.num_passes.saturating_sub(1))
-            }
+    let is_dpo = !matches!(shape.dpo, DpoMemoryMode::None);
+    let (activation_bytes, logit_bytes) = if model.supports_selective_checkpoint() {
+        let spec = TrainingMemorySpec::from_model(model)?;
+        let retained = n.saturating_mul(4);
+        let eff_dpo = match shape.dpo {
+            DpoMemoryMode::Sequential {
+                chosen_seq_len,
+                rejected_seq_len,
+                retained_grad_bytes,
+                needs_online_ref,
+            } => DpoMemoryMode::Sequential {
+                chosen_seq_len,
+                rejected_seq_len,
+                retained_grad_bytes: if retained_grad_bytes == 0 { retained } else { retained_grad_bytes },
+                needs_online_ref,
+            },
+            other => other,
         };
-        let blocks_bytes = s(n_blocks)
-            .saturating_mul(tokens)
-            .saturating_mul(s(c.hidden_size))
-            .saturating_mul(4);
-        let n_loop_msg_slots = ink.config.loop_cfg.as_ref().map_or(0, |lp| {
-            lp.num_passes.saturating_sub(1).saturating_mul(lp.core_end.saturating_sub(lp.core_start))
-        });
-        let msgs_bytes = s(n_loop_msg_slots)
-            .saturating_mul(4)
-            .saturating_mul(tokens)
-            .saturating_mul(s(c.hidden_size))
-            .saturating_mul(act_dt);
-        let all_swa = !ink.config.is_swa.is_empty() && ink.config.is_swa.iter().all(|&swa| swa);
-        let max_sub_tk = if all_swa && ink.config.sliding_window > 0 {
-            shape.seq_len.min(ink.config.sliding_window.saturating_add(256))
-        } else {
-            shape.seq_len
-        };
-        let vjp_scratch = s(shape.batch)
-            .saturating_mul(128)
-            .saturating_mul(s(max_sub_tk))
-            .saturating_mul(s(c.num_heads))
-            .saturating_mul(16);
-        let live_act = if checkpoint_every == 0 {
-            let per_slot = tokens
-                .saturating_mul(act_dt)
-                .saturating_mul(s(c.hidden_size).saturating_mul(32).saturating_add(s(max_inter).saturating_mul(12)));
-            s(n_slots).saturating_mul(per_slot)
-        } else {
-            tokens
-                .saturating_mul(act_dt)
-                .saturating_mul(s(c.hidden_size).saturating_mul(32).max(s(max_inter).saturating_mul(12)))
-        };
-        live_act
-            .saturating_add(rel_table)
-            .saturating_add(boundary)
-            .saturating_add(blocks_bytes)
-            .saturating_add(msgs_bytes)
-            .saturating_add(vjp_scratch)
-            .saturating_mul(dpo_mult)
+        estimate_exact_activations_and_logits(
+            &spec,
+            schedule,
+            ScheduleTrainShape { seq_len: shape.seq_len, batch: shape.batch, dpo: eff_dpo },
+        )
     } else {
-        let layers_live = if checkpoint_every == 0 { c.num_layers } else { checkpoint_every.min(c.num_layers) };
-        let per_layer = tokens
-            .saturating_mul(4)
-            .saturating_mul(s(c.hidden_size).saturating_mul(32).saturating_add(s(max_inter).saturating_mul(12)));
-        let boundary = s(c.num_layers).saturating_mul(tokens).saturating_mul(s(c.hidden_size)).saturating_mul(hc_count).saturating_mul(4);
-        let attn_mask = s(c.num_layers)
-            .saturating_mul(s(shape.batch))
-            .saturating_mul(s(shape.seq_len))
-            .saturating_mul(s(shape.seq_len))
-            .saturating_mul(4);
-        s(layers_live)
-            .saturating_mul(per_layer)
-            .saturating_add(boundary)
-            .saturating_add(attn_mask)
-            .saturating_mul(dpo_mult)
+        let tokens = s(shape.batch).saturating_mul(s(shape.seq_len));
+        let max_inter = c
+            .layer_attn
+            .as_ref()
+            .and_then(|v| v.iter().filter_map(|la| la.intermediate_size).max())
+            .unwrap_or(c.intermediate_size)
+            .max(c.intermediate_size);
+        let dpo_mult = if is_dpo { 2 } else { 1 };
+        let act = if let Some(ink) = model.inkling2.as_deref() {
+            let n_slots = ink.config.cache_slots();
+            let layers_live = if checkpoint_every == 0 { n_slots } else { 1 };
+            let act_dt = s(model.activation_dtype().size().max(1));
+            let max_ext = ink
+                .config
+                .is_swa
+                .iter()
+                .map(|&swa| if swa { ink.config.sliding_window } else { ink.config.relative_extent })
+                .max()
+                .unwrap_or(ink.config.relative_extent);
+            let rel_table = s(layers_live)
+                .saturating_mul(tokens)
+                .saturating_mul(s(c.num_heads))
+                .saturating_mul(s(max_ext.saturating_add(1)))
+                .saturating_mul(4);
+            let boundary = 2u64
+                .saturating_mul(s(n_slots))
+                .saturating_mul(tokens)
+                .saturating_mul(s(c.hidden_size))
+                .saturating_mul(act_dt);
+            let blk = ink.config.attn_res_block_size.max(1);
+            let n_phys = ink.config.is_swa.len().max(c.num_layers);
+            let n_blocks = match &ink.config.loop_cfg {
+                None => (0..n_phys).filter(|ip| ip.is_multiple_of(blk)).count(),
+                Some(lp) => {
+                    let pre_coda = (0..lp.core_start.min(n_phys))
+                        .chain(lp.core_end.min(n_phys)..n_phys)
+                        .filter(|ip| ip.is_multiple_of(blk))
+                        .count();
+                    let core_blks = (lp.core_start.min(n_phys)..lp.core_end.min(n_phys))
+                        .filter(|ip| ip.is_multiple_of(blk))
+                        .count();
+                    pre_coda
+                        .saturating_add(lp.num_passes.saturating_mul(core_blks))
+                        .saturating_add(lp.num_passes.saturating_sub(1))
+                }
+            };
+            let blocks_bytes = s(n_blocks)
+                .saturating_mul(tokens)
+                .saturating_mul(s(c.hidden_size))
+                .saturating_mul(4);
+            let n_loop_msg_slots = ink.config.loop_cfg.as_ref().map_or(0, |lp| {
+                lp.num_passes.saturating_sub(1).saturating_mul(lp.core_end.saturating_sub(lp.core_start))
+            });
+            let msgs_bytes = s(n_loop_msg_slots)
+                .saturating_mul(4)
+                .saturating_mul(tokens)
+                .saturating_mul(s(c.hidden_size))
+                .saturating_mul(act_dt);
+            let all_swa = !ink.config.is_swa.is_empty() && ink.config.is_swa.iter().all(|&swa| swa);
+            let max_sub_tk = if all_swa && ink.config.sliding_window > 0 {
+                shape.seq_len.min(ink.config.sliding_window.saturating_add(256))
+            } else {
+                shape.seq_len
+            };
+            let vjp_scratch = s(shape.batch)
+                .saturating_mul(128)
+                .saturating_mul(s(max_sub_tk))
+                .saturating_mul(s(c.num_heads))
+                .saturating_mul(16);
+            let live_act = if checkpoint_every == 0 {
+                let per_slot = tokens
+                    .saturating_mul(act_dt)
+                    .saturating_mul(s(c.hidden_size).saturating_mul(32).saturating_add(s(max_inter).saturating_mul(12)));
+                s(n_slots).saturating_mul(per_slot)
+            } else {
+                tokens
+                    .saturating_mul(act_dt)
+                    .saturating_mul(s(c.hidden_size).saturating_mul(32).max(s(max_inter).saturating_mul(12)))
+            };
+            live_act
+                .saturating_add(rel_table)
+                .saturating_add(boundary)
+                .saturating_add(blocks_bytes)
+                .saturating_add(msgs_bytes)
+                .saturating_add(vjp_scratch)
+                .saturating_mul(dpo_mult)
+        } else {
+            let layers_live = if checkpoint_every == 0 { c.num_layers } else { checkpoint_every.min(c.num_layers) };
+            let per_layer = tokens
+                .saturating_mul(4)
+                .saturating_mul(s(c.hidden_size).saturating_mul(32).saturating_add(s(max_inter).saturating_mul(12)));
+            let boundary = s(c.num_layers).saturating_mul(tokens).saturating_mul(s(c.hidden_size)).saturating_mul(hc_count).saturating_mul(4);
+            let attn_mask = s(c.num_layers)
+                .saturating_mul(s(shape.batch))
+                .saturating_mul(s(shape.seq_len))
+                .saturating_mul(s(shape.seq_len))
+                .saturating_mul(4);
+            s(layers_live)
+                .saturating_mul(per_layer)
+                .saturating_add(boundary)
+                .saturating_add(attn_mask)
+                .saturating_mul(dpo_mult)
+        };
+        (act, chunked_logit_bytes(c.vocab_size))
     };
-    let logit_bytes = s(crate::lora::train::LOSS_CHUNK_ROWS)
-        .saturating_mul(s(c.vocab_size))
-        .saturating_mul(20);
     let weight_multiplier = crate::preflight::weight_multiplier();
     let estimate = LoraMemoryEstimate {
         is_qlora: !model.is_dense_float(),

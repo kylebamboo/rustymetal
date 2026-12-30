@@ -31,6 +31,7 @@ mod periodic_boundaries;
 mod periodic_forks;
 mod security_and_mutants;
 mod telemetry_trace;
+mod train_plan;
 mod wsp_patch;
 mod wsp_provenance;
 mod yield_and_loop_guards;
@@ -356,6 +357,7 @@ where
             next_example_idx: next,
             dataset_len: examples.len(),
             schedule: sched,
+            train_plan: None,
         };
         tr.save_checkpoint(&ckpt_dir, &m, &meta).unwrap();
         if si + 1 == slices.len() {

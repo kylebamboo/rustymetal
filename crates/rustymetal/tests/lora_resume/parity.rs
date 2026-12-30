@@ -211,6 +211,7 @@ fn t3_save_load_save_byte_identical_zero_leak_and_bounded_peak() {
                 next_example_idx: next,
                 dataset_len: examples.len(),
                 schedule: sched,
+                train_plan: None,
             };
             tr.save_checkpoint(&dir1, &m, &meta).unwrap();
             alloc::peak_owned_bytes()
@@ -241,6 +242,7 @@ fn t3_save_load_save_byte_identical_zero_leak_and_bounded_peak() {
                 next_example_idx: loaded.next_example_idx,
                 dataset_len: loaded.dataset_len,
                 schedule: loaded.schedule,
+                train_plan: None,
             };
             loaded.trainer.save_checkpoint(&dir2, &m, &meta).unwrap();
         }
@@ -283,6 +285,7 @@ fn t3_save_load_save_byte_identical_zero_leak_and_bounded_peak() {
                 next_example_idx: next,
                 dataset_len: loaded.dataset_len,
                 schedule: loaded.schedule,
+                train_plan: None,
             };
             loaded.trainer.save_checkpoint(&dir1, &m, &meta).unwrap();
             alloc::peak_owned_bytes()

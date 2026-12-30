@@ -64,6 +64,10 @@ pub struct LlamaModel {
     pub(crate) f32_residual: bool,
     /// Per-`N`-layer activation checkpointing interval (`0` = off; `docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
     pub checkpoint_every: usize,
+    /// Optional per-layer selective activation checkpointing mask (`Some` requires
+    /// `checkpoint_every == 0` and `len == config.num_layers`; `docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1.4).
+    /// Read via [`LlamaModel::checkpoint_mask`] and mutated through [`LlamaModel::apply_checkpoint_schedule`].
+    pub(crate) checkpoint_mask: Option<Vec<bool>>,
     /// Images this model can take as media token ids (`crate::vision::media`; set with a
     /// vision projector, `--mmproj`).
     pub media: Option<std::sync::Arc<crate::vision::media::MediaStore>>,
@@ -361,6 +365,7 @@ impl LlamaModel {
             wsp_edit_epoch: 0,
             f32_residual: false,
             checkpoint_every: 0,
+            checkpoint_mask: None,
         })
     }
 
@@ -524,6 +529,9 @@ impl LlamaModel {
             cache.check_dyadic_forward(self.exec_mode == crate::ExecMode::Fast)?;
         }
         self.check_active_adapter()?;
+        if cache.is_none() && crate::checkpoint::is_tracing() && self.checkpoint_mask.is_some() {
+            self.validate_checkpoint_schedule()?;
+        }
         if let Some(out) = self.dispatch_arch_hidden(tokens, b, &mut cache, rope_len, pad_mask)? {
             return Ok(out);
         }

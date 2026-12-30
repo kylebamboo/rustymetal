@@ -750,11 +750,17 @@ fn audio_mmproj_image_tokens_paged_kv_and_daemon_matrix() {
 }
 
 mod train_s2;
+mod train_s3;
 mod windows_launch;
 
 #[test]
 fn train_s2_telemetry_trace_contract() {
     train_s2::run_contract();
+}
+
+#[test]
+fn train_s3_plan_cache_contract() {
+    train_s3::run_contract();
 }
 
 #[test]

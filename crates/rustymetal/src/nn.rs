@@ -30,6 +30,7 @@ mod qwen4_checkpoint;
 pub(crate) mod probes_mla;
 pub(crate) mod probes_nh;
 mod swa;
+pub mod training_checkpoint;
 mod weight_bytes;
 mod weights;
 
@@ -52,6 +53,10 @@ pub use loop_spans::{
     looped_layer_spans_from_path, precheck_loop_passes_path,
 };
 pub use model::LlamaModel;
+pub use training_checkpoint::{
+    ERR_SELECTIVE_FROZEN_LM_HEAD, ERR_SELECTIVE_UNSUPPORTED_MODEL, SelectiveLayerGeometry,
+    TrainingCheckpointSchedule, deterministic_mask_from_geometries,
+};
 
 /// True when a Hugging Face `config.json` matches any `pat` in either `root.model_type` or
 /// `root.text_config.model_type` (covering multimodal/wrapper configs around text decoders).

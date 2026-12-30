@@ -2,52 +2,42 @@
 //! 4-file atomic `--resume` checkpoints, and step-boundary cooperative yielding (`exit 75`).
 
 mod ckpt;
+mod probe_runner;
+mod setup;
 mod train_loop;
 
-use super::{phase_b_need, resolve_checkpoint_every, yield_ctl};
+use probe_runner::{estimate_detached_widths_dpo, run_dpo_autotune};
+use setup::{BUILTIN_PREFS, parse_layers};
+pub(super) use setup::check_step0_ref_parity;
+use super::{phase_b_need_for_schedule, resolve_checkpoint_every, yield_ctl};
+use rustymetal::lora::train_probe::{TrainPlanCliConfig, run_detached_resume_preflight};
 use ckpt::{DpoCheckpointCtx, load_dpo_ref_meta};
 use rustymetal::dpo::chat::{ChatDelimiters, parse_preference_jsonl};
 use rustymetal::dpo::ref_cache::{NONE_SHA256, model_and_tokenizer_sha256};
 use rustymetal::dpo::{
-    DpoConfig, DpoTrainer, InitAdapterSnapshot, PreferenceBatch, PreferenceLossKind, RefCacheKey,
+    DpoConfig, DpoTrainer, InitAdapterSnapshot, PreferenceLossKind, RefCacheKey,
     RefPolicyMode, auto_ref_cache_path, check_cached_dynamic_ntk_schedule,
-    compute_ref_nlls_with_mode, load_ref_cache, preference_batch_loss, save_ref_cache_atomic,
+    compute_ref_nlls_with_mode, load_ref_cache, save_ref_cache_atomic,
 };
 use rustymetal::lora::checkpoint::{
-    PeriodicCheckpointConfig, ResumeExpectations, SaveReason, peek_trainer_state,
+    PeriodicCheckpointConfig, ResumeExpectations, SaveReason, SavedTrainPlan,
     periodic_parent_root,
 };
 use rustymetal::lora::telemetry::{
     RunStartEvent, TelemetryCliConfig, TrainingTelemetrySession, unix_time_ms,
 };
 use rustymetal::lora::{
-    DeltaNormClamp, Ia3Config, LoraAdapter, LoraConfig, estimate_memory, save_merged_checkpoint,
+    DeltaNormClamp, Ia3Config, LoraAdapter, LoraConfig, save_merged_checkpoint,
 };
-use rustymetal::nn::LlamaModel;
+use rustymetal::nn::{
+    ERR_SELECTIVE_FROZEN_LM_HEAD, LlamaModel, TrainingCheckpointSchedule,
+};
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::{Array, Device, Dtype, Error, Result};
+use rustymetal::{Device, Dtype, Error, Result};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use train_loop::{DpoLoopCtx, run_dpo_loop};
-
-const BUILTIN_PREFS: [(&str, &str, &str); 3] = [
-    (
-        "What is the capital of the moon base Artemis?",
-        "The capital of Artemis is Shackleton Station.",
-        "I am not sure, maybe Tycho City or nowhere.",
-    ),
-    (
-        "What colour is the sky on Kepler-22b?",
-        "On Kepler-22b the sky is pale green.",
-        "The sky on Kepler-22b is bright purple with neon stripes.",
-    ),
-    (
-        "Who built the first bit-exact runtime?",
-        "It was built one reference op at a time.",
-        "It appeared randomly from fast-math approximations.",
-    ),
-];
 
 pub(super) struct DpoArgs {
     pub(super) cfg: LoraConfig,
@@ -93,64 +83,7 @@ pub(super) struct DpoArgs {
     pub(super) trace_peak_mem: bool,
     pub(super) grad_checkpoint: bool,
     pub(super) checkpoint_every: Option<usize>,
-}
-
-pub(super) fn check_step0_ref_parity(
-    model: &LlamaModel,
-    batch: &PreferenceBatch,
-    indices: &[usize],
-    cfg: &DpoConfig,
-    refs: &(Array, Array),
-) -> Result<()> {
-    let indices: Vec<u32> = indices
-        .iter()
-        .map(|&i| u32::try_from(i).map_err(|_| Error::InvalidArgument(format!("pair index {i} overflows u32"))))
-        .collect::<Result<_>>()?;
-    let rows = Array::from_indices(&indices, &[batch.len()], model.device)?;
-    let gather = |nlls: &Array| {
-        nlls.try_reshape(&[nlls.shape()[0], 1])?.try_take_rows(&rows)?.try_reshape(&[batch.len()])
-    };
-    let (rw, rl) = (gather(&refs.0)?, gather(&refs.1)?);
-    let loss = preference_batch_loss(model, batch, cfg, Some((&rw, &rl)))?.to_vec()?[0];
-    let delta = (loss - std::f32::consts::LN_2).abs();
-    if !delta.is_finite() || delta > 5e-3 {
-        return Err(Error::Internal(format!(
-            "--ref-from-init-adapter Step-0 loss {loss} differs from ln(2) by {delta} (tolerance 5e-3)"
-        )));
-    }
-    Ok(())
-}
-
-fn parse_layers(spec: &str, num_layers: usize) -> std::result::Result<Vec<usize>, String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = vec![];
-    for part in spec.split(',') {
-        let p = part.trim();
-        if p.is_empty() {
-            return Err(format!("empty entry in --layers {spec:?}"));
-        }
-        if let Some((a, b)) = p.split_once("..") {
-            let lo: usize = a.trim().parse().map_err(|_| format!("invalid layer start {a:?}"))?;
-            let hi: usize = b.trim().parse().map_err(|_| format!("invalid layer end {b:?}"))?;
-            if lo >= hi || hi > num_layers {
-                return Err(format!("invalid layer range {p:?} for {num_layers} layers"));
-            }
-            for i in lo..hi {
-                if seen.insert(i) {
-                    out.push(i);
-                }
-            }
-        } else {
-            let i: usize = p.parse().map_err(|_| format!("invalid layer index {p:?}"))?;
-            if i >= num_layers {
-                return Err(format!("layer index {i} >= model's {num_layers} layers"));
-            }
-            if seen.insert(i) {
-                out.push(i);
-            }
-        }
-    }
-    Ok(out)
+    pub(super) train_plan_cli: TrainPlanCliConfig,
 }
 
 pub(super) fn run(args: DpoArgs) -> Result<()> {
@@ -198,7 +131,34 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         trace_peak_mem,
         grad_checkpoint,
         checkpoint_every,
+        train_plan_cli,
     } = args;
+
+    let explicit_checkpoint_every = checkpoint_every;
+    let legacy_checkpoint_every = resolve_checkpoint_every(checkpoint_every, grad_checkpoint, low_mem);
+    if low_mem {
+        rustymetal::alloc::set_max_cached_bytes(256 << 20);
+    }
+    cfg.base_model_name_or_path = Some(model_path.clone());
+    let device = if cpu { Device::Cpu } else { Device::Gpu };
+    let path = Path::new(&model_path);
+
+    // Stage 2: pre-mapping --resume peek & CLI-vs-saved train_plan validation (before weight mapping).
+    let pre_resumed_state = if let Some(resume_dir) = resume.as_deref() {
+        Some(train_plan_cli.precheck_resume_state(
+            "dpo-train",
+            true,
+            Path::new(resume_dir),
+            preflight_only,
+            data.is_some(),
+            batch_opt,
+            accum_opt,
+            explicit_checkpoint_every,
+            grad_checkpoint,
+        )?)
+    } else {
+        None
+    };
 
     let pre_resumed_ref_meta = if dpo_cfg.kind == PreferenceLossKind::Dpo
         && let Some(resume_dir) = resume.as_deref()
@@ -221,14 +181,32 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         None
     };
 
-    let checkpoint_every = resolve_checkpoint_every(checkpoint_every, grad_checkpoint, low_mem);
-    if low_mem {
-        rustymetal::alloc::set_max_cached_bytes(256 << 20);
-    }
-    cfg.base_model_name_or_path = Some(model_path.clone());
-    let device = if cpu { Device::Cpu } else { Device::Gpu };
-    let path = Path::new(&model_path);
+    // Stage 3: bounded header-only topology & init-adapter frozen-head pre-check (zero mmap).
+    let _pre_topo = train_plan_cli.precheck_model_and_init_adapter(
+        "dpo-train",
+        true,
+        path,
+        false,
+        init_adapter.as_deref().map(Path::new),
+        pre_resumed_state.as_ref().and_then(|s| s.train_plan.as_ref()),
+    )?;
+
     let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
+    if preflight_only && let Some(ref st) = pre_resumed_state {
+        let needs_online_ref = dpo_cfg.kind == PreferenceLossKind::Dpo && no_ref_cache;
+        let widths = estimate_detached_widths_dpo(path, data.as_deref(), raw_mode || st.raw_mode);
+        return run_detached_resume_preflight(
+            path,
+            false,
+            st,
+            legacy_checkpoint_every,
+            true,
+            needs_online_ref,
+            widths,
+            &facts,
+            skip_preflight,
+        );
+    }
     let need_a = rustymetal::preflight::Need {
         base_weight_bytes: rustymetal::preflight::estimate_weight_bytes(path)?
             .saturating_mul(rustymetal::preflight::weight_multiplier()),
@@ -291,7 +269,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         delim,
         effective_raw,
         effective_peft_experts,
-        batch,
+        mut batch,
         accum,
         start_step,
         total_steps,
@@ -300,10 +278,9 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         resumed_ref_meta,
     ) = if let Some(resume_dir) = &resume {
         let rdir = Path::new(resume_dir);
-        let peeked = peek_trainer_state(rdir, false)?;
-        if peeked.uses_external_data && data.is_none() {
-            return Err(Error::InvalidArgument(format!("--resume: checkpoint in {resume_dir} requires --data <file>")));
-        }
+        let peeked = pre_resumed_state
+            .as_ref()
+            .ok_or_else(|| Error::Internal("missing pre-checked resume state".into()))?;
         let eff_raw = if raw_mode { true } else { peeked.raw_mode };
         let delim = if eff_raw { ChatDelimiters::raw() } else { ChatDelimiters::detect(&tok)? };
         let pairs = triples
@@ -326,7 +303,14 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         expect.min_lr = min_lr_opt;
         expect.warmup_steps = warmup_opt;
         expect.loraplus_lr_ratio = loraplus_opt;
+        expect.cli_cmd = Some("dpo-train");
+        expect.expected_checkpoint_every =
+            explicit_checkpoint_every.or_else(|| grad_checkpoint.then_some(1));
+        expect.expected_checkpoint_layers = train_plan_cli.checkpoint_layers;
         let loaded = DpoTrainer::from_checkpoint(rdir, &mut model, dpo_cfg, &expect)?;
+        if loaded.state.train_plan.is_none() {
+            model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Interval(legacy_checkpoint_every))?;
+        }
         let total_steps = loaded.schedule.total_steps;
         let ref_meta = pre_resumed_ref_meta;
         (
@@ -426,31 +410,99 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             "--max-lora-frob cannot be combined with an IA3 adapter".into(),
         ));
     }
-    let mem_est = estimate_memory(&model, &active_cfg, checkpoint_every)?;
+    let mut auto_probe_event = None;
+    let has_trainable_lm_head = model
+        .adapter
+        .as_ref()
+        .is_some_and(LoraAdapter::has_trainable_lm_head);
+    if resume.is_none() {
+        if let Some(n_layers) = train_plan_cli.checkpoint_layers {
+            model.check_selective_checkpoint_supported(Some("dpo-train"))?;
+            if n_layers > model.config.num_layers {
+                return Err(Error::InvalidArgument(
+                    "dpo-train: --checkpoint-layers exceeds the model layer count".into(),
+                ));
+            }
+            if n_layers > 0 && has_trainable_lm_head {
+                return Err(Error::InvalidArgument(format!(
+                    "dpo-train: {ERR_SELECTIVE_FROZEN_LM_HEAD}"
+                )));
+            }
+            let mask = model.deterministic_checkpoint_mask(n_layers)?;
+            model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Mask(mask))?;
+        } else if train_plan_cli.probe_enabled() {
+            model.check_selective_checkpoint_supported(Some("dpo-train"))?;
+            if has_trainable_lm_head {
+                return Err(Error::InvalidArgument(format!(
+                    "dpo-train: {ERR_SELECTIVE_FROZEN_LM_HEAD}"
+                )));
+            }
+            let (win_batch, win_mask, ev) = run_dpo_autotune(
+                &mut model,
+                &trainer,
+                &active_cfg,
+                dpo_cfg,
+                is_ia3,
+                use_ref_cache,
+                &pairs,
+                path,
+                low_mem,
+                batch_opt,
+                accum,
+                total_steps,
+                &train_plan_cli,
+                &facts,
+            )?;
+            batch = win_batch;
+            model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Mask(win_mask))?;
+            auto_probe_event = Some(ev);
+        } else {
+            model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Interval(legacy_checkpoint_every))?;
+        }
+    }
+    let active_schedule = model.training_checkpoint_schedule();
+    let active_plan = SavedTrainPlan::from_schedule(active_schedule.clone());
+    let chosen_width = pairs
+        .iter()
+        .map(|p| p.chosen_tokens.len().saturating_sub(1))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let rejected_width = pairs
+        .iter()
+        .map(|p| p.rejected_tokens.len().saturating_sub(1))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let needs_online_ref = dpo_cfg.kind == PreferenceLossKind::Dpo && !use_ref_cache;
     let mode_tag = if is_ia3 {
         "IA3"
     } else {
-        match (mem_est.is_qlora, active_cfg.use_dora) {
+        match (!model.is_dense_float(), active_cfg.use_dora) {
             (true, true) => "QDoRA",
             (false, true) => "DoRA",
             (true, false) => "QLoRA",
             (false, false) => "LoRA",
         }
     };
+    let need_b = phase_b_need_for_schedule(
+        &model,
+        &active_cfg,
+        &active_schedule,
+        chosen_width,
+        rejected_width,
+        batch,
+        needs_online_ref,
+    )?;
     eprintln!(
         "loaded in {:.2?} ({} layers, {device:?}, {:?} + {mode_tag} on {} base, {:.2} GiB base weights)",
         t0.elapsed(),
         model.config.num_layers,
         dpo_cfg.kind,
-        mem_est.base_summary,
-        mem_est.base_weight_bytes as f64 / (1u64 << 30) as f64
+        model.weight_kind_summary(),
+        (model.base_weight_bytes() as u64) as f64 / (1u64 << 30) as f64
     );
-
-    let max_seq = pairs.iter().map(|p| p.chosen_tokens.len().max(p.rejected_tokens.len())).max().unwrap_or(0);
-    let need_b = phase_b_need(&model, &active_cfg, checkpoint_every, max_seq, batch)?;
     rustymetal::preflight::run_with_facts(&need_b, &facts, skip_preflight, false)?;
-
-    model.checkpoint_every = checkpoint_every;
     let mut step0_refs = None;
     let mut ref_meta_to_save: Option<(String, String)> = None;
     if use_ref_cache {
@@ -559,6 +611,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         accum,
         dataset_len: pairs.len(),
         schedule: sched,
+        active_plan,
     };
     let run_start = RunStartEvent {
         ts_unix_ms: unix_time_ms(),
@@ -567,14 +620,19 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         model: model_path.clone(),
         batch: batch as u64,
         accum: accum as u64,
-        checkpoint_every: checkpoint_every as u64,
+        checkpoint_every: model.checkpoint_every as u64,
         save_every: periodic_cfg.save_every,
         kernel_trace_active: telemetry_cfg.trace_kernels.is_some(),
         model_load_ms,
         adapter_init_ms,
         metal_post_load_bytes,
     };
-    let mut telemetry = TrainingTelemetrySession::start_file("dpo-train", &telemetry_cfg, &run_start)?;
+    let mut telemetry = TrainingTelemetrySession::start_file_with_auto_probe(
+        "dpo-train",
+        &telemetry_cfg,
+        auto_probe_event.as_ref(),
+        &run_start,
+    )?;
     let yield_ctl = yield_ctl::YieldController::new(yield_cfg, total_steps);
 
     rustymetal::alloc::reset_peak();

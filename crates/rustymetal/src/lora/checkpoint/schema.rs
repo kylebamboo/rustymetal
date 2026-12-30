@@ -1,6 +1,7 @@
 //! Strict RFC 8259 `trainer_state.json` schema, deterministic checkpoint IDs, dataset hashing,
 //! and model architecture fingerprinting (`docs/FP_CONTRACT_LORA_RESUME.md`).
 
+use super::train_plan::SavedTrainPlan;
 use crate::dpo::chat::ChatDelimiters;
 use crate::json::{self, Json};
 use crate::nn::LlamaModel;
@@ -123,6 +124,7 @@ pub struct TrainerState {
     pub lr_schedule: LrScheduleState,
     pub optimizer_kind: String,
     pub save_reason: Option<SaveReason>,
+    pub train_plan: Option<SavedTrainPlan>,
     pub adamw: AdamWState,
     pub params: Vec<ParamManifestEntry>,
 }
@@ -212,6 +214,7 @@ pub(super) fn compute_checkpoint_id(
     adamw: &AdamWState,
     params: &[ParamManifestEntry],
     wsp_patch_digest: Option<&str>,
+    train_plan: Option<&SavedTrainPlan>,
 ) -> String {
     let mut h = Sha256::new();
     h.update_len_prefixed(b"rustymetal.lora-checkpoint-id.v1");
@@ -272,6 +275,7 @@ pub(super) fn compute_checkpoint_id(
         h.update_len_prefixed(b"wsp_patch_digest");
         h.update_len_prefixed(hex.as_bytes());
     }
+    SavedTrainPlan::update_checkpoint_id(train_plan, &mut h);
     h.finalize_hex()
 }
 
@@ -445,6 +449,9 @@ impl TrainerState {
         if let Some(reason) = self.save_reason {
             fields.push(("save_reason".into(), s(reason.as_str())));
         }
+        if let Some(plan) = &self.train_plan {
+            fields.push(("train_plan".into(), plan.to_json_value()));
+        }
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = String::from("{\n");
         for (i, (k, v)) in fields.iter().enumerate() {
@@ -495,7 +502,7 @@ impl TrainerState {
             "uses_external_data",
             "version",
         ];
-        const OPT_TOP_KEYS: &[&str] = &["optimizer_kind", "save_reason", "wsp_patch_digest"];
+        const OPT_TOP_KEYS: &[&str] = &["optimizer_kind", "save_reason", "train_plan", "wsp_patch_digest"];
         const LR_KEYS: &[&str] = &["kind", "max_lr_bits", "min_lr_bits", "total_steps", "warmup_steps"];
         const ADAMW_KEYS: &[&str] = &[
             "b1_bits",
@@ -591,6 +598,10 @@ impl TrainerState {
             Some(_) => {
                 return Err(Error::Format("trainer_state.json: field 'save_reason' must be a string or null".into()));
             }
+        };
+        let train_plan = match j.get("train_plan") {
+            None => None,
+            Some(val) => Some(SavedTrainPlan::from_json(val)?),
         };
         let (wsp_patch_digest, wsp_patch_digest_present) = match j.get("wsp_patch_digest") {
             None => (None, false),
@@ -719,6 +730,7 @@ impl TrainerState {
                 lr_schedule,
                 optimizer_kind,
                 save_reason,
+                train_plan,
                 adamw,
                 params,
             },

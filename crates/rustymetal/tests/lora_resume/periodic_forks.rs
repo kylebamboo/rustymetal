@@ -99,6 +99,7 @@ fn t8_inprocess_dpo_periodic_fork_zero_ulp() {
         next_example_idx: next_idx,
         dataset_len: pairs.len(),
         schedule: dpo_sched,
+        train_plan: None,
     };
 
     // Uninterrupted 0 -> 6 DPO with periodic saves at steps 2 and 4.

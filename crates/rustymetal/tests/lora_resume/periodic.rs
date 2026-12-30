@@ -63,6 +63,7 @@ fn make_meta(
         next_example_idx: next,
         dataset_len,
         schedule,
+        train_plan: None,
     }
 }
 

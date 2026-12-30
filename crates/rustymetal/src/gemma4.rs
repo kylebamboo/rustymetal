@@ -4,6 +4,7 @@
 //! and custom pre-router MoE branch (`docs/FP_CONTRACT_GEMMA4.md`).
 
 mod batch_decode;
+mod checkpoint;
 mod kv;
 mod kv_estimate;
 mod paged_forward;
@@ -393,32 +394,7 @@ pub(crate) fn forward_hidden_tapped(
         rope_swa, rope_glo, unit_v_swa, unit_v_glo, unit_d_f32, inv_sqrt_d, img_spans, long_image, ple_all,
     };
     if tap.is_none() && cache.is_none() && checkpoint {
-        let every = model.checkpoint_every.max(1);
-        let mut lo = 0;
-        while lo < n {
-            let hi = (lo + every).min(n);
-            let x_in = x.clone();
-            let mut xc = x;
-            let mut dummy = Vec::new();
-            let mut next_h = None;
-            for i in lo..hi {
-                xc = gemma4_layer(model, g4, &env, &xc, i, None, &mut dummy, &mut next_h, hi, false)?.0;
-            }
-            let env_c = env.clone();
-            crate::checkpoint::register_chunk(model, lo, hi, &x_in, &xc, move |snap, xin| {
-                let g4c = snap.gemma4.as_deref().ok_or_else(|| Error::Internal("checkpoint replay lost Gemma 4 extra".into()))?;
-                let mut y = xin.clone();
-                let mut dummy = Vec::new();
-                let mut next_h = None;
-                for i in lo..hi {
-                    y = gemma4_layer(snap, g4c, &env_c, &y, i, None, &mut dummy, &mut next_h, hi, false)?.0;
-                }
-                Ok(y)
-            })?;
-            x = xc;
-            lo = hi;
-        }
-        return Ok((x.try_reshape(&[b * t, c.hidden_size])?, vec![None; n]));
+        return checkpoint::forward_hidden_checkpointed(model, g4, &env, x, n);
     }
     let mut new_kv = Vec::with_capacity(n_kv);
     let new_lin = vec![None; n_kv];

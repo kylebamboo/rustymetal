@@ -76,6 +76,21 @@ impl LoraAdapter {
         self.ia3_cfg.is_some()
     }
 
+    /// Whether this adapter trains `lm_head` full-rank via `modules_to_save`.
+    pub fn has_trainable_lm_head(&self) -> bool {
+        self.saved.iter().any(|s| matches!(s.kind, SavedKind::LmHead))
+    }
+
+    /// Drop any lazily memoized inference `-B` buffers (used by `ProbeGuard` so untraced DPO
+    /// probe forwards never leave cached `-B` allocations live after probe exit).
+    pub(crate) fn clear_neg_b_caches(&self) {
+        for slots in &self.layers {
+            for layer in slots.iter().flatten() {
+                layer.clear_neg_b_cache();
+            }
+        }
+    }
+
     /// IA³ configuration if this adapter was created or loaded with `peft_type = "IA3"`.
     pub fn ia3_config(&self) -> Option<&Ia3Config> {
         self.ia3_cfg.as_ref()

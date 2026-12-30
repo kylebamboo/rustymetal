@@ -39,7 +39,7 @@ fn round_down_chunk(j: usize) -> usize {
 }
 
 /// Key range `[klo, khi)` visible to query chunk `[lo, hi)` (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §2).
-fn key_range(mask: AttnMask, lo: usize, hi: usize, tk: usize) -> (usize, usize) {
+pub(crate) fn key_range(mask: AttnMask, lo: usize, hi: usize, tk: usize) -> (usize, usize) {
     match mask {
         AttnMask::None => (0, tk),
         AttnMask::Causal { offset, window } => {

@@ -6,9 +6,13 @@
 //! run, on GPU or `--cpu`, and splitting `--steps N` with `--max-steps-this-run K` + `--resume`
 //! is 0-ULP identical to a contiguous `N`-step run (`docs/FP_CONTRACT_LORA_RESUME.md`).
 
-use rustymetal::lora::{DeltaNormClamp, DeltaNormMode, LoraConfig, TrainShape, estimate_memory_for, parse_merge_dtype};
-use rustymetal::nn::LlamaModel;
+use rustymetal::lora::{
+    DeltaNormClamp, DeltaNormMode, DpoMemoryMode, LoraConfig, ScheduleTrainShape, TrainShape,
+    estimate_memory_for, estimate_memory_for_schedule, parse_merge_dtype,
+};
+use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
 use rustymetal::optim::LrScheduleKind;
+use rustymetal::lora::train_probe::TrainPlanCliConfig;
 use rustymetal::{Error, Result};
 
 #[path = "lora_train_support/mod.rs"]
@@ -41,9 +45,7 @@ const CREATION_FLAGS: [&str; 20] = [
 const CREATION_FLAGS_LIST: &str = "(--rank, --alpha, --dora, --dora-skip-normed, --ia3, --feedforward-modules, --rslora, --dropout, --seed, --targets, --experts, --expert-mask, --mlp, --linear-attn, --layers, --train-norms, --train-lm-head, --modules-to-save, --rank-pattern, --alpha-pattern)";
 
 fn usage() -> ! {
-    eprintln!(
-        "usage: lora_train [--cpu] [--raw] [--no-append-eos] [--resume DIR | --init-adapter DIR] [--steps N] [--max-steps-this-run K] [--save-trainer-state] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [--loop-depth-eval-jsonl FILE] [--loop-depth-eval-every N] [--loop-depth-ref K1,K2,...] [--loop-depth-max-drift F] [--loop-depth-min-final-gain F] [--loop-aux-exit-weight W] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--dora-skip-normed] [--ia3] [--feedforward-modules LIST] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--experts LIST | --expert-mask JSON] [--ple PATH] [--offload auto|engram|none] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] [--telemetry-jsonl PATH] [--trace-kernels PATH] [--trace-kernels-steps SPEC] --out <dir> <model>"
-    );
+    eprintln!("usage: lora_train [OPTIONS] --out <dir> <model> (pass --help for full flag list)");
     std::process::exit(2)
 }
 
@@ -93,6 +95,15 @@ training, resume & optimiser options:
                                    0-ULP bit-identical; docs/FP_CONTRACT_GRAD_CHECKPOINT.md)
   --checkpoint-every N             Activation checkpointing interval in decoder layers (0 = off, default;
                                    1 = every layer, N = one chunk per N layers; overrides --grad-checkpoint/--low-mem)
+  --checkpoint-layers N            Selectively checkpoint N decoder layers in deterministic topology order (0..=L;
+                                   mutually exclusive with --checkpoint-every, --grad-checkpoint, --preflight-only)
+  --autotune                       Mode-A startup auto-probe selecting (batch, ckpt_mask) with atomic profile cache
+                                   (Metal GPU only; mutually exclusive with --no-autotune/--no-tune-profile, --resume,
+                                   --preflight-only, --skip-preflight, and explicit checkpoint flags)
+  --mem-budget BYTES               Cap Mode-A autotune memory budget >= 1M (e.g. 512M, 48G; requires --autotune or --recalibrate)
+  --recalibrate                    Force a fresh Mode-A startup auto-probe and atomically replace cached profile on success
+  --no-autotune                    Disable Mode-A training autotune (static mode, zero training-cache syscalls; alias: --no-tune-profile)
+  --no-tune-profile                Alias for --no-autotune (static mode, zero training-cache syscalls)
   --cpu                            Run on CPU reference stream (bit-identical to GPU; skips Metal wired checks)
 
 preflight & diagnostics:
@@ -168,6 +179,28 @@ pub(crate) fn phase_b_need(
     })
 }
 
+/// Schedule-aware Phase B preflight [`Need`](rustymetal::preflight::Need) (`is_dpo: false`).
+pub(crate) fn phase_b_need_for_schedule(
+    model: &LlamaModel,
+    cfg: &LoraConfig,
+    schedule: &TrainingCheckpointSchedule,
+    seq_len: usize,
+    batch: usize,
+) -> Result<rustymetal::preflight::Need> {
+    let mem_est = estimate_memory_for_schedule(
+        model,
+        cfg,
+        schedule,
+        ScheduleTrainShape { seq_len, batch, dpo: DpoMemoryMode::None },
+    )?;
+    Ok(rustymetal::preflight::Need {
+        base_weight_bytes: mem_est.resident_base_weight_bytes,
+        trainable_state_bytes: mem_est.master_and_optim_bytes.saturating_add(mem_est.grad_and_accum_bytes),
+        activation_bytes: mem_est.activation_bytes.saturating_add(mem_est.logit_bytes),
+        pool_bytes: mem_est.pool_bytes,
+    })
+}
+
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     match run_cli_inner(raw_args) {
         Err(Error::InvalidArgument(msg) | Error::Unsupported(msg))
@@ -201,6 +234,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut use_ia3, mut ia3_ffn_spec, mut low_mem) = (false, None::<Vec<String>>, false);
     let (mut skip_preflight, mut preflight_only, mut trace_peak_mem) = (false, false, false);
     let (mut grad_checkpoint, mut checkpoint_every) = (false, None::<usize>);
+    let mut train_plan_cli = TrainPlanCliConfig::default();
     let (mut raw_mode, mut no_append_eos) = (false, false);
     let mut seen_flags = Vec::<String>::new();
     let (mut max_lora_frob, mut frob_mode) = (None, None);
@@ -263,6 +297,23 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--experts" => experts = Some(val("expert indices")),
             "--expert-mask" => expert_mask = Some(val("a JSON mask path")),
             "--checkpoint-every" => checkpoint_every = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
+            "--checkpoint-layers" => {
+                train_plan_cli.checkpoint_layers = Some(TrainPlanCliConfig::parse_checkpoint_layers(
+                    "lora-train",
+                    inline_val.take(),
+                    || args.next(),
+                )?);
+            }
+            "--autotune" => train_plan_cli.autotune = true,
+            "--recalibrate" => train_plan_cli.recalibrate = true,
+            "--no-autotune" | "--no-tune-profile" => train_plan_cli.no_autotune = true,
+            s if rustymetal::offload::cli::is_mem_budget_flag(s) => {
+                train_plan_cli.mem_budget_bytes = Some(TrainPlanCliConfig::parse_mem_budget(
+                    "lora-train",
+                    inline_val.take(),
+                    || args.next(),
+                )?);
+            }
             "--resume" => resume = Some(val("a checkpoint directory")),
             "--init-adapter" => init_adapter = Some(val("an adapter directory")),
             "--max-steps-this-run" => max_steps_this_run = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
@@ -368,7 +419,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
                 }
             }
             "--seed" => cfg.seed = int(val("an integer")),
-            "--batch" => batch_opt = Some(usize::try_from(int(val("a count"))).ok().filter(|&b| b > 0).unwrap_or_else(|| usage())),
+            "--batch" => batch_opt = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--accum" => accum_opt = Some(usize::try_from(int(val("a count"))).ok().filter(|&n| n > 0).unwrap_or_else(|| usage())),
             "--data" => data = Some(val("a file")),
             "--out" => out = Some(val("a directory")),
@@ -413,6 +464,23 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         None if preflight_only => String::new(),
         None => usage(),
     };
+    train_plan_cli.validate_cli_flags(
+        "lora-train",
+        false,
+        checkpoint_every,
+        grad_checkpoint,
+        cpu,
+        resume.is_some(),
+        init_adapter.is_some(),
+        preflight_only,
+        skip_preflight,
+        batch_opt,
+        train_lm_head,
+        &extra_saved,
+    )?;
+    if batch_opt == Some(0) {
+        usage();
+    }
     telemetry_cfg.validate_flags("lora-train", preflight_only, cpu)?;
     if telemetry_cfg.is_any_enabled() {
         let mut reserved: Vec<&std::path::Path> = vec![std::path::Path::new(&model_path)];
@@ -568,6 +636,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         trace_peak_mem,
         grad_checkpoint,
         checkpoint_every,
+        train_plan_cli,
         raw_mode,
         no_append_eos,
     })

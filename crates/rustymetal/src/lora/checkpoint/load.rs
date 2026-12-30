@@ -1,0 +1,413 @@
+//! Transactional 4-file LoRA trainer checkpoint restoration (`load_trainer_checkpoint`).
+//!
+//! All metadata, digest, `checkpoint_id`, `train_plan`, architecture, DPO head, and optimizer
+//! state checks execute strictly BEFORE mutating `model`; adapter weights and `(checkpoint_every,
+//! checkpoint_mask)` are installed atomically at the commit point.
+
+use super::fs::{MAX_JSON_BYTES, hash_safe_regular_file, read_capped_regular_file};
+use super::schema::{compute_checkpoint_id, dtype_str, short16, verify_resume_wsp_patch_digest};
+use super::train_plan::{ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, SavedTrainPlan};
+use super::{
+    LoadedTrainerCheckpoint, ResumeExpectations, drift_err, optim_io, param_err,
+    peek_trainer_state_with_presence, torn_err,
+};
+use crate::lora::{CONFIG_FILE, LoraAdapter, LoraTrainer, WEIGHTS_FILE};
+use crate::nn::{ERR_SELECTIVE_FROZEN_LM_HEAD, LlamaModel};
+use crate::optim::AdamW;
+use crate::{Dtype, Error, Result};
+use std::path::Path;
+
+fn cli_msg(cmd: Option<&str>, suffix: &str) -> String {
+    match cmd {
+        Some(c) => format!("{c}: {suffix}"),
+        None => suffix.to_string(),
+    }
+}
+
+/// Verify and load a 4-file LoRA trainer checkpoint into `model`, returning the restored
+/// [`LoraTrainer`], [`crate::optim::LrSchedule`], cursor, and metadata. On any failure, `model`
+/// and `model.adapter` are left completely untouched.
+pub fn load_trainer_checkpoint(
+    dir: &Path,
+    model: &mut LlamaModel,
+    expect: &ResumeExpectations,
+) -> Result<LoadedTrainerCheckpoint> {
+    let (state, wsp_patch_digest_present) = peek_trainer_state_with_presence(dir, expect.allow_completed)?;
+
+    // 0. Recheck consumed `train_plan` / CLI settings at restore time (guards against manifest
+    //    changes between pre-mapping peek and actual restore).
+    match &state.train_plan {
+        None => {
+            if expect.expected_checkpoint_layers.is_some() {
+                return Err(Error::InvalidArgument(cli_msg(
+                    expect.cli_cmd,
+                    ERR_RESUME_NEEDS_SAVED_PLAN,
+                )));
+            }
+        }
+        Some(saved_plan) => {
+            if expect.cli_cmd.is_some() {
+                if let Some(b) = expect.batch
+                    && b != state.batch
+                {
+                    return Err(Error::InvalidArgument(cli_msg(
+                        expect.cli_cmd,
+                        ERR_RESUME_PLAN_MISMATCH,
+                    )));
+                }
+                if let Some(a) = expect.accum
+                    && a != state.accum
+                {
+                    return Err(Error::InvalidArgument(cli_msg(
+                        expect.cli_cmd,
+                        ERR_RESUME_PLAN_MISMATCH,
+                    )));
+                }
+            }
+            if let Some(exp_every) = expect.expected_checkpoint_every
+                && !matches!(saved_plan, SavedTrainPlan::Interval { checkpoint_every } if *checkpoint_every == exp_every)
+            {
+                return Err(Error::InvalidArgument(cli_msg(
+                    expect.cli_cmd,
+                    ERR_RESUME_PLAN_MISMATCH,
+                )));
+            }
+            if let Some(exp_layers) = expect.expected_checkpoint_layers {
+                match saved_plan {
+                    SavedTrainPlan::Mask { ckpt_mask } => {
+                        let count = ckpt_mask.iter().filter(|&&b| b).count();
+                        if count != exp_layers {
+                            return Err(Error::InvalidArgument(cli_msg(
+                                expect.cli_cmd,
+                                ERR_RESUME_PLAN_MISMATCH,
+                            )));
+                        }
+                    }
+                    SavedTrainPlan::Interval { .. } => {
+                        return Err(Error::InvalidArgument(cli_msg(
+                            expect.cli_cmd,
+                            ERR_RESUME_PLAN_MISMATCH,
+                        )));
+                    }
+                }
+            }
+            if let SavedTrainPlan::Mask { ckpt_mask } = saved_plan {
+                if ckpt_mask.is_empty()
+                    || ckpt_mask.len() != model.config.num_layers
+                    || ckpt_mask.len() != model.layers.len()
+                {
+                    return Err(Error::InvalidArgument(format!(
+                        "lora resume: saved train_plan ckpt_mask length {} does not match model layer count {}",
+                        ckpt_mask.len(),
+                        model.config.num_layers
+                    )));
+                }
+                model.check_selective_checkpoint_supported(expect.cli_cmd)?;
+                if let Some(exp_layers) = expect.expected_checkpoint_layers {
+                    let expected_mask = model.deterministic_checkpoint_mask(exp_layers)?;
+                    if *ckpt_mask != expected_mask {
+                        return Err(Error::InvalidArgument(cli_msg(
+                            expect.cli_cmd,
+                            ERR_RESUME_PLAN_MISMATCH,
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Validate base model, WSP overlay provenance, tokenizer, architecture, dataset, and cursor invariants.
+    if state.base_model_sha256 != expect.base_model_sha256 {
+        return Err(Error::InvalidArgument(format!(
+            "lora resume: base model mismatch ({}!={}); use --init-adapter",
+            short16(&state.base_model_sha256),
+            short16(&expect.base_model_sha256)
+        )));
+    }
+    let warn_legacy_wsp =
+        verify_resume_wsp_patch_digest(model, state.wsp_patch_digest.as_deref(), wsp_patch_digest_present)?;
+    if state.tokenizer_sha256 != expect.tokenizer_sha256 {
+        return Err(drift_err("tokenizer_sha256", short16(&state.tokenizer_sha256), short16(&expect.tokenizer_sha256)));
+    }
+    let cur_arch = super::model_arch_fingerprint(model);
+    if state.model_arch_fingerprint != cur_arch {
+        return Err(drift_err("model_arch_fingerprint", &state.model_arch_fingerprint, &cur_arch));
+    }
+    if state.dataset_sha256 != expect.dataset_sha256 {
+        return Err(drift_err("dataset_sha256", short16(&state.dataset_sha256), short16(&expect.dataset_sha256)));
+    }
+    if state.dataset_len != expect.dataset_len {
+        return Err(drift_err("dataset_len", state.dataset_len, expect.dataset_len));
+    }
+    if state.completed_steps != state.dropout_step {
+        return Err(Error::Format(format!(
+            "trainer_state.json: completed_steps ({}) != dropout_step ({})",
+            state.completed_steps, state.dropout_step
+        )));
+    }
+    let expected_next = (state.completed_steps as usize)
+        .checked_mul(state.batch)
+        .and_then(|v| v.checked_mul(state.accum))
+        .ok_or_else(|| Error::Format("trainer_state.json: next_example_idx overflows usize".into()))?;
+    if state.next_example_idx != expected_next {
+        return Err(Error::Format(format!(
+            "trainer_state.json: next_example_idx ({}) != completed_steps * batch * accum ({expected_next})",
+            state.next_example_idx
+        )));
+    }
+    let expected_epoch = state.next_example_idx / state.dataset_len;
+    if state.epoch != expected_epoch {
+        return Err(Error::Format(format!(
+            "trainer_state.json: epoch ({}) != next_example_idx / dataset_len ({expected_epoch})",
+            state.epoch
+        )));
+    }
+
+    // 2. Verify optional CLI-supplied hyperparameters bit-exact.
+    if let Some(v) = expect.raw_mode && v != state.raw_mode {
+        return Err(drift_err("raw_mode", state.raw_mode, v));
+    }
+    if let Some(v) = expect.no_append_eos && v != state.no_append_eos {
+        return Err(drift_err("no_append_eos", state.no_append_eos, v));
+    }
+    if let Some(v) = expect.peft_experts && v != state.peft_experts {
+        return Err(drift_err("peft_experts", state.peft_experts, v));
+    }
+    if let Some(v) = expect.batch && v != state.batch {
+        return Err(drift_err("batch", state.batch, v));
+    }
+    if let Some(v) = expect.accum && v != state.accum {
+        return Err(drift_err("accum", state.accum, v));
+    }
+    if let Some(v) = expect.total_steps && v != state.lr_schedule.total_steps {
+        return Err(drift_err("total_steps", state.lr_schedule.total_steps, v));
+    }
+    if let Some(v) = expect.lr_schedule_kind && v != state.lr_schedule.kind {
+        return Err(drift_err("lr_schedule.kind", state.lr_schedule.kind.as_str(), v.as_str()));
+    }
+    if let Some(v) = expect.max_lr && v.to_bits() != state.lr_schedule.max_lr_bits {
+        return Err(drift_err("lr_schedule.max_lr", f32::from_bits(state.lr_schedule.max_lr_bits), v));
+    }
+    if let Some(v) = expect.min_lr && v.to_bits() != state.lr_schedule.min_lr_bits {
+        return Err(drift_err("lr_schedule.min_lr", f32::from_bits(state.lr_schedule.min_lr_bits), v));
+    }
+    if let Some(v) = expect.warmup_steps && v != state.lr_schedule.warmup_steps {
+        return Err(drift_err("lr_schedule.warmup_steps", state.lr_schedule.warmup_steps, v));
+    }
+    if let Some(v) = expect.loraplus_lr_ratio && v.to_bits() != state.adamw.loraplus_lr_ratio_bits {
+        return Err(drift_err("loraplus_lr_ratio", f32::from_bits(state.adamw.loraplus_lr_ratio_bits), v));
+    }
+    if let Some(v) = expect.weight_decay && v.to_bits() != state.adamw.weight_decay_bits {
+        return Err(drift_err("weight_decay", f32::from_bits(state.adamw.weight_decay_bits), v));
+    }
+    if let Some(v) = expect.seed && v != state.seed {
+        return Err(drift_err("seed", state.seed, v));
+    }
+
+    // 3. Verify sibling SHA-256 digests (adapter_config.json & adapter_model.safetensors).
+    let cfg_path = dir.join(CONFIG_FILE);
+    let cfg_bytes = read_capped_regular_file(&cfg_path, MAX_JSON_BYTES)?;
+    let actual_cfg_sha = crate::sha256::sha256_hex(&cfg_bytes);
+    if actual_cfg_sha != state.adapter_config_sha256 {
+        return Err(torn_err(dir, CONFIG_FILE, &state.adapter_config_sha256, &actual_cfg_sha));
+    }
+    let weights_path = dir.join(WEIGHTS_FILE);
+    let actual_weights_sha = hash_safe_regular_file(&weights_path)?;
+    if actual_weights_sha != state.adapter_model_sha256 {
+        return Err(torn_err(dir, WEIGHTS_FILE, &state.adapter_model_sha256, &actual_weights_sha));
+    }
+
+    // 4. Load adapter read-only (does not mutate `model`), restore `seed`, and validate manifest.
+    let mut adapter = LoraAdapter::load_inner(dir, model, true)?;
+    crate::lora::routed::check_training_mode(model, &adapter.config)?;
+    if expect.reject_routed_experts && adapter.config.routed_experts.is_some() {
+        return Err(Error::Unsupported("DPO training does not support routed-experts adapters".into()));
+    }
+    if expect.require_frozen_lm_head_for_selective
+        && let Some(SavedTrainPlan::Mask { ckpt_mask }) = &state.train_plan
+        && ckpt_mask.iter().any(|&b| b)
+        && adapter.has_trainable_lm_head()
+    {
+        return Err(Error::InvalidArgument(cli_msg(
+            expect.cli_cmd,
+            ERR_SELECTIVE_FROZEN_LM_HEAD,
+        )));
+    }
+    adapter.set_seed(state.seed);
+
+    let actual_peft_type = if adapter.is_ia3() { "IA3" } else { "LORA" };
+    if state.peft_type != actual_peft_type {
+        return Err(drift_err("peft_type", &state.peft_type, actual_peft_type));
+    }
+    if state.dropout_bits != adapter.config.dropout.to_bits() {
+        return Err(drift_err(
+            "dropout_bits",
+            format!("0x{:016x}", state.dropout_bits),
+            format!("0x{:016x}", adapter.config.dropout.to_bits()),
+        ));
+    }
+
+    let params = adapter.params();
+    let param_names = adapter.param_names();
+    let saved_dtypes = adapter.param_saved_storage_dtypes();
+    if state.params.len() != params.len() {
+        return Err(param_err(
+            "param",
+            state.params.len().min(params.len()),
+            format!("checkpoint has {} params, adapter has {}", state.params.len(), params.len()),
+        ));
+    }
+    let mut param_shapes = Vec::with_capacity(params.len());
+    for (k, (((spec, name), arr), &sdt)) in state
+        .params
+        .iter()
+        .zip(&param_names)
+        .zip(&params)
+        .zip(&saved_dtypes)
+        .enumerate()
+    {
+        if spec.name != *name {
+            return Err(param_err("param", k, format!("name {:?} != {:?}", spec.name, name)));
+        }
+        if spec.shape != arr.shape() {
+            return Err(param_err("param", k, format!("shape {:?} != {:?}", spec.shape, arr.shape())));
+        }
+        if spec.dtype != dtype_str(arr.dtype()) || arr.dtype() != Dtype::F32 {
+            return Err(param_err("param", k, format!("dtype {} != {:?}", spec.dtype, arr.dtype())));
+        }
+        let want_sdt = sdt.map(dtype_str);
+        if spec.saved_storage_dtype.as_deref() != want_sdt {
+            return Err(param_err(
+                "param",
+                k,
+                format!("saved_storage_dtype {:?} != {:?}", spec.saved_storage_dtype, want_sdt),
+            ));
+        }
+        // Ensure loaded adapter parameters contain no NaN/Inf.
+        for (i, b) in arr.to_bits()?.into_iter().enumerate() {
+            let v = f32::from_bits(b);
+            if !v.is_finite() {
+                return Err(Error::Format(format!("{WEIGHTS_FILE}: '{name}' invalid {v} at {i}")));
+            }
+        }
+        param_shapes.push(arr.shape().to_vec());
+    }
+
+    // 5. Re-derive and bit-assert lr_mults / wd_mults.
+    let loraplus_ratio = f32::from_bits(state.adamw.loraplus_lr_ratio_bits);
+    let cur_lr_mults = adapter.param_lr_mults_for_model(model, loraplus_ratio)?;
+    if state.adamw.lr_mults_bits.len() != cur_lr_mults.len() {
+        return Err(param_err(
+            "lr_mults",
+            state.adamw.lr_mults_bits.len().min(cur_lr_mults.len()),
+            format!("len {} != {}", state.adamw.lr_mults_bits.len(), cur_lr_mults.len()),
+        ));
+    }
+    for (k, (&eb, &cur)) in state.adamw.lr_mults_bits.iter().zip(&cur_lr_mults).enumerate() {
+        if eb != cur.to_bits() {
+            return Err(param_err("lr_mults", k, format!("0x{eb:08x} != 0x{:08x}", cur.to_bits())));
+        }
+    }
+    let cur_wd_mults = adapter.param_wd_mults();
+    if state.adamw.wd_mults_bits.len() != cur_wd_mults.len() {
+        return Err(param_err(
+            "wd_mults",
+            state.adamw.wd_mults_bits.len().min(cur_wd_mults.len()),
+            format!("len {} != {}", state.adamw.wd_mults_bits.len(), cur_wd_mults.len()),
+        ));
+    }
+    for (k, (&eb, &cur)) in state.adamw.wd_mults_bits.iter().zip(&cur_wd_mults).enumerate() {
+        if eb != cur.to_bits() {
+            return Err(param_err("wd_mults", k, format!("0x{eb:08x} != 0x{:08x}", cur.to_bits())));
+        }
+    }
+
+    // 6. Verify deterministic checkpoint_id (including train_plan) BEFORE opening
+    //    optimizer_state.safetensors (owned F32 arrays, zero mmap).
+    let expected_ckpt_id = compute_checkpoint_id(
+        &state.adapter_model_sha256,
+        &state.adapter_config_sha256,
+        &state.base_model_sha256,
+        &state.tokenizer_sha256,
+        &state.model_arch_fingerprint,
+        &state.peft_type,
+        state.peft_experts,
+        state.seed,
+        state.dropout_bits,
+        state.completed_steps,
+        state.dropout_step,
+        state.next_example_idx,
+        state.dataset_len,
+        &state.dataset_sha256,
+        state.uses_external_data,
+        state.raw_mode,
+        state.no_append_eos,
+        state.batch,
+        state.accum,
+        &state.lr_schedule,
+        &state.adamw,
+        &state.params,
+        state.wsp_patch_digest.as_deref(),
+        state.train_plan.as_ref(),
+    );
+    if expected_ckpt_id != state.checkpoint_id {
+        return Err(Error::Format(format!(
+            "trainer_state.json: checkpoint_id mismatch ({} != {})",
+            short16(&state.checkpoint_id),
+            short16(&expected_ckpt_id)
+        )));
+    }
+    let (m_arrs, v_arrs) = optim_io::load_optimizer_state(
+        dir,
+        &state.optimizer_state_sha256,
+        &state.checkpoint_id,
+        state.completed_steps,
+        &param_names,
+        &param_shapes,
+        model.device,
+    )?;
+
+    let schedule = state.lr_schedule.to_schedule()?;
+    let opt_lr_mults = if cur_lr_mults.iter().all(|&c| c == 1.0) { None } else { Some(cur_lr_mults) };
+    let opt = AdamW::from_state(
+        state.completed_steps,
+        m_arrs,
+        v_arrs,
+        schedule.max_lr,
+        f32::from_bits(state.adamw.b1_bits),
+        f32::from_bits(state.adamw.b2_bits),
+        f32::from_bits(state.adamw.eps_bits),
+        f32::from_bits(state.adamw.weight_decay_bits),
+        opt_lr_mults,
+        Some(cur_wd_mults),
+    )?;
+    let trainer = LoraTrainer::from_restored(opt, loraplus_ratio, state.dropout_step);
+
+    // 7. All checks passed: install adapter and (if modern) checkpoint schedule atomically.
+    adapter.install_into(model)?;
+    if let Some(saved_plan) = &state.train_plan {
+        saved_plan.install_validated_into(model);
+    }
+    if warn_legacy_wsp {
+        eprintln!(
+            "warning: lora resume: legacy checkpoint has no wsp_patch_digest; prior WSP overlay cannot be verified"
+        );
+    }
+
+    Ok(LoadedTrainerCheckpoint {
+        trainer,
+        schedule,
+        completed_steps: state.completed_steps as usize,
+        next_example_idx: state.next_example_idx,
+        epoch: state.epoch,
+        dataset_len: state.dataset_len,
+        batch: state.batch,
+        accum: state.accum,
+        peft_experts: state.peft_experts,
+        raw_mode: state.raw_mode,
+        no_append_eos: state.no_append_eos,
+        loraplus_lr_ratio: loraplus_ratio,
+        seed: state.seed,
+        state,
+    })
+}

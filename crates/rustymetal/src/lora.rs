@@ -53,11 +53,13 @@ mod gguf;
 mod ia3;
 mod io;
 mod merge;
+mod probe;
 mod draft_train;
 pub use draft_train::train_draft_head;
 mod saved;
 pub mod telemetry;
 mod train;
+pub mod train_probe;
 pub mod yield_ctl;
 pub(crate) use active::{LoraBankGuard, override_lora_bank};
 pub use active::{
@@ -88,7 +90,8 @@ pub(crate) use ffn::{
 pub use ia3::{Ia3Config, check_ia3_cli_flags};
 pub(crate) use ia3::{scale_input, scale_input_gathered};
 pub use merge::*;
-pub use saved::{SavedKind, base_arrays};
+pub use probe::{LoraProbeStepMetrics, build_synthetic_lora_batch};
+pub use saved::{SavedKind, base_arrays, modules_to_save_includes_lm_head};
 pub use train::*;
 
 mod routed;

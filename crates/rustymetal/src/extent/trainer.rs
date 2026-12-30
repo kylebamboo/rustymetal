@@ -446,6 +446,7 @@ pub fn run_extent_step(
     };
 
     let prev_ck = model.checkpoint_every;
+    let prev_mask = model.checkpoint_mask.take();
     model.checkpoint_every = opts.grad_checkpoint;
     // Exclude mounted cold sealed extents from proactive prefill prefetch during training
     // (`approved-spec.md` §8.1); restored unconditionally below.
@@ -454,7 +455,22 @@ pub fn run_extent_step(
     let mut last_margin = 0.0_f32;
     let mut last_anchor = 0.0_f32;
 
-    let step_res: Result<()> = (|| {
+    let step_res: Result<()> = {
+        struct ExtentTrainGuard<'a> {
+            model: &'a mut LlamaModel,
+            prev_ck: usize,
+            prev_mask: Option<Vec<bool>>,
+        }
+        impl Drop for ExtentTrainGuard<'_> {
+            fn drop(&mut self) {
+                self.model.set_moe_exclude_extent_prefetch(false);
+                self.model.checkpoint_every = self.prev_ck;
+                self.model.checkpoint_mask = self.prev_mask.take();
+            }
+        }
+        let guard = ExtentTrainGuard { model, prev_ck, prev_mask };
+        let model = &mut *guard.model;
+        (|| {
         // Opt-in `--fast-train` scopes T1 `simdgroup_matrix` quantized `dX` VJP strictly to
         // training backward when at least one T1-backed quantized format is present; prefix cache,
         // anchor baselines, exam, and T0 drift guards stay Exact.
@@ -546,9 +562,8 @@ pub fn run_extent_step(
             }
         }
         Ok(())
-    })();
-    model.set_moe_exclude_extent_prefetch(false);
-    model.checkpoint_every = prev_ck;
+        })()
+    };
     if let Err(e) = step_res {
         let _ = std::fs::remove_file(rb_dir.join("pending.json"));
         return Err(e);

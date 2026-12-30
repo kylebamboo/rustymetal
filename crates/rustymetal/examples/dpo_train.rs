@@ -2,12 +2,17 @@
 //! DPO (single-model zero-extra-RAM reference pass with auto content-addressed ref cache), SimPO,
 //! and ORPO training over LoRA, QLoRA, DoRA, QDoRA, and LoRA+ adapters (`docs/FP_CONTRACT_DPO.md`).
 
-use rustymetal::dpo::{DpoConfig, PreferenceLossKind, check_dpo_init_adapter_anchor};
-use rustymetal::lora::{
-    DeltaNormClamp, DeltaNormMode, LoraConfig, TrainShape, estimate_memory_for, parse_merge_dtype,
+use rustymetal::dpo::{
+    DpoConfig, PreferenceLossKind, check_dpo_init_adapter_anchor,
+    requires_sequential_backward_for_active,
 };
-use rustymetal::nn::LlamaModel;
+use rustymetal::lora::{
+    DeltaNormClamp, DeltaNormMode, DpoMemoryMode, LoraConfig, ScheduleTrainShape,
+    estimate_memory_for_schedule, parse_merge_dtype,
+};
+use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
 use rustymetal::optim::LrScheduleKind;
+use rustymetal::lora::train_probe::TrainPlanCliConfig;
 use rustymetal::{Error, Result};
 
 use rustymetal::lora::yield_ctl;
@@ -62,6 +67,15 @@ training, resume & optimiser options:
                                    0-ULP bit-identical; docs/FP_CONTRACT_GRAD_CHECKPOINT.md)
   --checkpoint-every N             Activation checkpointing interval in decoder layers (0 = off, default;
                                    1 = every layer, N = one chunk per N layers; overrides --grad-checkpoint/--low-mem)
+  --checkpoint-layers N            Selectively checkpoint N decoder layers in deterministic topology order (0..=L;
+                                   requires frozen lm_head for N > 0; mutually exclusive with --checkpoint-every, --grad-checkpoint, --preflight-only)
+  --autotune                       Mode-A startup auto-probe selecting (batch, ckpt_mask) with atomic profile cache
+                                   (Metal GPU only; requires frozen lm_head; mutually exclusive with --no-autotune/--no-tune-profile,
+                                   --resume, --preflight-only, --skip-preflight, and explicit checkpoint flags)
+  --mem-budget BYTES               Cap Mode-A autotune memory budget >= 1M (e.g. 512M, 48G; requires --autotune or --recalibrate)
+  --recalibrate                    Force a fresh Mode-A startup auto-probe and atomically replace cached profile on success
+  --no-autotune                    Disable Mode-A training autotune (static mode, zero training-cache syscalls; alias: --no-tune-profile)
+  --no-tune-profile                Alias for --no-autotune (static mode, zero training-cache syscalls)
   --cpu                            Run on CPU reference stream (bit-identical to GPU; skips Metal wired checks)
 
 preflight & diagnostics:
@@ -114,7 +128,8 @@ pub fn resolve_checkpoint_every(explicit: Option<usize>, grad_checkpoint: bool, 
 }
 
 /// Build the post-load Phase B preflight [`Need`](rustymetal::preflight::Need) using the resolved
-/// `checkpoint_every` interval (`is_dpo: true`).
+/// `checkpoint_every` interval (`is_dpo: true`), reusing the real M6 DPO sequential predicate.
+#[allow(dead_code)]
 pub(crate) fn phase_b_need(
     model: &LlamaModel,
     cfg: &LoraConfig,
@@ -122,7 +137,45 @@ pub(crate) fn phase_b_need(
     seq_len: usize,
     batch: usize,
 ) -> Result<rustymetal::preflight::Need> {
-    let mem_est = estimate_memory_for(model, cfg, checkpoint_every, TrainShape { seq_len, batch, is_dpo: true })?;
+    let schedule = TrainingCheckpointSchedule::Interval(checkpoint_every);
+    phase_b_need_for_schedule(model, cfg, &schedule, seq_len, seq_len, batch, false)
+}
+
+/// Schedule-aware DPO Phase B preflight [`Need`](rustymetal::preflight::Need), routing through
+/// M6 `requires_sequential_backward_for_active`.
+pub(crate) fn phase_b_need_for_schedule(
+    model: &LlamaModel,
+    cfg: &LoraConfig,
+    schedule: &TrainingCheckpointSchedule,
+    chosen_seq_len: usize,
+    rejected_seq_len: usize,
+    batch: usize,
+    needs_online_ref: bool,
+) -> Result<rustymetal::preflight::Need> {
+    let seq_bwd = requires_sequential_backward_for_active(model, schedule.is_active());
+    let dpo = if seq_bwd {
+        DpoMemoryMode::Sequential {
+            chosen_seq_len,
+            rejected_seq_len,
+            retained_grad_bytes: 0,
+            needs_online_ref,
+        }
+    } else {
+        DpoMemoryMode::Joint {
+            chosen_seq_len,
+            rejected_seq_len,
+        }
+    };
+    let mem_est = estimate_memory_for_schedule(
+        model,
+        cfg,
+        schedule,
+        ScheduleTrainShape {
+            seq_len: chosen_seq_len.max(rejected_seq_len),
+            batch,
+            dpo,
+        },
+    )?;
     Ok(rustymetal::preflight::Need {
         base_weight_bytes: mem_est.resident_base_weight_bytes,
         trainable_state_bytes: mem_est.master_and_optim_bytes.saturating_add(mem_est.grad_and_accum_bytes),
@@ -165,6 +218,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut rank_set, mut alpha_set, mut dropout_set, mut seed_set) = (false, false, false, false);
     let (mut skip_preflight, mut preflight_only, mut trace_peak_mem) = (false, false, false);
     let (mut grad_checkpoint, mut checkpoint_every) = (false, None::<usize>);
+    let mut train_plan_cli = TrainPlanCliConfig::default();
     let mut yield_cfg = yield_ctl::YieldConfig::default();
     let mut periodic_cfg = rustymetal::lora::checkpoint::PeriodicCheckpointConfig::default();
     let mut telemetry_cfg = rustymetal::lora::telemetry::TelemetryCliConfig::default();
@@ -209,6 +263,23 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--trace-peak-mem" => trace_peak_mem = true,
             "--grad-checkpoint" => grad_checkpoint = true,
             "--checkpoint-every" => checkpoint_every = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
+            "--checkpoint-layers" => {
+                train_plan_cli.checkpoint_layers = Some(TrainPlanCliConfig::parse_checkpoint_layers(
+                    "dpo-train",
+                    inline_val.take(),
+                    || args.next(),
+                )?);
+            }
+            "--autotune" => train_plan_cli.autotune = true,
+            "--recalibrate" => train_plan_cli.recalibrate = true,
+            "--no-autotune" | "--no-tune-profile" => train_plan_cli.no_autotune = true,
+            s if rustymetal::offload::cli::is_mem_budget_flag(s) => {
+                train_plan_cli.mem_budget_bytes = Some(TrainPlanCliConfig::parse_mem_budget(
+                    "dpo-train",
+                    inline_val.take(),
+                    || args.next(),
+                )?);
+            }
             "--resume" => resume = Some(val("a checkpoint directory")),
             "--max-steps-this-run" => max_steps_this_run = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--save-trainer-state" => save_trainer_state_flag = true,
@@ -298,7 +369,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
                 cfg.seed = int(val("an integer"));
                 seed_set = true;
             }
-            "--batch" => batch_opt = Some(usize::try_from(int(val("a count"))).ok().filter(|&b| b > 0).unwrap_or_else(|| usage())),
+            "--batch" => batch_opt = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--accum" => accum_opt = Some(usize::try_from(int(val("a count"))).ok().filter(|&n| n > 0).unwrap_or_else(|| usage())),
             "--data" => data = Some(val("a file")),
             "--out" => out = Some(val("a directory")),
@@ -346,6 +417,23 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         None if preflight_only => String::new(),
         None => usage(),
     };
+    train_plan_cli.validate_cli_flags(
+        "dpo-train",
+        true,
+        checkpoint_every,
+        grad_checkpoint,
+        cpu,
+        resume.is_some(),
+        init_adapter.is_some(),
+        preflight_only,
+        skip_preflight,
+        batch_opt,
+        train_lm_head,
+        &extra_saved,
+    )?;
+    if batch_opt == Some(0) {
+        usage();
+    }
     telemetry_cfg.validate_flags("dpo-train", preflight_only, cpu)?;
     if telemetry_cfg.is_any_enabled() {
         let mut reserved: Vec<&std::path::Path> = vec![std::path::Path::new(&model_path)];
@@ -520,5 +608,6 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         trace_peak_mem,
         grad_checkpoint,
         checkpoint_every,
+        train_plan_cli,
     })
 }

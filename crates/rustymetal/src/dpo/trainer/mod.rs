@@ -1,8 +1,11 @@
 //! `DpoTrainer`: deterministic AdamW (with optional LoRA+) over LoRA / QLoRA / DoRA / QDoRA / IA³
 //! adapters for DPO, SimPO, and ORPO preference optimization (`docs/FP_CONTRACT_DPO.md`).
 
+mod probe;
 #[cfg(test)]
 mod tests;
+
+pub use probe::{DpoProbeStepMetrics, build_synthetic_dpo_batch};
 
 use super::loss::{pair_nll_sums, preference_loss_terms, ref_pair_nll_sums, side_nll_sums, terms_from_nlls};
 use super::{DpoConfig, DpoStepStats, PreferenceBatch, PreferenceLossKind, PreferencePair};
@@ -52,10 +55,19 @@ struct DpoAccum {
 
 /// Whether `DpoTrainer` must take the sequential chosen-then-rejected backward path so
 /// activation-checkpointed and looped shared-leaf models share one leaf reduction tree (`0-ULP`).
-pub(super) fn requires_sequential_backward(model: &LlamaModel) -> bool {
-    model.checkpoint_every > 0
+pub fn requires_sequential_backward(model: &LlamaModel) -> bool {
+    requires_sequential_backward_for_active(model, model.checkpoint_schedule_active())
+}
+
+/// Pure predicate matching [`requires_sequential_backward`] for a candidate active-schedule flag
+/// (passed as facts into Phase B memory accounting without introducing an M5 -> M6 module edge).
+pub fn requires_sequential_backward_for_active(model: &LlamaModel, schedule_active: bool) -> bool {
+    schedule_active
         || model.nanbeige.is_some_and(|nb| nb.loops > 1)
-        || model.inkling2.as_ref().is_some_and(|ik| ik.config.loop_cfg.as_ref().is_some_and(|lc| lc.num_passes > 1))
+        || model
+            .inkling2
+            .as_ref()
+            .is_some_and(|ik| ik.config.loop_cfg.as_ref().is_some_and(|lc| lc.num_passes > 1))
 }
 
 /// AdamW preference trainer supporting single-pair (`step_pair`), batched (`step_batch`), and
@@ -357,12 +369,25 @@ impl DpoTrainer {
                 None
             }
         };
+        self.eval_batch_grad_with_refs(model, batch, t, mb_idx, refs, &mut || Ok(()))
+    }
+
+    pub(super) fn eval_batch_grad_with_refs(
+        &self,
+        model: &mut LlamaModel,
+        batch: &PreferenceBatch,
+        t: &Trainable,
+        mb_idx: u32,
+        refs: Option<(Array, Array)>,
+        on_eval_boundary: &mut impl FnMut() -> Result<()>,
+    ) -> Result<(Array, Vec<Array>, Array, Array)> {
         let rewards_slot: RefCell<Option<(Array, Array)>> = RefCell::new(None);
         let cfg = self.config;
         let step = self.dropout_step;
         if requires_sequential_backward(model) {
             let (nll_w, nll_l) = pair_nll_sums(model, batch, Some((step, mb_idx)))?;
             crate::eval(&[&nll_w, &nll_l])?;
+            on_eval_boundary()?;
             let (loss_sum, d_nlls) = value_and_grad(
                 |p| {
                     let ref_pair = refs.as_ref().map(|(w, l)| (w, l));
@@ -376,6 +401,7 @@ impl DpoTrainer {
                 .into_inner()
                 .ok_or_else(|| Error::Internal("preference_loss_terms did not record rewards".into()))?;
             crate::eval(&[&loss_sum, &d_nlls[0], &d_nlls[1], &rw, &rl])?;
+            on_eval_boundary()?;
             let (_, grads_w) = vjp(
                 |_| Ok(vec![side_nll_sums(model, batch, true, Some((step, mb_idx)))?]),
                 &t.leaves,
@@ -385,6 +411,7 @@ impl DpoTrainer {
                 let roots: Vec<&Array> = grads_w.iter().rev().collect();
                 crate::eval(&roots)?;
             }
+            on_eval_boundary()?;
             let (_, grads_l) = vjp(
                 |_| Ok(vec![side_nll_sums(model, batch, false, Some((step, mb_idx)))?]),
                 &t.leaves,
@@ -399,6 +426,7 @@ impl DpoTrainer {
                 let roots: Vec<&Array> = grads.iter().rev().collect();
                 crate::eval(&roots)?;
             }
+            on_eval_boundary()?;
             let grads = widen_saved_grads(grads, t.n_lora)?;
             return Ok((loss_sum, grads, rw, rl));
         }

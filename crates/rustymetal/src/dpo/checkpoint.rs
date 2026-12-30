@@ -7,7 +7,7 @@ use crate::lora::LoraTrainer;
 use crate::lora::checkpoint::{ResumeExpectations, SaveReason, TrainerCheckpointMeta, TrainerState};
 use crate::nn::LlamaModel;
 use crate::optim::LrSchedule;
-use crate::{Error, Result};
+use crate::Result;
 use std::path::Path;
 
 /// State returned by [`DpoTrainer::from_checkpoint`] after installing the restored adapter.
@@ -61,10 +61,10 @@ impl DpoTrainer {
         expect: &ResumeExpectations,
     ) -> Result<LoadedDpoCheckpoint> {
         config.validate()?;
-        let loaded = LoraTrainer::from_checkpoint(dir, model, expect)?;
-        if model.adapter.as_ref().is_some_and(|ad| ad.config.routed_experts.is_some()) {
-            return Err(Error::Unsupported("DPO training does not support routed-experts adapters".into()));
-        }
+        let mut dpo_expect = expect.clone();
+        dpo_expect.reject_routed_experts = true;
+        dpo_expect.require_frozen_lm_head_for_selective = true;
+        let loaded = LoraTrainer::from_checkpoint(dir, model, &dpo_expect)?;
         let (opt, loraplus_lr_ratio, dropout_step) = loaded.trainer.into_parts();
         let trainer = DpoTrainer::from_restored(opt, config, loraplus_lr_ratio, dropout_step);
         Ok(LoadedDpoCheckpoint {

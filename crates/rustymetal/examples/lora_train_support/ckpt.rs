@@ -5,7 +5,7 @@ use super::loop_guard::{LOOP_DEPTH_REF_FILE, LoopDepthGuard};
 use super::memory_trace::TrainingMemoryTrace;
 use rustymetal::lora::checkpoint::{
     CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, LatestCheckpoint, PeriodicCheckpointConfig,
-    PeriodicSaveResult, SaveReason, TrainerCheckpointMeta, save_peft_atomic,
+    PeriodicSaveResult, SaveReason, SavedTrainPlan, TrainerCheckpointMeta, save_peft_atomic,
     save_periodic_checkpoint, unlink_stale_sidecars, write_latest_checkpoint,
 };
 use rustymetal::lora::telemetry::{
@@ -34,6 +34,7 @@ pub(super) struct LoraCheckpointCtx<'a> {
     pub(super) accum: usize,
     pub(super) dataset_len: usize,
     pub(super) schedule: LrSchedule,
+    pub(super) active_plan: SavedTrainPlan,
 }
 
 impl LoraCheckpointCtx<'_> {
@@ -54,6 +55,7 @@ impl LoraCheckpointCtx<'_> {
             next_example_idx: cur_next,
             dataset_len: self.dataset_len,
             schedule: self.schedule,
+            train_plan: Some(self.active_plan.clone()),
         })
     }
 

@@ -102,6 +102,7 @@ fn write_synth_resume_state(dir: &Path, completed_steps: u32, total_steps: usize
         },
         optimizer_kind: OPTIMIZER_KIND_ADAMW.into(),
         save_reason: Some(SaveReason::PeriodicStep),
+        train_plan: None,
         adamw: AdamWState {
             b1_bits: 0.9_f32.to_bits(),
             b2_bits: 0.999_f32.to_bits(),

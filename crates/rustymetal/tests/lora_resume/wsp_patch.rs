@@ -126,6 +126,7 @@ pub(crate) fn make_meta(
         next_example_idx,
         dataset_len,
         schedule,
+        train_plan: None,
     }
 }
 

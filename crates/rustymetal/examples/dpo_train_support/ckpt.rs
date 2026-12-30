@@ -5,7 +5,7 @@ use rustymetal::dpo::{DpoTrainer, RefPolicyMode};
 use rustymetal::json::{self, Json};
 use rustymetal::lora::checkpoint::{
     CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, LatestCheckpoint, PeriodicCheckpointConfig,
-    PeriodicSaveResult, SaveReason, TrainerCheckpointMeta, save_peft_atomic,
+    PeriodicSaveResult, SaveReason, SavedTrainPlan, TrainerCheckpointMeta, save_peft_atomic,
     save_periodic_checkpoint, write_atomic_file_checked, write_latest_checkpoint,
 };
 use rustymetal::lora::telemetry::{
@@ -81,6 +81,7 @@ pub(super) struct DpoCheckpointCtx<'a> {
     pub(super) accum: usize,
     pub(super) dataset_len: usize,
     pub(super) schedule: LrSchedule,
+    pub(super) active_plan: SavedTrainPlan,
 }
 
 impl DpoCheckpointCtx<'_> {
@@ -108,6 +109,7 @@ impl DpoCheckpointCtx<'_> {
             next_example_idx: cur_next,
             dataset_len: self.dataset_len,
             schedule: self.schedule,
+            train_plan: Some(self.active_plan.clone()),
         };
         trainer.save_checkpoint_with_reason(dir, model, &meta, Some(reason))?;
         if let Some((pi_ref, init_sha)) = self.ref_meta_to_save {

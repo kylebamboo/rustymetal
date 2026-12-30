@@ -261,6 +261,7 @@ impl Gguf {
             wsp_patch_digest: None,
             wsp_edit_epoch: 0,
             checkpoint_every: 0,
+            checkpoint_mask: None,
         })
     }
 }

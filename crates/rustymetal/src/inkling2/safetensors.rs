@@ -563,6 +563,7 @@ pub(crate) fn load_with_options(
         wsp_edit_epoch: 0,
         f32_residual: false,
         checkpoint_every: 0,
+        checkpoint_mask: None,
     };
     let mut held = crate::lora::base_arrays(&model);
     if let Some(ik) = &model.inkling2 {

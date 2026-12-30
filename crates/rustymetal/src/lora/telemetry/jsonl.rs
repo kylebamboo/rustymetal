@@ -35,6 +35,57 @@ fn json_opt_u64(v: Option<u64>) -> Json {
     v.map_or(Json::Null, Json::from_u64)
 }
 
+/// One `auto_probe` telemetry record emitted and flushed when `--autotune` / `--recalibrate`
+/// resolves a training plan (excluded from `pure_train_ms`).
+#[derive(Clone, Debug)]
+pub struct AutoProbeEvent {
+    pub ts_unix_ms: u64,
+    pub trainer: &'static str,
+    pub source: &'static str,
+    pub cache_path: Option<String>,
+    pub batch: u64,
+    pub ckpt_layers: u64,
+    pub num_layers: u64,
+    pub budget_bytes: u64,
+    pub static_bytes: u64,
+    pub measured_peak_bytes: u64,
+    pub probe_elapsed_ms: f64,
+    pub candidates_tried: u64,
+    pub stopped_climb_reason: Option<String>,
+}
+
+impl AutoProbeEvent {
+    pub fn to_json_value(&self) -> Json {
+        Json::Object(vec![
+            ("event".into(), Json::String("auto_probe".into())),
+            ("schema".into(), Json::from_u64(TELEMETRY_SCHEMA_VERSION)),
+            ("ts_unix_ms".into(), Json::from_u64(self.ts_unix_ms)),
+            ("trainer".into(), Json::String(self.trainer.into())),
+            ("source".into(), Json::String(self.source.into())),
+            (
+                "cache_path".into(),
+                self.cache_path
+                    .as_deref()
+                    .map_or(Json::Null, |p| Json::String(p.into())),
+            ),
+            ("batch".into(), Json::from_u64(self.batch)),
+            ("ckpt_layers".into(), Json::from_u64(self.ckpt_layers)),
+            ("num_layers".into(), Json::from_u64(self.num_layers)),
+            ("budget_bytes".into(), Json::from_u64(self.budget_bytes)),
+            ("static_bytes".into(), Json::from_u64(self.static_bytes)),
+            ("measured_peak_bytes".into(), Json::from_u64(self.measured_peak_bytes)),
+            ("probe_elapsed_ms".into(), json_f64(self.probe_elapsed_ms)),
+            ("candidates_tried".into(), Json::from_u64(self.candidates_tried)),
+            (
+                "stopped_climb_reason".into(),
+                self.stopped_climb_reason
+                    .as_deref()
+                    .map_or(Json::Null, |r| Json::String(r.into())),
+            ),
+        ])
+    }
+}
+
 /// One `run_start` telemetry record emitted once right before the training loop begins.
 #[derive(Clone, Debug)]
 pub struct RunStartEvent {
@@ -264,6 +315,10 @@ impl<W: Write> TelemetryJsonlWriter<W> {
             self.flush()?;
         }
         Ok(())
+    }
+
+    pub fn write_auto_probe(&mut self, ev: &AutoProbeEvent) -> Result<()> {
+        self.write_record(ev.to_json_value(), true)
     }
 
     pub fn write_run_start(&mut self, ev: &RunStartEvent) -> Result<()> {

@@ -140,6 +140,12 @@ fn entry_matches(entry: &str, path: &str) -> bool {
     path == entry || path.strip_suffix(entry).is_some_and(|p| p.ends_with('.'))
 }
 
+/// True iff any raw `modules_to_save` entry targets `lm_head` (used both pre-mapping on
+/// `adapter_config.json` / CLI flags and post-load).
+pub fn modules_to_save_includes_lm_head(entries: &[String]) -> bool {
+    entries.iter().any(|s| entry_matches(&canonical_path(s), "lm_head"))
+}
+
 /// All candidate [`SavedKind`]s of `model` in the contract's fixed parameter order.
 pub(crate) fn candidates(model: &LlamaModel) -> Vec<SavedKind> {
     let mut out = Vec::with_capacity(model.layers.len() * 4 + 2);

@@ -1,15 +1,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
-//! `--checkpoint-every N` resolution (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §6) in both training
-//! CLIs: an explicit `--checkpoint-every N` (including `0`) always wins; otherwise
-//! `--grad-checkpoint` or `--low-mem` auto-sets `1`; otherwise `0` (off).
+//! `--checkpoint-every N` resolution (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §6) and mask-aware
+//! 256-row VJP Phase B memory estimation (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1.5) in both
+//! training CLIs.
 
 #[path = "../../examples/dpo_train.rs"]
 mod dpo_train;
 #[path = "../../examples/lora_train.rs"]
 mod lora_train;
 
-use rustymetal::lora::{LOSS_CHUNK_ROWS, LoraConfig};
-use rustymetal::nn::{Config, LlamaModel, Weights};
+use rustymetal::lora::{
+    DpoMemoryMode, LOSS_CHUNK_ROWS, LoraConfig, ScheduleTrainShape, TrainingMemorySpec,
+    attn_vjp_scratch_bytes, checkpoint_boundary_bytes, estimate_exact_activations_and_logits,
+    estimate_memory_for_schedule, layer_live_tape_bytes, single_side_exact_activation_bytes,
+};
+use rustymetal::nn::{Config, LlamaModel, SelectiveLayerGeometry, TrainingCheckpointSchedule, Weights};
 use rustymetal::preflight::{Facts, Level, assess};
 use rustymetal::{Array, Device, Dtype, json};
 use std::collections::HashMap;
@@ -85,6 +89,44 @@ fn phase_b_need_honors_checkpoint_every_and_dpo_activation_multiplier() {
         lora_0.activation_bytes,
     );
 
+    // Mask equivalences: all-false == Interval(0) (zero replay charge), all-true == Interval(1).
+    let mask_none = lora_train::phase_b_need_for_schedule(
+        &model,
+        &cfg,
+        &TrainingCheckpointSchedule::Mask(vec![false; 4]),
+        seq_len,
+        batch,
+    )
+    .unwrap();
+    let mask_all = lora_train::phase_b_need_for_schedule(
+        &model,
+        &cfg,
+        &TrainingCheckpointSchedule::Mask(vec![true; 4]),
+        seq_len,
+        batch,
+    )
+    .unwrap();
+    let mask_half = lora_train::phase_b_need_for_schedule(
+        &model,
+        &cfg,
+        &TrainingCheckpointSchedule::Mask(vec![true, true, false, false]),
+        seq_len,
+        batch,
+    )
+    .unwrap();
+    assert_eq!(mask_none, lora_0, "all-false mask must equal Interval(0)");
+    assert_eq!(mask_all, lora_1, "all-true mask must equal Interval(1)");
+    assert!(
+        mask_all.activation_bytes < mask_half.activation_bytes
+            && mask_half.activation_bytes < mask_none.activation_bytes,
+        "partial mask must sit strictly between full and empty masks: all={} half={} none={}",
+        mask_all.activation_bytes,
+        mask_half.activation_bytes,
+        mask_none.activation_bytes,
+    );
+
+    // DPO joint (ck=0) bills 2x single-side activations; DPO sequential (ck=1, ck=2, positive mask)
+    // bills max(side + retained first-side grads, untraced pair/ref peak), strictly below 2x joint!
     let dpo_0 = dpo_train::phase_b_need(&model, &cfg, 0, seq_len, batch).unwrap();
     let dpo_1 = dpo_train::phase_b_need(&model, &cfg, 1, seq_len, batch).unwrap();
     let dpo_2 = dpo_train::phase_b_need(&model, &cfg, 2, seq_len, batch).unwrap();
@@ -96,19 +138,17 @@ fn phase_b_need_honors_checkpoint_every_and_dpo_activation_multiplier() {
         dpo_2.activation_bytes,
         dpo_0.activation_bytes,
     );
-
-    // Need.activation_bytes = backward_activations + chunked_logits; DPO doubles the activation
-    // term (chosen + rejected graphs) while keeping chunked_logits once.
-    for (ck, lora, dpo) in [(0usize, &lora_0, &dpo_0), (1, &lora_1, &dpo_1), (2, &lora_2, &dpo_2)] {
-        assert!(lora.activation_bytes > logit_bytes && dpo.activation_bytes > logit_bytes);
-        assert_eq!(
-            dpo.activation_bytes - logit_bytes,
-            2 * (lora.activation_bytes - logit_bytes),
-            "ck={ck}: DPO Phase B must preserve 2x activation multiplier over LoRA",
-        );
-        assert_eq!(dpo.base_weight_bytes, lora.base_weight_bytes);
-        assert_eq!(dpo.trainable_state_bytes, lora.trainable_state_bytes);
-    }
+    assert_eq!(
+        dpo_0.activation_bytes - logit_bytes,
+        2 * (lora_0.activation_bytes - logit_bytes),
+        "joint DPO (ck=0) must bill both live sides (2x LoRA activations)"
+    );
+    assert!(
+        (dpo_1.activation_bytes - logit_bytes) < 2 * (lora_1.activation_bytes - logit_bytes),
+        "sequential DPO (ck=1) must not double-bill both sides"
+    );
+    assert_eq!(dpo_0.base_weight_bytes, lora_0.base_weight_bytes);
+    assert_eq!(dpo_0.trainable_state_bytes, lora_0.trainable_state_bytes);
 
     // Checkpointing flips a tight-ceiling Phase B refusal (`ck=0`) into an accepted run (`ck=1`).
     let tight_lora = Facts { wired_limit_bytes: Some(lora_2.total()), ..Facts::default() };
@@ -117,4 +157,102 @@ fn phase_b_need_honors_checkpoint_every_and_dpo_activation_multiplier() {
     let tight_dpo = Facts { wired_limit_bytes: Some(dpo_2.total()), ..Facts::default() };
     assert_eq!(assess(&dpo_0, &tight_dpo).level, Level::Refuse);
     assert_ne!(assess(&dpo_1, &tight_dpo).level, Level::Refuse);
+
+    // 256-row VJP tile scratch geometry at 255 / 256 / 257 / 512 / 513 (Global vs SWA with aligned prefix)
+    // and elimination of phantom O(L * B * T^2) square scaling at long context.
+    let global_layer = SelectiveLayerGeometry {
+        physical_idx: 0,
+        is_swa: false,
+        head_dim: 64,
+        num_heads: 8,
+        num_kv_heads: 4,
+        sliding_window: 0,
+        dense_intermediate: 512,
+        moe_intermediate: 0,
+        moe_top_k: 0,
+    };
+    let swa_layer = SelectiveLayerGeometry {
+        physical_idx: 1,
+        is_swa: true,
+        head_dim: 32,
+        num_heads: 8,
+        num_kv_heads: 2,
+        sliding_window: 128,
+        dense_intermediate: 512,
+        moe_intermediate: 0,
+        moe_top_k: 0,
+    };
+    let g255 = attn_vjp_scratch_bytes(&global_layer, 1, 255, 2);
+    let g256 = attn_vjp_scratch_bytes(&global_layer, 1, 256, 2);
+    let g257 = attn_vjp_scratch_bytes(&global_layer, 1, 257, 2);
+    let g512 = attn_vjp_scratch_bytes(&global_layer, 1, 512, 2);
+    let g513 = attn_vjp_scratch_bytes(&global_layer, 1, 513, 2);
+    assert!(g255 < g256 && g256 < g257 && g257 < g512 && g512 < g513);
+
+    // At T = 2048 vs T = 1024, Global tile score plane scales linearly (2x), NOT quadratically (4x),
+    // and SWA score plane saturates once T exceeds window + 256-aligned prefix!
+    let g1024 = attn_vjp_scratch_bytes(&global_layer, 1, 1024, 2);
+    let g4096 = attn_vjp_scratch_bytes(&global_layer, 1, 4096, 2);
+    let legacy_phantom_square_4096 = 32u64 * 4096 * 4096 * 4; // 2 GiB phantom for 32 layers
+    assert!(
+        g4096 < g1024 * 5,
+        "Global 256-row VJP scratch must scale O(T), not O(T^2): g1024={g1024} g4096={g4096}"
+    );
+    let s1024 = attn_vjp_scratch_bytes(&swa_layer, 1, 1024, 2);
+    let s4096 = attn_vjp_scratch_bytes(&swa_layer, 1, 4096, 2);
+    assert!(s4096 < g4096, "SWA tile scratch ({s4096}) must be strictly smaller than Global ({g4096})");
+    assert!(s4096 < s1024 * 2, "SWA tile scratch must saturate once T > window + 256");
+
+    // Verify independent exact mixed-tape formula with F32 carry boundary and asymmetric DPO widths.
+    let spec = TrainingMemorySpec {
+        hidden_size: 256,
+        vocab_size: 1024,
+        activation_dtype_bytes: 2,
+        layers: vec![global_layer, swa_layer],
+    };
+    let bnd = checkpoint_boundary_bytes(256, 2, 512, 2);
+    assert_eq!(bnd, 2 * 2 * 512 * 256 * 4, "F32 residual carry boundary (in + out)");
+    let l0 = layer_live_tape_bytes(&global_layer, 256, 2, 512, 2);
+    let l1 = layer_live_tape_bytes(&swa_layer, 256, 2, 512, 2);
+    let vjp = attn_vjp_scratch_bytes(&global_layer, 2, 512, 2)
+        .max(attn_vjp_scratch_bytes(&swa_layer, 2, 512, 2));
+    let mixed = single_side_exact_activation_bytes(
+        &spec,
+        &TrainingCheckpointSchedule::Mask(vec![true, false]),
+        2,
+        512,
+    );
+    assert_eq!(mixed, l1 + bnd + l0 + vjp);
+
+    // Check asymmetric DPO sequential billing uses retained_grad_bytes and online ref peak.
+    let (dpo_seq_cached, _) = estimate_exact_activations_and_logits(
+        &spec,
+        &TrainingCheckpointSchedule::Mask(vec![true, true]),
+        ScheduleTrainShape {
+            seq_len: 512,
+            batch: 2,
+            dpo: DpoMemoryMode::Sequential {
+                chosen_seq_len: 256,
+                rejected_seq_len: 512,
+                retained_grad_bytes: 16 << 20,
+                needs_online_ref: false,
+            },
+        },
+    );
+    let (dpo_seq_no_ret, _) = estimate_exact_activations_and_logits(
+        &spec,
+        &TrainingCheckpointSchedule::Mask(vec![true, true]),
+        ScheduleTrainShape {
+            seq_len: 512,
+            batch: 2,
+            dpo: DpoMemoryMode::Sequential {
+                chosen_seq_len: 256,
+                rejected_seq_len: 512,
+                retained_grad_bytes: 0,
+                needs_online_ref: false,
+            },
+        },
+    );
+    assert_eq!(dpo_seq_cached, dpo_seq_no_ret + (16 << 20));
+    let _ = (legacy_phantom_square_4096, estimate_memory_for_schedule);
 }

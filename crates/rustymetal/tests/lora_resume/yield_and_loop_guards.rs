@@ -151,6 +151,7 @@ fn yield_resume_0_4_8_12_zero_ulp_for_lora_w0_w005_and_dpo_auto_ref_cache() {
                 next_example_idx: cur_next,
                 dataset_len: examples.len(),
                 schedule: sched,
+                train_plan: None,
             };
             tr.save_checkpoint(&ckpt_dir, &m, &meta).unwrap();
             resume_from = Some(ckpt_dir.as_path());
@@ -263,6 +264,7 @@ fn yield_resume_0_4_8_12_zero_ulp_for_lora_w0_w005_and_dpo_auto_ref_cache() {
             next_example_idx: cur_next,
             dataset_len: pairs.len(),
             schedule: dpo_sched,
+            train_plan: None,
         };
         tr.save_checkpoint(&dpo_out, &m, &meta).unwrap();
         dpo_resume = Some(dpo_out.as_path());

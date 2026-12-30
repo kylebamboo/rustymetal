@@ -10,8 +10,8 @@ use std::path::Path;
 
 pub mod calibrate;
 pub mod fingerprint;
-mod gguf_headers;
-mod headers;
+pub(crate) mod gguf_headers;
+pub(crate) mod headers;
 pub mod profile_store;
 mod tune_profile;
 mod caps;

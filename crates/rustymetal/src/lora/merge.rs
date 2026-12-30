@@ -3,8 +3,17 @@
 
 mod inspect;
 mod patch;
+mod training_memory;
 
-pub use inspect::{LoraMemoryEstimate, TrainShape, estimate_memory, estimate_memory_for};
+pub use inspect::{
+    LoraMemoryEstimate, TrainShape, estimate_memory, estimate_memory_for,
+    estimate_memory_for_schedule,
+};
+pub use training_memory::{
+    DpoMemoryMode, ScheduleTrainShape, TrainingMemorySpec, attn_vjp_scratch_bytes,
+    checkpoint_boundary_bytes, chunked_logit_bytes, estimate_exact_activations_and_logits,
+    layer_live_tape_bytes, single_side_exact_activation_bytes,
+};
 
 use super::Module;
 use super::adapter::{LoraAdapter, LoraLayer, is_installed};

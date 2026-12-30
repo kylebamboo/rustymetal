@@ -47,7 +47,7 @@ pub(crate) fn stop_grad(x: &Array) -> Result<Array> {
 /// thread-local shared/override adapter (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1,
 /// `docs/FP_CONTRACT_EXTENT.md`).
 pub(crate) fn enabled(model: &LlamaModel) -> bool {
-    model.checkpoint_every > 0
+    model.checkpoint_schedule_active()
         && (model.adapter.is_some() || model.has_extent_trainable_leaves())
         && crate::grad::is_tracing()
         && !matches!(model.active_adapter(), crate::lora::ActiveAdapter::Shared(..))
@@ -240,6 +240,9 @@ impl LlamaModel {
     /// Fail-closed upfront check that `self` supports activation-checkpoint replay (architecture
     /// capability, non-multimodal, and no `Experts::Offloaded` layers).
     pub(crate) fn check_replay_supported(&self) -> Result<()> {
+        if self.checkpoint_mask.is_some() {
+            self.validate_checkpoint_schedule()?;
+        }
         if !self.arch_caps().surgery.supports_grad_checkpoint || self.media.is_some() {
             return Err(Error::Unsupported("activation checkpoint replay is not supported on this architecture".into()));
         }
@@ -330,8 +333,9 @@ impl LlamaModel {
             wsp_mutated: self.wsp_mutated,
             wsp_patch_digest: self.wsp_patch_digest,
             wsp_edit_epoch: self.wsp_edit_epoch,
-            // Replays are forward-only and never traced; keep the flag off defensively.
+            // Replays are forward-only and never traced; keep both schedule fields off defensively.
             checkpoint_every: 0,
+            checkpoint_mask: None,
         })
     }
 }
@@ -635,7 +639,24 @@ pub(crate) fn hidden_nanbeige_with_aux(
 /// `[lo, hi)` is replayed from its input residual and registered as a custom VJP, then the final
 /// residual is reshaped to `[b * t, hidden]`.
 pub(crate) fn hidden_generic(model: &LlamaModel, mut x: Array, env: &GenericEnv, n: usize) -> Result<Array> {
+    model.validate_checkpoint_schedule()?;
     model.check_replay_supported()?;
+    if let Some(mask) = model.checkpoint_mask.as_deref() {
+        for (i, &selected) in mask.iter().enumerate() {
+            if selected {
+                let x_in = x;
+                let xc = generic_layer(model, env, &x_in, i, false)?;
+                let env_c = env.clone();
+                register_chunk(model, i, i + 1, &x_in, &xc, move |snap, xin| {
+                    generic_layer(snap, &env_c, xin, i, false)
+                })?;
+                x = xc;
+            } else {
+                x = generic_layer(model, env, &x, i, false)?;
+            }
+        }
+        return x.try_reshape(&[env.b * env.t, model.config.hidden_size]);
+    }
     let every = model.checkpoint_every.max(1);
     let mut lo = 0;
     while lo < n {

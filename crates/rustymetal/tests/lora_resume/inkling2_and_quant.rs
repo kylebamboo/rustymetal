@@ -278,6 +278,7 @@ fn t2_inkling2_loop_lr_scaling_bits_and_split_equals_contiguous() {
                 next_example_idx: next1,
                 dataset_len: examples.len(),
                 schedule: sched,
+                train_plan: None,
             };
             tr1.save_checkpoint(&ckpt_dir, &m1, &meta1).unwrap();
 

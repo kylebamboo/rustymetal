@@ -220,6 +220,63 @@ The two-pass fixture checks loss and gradient bits for intervals `0`, `1`, and `
 LoRA dropout. The trainer uses the same side-first reduction tree with or without replay on
 looped Nanbeige (§4).
 
+### 1.4 Selective Per-Layer Activation Checkpointing (`LlamaModel::checkpoint_mask`)
+
+`LlamaModel::checkpoint_mask: Option<Vec<bool>>` enables partial per-layer activation
+checkpointing on proven Exact stacks without changing any arithmetic:
+
+- **Schedule representation & active predicate:** `None` uses the legacy `checkpoint_every`
+  interval. `Some(mask)` requires `mask.len() == num_layers` and `checkpoint_every == 0`
+  (overriding only the implicit `checkpoint_every = 1` implied by `--low-mem`). A checkpoint
+  schedule is **active** iff `mask.iter().any(|&b| b)` (for `Some`) or `checkpoint_every > 0`
+  (for `None`). Replay additionally requires tracing (`grad::is_tracing()`), uncached forward,
+  an installed model-owned adapter or open-extent trainable leaves, no thread-local shared adapter
+  override (`ActiveAdapter::Shared`), no Gemma 4 tap, and full generic depth. All-false
+  `Some([false; L])` executes the exact interval-`0` live route; all-true `Some([true; L])`
+  matches `checkpoint_every = 1` bit-for-bit.
+- **Admitted Slice-1 stacks:** HF/GGUF `llama`, `qwen2`, `qwen3` (single-pass, standard attention,
+  dense FFN) and resident HF/GGUF Gemma 4 text (dense or routed MoE FFN, zero PLE, zero shared KV,
+  no media replay, no offload). Validated via both bounded pre-mapping header inspection and
+  post-load topology recheck. Any other architecture or configuration is refused fail-closed with
+  `<command>: selective activation checkpointing is unsupported for this model` (`exit 2`),
+  including explicit `--checkpoint-layers 0`, leaving legacy `--checkpoint-every` untouched on
+  those models.
+- **Deterministic topology ordering:** `--checkpoint-layers N` (`0..=L`) and startup `--autotune`
+  sort physical layers by `(is_swa /* Global=false first */, Reverse(head_dim), physical_idx)`
+  and set the first `N` layers to `true` (uniform generic stacks sort by ascending physical index).
+- **Singleton replay invariant & 3 guard fixes:** Walking ascending physical index `i in 0..L`,
+  each layer runs the identical Exact helper (`generic_layer(..., false)` or `gemma4_layer`);
+  `register_chunk(model, i, i + 1, ...)` is registered **only** when `mask[i] == true`, while
+  `mask[i] == false` stays traced live on the autograd tape. Residual cuts, leaf/master order,
+  casts, reverse-layer roots, and Philox dropout snapshots are preserved verbatim.
+  `checkpoint_mask` is cleared and restored alongside `checkpoint_every` in
+  `LlamaModel::replay_snapshot` (`src/checkpoint.rs`), `AttachedRefGuard` (`src/dpo/loss.rs`),
+  and `extent::trainer` (`src/extent/trainer.rs`).
+- **0-ULP Exact parity:** At fixed batch, width, padding, accumulation, refs, and Philox seed/step,
+  every empty, singleton, partial, and full mask matches intervals `0` and `1` (and `CPU == GPU`)
+  at **0-ULP** (`to_bits()`, raw bits including signed zero) across loss, stats, gradients, and
+  updated adapter/AdamW state.
+
+### 1.5 Mask-Aware Phase B Preflight & 256-Row VJP Scratch Billing
+
+On proven Exact decoder stacks, `lora::merge::inspect` (`estimate_memory_for` and its mask-aware
+schedule form) replaces the phantom per-layer `L * B * T * T * 4` square `attn_mask` charge with
+the actual `ATTN_BWD_CHUNK_ROWS = 256` tile geometry from `grad_attention::key_range`:
+
+- **Attention VJP tile scratch:** For each physical layer `i` with query heads `H_q`, KV heads
+  `H_kv`, head dim `D_h`, and `AttnMask::Causal { offset: 0, window }`, take the tile maximum over
+  query chunks `[lo, hi)` (`hi - lo <= 256`) of one score plane `4 * B * H_q * (hi - lo) * (khi - klo)`
+  (where Global reaches `T` and SWA includes its 256-aligned prefix), reserve concurrently live
+  score/softmax/`dS` planes, small single-tile eager bias when `T <= 256`, Q/K/V, FP32 key folds,
+  and chunked logits (`LOSS_CHUNK_ROWS * vocab * 20`).
+- **Mixed selective tape:** `sum(unselected layer live tape) + sum(selected in/out residual boundaries covering F32 carry) + max(selected singleton replay tape)` (with zero replay charge for an all-false mask), using per-layer Q/KV, SWA, activation dtype, and dense/routed FFN geometry with saturating arithmetic.
+- **DPO joint vs sequential billing:** Reuses `dpo::trainer::requires_sequential_backward`'s
+  schedule facts: joint bills both live sides together; sequential bills
+  `max(single-side replay/tape + retained first-side grads, untraced pair/ref/objective peak)`.
+  Forward widths use padded batch token width (`max_tokens - 1`, DPO chosen/rejected independently).
+  Specialized architectures (Inkling 2, Qwen4 with PLE residency and 84 GiB cap) keep their
+  documented accounting untouched.
+
 ## 2. Query-Row Chunked `Prim::Attention` VJP
 
 `grad::rule` for `Prim::Attention { scale_bits, mask }` delegates to
@@ -342,9 +399,13 @@ be live while the other's runs). The preference-loss scalars (`r_w`, `r_l`, the 
 `sum`) are evaluated on the two reduced `[batch]` row vectors exactly as before.
 
 **Sequential trainer backward.** `DpoTrainer::eval_batch_grad` selects this path via
-`requires_sequential_backward(model)` when `checkpoint_every > 0`, `nanbeige.loops > 1`, or
-`inkling2.config.loop_cfg.num_passes > 1`. It keeps
-only **one** sequence's `L` checkpoint boundaries live at a time:
+`requires_sequential_backward(model)` when the checkpoint schedule is active (any `true` bit in
+`checkpoint_mask`, or legacy `checkpoint_every > 0`), `nanbeige.loops > 1`, or
+`inkling2.config.loop_cfg.num_passes > 1`. Partial masks always select sequential backward; an
+all-false mask matches interval `0`. Selective activation checkpointing with a positive mask or
+`--autotune` (including restored plans) requires a frozen `lm_head`; trainable `lm_head` is
+refused with `dpo-train: selective activation checkpointing requires a frozen lm_head` (`exit 2`).
+Sequential backward keeps only **one** sequence's `L` checkpoint boundaries live at a time:
 
 1. forward-only `pair_nll_sums` (no tracing, no boundaries saved) + `eval(&[&nll_w, &nll_l])`;
 2. `value_and_grad` of `terms_from_nlls` with respect to `[nll_w, nll_l]` alone, giving
@@ -407,7 +468,18 @@ count. `4x1` here is four `accumulate` calls of one sequence (or one micro-batch
 
 - `--checkpoint-every N` (non-negative integer, default `0`) sets `LlamaModel::checkpoint_every`.
 - `--grad-checkpoint` is a flag that requests `checkpoint_every = 1`.
-- `--low-mem` (buffer pool cap) also implies `checkpoint_every = 1`.
+- `--checkpoint-layers N` (`0..=L`, `0` = all-false) sets `LlamaModel::checkpoint_mask` in
+  deterministic topology order `(is_swa, Reverse(head_dim), physical_idx)` on admitted Slice-1
+  stacks (mutually exclusive with `--checkpoint-every`, `--grad-checkpoint`, and `--preflight-only`).
+- `--autotune`, `--recalibrate`, `--mem-budget BYTES` (`>= 1M`), and `--no-autotune` /
+  `--no-tune-profile` run or bypass the read-only Mode-A startup probe (Phase B monotone floor
+  calibration + up to 3 full-width Phase C finalists, `94%` projected / `95%` live / `256 MiB`
+  swap-growth ceilings, cached atomically in `$XDG_CACHE_HOME/rustymetal/profiles/train-<sha256>.json`).
+  Probe execution never calls `update()`/`opt.step()`, never mutates `dropout_step` or ref caches,
+  and selects a plan that runs bit-identically (`0-ULP`) to the equivalent static flags.
+- `--low-mem` (buffer pool cap) also implies `checkpoint_every = 1` in legacy interval mode;
+  `--checkpoint-layers`, `--autotune`/`--recalibrate`, and modern `--resume` override only that
+  implied interval while keeping the `256 MiB` pool cap.
 - An explicit `--checkpoint-every N` (including `0`) always wins over the `--grad-checkpoint` /
   `--low-mem` default. Resolution order: `explicit(N)` if seen, else `1` if
   `--grad-checkpoint || --low-mem`, else `0`.

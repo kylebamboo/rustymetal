@@ -37,10 +37,17 @@ warning and refuse resume onto a WSP-patched model. Use `--init-adapter` to warm
 across different WSP overlays. Routed-expert column and low-rank edits in JSON overlays require `--allow-routed-experts` with
 `--wsp-patch`. See [WSP replay](CLI_WSP.md#routed-expert-edits-and-replay).
 
-Use the same activation checkpoint interval across invocations. The CLI resolves
-`--checkpoint-every`, `--grad-checkpoint`, and `--low-mem` on each run and does not store the
-interval in `trainer_state.json`. A checkpoint created with external training data requires
-`--data` on resume. The CLI rejects resume when `completed_steps == lr_schedule.total_steps`.
+Modern (`T3+`) CLI checkpoints persist the consumed activation checkpointing schedule in
+`trainer_state.json` (`train_plan`, bound into `checkpoint_id`) across final, cooperative-yield,
+depth-guard, signal, and T1 periodic (`checkpoints/step-DDDDDD/`) saves. On `--resume`, the CLI
+validates `trainer_state.json` pre-mapping (before `Gguf::open*` / `LlamaModel::load`), restores
+the saved schedule alongside `adapter.install_into(model)` with zero training-cache or probe I/O,
+and refuses mismatched explicit CLI training settings (`exit 2`). Legacy `version: 1` checkpoints
+that omit `train_plan` (`None`) continue to resolve `--checkpoint-every` / `--grad-checkpoint` /
+`--low-mem` on each run, refuse `--checkpoint-layers` on `--resume` (`exit 2`), and produce
+byte-for-byte identical `save -> load -> save` output (zero extra `checkpoint_id` bytes). A
+checkpoint created with external training data requires `--data` on resume. The CLI rejects resume
+when `completed_steps == lr_schedule.total_steps`.
 
 ## 2. State Crossing a Slice Boundary
 
@@ -100,6 +107,20 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
      Validated fail-closed (`Error::Format`) when present as non-null, and explicitly excluded from
      `checkpoint_id` so identical mathematical states share the exact same `checkpoint_id` regardless
      of save trigger.
+   - `train_plan` (optional, in `OPT_TOP_KEYS`, sorts before `uses_external_data`): consumed-only
+     checkpoint schedule with exact keys `["checkpoint_every", "ckpt_mask", "ckpt_mode"]`
+     (extra/missing/invalid types or null combinations fail closed with `Error::Format`):
+     - `Interval`: `{"checkpoint_every": N, "ckpt_mask": null, "ckpt_mode": "interval"}` (`N >= 0`).
+     - `Mask`: `{"checkpoint_every": null, "ckpt_mask": [bool; L], "ckpt_mode": "mask"}`
+       (`L == num_layers >= 1`).
+     `batch` and `accum` remain top-level only (never duplicated inside `train_plan`).
+     Absent in legacy `version: 1` manifests (`None`, omitted on library `save -> load -> save`
+     with `0` bytes appended to `checkpoint_id`). Always emitted (`Some(active_plan)`) by T3+ CLI
+     saves (including T1 periodic, depth-guard, yield `exit 75`, and final saves). When `Some`,
+     `checkpoint_id` appends domain-separated `update_len_prefixed(b"train_plan")` followed by
+     `0u8, u64_le(N)` (Interval) or `1u8, u64_le(L), [u8; L]` (Mask in physical layer order), so
+     stripping, injecting, or bit-flipping `train_plan` fails `checkpoint_id` verification before
+     `optimizer_state.safetensors` is opened.
    - `adamw`: `b1_bits`, `b2_bits`, `eps_bits`, `weight_decay_bits`, `loraplus_lr_ratio_bits`,
      `lr_mults_bits`, `wd_mults_bits` (re-derived from `param_lr_mults_for_model` / `param_wd_mults`
      and bit-asserted on resume).
@@ -153,15 +174,21 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     If an apply can have written weights and fails outside a snapshot, the session loses edit
     lineage. With a snapshot, the session records the earliest failed frame depth to recover
     when a weight or op rollback crosses that depth.
-- **Pre-load creation flags & resume preflight (`lora_train.rs`, `checkpoint/mod.rs`, `checkpoint/fs.rs`):**
+- **Pre-load creation flags, `train_plan` & resume preflight (`lora_train.rs`, `dpo_train.rs`, `checkpoint/mod.rs`, `checkpoint/fs.rs`):**
   `CREATION_FLAGS` (20 flags, including `--experts` and `--expert-mask`) are refused pre-load
   with `--resume` or `--init-adapter`. Full training resume calls `peek_trainer_state` /
-  `check_required_files`, requiring all four checkpoint files (`trainer_state.json`,
-  `optimizer_state.safetensors`, `adapter_config.json`, `adapter_model.safetensors`), and
-  `load_trainer_checkpoint` enforces `routed::check_training_mode` (requiring `ExecMode::Exact`
-  for Qwen4 routed-expert adapters). For Qwen4 `--preflight-only` memory estimation with `--resume`,
-  `peek_trainer_state_metadata` validates directory safety and reads bounded `trainer_state.json`
-  (allowing completed schedules) without requiring `optimizer_state.safetensors`.
+  `check_required_files` **before** `Gguf::open*` / `LlamaModel::load` (requiring all four files
+  and checking CLI-vs-saved `train_plan` / `batch` / `accum` consistency pre-mapping with zero
+  training-cache syscalls). Save validates that `meta.train_plan` (when `Some`) matches
+  `model.(checkpoint_every, checkpoint_mask)` and `L == num_layers` before touching `--out`.
+  Resume validates `L == num_layers`, architecture eligibility, deterministic mask ordering for
+  explicit `--checkpoint-layers N`, DPO frozen `lm_head`, and `routed::check_training_mode`
+  before mutating `model`, then installs `(checkpoint_every, checkpoint_mask)` atomically
+  alongside `adapter.install_into(model)`. For `--preflight-only --resume` in both trainers,
+  `peek_trainer_state_metadata` reads bounded `trainer_state.json` (allowing completed schedules)
+  without mapping weights or requiring `optimizer_state.safetensors` and feeds the saved schedule
+  into mask-aware Phase B memory accounting. `save_dpo_ref_meta_atomic` uses checked atomic
+  staging (`create_new | O_NOFOLLOW`, `(dev, ino)` verification, file + parent-dir `sync_all()`).
 - **`--init-adapter DIR`:** Loads adapter weights only via `LoraAdapter::load_into` with fresh
   `AdamW` (`t = 0`, `m = v = 0`, `dropout_step = 0`, `next = 0`), ignores trainer sidecars, and
   unlinks stale sidecars from `--out` after committing the new PEFT files when trainer-state
@@ -323,6 +350,10 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     normal-`finish` vs `Drop`-discard and `(dev, ino)` `KernelTraceFile` cleanup, pre-yield
     `run_end` + trace finalization before `exit 75`, and pre-load fail-closed CLI / bounded
     discovery overlap matrix.
+  - T10 (`train_plan.rs`): `SavedTrainPlan` v1 identity (`train_plan` strip/inject/flip ->
+    `checkpoint_id mismatch` before opening `optimizer_state.safetensors`), byte-identical legacy
+    `None` `save -> load -> save`, `0-ULP` `--autotune` vs static plan parity, and T1 periodic /
+    yield `exit 75` fork-resume with persisted selective masks across both trainers.
 - `crates/rustymetal/tests/cli_suite/` (`lora_resume.rs`): pre-load CLI flag refusals +
   end-to-end `lora-train` `2x2` vs `1x4` CLI parity, `--wsp-patch` split/resume/refusal/warm-start
   lifecycle, and sidecar lifecycle.

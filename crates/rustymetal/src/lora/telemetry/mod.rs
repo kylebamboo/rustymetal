@@ -10,8 +10,8 @@ pub mod trace;
 mod tests;
 
 pub use jsonl::{
-    CheckpointWriteEvent, DpoMicroBatchFields, MicroBatchEvent, OptStepEvent, RunEndEvent,
-    RunStartEvent, TELEMETRY_SCHEMA_VERSION, TelemetryJsonlWriter, unix_time_ms,
+    AutoProbeEvent, CheckpointWriteEvent, DpoMicroBatchFields, MicroBatchEvent, OptStepEvent,
+    RunEndEvent, RunStartEvent, TELEMETRY_SCHEMA_VERSION, TelemetryJsonlWriter, unix_time_ms,
 };
 pub use paths::{
     checkpoint_written_bytes, normalize_resolved_path, paths_overlap, same_file_identity,
@@ -320,6 +320,17 @@ impl TrainingTelemetrySession<File, File> {
         cfg: &TelemetryCliConfig,
         run_start: &RunStartEvent,
     ) -> Result<Self> {
+        Self::start_file_with_auto_probe(cmd, cfg, None, run_start)
+    }
+
+    /// Like [`Self::start_file`], emitting an optional `auto_probe` event immediately before
+    /// `run_start` (outside `pure_train_ms`).
+    pub fn start_file_with_auto_probe(
+        cmd: &str,
+        cfg: &TelemetryCliConfig,
+        auto_probe: Option<&AutoProbeEvent>,
+        run_start: &RunStartEvent,
+    ) -> Result<Self> {
         let mut jsonl = cfg
             .telemetry_jsonl
             .as_deref()
@@ -341,6 +352,9 @@ impl TrainingTelemetrySession<File, File> {
             })
             .transpose()?;
         if let Some(jw) = &mut jsonl {
+            if let Some(ap) = auto_probe {
+                jw.write_auto_probe(ap)?;
+            }
             jw.write_run_start(run_start)?;
         }
         Ok(Self {

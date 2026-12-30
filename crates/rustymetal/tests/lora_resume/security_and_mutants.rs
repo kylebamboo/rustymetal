@@ -61,6 +61,7 @@ fn t5_seven_non_equivalent_mutants_diverge_from_contiguous() {
             next_example_idx: next,
             dataset_len: examples.len(),
             schedule: sched,
+            train_plan: None,
         };
         tr.save_checkpoint(&ckpt, &m, &meta).unwrap();
     }
@@ -223,6 +224,7 @@ fn t5_security_tamper_and_fail_closed_matrix() {
         next_example_idx: next,
         dataset_len: examples.len(),
         schedule: sched,
+        train_plan: None,
     };
     tr_save.save_checkpoint(&good_dir, &m_save, &meta).unwrap();
 

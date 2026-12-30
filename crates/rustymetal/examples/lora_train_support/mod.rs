@@ -3,115 +3,37 @@
 mod ckpt;
 pub(super) mod loop_guard;
 mod memory_trace;
+mod probe_runner;
+mod setup;
 mod train_loop;
 pub(super) mod yield_ctl;
 
-use super::{phase_b_need, resolve_checkpoint_every, usage};
+use probe_runner::{estimate_detached_width_lora, run_lora_autotune};
+pub(super) use setup::{ExpertSelection, parse_expert_selection};
+use setup::{encode_dataset, pad_token_id, parse_layers};
+use super::{phase_b_need, phase_b_need_for_schedule, resolve_checkpoint_every, usage};
+use rustymetal::lora::train_probe::{TrainPlanCliConfig, run_detached_resume_preflight};
 use ckpt::LoraCheckpointCtx;
 use memory_trace::TrainingMemoryTrace;
-use rustymetal::dpo::chat::{ChatDelimiters, LoraRow, parse_lora_jsonl};
 use rustymetal::dpo::ref_cache::model_and_tokenizer_sha256;
 use rustymetal::lora::checkpoint::{
-    PeriodicCheckpointConfig, ResumeExpectations, SaveReason, dataset_sha256, peek_trainer_state,
+    PeriodicCheckpointConfig, ResumeExpectations, SaveReason, SavedTrainPlan, dataset_sha256,
     peek_trainer_state_metadata,
 };
 use rustymetal::lora::telemetry::{
     RunStartEvent, TelemetryCliConfig, TrainingTelemetrySession, unix_time_ms,
 };
 use rustymetal::lora::{
-    DeltaNormClamp, Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, TrainShape, estimate_memory_for,
-    save_merged_checkpoint,
+    DeltaNormClamp, DpoMemoryMode, Ia3Config, LoraAdapter, LoraConfig, LoraTrainer,
+    ScheduleTrainShape, estimate_memory_for_schedule, save_merged_checkpoint,
 };
 use train_loop::{TrainLoopCtx, run_train_loop};
-use rustymetal::nn::LlamaModel;
+use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{Device, Dtype, Error, Result};
 use std::path::Path;
 use std::time::Instant;
-
-const BUILTIN: [(&str, &str); 3] = [
-    ("What is the capital of the moon base Artemis?", "The capital of Artemis is Shackleton Station."),
-    ("What colour is the sky on Kepler-22b?", "On Kepler-22b the sky is pale green."),
-    ("Who built the first bit-exact runtime?", "It was built one reference op at a time."),
-];
-
-fn parse_layers(spec: &str, num_layers: usize) -> std::result::Result<Vec<usize>, String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = vec![];
-    for part in spec.split(',') {
-        let p = part.trim();
-        if p.is_empty() {
-            return Err(format!("empty entry in --layers {spec:?}"));
-        }
-        if let Some((a, b)) = p.split_once("..") {
-            let lo: usize = a.trim().parse().map_err(|_| format!("invalid layer start {a:?}"))?;
-            let hi: usize = b.trim().parse().map_err(|_| format!("invalid layer end {b:?}"))?;
-            if lo >= hi {
-                return Err(format!("empty layer range {p:?}"));
-            }
-            if hi > num_layers {
-                return Err(format!("layer range {p:?} exceeds model's {num_layers} layers"));
-            }
-            for i in lo..hi {
-                if seen.insert(i) {
-                    out.push(i);
-                }
-            }
-        } else {
-            let i: usize = p.parse().map_err(|_| format!("invalid layer index {p:?}"))?;
-            if i >= num_layers {
-                return Err(format!("layer index {i} >= model's {num_layers} layers"));
-            }
-            if seen.insert(i) {
-                out.push(i);
-            }
-        }
-    }
-    Ok(out)
-}
-
-type EncodedDataset = (Vec<(Vec<u32>, Vec<bool>)>, ChatDelimiters);
-
-fn encode_dataset(
-    tok: &Tokenizer,
-    data: &Option<String>,
-    raw_mode: bool,
-    no_append_eos: bool,
-) -> Result<EncodedDataset> {
-    let (source, rows): (&str, Vec<LoraRow>) = match data {
-        None => (
-            "<builtin>",
-            BUILTIN
-                .iter()
-                .map(|(p, r)| LoraRow {
-                    prompt: (*p).to_string(),
-                    response: (*r).to_string(),
-                    append_eos: None,
-                })
-                .collect(),
-        ),
-        Some(f) => {
-            let text = std::fs::read_to_string(f).map_err(|e| Error::Io(format!("{f}: {e}")))?;
-            (f.as_str(), parse_lora_jsonl(&text, f)?)
-        }
-    };
-    let delim = if raw_mode { ChatDelimiters::raw() } else { ChatDelimiters::detect(tok)? };
-    let examples = rows
-        .iter()
-        .enumerate()
-        .map(|(idx, row)| delim.encode_lora_row(tok, row, !no_append_eos, source, idx + 1))
-        .collect::<Result<Vec<_>>>()?;
-    Ok((examples, delim))
-}
-
-fn pad_token_id(tok: &Tokenizer, vocab_size: usize) -> u32 {
-    ["<|endoftext|>", "<|end_of_text|>", "<|eot|>", "<｜end▁of▁sentence｜>"]
-        .iter()
-        .find_map(|t| tok.token_to_id(t))
-        .filter(|&id| (id as usize) < vocab_size)
-        .unwrap_or(0)
-}
 
 pub(super) struct Args {
     pub(super) cfg: LoraConfig,
@@ -159,6 +81,7 @@ pub(super) struct Args {
     pub(super) trace_peak_mem: bool,
     pub(super) grad_checkpoint: bool,
     pub(super) checkpoint_every: Option<usize>,
+    pub(super) train_plan_cli: TrainPlanCliConfig,
     pub(super) raw_mode: bool,
     pub(super) no_append_eos: bool,
 }
@@ -210,10 +133,12 @@ pub(super) fn run(args: Args) -> Result<()> {
         trace_peak_mem,
         grad_checkpoint,
         checkpoint_every,
+        train_plan_cli,
         raw_mode,
         no_append_eos,
     } = args;
-    let checkpoint_every = resolve_checkpoint_every(checkpoint_every, grad_checkpoint, low_mem);
+    let explicit_checkpoint_every = checkpoint_every;
+    let legacy_checkpoint_every = resolve_checkpoint_every(checkpoint_every, grad_checkpoint, low_mem);
     if low_mem {
         rustymetal::alloc::set_max_cached_bytes(256 << 20);
     }
@@ -228,6 +153,32 @@ pub(super) fn run(args: Args) -> Result<()> {
     if !gguf && !offload.is_default() {
         return Err(Error::InvalidArgument("lora-train: --ple and --offload require a GGUF model".into()));
     }
+    // Stage 2: pre-mapping --resume peek & CLI-vs-saved train_plan assertions (before opening weights).
+    let pre_resumed_state = if let Some(resume_dir) = resume.as_deref() {
+        Some(train_plan_cli.precheck_resume_state(
+            "lora-train",
+            false,
+            Path::new(resume_dir),
+            preflight_only,
+            data.is_some(),
+            batch_opt,
+            accum_opt,
+            explicit_checkpoint_every,
+            grad_checkpoint,
+        )?)
+    } else {
+        None
+    };
+    // Stage 3: bounded header-only topology pre-check (zero mmap).
+    let offload_active = !offload.is_default();
+    let _pre_topo = train_plan_cli.precheck_model_and_init_adapter(
+        "lora-train",
+        false,
+        path,
+        offload_active,
+        init_adapter.as_deref().map(Path::new),
+        pre_resumed_state.as_ref().and_then(|s| s.train_plan.as_ref()),
+    )?;
     loop_guard::precheck_loop_flags_from_path(&loop_depth_cfg, loop_aux_exit_weight, path)?;
     if let Some(wp) = wsp_patch.as_ref() {
         let header = gguf.then(|| rustymetal::gguf::Gguf::open_header_with_offload(path, device, &offload).ok()).flatten();
@@ -237,6 +188,28 @@ pub(super) fn run(args: Args) -> Result<()> {
         }
     }
     let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
+    if preflight_only
+        && let Some(ref st) = pre_resumed_state
+        && (!gguf || _pre_topo.as_ref().is_some_and(|t| t.selective_supported) || st.train_plan.is_some())
+    {
+        let w = estimate_detached_width_lora(
+            path,
+            data.as_deref(),
+            raw_mode || st.raw_mode,
+            no_append_eos || st.no_append_eos,
+        );
+        return run_detached_resume_preflight(
+            path,
+            offload_active,
+            st,
+            legacy_checkpoint_every,
+            false,
+            false,
+            (w, w),
+            &facts,
+            skip_preflight,
+        );
+    }
     let need_a = rustymetal::preflight::Need {
         base_weight_bytes: rustymetal::preflight::estimate_weight_bytes(path)?
             .saturating_mul(rustymetal::preflight::weight_multiplier()),
@@ -302,7 +275,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         };
         let (examples, _) = encode_dataset(&tok, &data, raw, no_eos)?;
         let max_seq = examples.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
-        let need = phase_b_need(&model, &adapter_cfg, checkpoint_every, max_seq, batch)?;
+        let need = phase_b_need(&model, &adapter_cfg, legacy_checkpoint_every, max_seq, batch)?;
         return rustymetal::preflight::run_with_facts(&need, &facts, skip_preflight, true);
     }
     if save_merged.is_some() && !model.is_dense_float() {
@@ -330,7 +303,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         effective_raw,
         effective_no_eos,
         effective_peft_experts,
-        batch,
+        mut batch,
         accum,
         start_step,
         total_steps,
@@ -338,10 +311,9 @@ pub(super) fn run(args: Args) -> Result<()> {
         digests,
     ) = if let Some(resume_dir) = &resume {
         let rdir = Path::new(resume_dir);
-        let peeked = peek_trainer_state(rdir, false)?;
-        if peeked.uses_external_data && data.is_none() {
-            return Err(Error::InvalidArgument(format!("--resume: checkpoint in {resume_dir} requires --data <file>")));
-        }
+        let peeked = pre_resumed_state
+            .as_ref()
+            .ok_or_else(|| Error::Internal("missing pre-checked resume state".into()))?;
         let eff_raw = if raw_mode { true } else { peeked.raw_mode };
         let eff_no_eos = if no_append_eos { true } else { peeked.no_append_eos };
         memory.phase("dataset_encoding");
@@ -362,7 +334,14 @@ pub(super) fn run(args: Args) -> Result<()> {
         expect.min_lr = min_lr_opt;
         expect.warmup_steps = warmup_opt;
         expect.loraplus_lr_ratio = loraplus_opt;
+        expect.cli_cmd = Some("lora-train");
+        expect.expected_checkpoint_every =
+            explicit_checkpoint_every.or_else(|| grad_checkpoint.then_some(1));
+        expect.expected_checkpoint_layers = train_plan_cli.checkpoint_layers;
         let loaded = LoraTrainer::from_checkpoint(rdir, &mut model, &expect)?;
+        if loaded.state.train_plan.is_none() {
+            model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Interval(legacy_checkpoint_every))?;
+        }
         let total_steps = loaded.schedule.total_steps;
         (
             loaded.trainer,
@@ -426,7 +405,7 @@ pub(super) fn run(args: Args) -> Result<()> {
             if model.qwen4.is_some() {
                 let (examples, _) = encode_dataset(&tok, &data, raw_mode, no_append_eos)?;
                 let max_seq = examples.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
-                let need = phase_b_need(&model, &cfg, checkpoint_every, max_seq, batch)?;
+                let need = phase_b_need(&model, &cfg, legacy_checkpoint_every, max_seq, batch)?;
                 if preflight_only {
                     rustymetal::preflight::run_with_facts(&need, &facts, skip_preflight, true)?;
                     return Ok(());
@@ -492,8 +471,48 @@ pub(super) fn run(args: Args) -> Result<()> {
         ));
     }
     let max_seq = examples.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
-    let mem_est = estimate_memory_for(
-        &model, &active_cfg, checkpoint_every, TrainShape { seq_len: max_seq, batch, is_dpo: false },
+    let mut auto_probe_event = None;
+    if resume.is_none() {
+        if let Some(n_layers) = train_plan_cli.checkpoint_layers {
+            model.check_selective_checkpoint_supported(Some("lora-train"))?;
+            if n_layers > model.config.num_layers {
+                return Err(Error::InvalidArgument(
+                    "lora-train: --checkpoint-layers exceeds the model layer count".into(),
+                ));
+            }
+            let mask = model.deterministic_checkpoint_mask(n_layers)?;
+            model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Mask(mask))?;
+        } else if train_plan_cli.probe_enabled() {
+            model.check_selective_checkpoint_supported(Some("lora-train"))?;
+            let offload_label = format!("{:?}", offload.mode);
+            let (win_batch, win_mask, ev) = run_lora_autotune(
+                &mut model,
+                &trainer,
+                &active_cfg,
+                is_ia3,
+                path,
+                &offload_label,
+                low_mem,
+                max_seq,
+                batch_opt,
+                accum,
+                &train_plan_cli,
+                &facts,
+            )?;
+            batch = win_batch;
+            model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Mask(win_mask))?;
+            auto_probe_event = Some(ev);
+        } else {
+            model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Interval(legacy_checkpoint_every))?;
+        }
+    }
+    let active_schedule = model.training_checkpoint_schedule();
+    let active_plan = SavedTrainPlan::from_schedule(active_schedule.clone());
+    let mem_est = estimate_memory_for_schedule(
+        &model,
+        &active_cfg,
+        &active_schedule,
+        ScheduleTrainShape { seq_len: max_seq.saturating_sub(1).max(1), batch, dpo: DpoMemoryMode::None },
     )?;
     let mode_tag = if is_ia3 {
         "IA3"
@@ -512,7 +531,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         mem_est.base_summary,
         mem_est.base_weight_bytes as f64 / (1u64 << 30) as f64
     );
-    let need_b = phase_b_need(&model, &active_cfg, checkpoint_every, max_seq, batch)?;
+    let need_b = phase_b_need_for_schedule(&model, &active_cfg, &active_schedule, max_seq.saturating_sub(1).max(1), batch)?;
     rustymetal::preflight::run_with_facts(&need_b, &facts, skip_preflight, preflight_only)?;
     if preflight_only {
         return Ok(());
@@ -526,7 +545,6 @@ pub(super) fn run(args: Args) -> Result<()> {
         eprintln!("note: saving packed 3-D switch_mlp MoE expert adapters (pass --peft-experts for 2-D PEFT/Unsloth per-expert keys, or --targets attn)");
     }
 
-    model.checkpoint_every = checkpoint_every;
     let end_step = match max_steps_this_run {
         Some(k) => total_steps.min(start_step.saturating_add(k)),
         None => total_steps,
@@ -546,6 +564,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         accum,
         dataset_len: examples.len(),
         schedule: sched,
+        active_plan,
     };
     let run_start = RunStartEvent {
         ts_unix_ms: unix_time_ms(),
@@ -554,14 +573,19 @@ pub(super) fn run(args: Args) -> Result<()> {
         model: model_path.clone(),
         batch: batch as u64,
         accum: accum as u64,
-        checkpoint_every: checkpoint_every as u64,
+        checkpoint_every: model.checkpoint_every as u64,
         save_every: periodic_cfg.save_every,
         kernel_trace_active: telemetry_cfg.trace_kernels.is_some(),
         model_load_ms,
         adapter_init_ms,
         metal_post_load_bytes,
     };
-    let mut telemetry = TrainingTelemetrySession::start_file("lora-train", &telemetry_cfg, &run_start)?;
+    let mut telemetry = TrainingTelemetrySession::start_file_with_auto_probe(
+        "lora-train",
+        &telemetry_cfg,
+        auto_probe_event.as_ref(),
+        &run_start,
+    )?;
     if let Some(guard) = depth_guard.as_mut() {
         if start_step == 0 {
             memory.training("loop_depth_eval", 0, None);
@@ -638,68 +662,4 @@ pub(super) fn run(args: Args) -> Result<()> {
     }
     memory.finish();
     Ok(())
-}
-
-pub(super) enum ExpertSelection {
-    Indices(Vec<std::ops::RangeInclusive<usize>>),
-    Mask { count: usize, selected: Vec<usize> },
-}
-
-pub(super) fn parse_expert_selection(indices: Option<&str>, mask: Option<&str>) -> Result<Option<ExpertSelection>> {
-    if let Some(spec) = indices {
-        let index = |s: &str| s.trim().parse::<usize>().map_err(|_| {
-            Error::InvalidArgument(format!("lora-train: --experts invalid expert index {s:?}"))
-        });
-        let ranges = spec.split(',').map(|item| {
-            if let Some((start, end)) = item.split_once("..") {
-                let (start, end) = (index(start)?, index(end)?);
-                if start >= end {
-                    return Err(Error::InvalidArgument(format!("lora-train: --experts empty expert range {item:?}")));
-                }
-                Ok(start..=end - 1)
-            } else {
-                let i = index(item)?;
-                Ok(i..=i)
-            }
-        }).collect::<Result<Vec<_>>>()?;
-        return Ok(Some(ExpertSelection::Indices(ranges)));
-    }
-    let Some(path) = mask else { return Ok(None); };
-    let invalid_file = |e| Error::InvalidArgument(format!("lora-train: --expert-mask {path:?}: {e}"));
-    let raw = rustymetal::wsp::read_bounded_file(Path::new(path), 1 << 20).map_err(invalid_file)?;
-    let json = rustymetal::json::parse_bytes(&raw).map_err(|e| invalid_file(e.into()))?;
-    let invalid = || Error::InvalidArgument(
-        "lora-train: --expert-mask requires a JSON array of binary integers with at least one selected expert".into(),
-    );
-    let values = json.as_array().ok_or_else(invalid)?;
-    let mut selected = Vec::new();
-    for (i, value) in values.iter().enumerate() {
-        match value.as_u64() {
-            Some(0) => {}
-            Some(1) => selected.push(i),
-            _ => return Err(invalid()),
-        }
-    }
-    if selected.is_empty() { return Err(invalid()); }
-    Ok(Some(ExpertSelection::Mask { count: values.len(), selected }))
-}
-
-impl ExpertSelection {
-    fn resolve(self, count: usize) -> Result<Vec<usize>> {
-        match self {
-            Self::Indices(ranges) => {
-                if let Some(range) = ranges.iter().find(|r| *r.end() >= count) {
-                    return Err(Error::InvalidArgument(format!(
-                        "lora-train: --experts expert index {} out of range for {count} experts", range.end(),
-                    )));
-                }
-                let mut seen = std::collections::HashSet::new();
-                Ok(ranges.into_iter().flatten().filter(|&i| seen.insert(i)).collect())
-            }
-            Self::Mask { count: present, selected } if present == count => Ok(selected),
-            Self::Mask { count: present, .. } => Err(Error::InvalidArgument(format!(
-                "lora-train: --expert-mask has {present} entries for {count} experts",
-            ))),
-        }
-    }
 }

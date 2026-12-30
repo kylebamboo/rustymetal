@@ -196,6 +196,12 @@ impl LoraLayer {
         self.neg_b_cache.lock().ok().and_then(|g| g.as_ref().map(|(_, a)| a.clone()))
     }
 
+    pub(in crate::lora) fn clear_neg_b_cache(&self) {
+        if let Ok(mut g) = self.neg_b_cache.lock() {
+            *g = None;
+        }
+    }
+
     /// `-B`: during inference (`!grad::is_tracing()`) when `self.b` is a ready weight leaf,
     /// caches the `Array` keyed by a `Weak` to `self.b`'s node so `neg(B)` evaluates once on the
     /// first forward and is reused (`State::Ready`) on every subsequent token (eliminating

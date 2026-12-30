@@ -19,6 +19,8 @@
 //! so it acts as a constant, and no gradient flows through it (undetectable afterwards;
 //! do not evaluate inside `f`).
 
+pub(crate) use crate::grad_attention::{ATTN_BWD_CHUNK_ROWS, key_range};
+
 use crate::array::{Prim, ReduceOp, ViewKind};
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result, UnaryOp};
 use std::cell::{Cell, RefCell};

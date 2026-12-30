@@ -122,7 +122,7 @@ pub struct Report {
 }
 
 /// `n > (num/den) * limit` in exact integer arithmetic (no FP rounding).
-fn gt_frac(n: u64, limit: u64, num: u128, den: u128) -> bool {
+pub(crate) fn gt_frac(n: u64, limit: u64, num: u128, den: u128) -> bool {
     u128::from(n) * den > u128::from(limit) * num
 }
 
