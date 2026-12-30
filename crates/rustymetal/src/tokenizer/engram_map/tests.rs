@@ -122,6 +122,21 @@ fn decode_lossy_byte_level_charges_each_utf8_span() -> TestResult {
 }
 
 #[test]
+fn decode_replace_pattern_length_and_work_budget() -> TestResult {
+    use decoder::DecoderStep::Replace;
+    for (pattern, expected) in [("éé", "éa"), ("éa", "xyz"), ("éb", "éa")] {
+        let steps = [Replace {
+            pattern,
+            content: "xyz",
+        }];
+        assert_eq!(decode_with_limits("éa", false, &steps, 3, 6)?, expected);
+        assert!(matches!(decode_with_limits("éa", false, &steps, 3, 5),
+            Err(Error::Format(m)) if m == "tokenizer.json: Engram decoder cumulative byte limit exceeded"));
+    }
+    Ok(())
+}
+
+#[test]
 fn decode_expansion_doubling_aggregate_and_exact_budget_limits() -> TestResult {
     use decoder::DecoderStep::{Fuse, Replace};
     let chain = [Replace {

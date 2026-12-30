@@ -264,6 +264,10 @@ fn replace_literal(
     if pattern.is_empty() {
         return Err(fmt_err(EMPTY_REPLACE));
     }
+    // Search setup scans the pattern even when it cannot fit in the token.
+    if pattern.len() > text.len() {
+        return Ok(None);
+    }
     let count = text.matches(pattern).count();
     if count == 0 {
         return Ok(None);
