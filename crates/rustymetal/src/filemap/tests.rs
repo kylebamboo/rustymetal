@@ -244,8 +244,10 @@ fn finish_read_zero_clone_alignment_immutability_and_drop_order() {
             assert!(!arr.is_mapped_weight());
             assert!(!arr.donatable(1, 2));
             let expected_u32: Vec<u32> = payload[data_start..data_start + tensor_bytes]
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
                 .collect();
             assert_eq!(arr.to_bits().unwrap(), expected_u32);
             if expect_zero_shift {
