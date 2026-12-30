@@ -589,26 +589,19 @@ pub(in crate::serve) fn step_ready_decode_batch_paged(
         if let Some(cap) = paged.pool.max_swa_append_tokens() {
             rem_budget = rem_budget.min(cap.saturating_sub(1));
         }
-        let forced_run = if rem_budget > 0
-            && act.job.stop_strings.is_empty()
-            && let (Some(gs), Some(trie)) = (act.grammar_session.as_ref(), st.vocab_trie.as_ref())
-        {
-            match gs.peek_forced_run(trie, rem_budget) {
-                Ok(run) => run,
-                Err(e) => {
-                    fail_paged_slot_error(
-                        ctx.sched,
-                        paged,
-                        &mut st.slots[idx],
-                        act.job.req_id,
-                        &act.job.tx,
-                        &e,
-                    );
-                    continue;
-                }
+        let forced_run = match act.forced_run(st.vocab_trie.as_ref(), rem_budget) {
+            Ok(run) => run,
+            Err(e) => {
+                fail_paged_slot_error(
+                    ctx.sched,
+                    paged,
+                    &mut st.slots[idx],
+                    act.job.req_id,
+                    &act.job.tx,
+                    &e,
+                );
+                continue;
             }
-        } else {
-            Vec::new()
         };
         st.slots[idx].active = Some(act);
         ready_decode.push(PagedReadySlot { idx, sampled, forced_run });

@@ -492,3 +492,56 @@ pub fn precheck_paged_admission_cli(
     )
     .map_err(exit_on_cli)
 }
+
+#[cfg(test)]
+mod tests;
+
+pub(super) fn resolve_loop_guard_cli(
+    flags: rustymetal::serve::loop_guard::LoopGuardFlags, embeddings: bool, router_file: bool,
+    single_model: Option<&str>, multi_models: &[String],
+) -> Option<rustymetal::serve::loop_guard::LoopGuardConfig> {
+    use rustymetal::serve::loop_guard::ENCODER_REFUSAL;
+    use std::path::Path;
+    let refuse = |message: &str| -> ! {
+        eprintln!("{message}");
+        std::process::exit(2);
+    };
+    if router_file {
+        return None;
+    }
+    let guard = flags.resolve(embeddings).unwrap_or_else(|message| refuse(&message));
+    if guard.is_some()
+        && (single_model.is_some_and(|path| rustymetal::encoder::is_encoder_path(Path::new(path)))
+            || multi_models.iter().any(|spec| {
+                let (_, path, _) = rustymetal::serve::parse_model_spec(spec);
+                rustymetal::encoder::is_encoder_path(Path::new(&path))
+            }))
+    {
+        refuse(ENCODER_REFUSAL);
+    }
+    guard
+}
+
+pub(super) fn check_loop_passes_startup(path: &std::path::Path, cfg: &rustymetal::serve::ServeConfig) {
+    if let Some(p) = cfg.loop_passes {
+        let check = if rustymetal::encoder::is_encoder_path(path) {
+            rustymetal::serve::refuse_decoder_options(cfg)
+        } else {
+            rustymetal::nn::precheck_loop_passes_path(path, p)
+        };
+        if let Err(rustymetal::Error::InvalidArgument(msg) | rustymetal::Error::Unsupported(msg)) = check {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    }
+}
+
+
+pub(super) fn check_models_config_flags(seen_flags: &[String]) {
+    if let Err(rustymetal::Error::InvalidArgument(message)) =
+        rustymetal::serve::check_models_config_cli_flags(seen_flags.iter().map(String::as_str))
+    {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
+}

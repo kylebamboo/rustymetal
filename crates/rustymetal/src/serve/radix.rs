@@ -13,11 +13,11 @@ use super::chat::TokenStreamDecoder;
 use super::engine::{GenerationJob, JobEvent};
 use super::tools::opener::{CallOpener, TokenText, route_answer};
 use super::tools::{ToolCallDelta, ToolStreamParser};
-use crate::grammar::{GrammarSession, HostMaskStep, VocabByteTrie};
+use crate::grammar::{GrammarSession, VocabByteTrie};
 use crate::kvcache::KvPrefixSnapshot;
 use crate::nn::LlamaModel;
 use crate::mtp::{MtpRequestStats, MtpState};
-use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain, sample_chain_f32_in_place};
+use crate::random::SamplerState;
 use crate::tokenizer::Tokenizer;
 use crate::{Array, Error, Result};
 use std::sync::atomic::Ordering;
@@ -86,6 +86,7 @@ pub(super) struct ActiveJob {
     pub(super) sampler: SamplerState,
     pub(super) completion_tokens: usize,
     pub(super) decoder: TokenStreamDecoder,
+    pub(super) loop_guard: Option<super::loop_guard::LoopGuardState>,
     pub(super) emitted_answer: String,
     pub(super) grammar_session: Option<GrammarSession>,
     pub(super) tool_parser: ToolStreamParser,
@@ -102,6 +103,34 @@ pub(super) struct ActiveJob {
 }
 
 impl ActiveJob {
+    pub(super) fn has_pending_close(&self) -> bool {
+        self.loop_guard.as_ref().is_some_and(|g| g.has_pending_forced_close())
+    }
+
+    pub(super) fn ban_open_ids(&self) -> &[u32] {
+        self.loop_guard.as_ref().map_or(&[], |g| g.ban_open_ids())
+    }
+
+    pub(super) fn forced_run(&mut self, trie: Option<&VocabByteTrie>, limit: usize) -> Result<Vec<u32>> {
+        let remaining = self.job.max_new.saturating_sub(self.completion_tokens);
+        let limit = limit.min(remaining);
+        if self.has_pending_close() {
+            if self.grammar_engaged() {
+                return Err(Error::Internal("a loop guard close reached an engaged grammar".into()));
+            }
+            return Ok(self.loop_guard.as_mut().map_or_else(Vec::new, |g| g.close_run(remaining, limit)));
+        }
+        if limit == 0 || !self.job.stop_strings.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some((grammar, trie)) = self.grammar_session.as_ref().zip(trie) else { return Ok(Vec::new()) };
+        let mut run = grammar.peek_forced_run(trie, limit)?;
+        if let Some(index) = run.iter().position(|id| self.ban_open_ids().contains(id)) {
+            run.truncate(index);
+        }
+        Ok(run)
+    }
+
     /// Whether the grammar is masking this slot now. A lazy `auto` tool grammar stays dormant
     /// until its call-open token, and a dormant one must not cost the slot GPU batch sampling,
     /// batched MTP depth or stochastic drafting.
@@ -153,6 +182,10 @@ pub(super) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 }
 
 mod mtp_step;
+mod sampling;
+#[cfg(test)]
+pub(super) use sampling::capture_sample_logits;
+pub(super) use sampling::suppress_thought_openers;
 pub(super) mod namespace;
 pub(crate) use namespace::PrefixNamespace;
 pub(super) mod reuse;
@@ -180,89 +213,6 @@ pub(super) fn next_prefill_end(
         }
     }
     end
-}
-
-#[cfg(test)]
-thread_local! {
-    static SAMPLE_LOGITS: std::cell::RefCell<Option<Vec<Vec<u32>>>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(super) fn capture_sample_logits<T>(run: impl FnOnce() -> T) -> (T, Vec<Vec<u32>>) {
-    let previous = SAMPLE_LOGITS.replace(Some(Vec::new()));
-    let result = run();
-    (result, SAMPLE_LOGITS.replace(previous).unwrap_or_default())
-}
-
-pub(super) fn sample_one(
-    logits: &Array,
-    params: &SamplerChainParams,
-    sampler: &mut SamplerState,
-    grammar: Option<(&mut GrammarSession, &VocabByteTrie)>,
-    seed: u64,
-    step: usize,
-    ext: &mut super::logprobs::SampleExt,
-) -> Result<u32> {
-    #[cfg(test)]
-    SAMPLE_LOGITS.with_borrow_mut(|rows| -> Result<()> {
-        if let Some(rows) = rows {
-            rows.push(logits.to_bits()?);
-        }
-        Ok(())
-    })?;
-    #[cfg(test)]
-    let observed = super::http_audio_exact::observe_logits(logits)?;
-    let s32 = u32::try_from(step).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
-    let key = Key::new(seed).fold_in(s32);
-    let biased = ext.biased(logits)?;
-    let logits = biased.as_ref().unwrap_or(logits);
-    let tok = sample_core(logits, params, sampler, grammar, key, ext)?;
-    #[cfg(test)]
-    super::http_audio_exact::observe_sample(observed, tok);
-    ext.record(tok);
-    Ok(tok)
-}
-
-fn sample_core(
-    logits: &Array,
-    params: &SamplerChainParams,
-    sampler: &mut SamplerState,
-    grammar: Option<(&mut GrammarSession, &VocabByteTrie)>,
-    key: Key,
-    ext: &mut super::logprobs::SampleExt,
-) -> Result<u32> {
-    if let Some((gs, trie)) = grammar {
-        let vocab = logits.size();
-        let mut need_dense = false;
-        let step = gs.mask_evaluated_row(logits, trie)?;
-        ext.capture_mask(&step);
-        match step {
-            HostMaskStep::Forced(only_tok) => {
-                if params.mirostat == 2 {
-                    sampler.mirostat_mu = reference::ops::add(
-                        sampler.mirostat_mu,
-                        reference::ops::mul(params.mirostat_eta, params.mirostat_tau),
-                    );
-                }
-                return Ok(only_tok);
-            }
-            HostMaskStep::Sparse(pairs) => {
-                if let Some(tok) = reference::sampler::sample_token_sparse(pairs, vocab, params, sampler, key.0)
-                    .map_err(Error::InvalidArgument)?
-                {
-                    return Ok(tok);
-                }
-                need_dense = true;
-            }
-            HostMaskStep::Masked(row) => return sample_chain_f32_in_place(row, params, sampler, key),
-            HostMaskStep::Dormant => {}
-        }
-        if need_dense {
-            return sample_chain_f32_in_place(gs.materialize_sparse_into_dense(vocab), params, sampler, key);
-        }
-    }
-    ext.capture_logits(logits)?;
-    sample_chain(logits, params, sampler, key)
 }
 
 pub(super) fn flush_pending_mtp(mtp_state: Option<&MtpState>, mtp_last_hc: Option<&Array>) -> Result<()> {
@@ -317,6 +267,39 @@ fn complete_turn(act: &mut ActiveJob, event: JobEvent) {
     let _ = act.job.tx.send(event);
 }
 
+fn guard_tool_deltas(
+    act: &mut ActiveJob, deltas: &mut Vec<ToolCallDelta>, metrics: Option<&super::metrics::ServeMetrics>,
+) -> bool {
+    let Some(guard) = &mut act.loop_guard else { return false };
+    for index in deltas.iter().filter(|d| d.id.is_some()).map(|d| d.index) {
+        if let Some(call) = act.tool_parser.completed_calls().get(index)
+            && let Some(trigger) = guard.on_completed_tool_call(call)
+        {
+            if let Some(metrics) = metrics { metrics.record_loop_guard(&trigger); }
+            while act.tool_parser.completed_calls().len() > index {
+                act.tool_parser.pop_last_call();
+            }
+            deltas.retain(|delta| delta.index < index);
+            return true;
+        }
+    }
+    false
+}
+
+fn finish_decode(act: &mut ActiveJob, prompt_len: usize, reason: &'static str) {
+    complete_turn(act, JobEvent::Done {
+        finish_reason: reason,
+        prompt_tokens: prompt_len,
+        reused_tokens: act.reused_tokens,
+        completion_tokens: act.completion_tokens,
+        tool_calls: act.tool_parser.completed_calls().to_vec(),
+    });
+}
+
+fn stop_reason(act: &ActiveJob) -> &'static str {
+    if act.tool_parser.has_tool_calls() { "tool_calls" } else { "stop" }
+}
+
 /// Emit one verified token through `act.decoder`, `act.grammar_session`, `act.tool_parser`, and
 /// `act.job.tx`. Returns `Ok(true)` if the job finished (`stop`, `tool_calls`, `max_new`, or
 /// client disconnect), or `Ok(false)` to continue decoding.
@@ -334,7 +317,11 @@ pub(super) fn emit_verified_token(
     if let (Some(gs), Some(trie)) = (act.grammar_session.as_mut(), vocab_trie) {
         gs.accept_token(trie, sampled)?;
     }
-    let out = act.decoder.push_token(tok, stop_ids, sampled)?;
+    let was_thought = act.loop_guard.is_some() && act.decoder.is_in_thought_channel();
+    let hard_stop = act.loop_guard.as_mut().is_some_and(|guard| {
+        guard.has_pending_forced_close() && guard.accept_close(sampled)
+    });
+    let out = if hard_stop { act.decoder.finish_on_eos()? } else { act.decoder.push_token(tok, stop_ids, sampled)? };
     let lps = act.job.ext.take_for_emit(sampled, out.stopped_by_token);
     if !out.stopped_by_token {
         act.completion_tokens += 1;
@@ -354,7 +341,7 @@ pub(super) fn emit_verified_token(
     if !out.content_delta.is_empty() {
         act.emitted_answer.push_str(&out.content_delta);
     }
-    if let Some(gs) = act.grammar_session.as_mut() {
+    if !act.has_pending_close() && let Some(gs) = act.grammar_session.as_mut() {
         gs.update_channel_gate(act.decoder.answer_preamble_allowlist(tok), &act.emitted_answer);
     }
     if act.decoder.take_block_boundary() {
@@ -374,8 +361,16 @@ pub(super) fn emit_verified_token(
         unseen,
         message_end,
     };
-    let (vis_content, tc_deltas) =
+    let (vis_content, mut tc_deltas) =
         route_answer(act.call_opener.as_mut(), act.grammar_session.as_mut(), &mut act.tool_parser, step);
+    let halt = guard_tool_deltas(act, &mut tc_deltas, metrics);
+    let engaged = act.loop_guard.is_some() && act.grammar_engaged();
+    if !out.stopped && !halt && let Some(guard) = act.loop_guard.as_mut()
+        && let Some(trigger) = guard.observe_token(sampled, was_thought, act.decoder.is_in_thought_channel(), engaged)
+    {
+        if let Some(metrics) = metrics { metrics.record_loop_guard(trigger); }
+        act.decoder.prepare_thought_close();
+    }
     observe_turn(act, &out.reasoning_delta, &vis_content, !tc_deltas.is_empty());
     if act.tool_parser.take_call_boundary() {
         act.decoder.tool_call_boundary();
@@ -384,46 +379,35 @@ pub(super) fn emit_verified_token(
         act.job.cancelled.store(true, Ordering::Relaxed);
         return Ok(true);
     }
+    if halt {
+        finish_decode(act, prompt_len, stop_reason(act));
+        return Ok(true);
+    }
     if out.stopped && (act.completion_tokens < act.job.max_new || !act.tool_parser.is_buffering_call()) {
-        let (tail_c, tail_tc) = act.tool_parser.finish();
+        let (tail_c, mut tail_tc) = act.tool_parser.finish();
+        guard_tool_deltas(act, &mut tail_tc, metrics);
         observe_turn(act, "", &tail_c, !tail_tc.is_empty());
         let _ = send_delta(&act.job.tx, String::new(), tail_c, tail_tc, Vec::new());
-        let reason = if act.tool_parser.has_tool_calls() {
-            "tool_calls"
-        } else {
-            "stop"
-        };
-        complete_turn(act, JobEvent::Done {
-            finish_reason: reason,
-            prompt_tokens: prompt_len,
-            reused_tokens: act.reused_tokens,
-            completion_tokens: act.completion_tokens,
-            tool_calls: act.tool_parser.completed_calls().to_vec(),
-        });
+        finish_decode(act, prompt_len, stop_reason(act));
         return Ok(true);
     }
     if act.completion_tokens >= act.job.max_new {
         let (rf, cf) = act.decoder.finish_on_length(tok)?;
-        let (vis_cf, tc_f) = route_answer(
+        let (vis_cf, mut tc_f) = route_answer(
             act.call_opener.as_mut(),
             None,
             &mut act.tool_parser,
             TokenText { reasoning: &rf, content: &cf, ..TokenText::default() },
         );
+        let halt = guard_tool_deltas(act, &mut tc_f, metrics);
         let tail_c = act.tool_parser.finish_on_length();
         let combined_c = format!("{vis_cf}{tail_c}");
         observe_turn(act, &rf, &combined_c, !tc_f.is_empty());
         let _ = send_delta(&act.job.tx, rf, combined_c, tc_f, Vec::new());
         // A turn cut by the token budget reports `length` even when calls were parsed: the last
         // call may be truncated.
-        let reason = "length";
-        complete_turn(act, JobEvent::Done {
-            finish_reason: reason,
-            prompt_tokens: prompt_len,
-            reused_tokens: act.reused_tokens,
-            completion_tokens: act.completion_tokens,
-            tool_calls: act.tool_parser.completed_calls().to_vec(),
-        });
+        let reason = if halt { stop_reason(act) } else { "length" };
+        finish_decode(act, prompt_len, reason);
         return Ok(true);
     }
     Ok(false)
@@ -565,15 +549,7 @@ pub(super) fn step_slot(
             .next_logits
             .take()
             .ok_or_else(|| Error::Internal("decode step missing next_logits".into()))?;
-        if let Some(gs) = act.grammar_session.as_mut() {
-            gs.update_channel_gate(act.decoder.answer_preamble_allowlist(tok), &act.emitted_answer);
-        }
-        let step_idx = act.completion_tokens;
-        let g_arg = match (act.grammar_session.as_mut(), vocab_trie) {
-            (Some(gs), Some(tr)) => Some((gs, tr)),
-            _ => None,
-        };
-        let s = sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx, &mut act.job.ext)?;
+        let s = act.select_token(tok, vocab_trie, &logits)?;
         if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, s, Some(&sched.metrics))? {
             flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
             return Ok(true);
@@ -588,71 +564,71 @@ pub(super) fn step_slot(
     // (100% acceptance without evaluating logits at intermediate forced tokens, works on BOTH
     // stateless AND hybrid/recurrent Qwen4/Qwen3.5/Inkling2 models!), emit the forced run and
     // advance `[sampled, t_0, ..., t_{k-1}]` in ONE batched `model.forward` pass!
-    if rem_budget > 0
-        && act.job.stop_strings.is_empty()
-        && let (Some(gs), Some(trie)) = (act.grammar_session.as_ref(), vocab_trie)
-    {
-        let forced_run = gs.peek_forced_run(trie, rem_budget)?;
-        if !forced_run.is_empty() {
-            let mut batch_in = Vec::with_capacity(1 + forced_run.len());
-            batch_in.push(sampled);
-            for &ftok in &forced_run {
-                if act.job.params.mirostat == 2 {
-                    act.sampler.mirostat_mu = reference::ops::add(
-                        act.sampler.mirostat_mu,
-                        reference::ops::mul(act.job.params.mirostat_eta, act.job.params.mirostat_tau),
-                    );
-                }
-                act.mtp_stats.forced_tokens += 1;
-                if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, ftok, Some(&sched.metrics))? {
-                    flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
-                    return Ok(true);
-                }
-                batch_in.push(ftok);
+    let max_run = if act.has_pending_close() {
+        slot.cache.config_chunk().map_or(rem_budget, |c| rem_budget.min(c.saturating_sub(1)))
+    } else {
+        rem_budget
+    };
+    let forced_run = act.forced_run(vocab_trie, max_run)?;
+    if !forced_run.is_empty() {
+        let mut batch_in = Vec::with_capacity(1 + forced_run.len());
+        batch_in.push(sampled);
+        for &ftok in &forced_run {
+            if act.job.params.mirostat == 2 {
+                act.sampler.mirostat_mu = reference::ops::add(
+                    act.sampler.mirostat_mu,
+                    reference::ops::mul(act.job.params.mirostat_eta, act.job.params.mirostat_tau),
+                );
             }
-            let next = super::loop_depth::forward(model, slot.cache.require_contiguous_mut()?, &batch_in, act.job.cache.loop_depth)?;
-            let ff_last_hc = if sidecar {
-                super::spec_sidecar::last_hidden(slot.cache.require_contiguous_mut()?.take_mtp_hidden(), model.config.hidden_size, None)?
-            } else {
-                match (
-                    mtp_head,
-                    slot.mtp_state.as_mut(),
-                    slot.mtp_last_hc.as_ref(),
-                    slot.cache.require_contiguous_mut()?.qwen4_last_res_hc.take(),
-                ) {
-                    (Some(mtp), Some(ms), Some(prev), Some(ch_hc))
-                        if ms.len() + 1 == slot.cached_tokens.len() =>
-                    {
-                        Some(mtp.advance_prefill_chunk(model, Some(prev), &ch_hc, &batch_in, ms)?)
-                    }
-                    (_, ms_opt, _, _) => {
-                        if let Some(ms) = ms_opt {
-                            ms.clear();
-                        }
-                        None
-                    }
-                }
-            };
-            {
-                let mut roots = slot.cache.require_contiguous()?.arrays();
-                if let Some(ms) = slot.mtp_state.as_ref() {
-                    roots.extend(ms.arrays());
-                }
-                if let Some(ref lhc) = ff_last_hc {
-                    roots.push(lhc);
-                }
-                roots.push(&next);
-                crate::eval(&roots)?;
+            act.mtp_stats.forced_tokens += 1;
+            if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, ftok, Some(&sched.metrics))? {
+                flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
+                return Ok(true);
             }
-            slot.mtp_last_hc = ff_last_hc;
-            slot.cached_tokens.extend_from_slice(&batch_in);
-            act.next_logits = Some(next);
-            return Ok(false);
+            batch_in.push(ftok);
         }
+        let next = super::loop_depth::forward(model, slot.cache.require_contiguous_mut()?, &batch_in, act.job.cache.loop_depth)?;
+        let ff_last_hc = if sidecar {
+            super::spec_sidecar::last_hidden(slot.cache.require_contiguous_mut()?.take_mtp_hidden(), model.config.hidden_size, None)?
+        } else {
+            match (
+                mtp_head,
+                slot.mtp_state.as_mut(),
+                slot.mtp_last_hc.as_ref(),
+                slot.cache.require_contiguous_mut()?.qwen4_last_res_hc.take(),
+            ) {
+                (Some(mtp), Some(ms), Some(prev), Some(ch_hc))
+                    if ms.len() + 1 == slot.cached_tokens.len() =>
+                {
+                    Some(mtp.advance_prefill_chunk(model, Some(prev), &ch_hc, &batch_in, ms)?)
+                }
+                (_, ms_opt, _, _) => {
+                    if let Some(ms) = ms_opt {
+                        ms.clear();
+                    }
+                    None
+                }
+            }
+        };
+        {
+            let mut roots = slot.cache.require_contiguous()?.arrays();
+            if let Some(ms) = slot.mtp_state.as_ref() {
+                roots.extend(ms.arrays());
+            }
+            if let Some(ref lhc) = ff_last_hc {
+                roots.push(lhc);
+            }
+            roots.push(&next);
+            crate::eval(&roots)?;
+        }
+        slot.mtp_last_hc = ff_last_hc;
+        slot.cached_tokens.extend_from_slice(&batch_in);
+        act.next_logits = Some(next);
+        return Ok(false);
     }
 
     // Lossless `0-ULP` MTP speculative verification (Qwen4, DeepSeek2 / GLM, GLM-5).
-    if allow_mtp
+    if allow_mtp && !act.has_pending_close()
         && let Some(done) = mtp_step::mtp_verify_step(
             model, tok, stop_ids, vocab_trie, mtp_draft_k, mtp_draft_p_min, mtp_min_accept, active_slots, spec, pruned_draft_head, mtp_head, rem_budget, slot, act, sampled, Some(&sched.metrics),
         )?
@@ -662,7 +638,7 @@ pub(super) fn step_slot(
 
     // Generic speculation (draft model / n-gram lookup); with an MTP head it runs on the steps
     // where MTP did not draft, and the MTP state then follows the committed tokens.
-    if allow_spec_lookup && (sidecar || !slot.cache.has_recurrent_state()) && rem_budget > 1 {
+    if allow_spec_lookup && !act.has_pending_close() && (sidecar || !slot.cache.has_recurrent_state()) && rem_budget > 1 {
         let is_moe = model.config.moe.is_some();
         let n0 = slot.cached_tokens.len();
         if let Some(done) =

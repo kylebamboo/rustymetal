@@ -19,7 +19,7 @@ fn gpt2_byte_char(b: u8) -> char {
     }
 }
 
-fn build_test_tokenizer(specials: &[&str], pieces: &[&str]) -> Result<Tokenizer> {
+pub(in crate::serve) fn build_test_tokenizer(specials: &[&str], pieces: &[&str]) -> Result<Tokenizer> {
     build_test_tokenizer_with_merges(specials, pieces, &[])
 }
 
@@ -737,5 +737,52 @@ fn loop_guard_state_transitions_grammar_safety_and_header_tags() -> Result<()> {
     assert_eq!(tiny.header_tag(), "none");
     assert_eq!(tiny.phase(), &GuardPhase::Monitoring);
 
+    Ok(())
+}
+
+#[test]
+fn loop_guard_close_queue_respects_step_capacity_and_hard_stops_when_out_of_room() -> Result<()> {
+    let tok = build_test_tokenizer(&["<think>", "</think>", "<|im_end|>"], &[])?;
+    let open = tok_id(&tok, "<think>")?;
+    let close = tok_id(&tok, "</think>")?;
+    let stop = tok_id(&tok, "<|im_end|>")?;
+    let protocol = ThoughtProtocol::XmlThink { prefilled_open: true };
+    let make = || LoopGuardState::new(LoopGuardConfig::default(), protocol, &tok, &[stop], 32, None, Some(1));
+    let mut guard = make()?;
+    assert!(guard.on_token(u32::from(b'x'), true, false).is_some());
+    assert!(guard.close_run(20, 0).is_empty());
+    assert!(guard.has_pending_forced_close());
+    assert_eq!(guard.close_run(20, 1), [close]);
+    assert!(!guard.accept_close(close));
+    assert!(guard.has_pending_forced_close());
+    for token in guard.close_run(19, 8) {
+        assert!(!guard.accept_close(token));
+    }
+    assert!(!guard.has_pending_forced_close());
+    assert_eq!(guard.ban_open_ids(), [open]);
+
+    let mut guard = make()?;
+    assert!(guard.on_token(u32::from(b'x'), true, false).is_some());
+    assert_eq!(guard.close_run(1, 2), [stop]);
+    assert!(guard.accept_close(stop));
+    assert!(!guard.has_pending_forced_close());
+    Ok(())
+}
+
+#[test]
+fn loop_guard_tracks_unsplit_thoughts_and_consumes_forced_tags() -> Result<()> {
+    let tok = build_test_tokenizer(&["<think>", "</think>"], &[])?;
+    let protocol = ThoughtProtocol::XmlThink { prefilled_open: false };
+    let mut decoder = TokenStreamDecoder::new(protocol, false, Vec::new());
+    decoder.track_thoughts();
+    assert_eq!(decoder.push_token(&tok, &[], tok_id(&tok, "<think>")?)?.content_delta, "<think>");
+    assert!(decoder.is_in_thought_channel());
+    assert_eq!(decoder.push_token(&tok, &[], u32::from(b'x'))?.content_delta, "x");
+    decoder.prepare_thought_close();
+    for token in resolve_protocol_tokens(protocol, &tok, &[]).close_seq {
+        assert!(decoder.push_token(&tok, &[], token)?.content_delta.is_empty());
+    }
+    assert!(!decoder.is_in_thought_channel());
+    assert_eq!(decoder.push_token(&tok, &[], u32::from(b'Z'))?.content_delta, "Z");
     Ok(())
 }

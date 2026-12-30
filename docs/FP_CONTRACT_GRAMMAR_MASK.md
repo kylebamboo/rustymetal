@@ -125,3 +125,23 @@ Whenever the grammar PDA is `Active` at decode position $p$ and `allowed_tokens`
    last-row output forwards its full span through the decoder and passes only the last hidden
    row to the final norm and `lm_head` on supported paths. The single-slot speculative path
    and per-slot fallback pass the same `last_only` selection through to `LlamaModel::forward`.
+
+## Serving loop guard
+
+With the serve loop guard disabled or monitoring without a trigger, token IDs,
+logit bits (0 ULP), per-step RNG keys, GPU batch sampling and MTP verification
+are identical to the unguarded path on the same executor. The guard observes
+only committed tokens and consumes no RNG of its own. In particular, a
+verified tail after the trigger token must be discarded before emission.
+
+The guard rounds the answer-reserve cutoff down from `max_new * close_ratio`.
+Explicit Anthropic thinking budgets take priority over an effort ceiling, and
+both are capped by that cutoff. For budgets of at least 128 output tokens, the
+low and minimal effort floors are 64 tokens and the medium, high and max
+floors are 128 tokens, subject to the cutoff. Forced close is disabled for
+`max_new < 32`.
+
+A queued protocol close is forced only while the answer-start grammar is
+dormant. After the close drains, thought-open token IDs defined by that
+protocol receive a negative-infinity logit before sampling. Grammar consumes
+the first answer token with its ordinary PDA state.

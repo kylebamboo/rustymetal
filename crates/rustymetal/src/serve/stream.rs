@@ -8,6 +8,7 @@ use crate::tokenizer::Tokenizer;
 mod harmony;
 mod text;
 pub use text::{StopMatcher, ThinkSplitter};
+use text::IncrementalTokenText;
 
 /// All standard end-of-turn / EOS stop token IDs present in `tok`.
 pub fn default_stop_token_ids(tok: &Tokenizer) -> Vec<u32> {
@@ -116,122 +117,7 @@ pub struct TokenStepOut {
     pub stopped_by_token: bool,
 }
 
-struct IncrementalTokenText {
-    in_band_tags: bool,
-    count: usize,
-    wp_ids: Vec<u32>,
-    tail_bytes: Vec<u8>,
-    lstrip: Option<bool>,
-    special_map: Option<Vec<(u32, &'static str)>>,
-    text: String,
-}
-
-impl IncrementalTokenText {
-    fn new(in_band_tags: bool) -> Self {
-        Self {
-            in_band_tags,
-            count: 0,
-            wp_ids: Vec::new(),
-            tail_bytes: Vec::with_capacity(8),
-            lstrip: None,
-            special_map: None,
-            text: String::new(),
-        }
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    /// The text without trailing U+FFFD. Deliberate, also at finish: a trailing U+FFFD comes from
-    /// bytes cut off by the token limit (or invalid ones) and carries no text, so streamed and
-    /// non-streamed output (both built from this) drop it, while `Tokenizer::decode` keeps it.
-    #[inline]
-    fn clean(&self) -> &str {
-        self.text.trim_end_matches('\u{fffd}')
-    }
-
-    fn push(&mut self, tok: &Tokenizer, id: u32) -> Result<()> {
-        self.count += 1;
-        if tok.is_wordpiece() {
-            self.wp_ids.push(id);
-            self.text = if self.in_band_tags {
-                decode_answer_tokens(tok, &self.wp_ids)?
-            } else {
-                tok.decode(&self.wp_ids, true)?
-            };
-            return Ok(());
-        }
-        if self.in_band_tags {
-            let map = self.special_map.get_or_insert_with(|| {
-                in_band_special_tags()
-                    .filter_map(|tag| tok.token_to_id(tag).map(|tid| (tid, tag)))
-                    .collect()
-            });
-            if let Some(&(_, tag)) = map.iter().find(|&&(sid, _)| sid == id) {
-                if !self.tail_bytes.is_empty() {
-                    self.text.push_str(&String::from_utf8_lossy(&self.tail_bytes));
-                    self.tail_bytes.clear();
-                }
-                self.text.push_str(tag);
-                self.lstrip = Some(tok.lstrip_leading_space());
-                return Ok(());
-            }
-        }
-        let lstrip = self.lstrip.get_or_insert_with(|| tok.lstrip_leading_space());
-        let prev_tail = self.tail_bytes.len();
-        tok.append_token_bytes(id, true, lstrip, &mut self.tail_bytes)?;
-        if self.tail_bytes.len() > prev_tail {
-            self.drain_valid_utf8();
-        }
-        Ok(())
-    }
-
-    /// Append `s` as if it had been decoded from tokens (a synthetic marker for the tool parser).
-    fn push_text(&mut self, s: &str) {
-        self.count += 1;
-        if !self.tail_bytes.is_empty() {
-            self.text.push_str(&String::from_utf8_lossy(&self.tail_bytes));
-            self.tail_bytes.clear();
-        }
-        self.text.push_str(s);
-    }
-
-    fn drain_valid_utf8(&mut self) {
-        let mut pos = 0usize;
-        while pos < self.tail_bytes.len() {
-            match std::str::from_utf8(&self.tail_bytes[pos..]) {
-                Ok(valid) => {
-                    self.text.push_str(valid);
-                    self.tail_bytes.clear();
-                    return;
-                }
-                Err(err) => {
-                    let v = err.valid_up_to();
-                    if v > 0 {
-                        if let Ok(valid) = std::str::from_utf8(&self.tail_bytes[pos..pos + v]) {
-                            self.text.push_str(valid);
-                        }
-                        pos += v;
-                    }
-                    match err.error_len() {
-                        Some(bad_len) => {
-                            self.text.push('\u{fffd}');
-                            pos += bad_len;
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-        if pos > 0 {
-            self.tail_bytes.drain(..pos);
-        }
-    }
-}
-
-/// Token-by-token incremental stream decoder handling all 5 [`ThoughtProtocol`]s, UTF-8 boundary
+/// Token-by-token incremental stream decoder handling all 6 [`ThoughtProtocol`]s, UTF-8 boundary
 /// buffering, [`ThinkSplitter`], and [`StopMatcher`].
 pub struct TokenStreamDecoder {
     protocol: ThoughtProtocol,
@@ -267,6 +153,7 @@ pub struct TokenStreamDecoder {
     answer_buf: IncrementalTokenText,
     stop_matcher: StopMatcher,
     xml_splitter: ThinkSplitter,
+    thought_tracker: Option<Box<ThinkSplitter>>,
 }
 
 impl TokenStreamDecoder {
@@ -301,6 +188,7 @@ impl TokenStreamDecoder {
             harmony_header_grammar: false,
             answer_buf: IncrementalTokenText::new(true),
             stop_matcher: StopMatcher::new(stop_strings),
+            thought_tracker: None,
             xml_splitter: {
                 let splitter = ThinkSplitter::new(
                     split_reasoning && matches!(protocol, ThoughtProtocol::XmlThink { .. } | ThoughtProtocol::BracketThink { .. }),
@@ -312,6 +200,28 @@ impl TokenStreamDecoder {
                     splitter
                 }
             },
+        }
+    }
+
+    /// Track hidden XML/bracket thought boundaries while preserving unsplit legacy output.
+    pub(super) fn track_thoughts(&mut self) {
+        if self.split_reasoning { return; }
+        let (prefilled, bracket) = match self.protocol {
+            ThoughtProtocol::XmlThink { prefilled_open } => (prefilled_open, false),
+            ThoughtProtocol::BracketThink { prefilled_open } => (prefilled_open, true),
+            _ => return,
+        };
+        let mut tracker = ThinkSplitter::new(true, prefilled);
+        if bracket {
+            tracker = tracker.with_tags(BRACKET_OPEN, BRACKET_CLOSE);
+        }
+        self.thought_tracker = Some(Box::new(tracker));
+    }
+
+    /// Consume a guard's forced close with the same splitter used to detect the open thought.
+    pub(super) fn prepare_thought_close(&mut self) {
+        if let Some(tracker) = self.thought_tracker.take() {
+            self.xml_splitter = *tracker;
         }
     }
 
@@ -361,16 +271,19 @@ impl TokenStreamDecoder {
     /// open before `</think>`.
     pub fn end_think_at(&mut self, tag: &'static str) {
         self.xml_splitter.set_early_close(tag);
+        if let Some(tracker) = &mut self.thought_tracker { tracker.set_early_close(tag); }
         self.thought_end_tag = Some(tag);
     }
 
     pub(super) fn interleaved_xml(&mut self, thought_end_text_only: bool) {
         self.xml_splitter.allow_interleaved();
+        if let Some(tracker) = &mut self.thought_tracker { tracker.allow_interleaved(); }
         self.thought_end_text_only = thought_end_text_only;
     }
 
     pub(super) fn tool_call_boundary(&mut self) {
         self.xml_splitter.tool_call_boundary();
+        if let Some(tracker) = &mut self.thought_tracker { tracker.tool_call_boundary(); }
     }
 
     fn route(&self, r: String, c: String) -> (String, String) {
@@ -610,6 +523,7 @@ impl TokenStreamDecoder {
             && tok.added_token_id(t).is_none_or(|id| !self.thought_end_text_only && id == sampled)
         {
             self.xml_splitter.allow_early_close();
+            if let Some(tracker) = &mut self.thought_tracker { tracker.allow_early_close(); }
         }
         Ok(self.answer_step())
     }
@@ -618,6 +532,7 @@ impl TokenStreamDecoder {
     fn answer_step(&mut self) -> TokenStepOut {
         let clean = self.answer_buf.clean();
         let (delta, hit_stop_str) = self.stop_matcher.step(clean);
+        if let Some(tracker) = &mut self.thought_tracker { let _ = tracker.push(&delta); }
         let (mut r, mut c) = self.xml_splitter.push(&delta);
         if hit_stop_str {
             let (rf, cf) = self.xml_splitter.finish();
@@ -628,7 +543,7 @@ impl TokenStreamDecoder {
         TokenStepOut { reasoning_delta: rd, content_delta: cd, stopped: hit_stop_str, stopped_by_token: false }
     }
 
-    fn finish_on_eos(&mut self) -> Result<TokenStepOut> {
+    pub(super) fn finish_on_eos(&mut self) -> Result<TokenStepOut> {
         let (rd, cd) = self.flush_remaining(true);
         Ok(TokenStepOut {
             reasoning_delta: rd,
@@ -662,7 +577,8 @@ impl TokenStreamDecoder {
     /// Whether the decoder is currently inside an active model thought channel.
     pub fn is_in_thought_channel(&self) -> bool {
         match self.state {
-            ChannelState::XmlOnly => self.xml_splitter.is_in_thought(),
+            ChannelState::XmlOnly => self.thought_tracker.as_deref()
+                .unwrap_or(&self.xml_splitter).is_in_thought(),
             ChannelState::MuseSelf
             | ChannelState::GemmaThought
             | ChannelState::InklingThought

@@ -4,6 +4,7 @@
 use super::chat::{json_quote, thinking_disabled_with_defaults};
 #[cfg(test)]
 use super::chat::ChatMessage;
+use super::loop_guard::{GuardRequest, GuardStatus, Wire};
 use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
 use super::radix::prefix_diag::AdmissionEvents;
 use super::http::{HttpRequest, begin_sse_with_headers, write_json, write_json_with_headers};
@@ -228,6 +229,7 @@ pub fn handle_messages(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
+    let loop_guard = GuardRequest::resolve(sched.loop_guard(), &root, Wire::Anthropic)?;
     let audio_count = audio_leaves(&root).count();
     if audio_count != 0 {
         audio_parts::check_generation(1, sched.audio().is_some())?;
@@ -242,6 +244,7 @@ pub fn handle_messages(
     let wavs = audio_leaves(&root).map(audio_parts::WavPayload::plan).collect::<std::result::Result<Vec<_>, _>>()?;
     let wav_len = audio_parts::combined_wav_size(wavs.iter().map(|wav| wav.len))?;
     let disable_think = anthropic_thinking_disabled(&root, &sched.chat_render.default_kwargs);
+    let disable_think = loop_guard.as_ref().map_or(disable_think, |g| g.thinking_disabled(disable_think));
     let loop_depth = super::loop_depth::parse(&root, sched)?;
     let mut opts = parse_gen_opts(&root, sched, SamplingContext::chat(disable_think))?;
     // Anthropic `stop_sequences` alias
@@ -348,6 +351,7 @@ pub fn handle_messages(
         });
         sched.metrics.record_kv_spill_event();
     }
+    let guard_status = loop_guard.as_ref().map(|g| g.status.clone());
     let (tx, rx) = mpsc::channel();
     let prompt_len = enc.tokens.len();
 
@@ -364,6 +368,7 @@ pub fn handle_messages(
             protocol: enc.protocol,
             split_reasoning: true,
             max_new,
+            loop_guard,
             params: opts.params,
             custom_dry_breakers: opts.custom_dry_breakers,
             seed: opts.seed,
@@ -407,7 +412,7 @@ pub fn handle_messages(
         let mut sse_started = false;
         let start_sse = |stream: &mut TcpStream, hdr: &str, spill: Option<&str>, started: &mut bool| -> bool {
             if *started { return true; }
-            if begin_sse_with_headers(stream, Some(hdr), spill).is_err()
+            if begin_sse_with_headers(stream, Some(hdr), spill, GuardStatus::header(guard_status.as_ref())).is_err()
                 || write_anthropic_sse(stream, "message_start", &msg_start).is_err()
             {
                 return false;
@@ -640,7 +645,7 @@ pub fn handle_messages(
                         blocks.join(","),
                         json_quote(sr)
                     );
-                    let _ = write_json_with_headers(stream, 200, &body, Some(&admission.header()), spill_state.header().as_deref());
+                    let _ = write_json_with_headers(stream, 200, &body, Some(&admission.header()), spill_state.header().as_deref(), GuardStatus::header(guard_status.as_ref()));
                     return Ok(());
                 }
                 JobEvent::Error { code, message } => {

@@ -163,6 +163,16 @@ construction. Its attention uses the checkpoint's sink and window layout.
   ```
 - **`rustymetal serve`** (alias `server`): multi-slot OpenAI / Anthropic / Ollama / `llama-server`-compatible HTTP daemon (`--attn exact|flash|auto`, default `auto`: `flash` in Fast, `exact` in `--exact`/`--t2`/`--cpu`; `--kv-sparse-delta off|diag|phase-smooth`; `--fuse-adapter DIR` / router `"models[].fuse_adapter"` for zero-overhead load-time dense LoRA/DoRA fusion; `--no-tune-profile`/`--no-autotune`, `--autotune`, `--recalibrate`; `--models-config` accepts `"attn": "auto"`, `"kv_sparse_delta"`, `"no_tune_profile"`, `"autotune"`, `"recalibrate"`, `"models[].fuse_adapter"`) — full flag, endpoint and request-field reference in [SERVE_REFERENCE.md](SERVE_REFERENCE.md); several models in one process (`-m ALIAS=PATH`, `--models-config`) in [SERVE_ROUTER.md](SERVE_ROUTER.md).
 
+For decoder serving, `--loop-guard` enables thought-loop detection and tool-call
+deduplication. `--loop-guard-close-ratio RATIO` sets the thought cutoff
+(default 0.85, inclusive range 0.50–0.95). `--effort-elasticity` enables
+request effort scaling, and `--effort-default LEVEL` supplies its fallback
+(`none`, `off`, `minimal`, `low`, `medium`, `high`, or `max`).
+
+```sh
+rustymetal daemon start MODEL -- --loop-guard --effort-elasticity --effort-default=low
+```
+
 For serving, `--draft-head PATH` requires a sidecar and `--draft-model PATH` can
 auto-detect one. `--mtp-model PATH` attaches an external NemoChonk MTP GGUF
 (default `K = 3`, mutually exclusive with inline MTP, `--no-mtp`/`--mtp 0`,

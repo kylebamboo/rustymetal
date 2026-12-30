@@ -136,7 +136,7 @@ fn run_decode_chunk(
         let Some(act) = slot.active.as_ref() else { continue };
         let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
         let max_k = mtp_head.map_or(0, |h| mtp_draft_k.min(h.max_k()).min(spec.cfg.draft_max));
-        let can_mtp = act.job.allow_spec() && allow_spec_lookup
+        let can_mtp = act.job.allow_spec() && !act.has_pending_close() && allow_spec_lookup
             && max_k > 0
             && slot.lora.is_additive_or_none()
             && rem_budget > 0
@@ -224,7 +224,7 @@ fn run_decode_chunk(
     if pb_tokens == 0 && allow_spec_lookup && mtp_head.is_none() && spec.batched_enabled() {
         let pos: Vec<usize> = (0..plans.len())
             .filter(|&i| plans[i].prefill.is_none() && plans[i].tokens.len() == 1 && !plans[i].mtp_anchor_committed
-                && slots[plans[i].idx].active.as_ref().is_some_and(|act| act.job.allow_spec()))
+                && slots[plans[i].idx].active.as_ref().is_some_and(|act| act.job.allow_spec() && !act.has_pending_close()))
             .collect();
         let cands: Vec<(usize, u32)> = pos.iter().map(|&i| (plans[i].idx, plans[i].tokens[0])).collect();
         // Draft-model failures are absorbed inside (empty drafts, that request drafts no more); an
@@ -579,19 +579,12 @@ pub(super) fn step_ready_decode_batch(
         // token plus at most `chunk - 1` forced ones.
         let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
         let max_run = slots[idx].cache.config_chunk().map_or(rem_budget, |c| rem_budget.min(c.saturating_sub(1)));
-        let forced_run = if max_run > 0
-            && act.job.stop_strings.is_empty()
-            && let (Some(gs), Some(trie)) = (act.grammar_session.as_ref(), vocab_trie)
-        {
-            match gs.peek_forced_run(trie, max_run) {
-                Ok(run) => run,
-                Err(e) => {
-                    fail_slot(model, kv_cfg, sched, &mut slots[idx], act.job.req_id, &act.job.tx, &e);
-                    continue;
-                }
+        let forced_run = match act.forced_run(vocab_trie, max_run) {
+            Ok(run) => run,
+            Err(e) => {
+                fail_slot(model, kv_cfg, sched, &mut slots[idx], act.job.req_id, &act.job.tx, &e);
+                continue;
             }
-        } else {
-            Vec::new()
         };
         let special =
             model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::Specialized;

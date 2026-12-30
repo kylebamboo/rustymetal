@@ -229,6 +229,7 @@ mod tests {
                 decoder: super::super::chat::TokenStreamDecoder::new(
                     super::super::chat::ThoughtProtocol::XmlThink { prefilled_open: false }, false, Vec::new(),
                 ),
+                loop_guard: None,
                 emitted_answer: String::new(),
                 grammar_session: None,
                 tool_parser: super::super::tools::ToolStreamParser::new(

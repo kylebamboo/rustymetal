@@ -1,6 +1,6 @@
 //! Target-conditioned proposals and shared single-slot verification.
 
-use super::radix::{ActiveJob, EngineSlot, emit_verified_token, sample_one};
+use super::radix::{ActiveJob, EngineSlot, emit_verified_token};
 use super::spec::{SpecCtx, SpecSource};
 use crate::grammar::{GrammarSession, VocabByteTrie};
 use crate::mtp::DraftSampling;
@@ -149,18 +149,9 @@ pub(super) fn verify(
     slot.cached_tokens.push(sampled);
     for (i, &d_tok) in draft.iter().enumerate() {
         let row = all_logits.try_slice(0, i, i + 1)?;
-        let g_step = act.grammar_session.as_mut().zip(vocab_trie);
-        let v_tok = sample_one(
-            &row,
-            &act.job.params,
-            &mut act.sampler,
-            g_step,
-            act.job.seed,
-            act.completion_tokens,
-            &mut act.job.ext,
-        )?;
+        let v_tok = act.sample_one(&row, vocab_trie)?;
         let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok, metrics)?;
-        if done || v_tok != d_tok {
+        if done || v_tok != d_tok || act.has_pending_close() {
             spec.record(act, src, draft.len(), i + usize::from(v_tok == d_tok));
             let keep = base_len + 1 + i;
             if sidecar.is_some() {

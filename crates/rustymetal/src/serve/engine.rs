@@ -99,6 +99,7 @@ pub struct GenerationJob {
     pub protocol: ThoughtProtocol,
     pub split_reasoning: bool,
     pub max_new: usize,
+    pub loop_guard: Option<super::loop_guard::GuardRequest>,
     pub params: SamplerChainParams,
     pub custom_dry_breakers: bool,
     pub seed: u64,
@@ -283,6 +284,7 @@ pub struct SharedScheduler {
     audio: std::sync::OnceLock<AudioFront>,
     /// Server-level resolved sampling defaults (`L2` CLI/config, `L3` HF `generation_config.json`, `L4` arch table).
     sampling: std::sync::OnceLock<super::sampling::ResolvedSamplingConfig>,
+    loop_guard: std::sync::OnceLock<super::loop_guard::LoopGuardConfig>,
     /// Causal zero-KV embeddings-only mode (`--embeddings`).
     embeddings_only: AtomicBool,
     /// Block-paged KV scheduler mode (`--paged-kv`).
@@ -400,6 +402,7 @@ impl SharedScheduler {
             vision: std::sync::OnceLock::new(),
             audio: std::sync::OnceLock::new(),
             sampling: std::sync::OnceLock::new(),
+            loop_guard: std::sync::OnceLock::new(),
             embeddings_only: AtomicBool::new(false),
             paged_kv: AtomicBool::new(false),
             paged_kv_test_blocks: AtomicUsize::new(0),
@@ -413,6 +416,16 @@ impl SharedScheduler {
             fused_adapter: std::sync::OnceLock::new(),
             radix_owner_id: crate::kvcache::next_radix_trunk_owner_id(),
         })
+    }
+
+    pub(crate) fn set_loop_guard(&self, config: Option<super::loop_guard::LoopGuardConfig>) {
+        if let Some(config) = config {
+            let _ = self.loop_guard.set(config);
+        }
+    }
+
+    pub(super) fn loop_guard(&self) -> Option<&super::loop_guard::LoopGuardConfig> {
+        self.loop_guard.get()
     }
 
     pub(crate) fn radix_owner_id(&self) -> u64 { self.radix_owner_id }
@@ -731,19 +744,4 @@ pub(super) fn pick_next_prefill_slot(candidates: impl IntoIterator<Item = (usize
 }
 
 #[cfg(test)]
-mod tests {
-    use super::pick_next_prefill_slot;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn shortest_remaining_prefill_finishes_cold_burst_sequentially() {
-        let (t0, mut rem, mut order) = (Instant::now(), [8192usize; 8], Vec::new());
-        while rem.iter().any(|&r| r > 0) {
-            let Some(c) = pick_next_prefill_slot((0..8).map(|i| (i, rem[i], t0 + Duration::from_millis(i as u64), i))) else { break };
-            rem[c] = rem[c].saturating_sub(2048);
-            if rem[c] == 0 { order.push(c); }
-        }
-        assert_eq!(order, vec![0, 1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(pick_next_prefill_slot([(0, 0, t0, 0), (1, 0, t0, 1)]), None);
-    }
-}
+mod tests;

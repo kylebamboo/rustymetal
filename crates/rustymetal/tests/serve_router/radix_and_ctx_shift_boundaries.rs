@@ -182,6 +182,7 @@ fn queued_cancellation_preserves_the_slot_and_shutdown_refuses_a_stale_scheduler
                 protocol: ThoughtProtocol::XmlThink { prefilled_open: false },
                 split_reasoning: false,
                 max_new: 0,
+                loop_guard: None,
                 params: Default::default(),
                 custom_dry_breakers: false,
                 seed: SEED,

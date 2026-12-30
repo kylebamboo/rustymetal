@@ -4,6 +4,7 @@
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
 use super::chat::{ChatMessage, ThoughtProtocol, json_quote, thinking_disabled_with_defaults};
+use super::loop_guard::{GuardRequest, GuardStatus, Wire};
 use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
 use super::radix::prefix_diag::AdmissionEvents;
 use super::http::{HttpRequest, begin_sse_with_headers, write_json_with_headers, write_sse_data};
@@ -26,7 +27,9 @@ pub(super) fn handle_chat_completions(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
+    let loop_guard = GuardRequest::resolve(sched.loop_guard(), &root, Wire::OpenAi)?;
     let disable_think = thinking_disabled_with_defaults(&root, &sched.chat_render.default_kwargs);
+    let disable_think = loop_guard.as_ref().map_or(disable_think, |g| g.thinking_disabled(disable_think));
     let opts = parse_gen_opts(&root, sched, SamplingContext::chat(disable_think))?;
     let loop_depth = super::loop_depth::parse(&root, sched)?;
     let loop_usage = super::loop_depth::usage_field(loop_depth, sched);
@@ -127,6 +130,7 @@ pub(super) fn handle_chat_completions(
     let created = unix_secs();
     let cancelled = Arc::new(AtomicBool::new(false));
     let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
+    let guard_status = loop_guard.as_ref().map(|g| g.status.clone());
     let (tx, rx) = mpsc::channel();
 
     sched
@@ -142,6 +146,7 @@ pub(super) fn handle_chat_completions(
             protocol: enc.protocol,
             split_reasoning: opts.split_reasoning,
             max_new,
+            loop_guard,
             params: opts.params,
             custom_dry_breakers: opts.custom_dry_breakers,
             seed: opts.seed,
@@ -169,7 +174,7 @@ pub(super) fn handle_chat_completions(
         let mut sse_started = false;
         let start_sse = |stream: &mut TcpStream, hdr: &str, spill: Option<&str>, started: &mut bool| -> bool {
             if *started { return true; }
-            if begin_sse_with_headers(stream, Some(hdr), spill).is_err() || write_sse_data(stream, &init_chunk).is_err() {
+            if begin_sse_with_headers(stream, Some(hdr), spill, GuardStatus::header(guard_status.as_ref())).is_err() || write_sse_data(stream, &init_chunk).is_err() {
                 return false;
             }
             *started = true;
@@ -313,7 +318,7 @@ pub(super) fn handle_chat_completions(
                         json_quote(finish_reason),
                         prompt_tokens + completion_tokens
                     );
-                    let _ = write_json_with_headers(stream, 200, &body, Some(&admission.header()), spill_state.header().as_deref());
+                    let _ = write_json_with_headers(stream, 200, &body, Some(&admission.header()), spill_state.header().as_deref(), GuardStatus::header(guard_status.as_ref()));
                     return Ok(());
                 }
                 JobEvent::Error { code, message } => {
@@ -332,6 +337,7 @@ pub(super) fn handle_raw_completions(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
+    let loop_guard = GuardRequest::resolve(sched.loop_guard(), &root, Wire::OpenAi)?;
     let opts = parse_gen_opts(&root, sched, SamplingContext::raw())?;
     let loop_depth = super::loop_depth::parse(&root, sched)?;
     let loop_usage = super::loop_depth::usage_field(loop_depth, sched);
@@ -378,6 +384,7 @@ pub(super) fn handle_raw_completions(
     let created = unix_secs();
     let cancelled = Arc::new(AtomicBool::new(false));
     let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
+    let guard_status = loop_guard.as_ref().map(|g| g.status.clone());
     let (tx, rx) = mpsc::channel();
     let mut cache = GenerationCache::lane_only(req, &root);
     cache.kv_spill = Some(Arc::clone(&spill_state));
@@ -396,6 +403,7 @@ pub(super) fn handle_raw_completions(
             protocol: ThoughtProtocol::XmlThink { prefilled_open: false },
             split_reasoning: false,
             max_new,
+            loop_guard,
             params: opts.params,
             custom_dry_breakers: opts.custom_dry_breakers,
             seed: opts.seed,
@@ -419,7 +427,7 @@ pub(super) fn handle_raw_completions(
         let delay_sse = sched.persist().kv_spill.enabled() || sched.persist().context_shift;
         let mut sse_started = false;
         if !delay_sse {
-            if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
+            if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref(), GuardStatus::header(guard_status.as_ref())).is_err() {
                 cancelled.store(true, Ordering::Relaxed);
                 return Ok(());
             }
@@ -428,7 +436,7 @@ pub(super) fn handle_raw_completions(
         let mut text_offset = 0usize;
         while let Ok(ev) = admission.recv(&rx) {
             if !matches!(ev, JobEvent::Admitted { .. }) && !sse_started {
-                if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
+                if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref(), GuardStatus::header(guard_status.as_ref())).is_err() {
                     cancelled.store(true, Ordering::Relaxed);
                     return Ok(());
                 }
@@ -492,7 +500,7 @@ pub(super) fn handle_raw_completions(
                         json_quote(finish_reason),
                         prompt_tokens + completion_tokens
                     );
-                    let _ = write_json_with_headers(stream, 200, &body, Some(&admission.header()), spill_state.header().as_deref());
+                    let _ = write_json_with_headers(stream, 200, &body, Some(&admission.header()), spill_state.header().as_deref(), GuardStatus::header(guard_status.as_ref()));
                     return Ok(());
                 }
                 JobEvent::Error { code, message } => {

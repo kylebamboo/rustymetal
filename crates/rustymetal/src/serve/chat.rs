@@ -394,3 +394,16 @@ pub mod render;
 pub mod template;
 pub use render::{ChatRenderConfig, bracket_think_protocol, encode_cli_chat_prompt, harmony_protocol};
 pub use template::{encode_chat_messages, encode_chat_messages_with};
+
+impl super::ServeConfig {
+    pub(super) fn build_chat_render(
+        &self, tok: &crate::tokenizer::Tokenizer, is_qwen4: bool,
+    ) -> Result<ChatRenderConfig> {
+        let mut render = ChatRenderConfig::build(
+            tok, is_qwen4, self.jinja, self.chat_template.as_deref(), self.chat_template_kwargs.as_deref(),
+        )?;
+        render.sort_tools = self.sort_tools;
+        render.reasoning_policy = self.reasoning_cache_policy;
+        Ok(render)
+    }
+}

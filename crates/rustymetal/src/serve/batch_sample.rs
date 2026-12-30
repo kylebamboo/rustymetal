@@ -6,7 +6,7 @@
 //! reduces `B = 4` CPU sampling/verification wall time by ~3–3.5× with bit-identical output.
 
 use super::metrics::ServeMetrics;
-use super::radix::{ActiveJob, EngineSlot, emit_verified_token, flush_pending_mtp, sample_one};
+use super::radix::{ActiveJob, EngineSlot, emit_verified_token, flush_pending_mtp, suppress_thought_openers};
 use crate::grammar::VocabByteTrie;
 use crate::random::{Key, SamplingParams};
 use crate::tokenizer::Tokenizer;
@@ -25,12 +25,7 @@ pub(super) fn sample_for_slot(
         s
     } else {
         let logits = act.next_logits.take().ok_or_else(|| Error::Internal("decode step missing next_logits".into()))?;
-        if let Some(gs) = act.grammar_session.as_mut() {
-            gs.update_channel_gate(act.decoder.answer_preamble_allowlist(tok), &act.emitted_answer);
-        }
-        let step_idx = act.completion_tokens;
-        let g_arg = act.grammar_session.as_mut().zip(vocab_trie);
-        sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx, &mut act.job.ext)?
+        act.select_token(tok, vocab_trie, &logits)?
     };
     if emit_verified_token(tok, stop_ids, vocab_trie, act.job.prompt_tokens.len(), act, s, metrics)? {
         flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
@@ -48,6 +43,7 @@ pub(super) fn pre_batch_gpu_sample(slots: &[EngineSlot]) -> Vec<Option<u32>> {
         if act.job.needs_slot_step() || act.prefill_pos < act.job.prompt_tokens.len()
             || act.pending_token.is_some()
             || act.grammar_engaged()
+            || act.has_pending_close()
             || act.job.ext.is_active()
             || !act.job.params.is_basic()
             || act.job.params.validate().is_err()
@@ -66,7 +62,8 @@ pub(super) fn pre_batch_gpu_sample(slots: &[EngineSlot]) -> Vec<Option<u32>> {
             top_p: act.job.params.top_p,
         };
         let key = Key::new(act.job.seed).fold_in(s32);
-        if let Ok(arr) = crate::random::sample(logits, &sp, key) {
+        let Ok(suppressed) = suppress_thought_openers(logits, act.ban_open_ids()) else { continue };
+        if let Ok(arr) = crate::random::sample(suppressed.as_ref().unwrap_or(logits), &sp, key) {
             pending.push((idx, arr));
         }
     }
@@ -138,12 +135,7 @@ pub(super) fn parallel_pre_sample(
             s.spawn(move || {
                 let Some(act) = slot.active.as_mut() else { return };
                 let Some(logits) = act.next_logits.take() else { return };
-                if let Some(gs) = act.grammar_session.as_mut() {
-                    gs.update_channel_gate(act.decoder.answer_preamble_allowlist(tok), &act.emitted_answer);
-                }
-                let step_idx = act.completion_tokens;
-                let g_arg = act.grammar_session.as_mut().zip(vocab_trie);
-                *out_slot = Some(sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx, &mut act.job.ext));
+                *out_slot = Some(act.select_token(tok, vocab_trie, &logits));
             });
         }
     });
@@ -187,16 +179,12 @@ fn verify_one_mtp_slot(
             });
         };
         let prompt_len = act_ref.job.prompt_tokens.len();
-        let g_step = act_ref.grammar_session.as_mut().zip(vocab_trie);
-        let v_tok = sample_one(
-            row, &act_ref.job.params, &mut act_ref.sampler, g_step, act_ref.job.seed, act_ref.completion_tokens,
-            &mut act_ref.job.ext,
-        )?;
+        let v_tok = act_ref.sample_one(row, vocab_trie)?;
         let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act_ref, v_tok, metrics)?;
         if v_tok == d_tok {
             step_accepted += 1;
         }
-        if done || v_tok != d_tok {
+        if done || v_tok != d_tok || act_ref.has_pending_close() {
             return Ok(MtpVerifyOutcome {
                 step_accepted,
                 rejected_or_done: true,

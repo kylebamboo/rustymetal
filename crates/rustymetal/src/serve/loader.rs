@@ -554,6 +554,7 @@ fn build_loaded_bundle_with_wsp(
     sched.metrics.set_enabled(metrics_enabled);
     sched.set_max_queue_depth(cfg.max_queue_depth);
     sched.set_wake_hook(wake_hook);
+    sched.set_loop_guard(serve_config.loop_guard.clone());
     sched.set_persist(persist_for(cfg, serve_config.fused_adapter.as_ref(), model.wsp_patch_digest, mounted_wsp.lowrank_tag.as_deref()));
     sched.set_rewind_options(cfg.serve.effective_rewind_slots(), cfg.serve.effective_rewind_budget_mib());
     let model_dir = model

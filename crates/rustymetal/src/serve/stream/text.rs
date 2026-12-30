@@ -1,6 +1,124 @@
 //! Text-level stream helpers: user stop-string holdback ([`StopMatcher`]) and the incremental
 //! `<think>...</think>` splitter ([`ThinkSplitter`]).
 
+use super::{decode_answer_tokens, in_band_special_tags};
+use crate::{Result, tokenizer::Tokenizer};
+
+pub(super) struct IncrementalTokenText {
+    in_band_tags: bool,
+    count: usize,
+    wp_ids: Vec<u32>,
+    tail_bytes: Vec<u8>,
+    lstrip: Option<bool>,
+    special_map: Option<Vec<(u32, &'static str)>>,
+    text: String,
+}
+
+impl IncrementalTokenText {
+    pub(super) fn new(in_band_tags: bool) -> Self {
+        Self {
+            in_band_tags,
+            count: 0,
+            wp_ids: Vec::new(),
+            tail_bytes: Vec::with_capacity(8),
+            lstrip: None,
+            special_map: None,
+            text: String::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// The text without trailing U+FFFD. Deliberate, also at finish: a trailing U+FFFD comes from
+    /// bytes cut off by the token limit (or invalid ones) and carries no text, so streamed and
+    /// non-streamed output (both built from this) drop it, while `Tokenizer::decode` keeps it.
+    #[inline]
+    pub(super) fn clean(&self) -> &str {
+        self.text.trim_end_matches('\u{fffd}')
+    }
+
+    pub(super) fn push(&mut self, tok: &Tokenizer, id: u32) -> Result<()> {
+        self.count += 1;
+        if tok.is_wordpiece() {
+            self.wp_ids.push(id);
+            self.text = if self.in_band_tags {
+                decode_answer_tokens(tok, &self.wp_ids)?
+            } else {
+                tok.decode(&self.wp_ids, true)?
+            };
+            return Ok(());
+        }
+        if self.in_band_tags {
+            let map = self.special_map.get_or_insert_with(|| {
+                in_band_special_tags()
+                    .filter_map(|tag| tok.token_to_id(tag).map(|tid| (tid, tag)))
+                    .collect()
+            });
+            if let Some(&(_, tag)) = map.iter().find(|&&(sid, _)| sid == id) {
+                if !self.tail_bytes.is_empty() {
+                    self.text.push_str(&String::from_utf8_lossy(&self.tail_bytes));
+                    self.tail_bytes.clear();
+                }
+                self.text.push_str(tag);
+                self.lstrip = Some(tok.lstrip_leading_space());
+                return Ok(());
+            }
+        }
+        let lstrip = self.lstrip.get_or_insert_with(|| tok.lstrip_leading_space());
+        let prev_tail = self.tail_bytes.len();
+        tok.append_token_bytes(id, true, lstrip, &mut self.tail_bytes)?;
+        if self.tail_bytes.len() > prev_tail {
+            self.drain_valid_utf8();
+        }
+        Ok(())
+    }
+
+    /// Append `s` as if it had been decoded from tokens (a synthetic marker for the tool parser).
+    pub(super) fn push_text(&mut self, s: &str) {
+        self.count += 1;
+        if !self.tail_bytes.is_empty() {
+            self.text.push_str(&String::from_utf8_lossy(&self.tail_bytes));
+            self.tail_bytes.clear();
+        }
+        self.text.push_str(s);
+    }
+
+    fn drain_valid_utf8(&mut self) {
+        let mut pos = 0usize;
+        while pos < self.tail_bytes.len() {
+            match std::str::from_utf8(&self.tail_bytes[pos..]) {
+                Ok(valid) => {
+                    self.text.push_str(valid);
+                    self.tail_bytes.clear();
+                    return;
+                }
+                Err(err) => {
+                    let v = err.valid_up_to();
+                    if v > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&self.tail_bytes[pos..pos + v]) {
+                            self.text.push_str(valid);
+                        }
+                        pos += v;
+                    }
+                    match err.error_len() {
+                        Some(bad_len) => {
+                            self.text.push('\u{fffd}');
+                            pos += bad_len;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if pos > 0 {
+            self.tail_bytes.drain(..pos);
+        }
+    }
+}
+
 fn longest_suffix_prefix(haystack: &str, needle: &str) -> usize {
     let max_k = haystack.len().min(needle.len().saturating_sub(1));
     for k in (1..=max_k).rev() {

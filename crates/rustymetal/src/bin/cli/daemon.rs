@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod loop_guard;
 mod state_json;
 pub use state_json::{format_state_json, parse_state_json};
 use state_json::state_json_fields;
@@ -197,6 +198,7 @@ pub fn build_serve_spawn_spec(
             _ => {}
         }
     }
+    loop_guard::validate_loop_guard_args(extra_args, Path::new(model))?;
     let mut args = vec![
         "serve".into(), "--metrics".into(), "--host".into(), host.into(), "--port".into(), port.to_string(),
     ];
@@ -487,15 +489,13 @@ fn prepare_start(args: &[String], usage_str: &str) -> (StartOpts, ServeSpawnSpec
         .or(resolved.default_model)
         .unwrap_or_else(|| fail("no model specified (pass <model> or run `rustymetal models use`)"));
     let facts = preflight::probe();
-    let model_path = match models::resolve_local_model(&model_query, &resolved.models_dir, &facts) {
-        Some(m) => m.path.display().to_string(),
-        None if opts.dry_run || Path::new(&model_query).exists() => model_query,
-        None => fail(&format!("model '{model_query}' not found in {}", resolved.models_dir.display())),
-    };
+    let model_path = models::resolve_local_model(&model_query, &resolved.models_dir, &facts)
+        .map(|m| m.path.display().to_string());
+    let path = model_path.as_deref().unwrap_or(&model_query);
     let spec = build_serve_spawn_spec(
         &resolved.host,
         resolved.port,
-        &model_path,
+        path,
         opts.alias.as_deref(),
         opts.ctx_size,
         opts.slots.as_deref(),
@@ -504,6 +504,9 @@ fn prepare_start(args: &[String], usage_str: &str) -> (StartOpts, ServeSpawnSpec
         opts.allow_unauthenticated_bind,
     )
     .unwrap_or_else(|e| refuse(&e));
+    if model_path.is_none() && !opts.dry_run && !Path::new(path).exists() {
+        fail(&format!("model '{model_query}' not found in {}", resolved.models_dir.display()));
+    }
     (opts, spec)
 }
 

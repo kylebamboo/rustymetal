@@ -28,6 +28,7 @@ struct AnchorPlan {
 struct RequestState {
     sampler: SamplerState,
     decoder: TokenStreamDecoder,
+    loop_guard: Option<super::super::loop_guard::LoopGuardState>,
     grammar_session: Option<GrammarSession>,
     tool_parser: ToolStreamParser,
     call_opener: Option<CallOpener>,
@@ -196,7 +197,7 @@ fn admit_onto_slot(
         }
     };
     // Build sampling/grammar state before mutating slot cache so bad requests cannot poison a slot.
-    let state = match build_request_state(ctx, &mut st.vocab_trie, &job) {
+    let state = match build_request_state(ctx, &mut st.vocab_trie, &mut job) {
         Ok(s) => s,
         Err((code, message)) => {
             let _ = job.tx.send(JobEvent::Error { code, message });
@@ -330,6 +331,7 @@ fn admit_onto_slot(
         sampler: state.sampler,
         completion_tokens: 0,
         decoder: state.decoder,
+        loop_guard: state.loop_guard,
         emitted_answer: String::new(),
         grammar_session: state.grammar_session,
         tool_parser: state.tool_parser,
@@ -415,7 +417,7 @@ fn plan_anchors(ctx: &EngineCtx<'_>, job: &GenerationJob, reused: usize, max_reu
 ///
 /// Errors carry the HTTP status to report (`400` bad request params, `500` vocab trie build failure).
 fn build_request_state(
-    ctx: &EngineCtx<'_>, vocab_trie: &mut Option<VocabByteTrie>, job: &GenerationJob,
+    ctx: &EngineCtx<'_>, vocab_trie: &mut Option<VocabByteTrie>, job: &mut GenerationJob,
 ) -> std::result::Result<RequestState, (u16, String)> {
     let breakers = if job.params.dry_multiplier > 0.0 && job.params.dry_penalty_last_n != 0 {
         if job.custom_dry_breakers {
@@ -428,6 +430,10 @@ fn build_request_state(
     };
     let sampler = SamplerState::new(&job.params, breakers, &job.prompt_tokens);
     let mut decoder = TokenStreamDecoder::new(job.protocol, job.split_reasoning, job.stop_strings.clone());
+    let loop_guard = job.loop_guard.take().map(|guard| {
+        guard.admit(job.protocol, ctx.tok, &ctx.stop_ids, job.max_new)
+    }).transpose().map_err(|err| (400, err.to_string()))?;
+    if loop_guard.is_some() { decoder.track_thoughts(); }
     if let Some((family, _)) = &job.tools {
         // A grammar that matches one call per message restarts for the next, so the stream goes on.
         let multi_message = job.grammar.as_ref().is_none_or(|(g, _)| g.restarts());
@@ -463,7 +469,7 @@ fn build_request_state(
         }
         None => ToolStreamParser::new(false, ToolFamily::QwenJson, Vec::new(), job.req_id),
     };
-    Ok(RequestState { sampler, decoder, grammar_session, tool_parser, call_opener: opener })
+    Ok(RequestState { sampler, decoder, loop_guard, grammar_session, tool_parser, call_opener: opener })
 }
 
 #[cfg(test)]

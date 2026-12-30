@@ -47,6 +47,12 @@ chat, sampling & multimodal options:
   --vision-residency lazy|lazy-unreserved|eager  Vision projector loading for standalone models (default: lazy)
   --vision-idle-ttl SECONDS        Evict an idle vision projector (default: 0, disabled; eager requires 0)
 
+advanced reasoning options:
+  --loop-guard                     Detect reasoning loops and duplicate tool calls (default: off)
+  --loop-guard-close-ratio RATIO    Reserve answer tokens (default: 0.85, range: 0.50 to 0.95, requires --loop-guard)
+  --effort-elasticity               Scale thought budget by request effort (requires --loop-guard)
+  --effort-default LEVEL            Fallback effort none|off|minimal|low|medium|high|max (requires --effort-elasticity)
+
 prompt cache options:
   --reasoning-cache-policy <off|rehydrate|excise|auto>
                                    Policy for assistant reasoning in cached turns (default: auto)

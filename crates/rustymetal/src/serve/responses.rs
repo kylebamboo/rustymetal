@@ -13,6 +13,7 @@ pub(super) mod store;
 
 use super::audio_parts;
 use super::chat::thinking_disabled_with_defaults;
+use super::loop_guard::{GuardRequest, GuardStatus, Wire};
 use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
 use super::radix::prefix_diag::AdmissionEvents;
 use super::http::{HttpRequest, begin_sse_with_headers, write_json, write_json_with_headers};
@@ -235,7 +236,14 @@ fn translate_text_format(root: &Json) -> Result<Option<Json>, HttpErr> {
 }
 
 /// Translate a Responses request body into an equivalent `/v1/chat/completions` body.
+#[cfg(test)]
 pub(crate) fn translate_request(root: &Json) -> Result<Json, HttpErr> {
+    translate_request_with_effort(root, None)
+}
+
+fn translate_request_with_effort(
+    root: &Json, effort: Option<super::loop_guard::EffortLevel>,
+) -> Result<Json, HttpErr> {
     let Json::Object(entries) = root else {
         return Err(bad("request body must be a JSON object"));
     };
@@ -250,7 +258,7 @@ pub(crate) fn translate_request(root: &Json) -> Result<Json, HttpErr> {
     }
     let mut out: Vec<(String, Json)> = entries
         .iter()
-        .filter(|(k, _)| !CONSUMED_KEYS.contains(&k.as_str()))
+        .filter(|(k, _)| !CONSUMED_KEYS.contains(&k.as_str()) && (effort.is_none() || k != "reasoning_effort"))
         .cloned()
         .collect();
     let mut set = |k: &str, v: Json| out.push((k.to_string(), v));
@@ -267,7 +275,9 @@ pub(crate) fn translate_request(root: &Json) -> Result<Json, HttpErr> {
     if let Some(rf) = translate_text_format(root)? {
         set("response_format", rf);
     }
-    if let Some(r) = root.get("reasoning").filter(|v| !v.is_null()) {
+    if let Some(effort) = effort {
+        set("reasoning_effort", jstr(effort.as_str()));
+    } else if let Some(r) = root.get("reasoning").filter(|v| !v.is_null()) {
         match r.get("effort").filter(|v| !v.is_null()) {
             None => {}
             Some(Json::String(e)) => {
@@ -291,9 +301,10 @@ pub(super) fn handle_input_tokens(
     tok: &Tokenizer,
 ) -> Result<(), HttpErr> {
     let root = parse_json_body(req)?;
+    let loop_guard = GuardRequest::resolve(sched.loop_guard(), &root, Wire::Responses)?;
     let loop_depth = super::loop_depth::parse(&root, sched).ok().flatten();
     let linked = audio_history::resolve_for_count(&root, &sched.responses)?;
-    let p = prepare(&linked, &audio_history::AudioHistory::default(), loop_depth, sched, tok)?;
+    let p = prepare(&linked, &audio_history::AudioHistory::default(), loop_depth, sched, tok, loop_guard)?;
     let body = format!("{{\"object\":\"response.input_tokens\",\"input_tokens\":{}}}", p.enc.tokens.len());
     let _ = write_json(stream, 200, &body);
     Ok(())
@@ -307,11 +318,12 @@ pub(super) fn handle_responses(
     tok: &Tokenizer,
 ) -> Result<(), HttpErr> {
     let root = parse_json_body(req)?;
+    let loop_guard = GuardRequest::resolve(sched.loop_guard(), &root, Wire::Responses)?;
     let loop_depth = super::loop_depth::parse(&root, sched)?;
     let mut input = audio_history::resolve_for_generation(&root, &sched.responses, sched.audio().is_some())?;
     let has_audio = !input.audio.is_empty();
-    let Prepared { chat_root, opts, mut enc, grammar, tools, ext, images, audio } =
-        prepare(&input.linked, &input.audio, loop_depth, sched, tok)?;
+    let Prepared { chat_root, opts, mut enc, grammar, tools, ext, images, audio, loop_guard } =
+        prepare(&input.linked, &input.audio, loop_depth, sched, tok, loop_guard)?;
     let escalate_exact = audio_parts::spill_requested(&root)?;
     if escalate_exact && input.linked.previous.is_none() {
         return Err(bad("kv_spill_escalate_exact requires previous_response_id"));
@@ -396,6 +408,7 @@ pub(super) fn handle_responses(
     cache.kv_spill = Some(Arc::clone(&spill_state));
     cache.escalate_exact = escalate_exact;
     cache.loop_depth = loop_depth;
+    let guard_status = loop_guard.as_ref().map(|g| g.status.clone());
     let (tx, rx) = mpsc::channel();
     sched
         .try_enqueue(GenerationJob {
@@ -410,6 +423,7 @@ pub(super) fn handle_responses(
             protocol: enc.protocol,
             split_reasoning,
             max_new,
+            loop_guard,
             params: opts.params,
             custom_dry_breakers: opts.custom_dry_breakers,
             seed: opts.seed,
@@ -437,7 +451,7 @@ pub(super) fn handle_responses(
         ok
     };
     if opts.stream && !delay_sse {
-        if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
+        if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref(), GuardStatus::header(guard_status.as_ref())).is_err() {
             cancelled.store(true, Ordering::Relaxed);
             return Ok(());
         }
@@ -453,7 +467,7 @@ pub(super) fn handle_responses(
             return Err((code, super::media::vision_error_type(code, &message, "server_error"), message));
         }
         if !matches!(ev, JobEvent::Admitted { .. }) && !sse_started {
-            if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
+            if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref(), GuardStatus::header(guard_status.as_ref())).is_err() {
                 cancelled.store(true, Ordering::Relaxed);
                 return Ok(());
             }
@@ -520,7 +534,7 @@ pub(super) fn handle_responses(
                 if opts.stream {
                     let _ = asm.flush_events(stream);
                 } else {
-                    let _ = write_json_with_headers(stream, 200, &body, Some(&admission.header()), spill_state.header().as_deref());
+                    let _ = write_json_with_headers(stream, 200, &body, Some(&admission.header()), spill_state.header().as_deref(), GuardStatus::header(guard_status.as_ref()));
                 }
                 return Ok(());
             }

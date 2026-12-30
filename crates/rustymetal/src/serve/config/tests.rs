@@ -783,3 +783,18 @@ fn models_config_attn_auto_clears_override_and_preserves_paged_kv_refusal() {
     let bad = parse_router_config_json(r#"{"models": [{"path": "/m/bad.gguf", "attn": "bogus"}]}"#).unwrap_err();
     assert!(matches!(bad, Error::InvalidArgument(ref m) if m.contains("invalid attn")));
 }
+#[test]
+fn router_merges_cpu_and_exact_before_normalization() {
+    for (defaults, model, device, mode) in [
+        ("{}", "", Device::Gpu, ExecMode::Fast),
+        (r#"{"cpu":true}"#, "", Device::Cpu, ExecMode::Exact),
+        (r#"{"cpu":true}"#, r#","cpu":false"#, Device::Gpu, ExecMode::Fast),
+        (r#"{"cpu":true,"exact":true}"#, r#","cpu":false"#, Device::Gpu, ExecMode::Exact),
+        (r#"{"cpu":true,"exact":true}"#, r#","cpu":false,"exact":false"#, Device::Gpu, ExecMode::Fast),
+        (r#"{"cpu":true,"exact":false}"#, r#","exact":true"#, Device::Cpu, ExecMode::Exact),
+    ] {
+        let json = format!(r#"{{"defaults":{defaults},"models":[{{"path":"demo.gguf"{model}}}]}}"#);
+        let cfg = parse_router_config_json(&json).unwrap_or_else(|err| panic!("{json}: {err}"));
+        assert_eq!((cfg.models[0].device, cfg.models[0].exec_mode), (device, mode), "{json}");
+    }
+}

@@ -36,6 +36,7 @@ mod extent_cli;
 mod fold_gates;
 mod fuse_adapter_cli;
 mod kv_load_policy_boundaries;
+mod loop_guard;
 mod lora_resume;
 mod mtp_policy_cli;
 mod paged_kv_cli;

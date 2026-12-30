@@ -75,6 +75,13 @@ pub fn load_router_config_file(path: &Path) -> Result<LoadedRouterFile> {
 /// Parse a router JSON configuration string.
 pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
     let root = json::parse(text).map_err(|e| Error::Format(format!("invalid models config JSON: {e:?}")))?;
+    for key in ["loop_guard", "loop_guard_close_ratio", "effort_elasticity", "effort_default"] {
+        if root.get(key).is_some() {
+            return Err(Error::InvalidArgument(format!(
+                "{key:?} is a model field: set it under \"defaults\" or on a model"
+            )));
+        }
+    }
     let mut router = RouterConfig::default();
     if let Some(h) = opt_str(&root, "host")? {
         router.host = h;
@@ -104,7 +111,7 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
 
     let mut base = ModelEntryConfig::from_serve("", None, ServeConfig::default());
     let mut base_tq4_protect = false;
-    let (mut default_cpu, mut default_exact) = (None, None);
+    let (mut default_cpu, mut default_exact, mut default_guard) = (None, None, json_io::LoopGuardFields::default());
     if let Some(defs) = root.get("defaults").filter(|v| !v.is_null()) {
         if defs.get("mmproj").is_some_and(|v| !v.is_null()) {
             return Err(Error::InvalidArgument("\"mmproj\" is a per-model field: set it on each model, not under \"defaults\"".into()));
@@ -115,7 +122,7 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         if defs.get("fuse_adapter").is_some_and(|v| !v.is_null()) {
             return Err(Error::InvalidArgument("\"fuse_adapter\" is a per-model field: set it on each model, not under \"defaults\"".into()));
         }
-        (default_cpu, default_exact) = apply_model_fields(&mut base, defs, &mut base_tq4_protect)?;
+        (default_cpu, default_exact, default_guard) = apply_model_fields(&mut base, defs, &mut base_tq4_protect, "defaults")?;
     }
 
     let arr = root
@@ -134,7 +141,10 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         let mut entry = base.clone();
         let mut own_tq4_protect = false;
         let own_spill_dir = item.get("kv_spill_dir").is_some_and(|v| !v.is_null());
-        let (cpu, exact) = apply_model_fields(&mut entry, item, &mut own_tq4_protect)?;
+        let scope = format!("models[{idx}]");
+        let (cpu, exact, guard) = apply_model_fields(&mut entry, item, &mut own_tq4_protect, &scope)?;
+        entry.serve.loop_guard = guard.resolve(default_guard, entry.serve.embeddings_only,
+            item.get("embeddings").is_some_and(|v| !v.is_null()), &scope)?;
         let cpu = cpu.or(default_cpu).unwrap_or(false);
         let exact = exact.or(default_exact);
         if cpu && exact == Some(false) {
@@ -159,6 +169,11 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
             Error::InvalidArgument(format!("models[{idx}] is missing required string \"path\""))
         })?;
         let p = PathBuf::from(&path_str);
+        if entry.serve.loop_guard.is_some() && crate::encoder::is_encoder_path(&p) {
+            return Err(Error::InvalidArgument(format!(
+                "models[{idx}]: {}", super::loop_guard::ENCODER_REFUSAL
+            )));
+        }
         let alias = opt_str(item, "alias")?.unwrap_or_else(|| default_alias_from_path(&p));
         if alias.is_empty() {
             return Err(Error::InvalidArgument(format!("models[{idx}] alias must not be empty")));
@@ -331,6 +346,10 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "-mm" | "--mmproj" => "mmproj",
         "--allow-mmproj-mismatch" => "allow_mmproj_mismatch",
         "--embeddings" | "--embedding" => "embeddings",
+        "--loop-guard" => "loop_guard",
+        "--loop-guard-close-ratio" => "loop_guard_close_ratio",
+        "--effort-elasticity" => "effort_elasticity",
+        "--effort-default" => "effort_default",
         "--pooling" => "pooling",
         "--image-min-tokens" => "image_min_tokens",
         "--image-max-tokens" => "image_max_tokens",
@@ -440,8 +459,8 @@ fn default_alias_from_path(path: &Path) -> String {
 }
 
 fn apply_model_fields(
-    entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_explicit: &mut bool,
-) -> Result<(Option<bool>, Option<bool>)> {
+    entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_explicit: &mut bool, scope: &str,
+) -> Result<(Option<bool>, Option<bool>, json_io::LoopGuardFields)> {
     if let Some(v) = opt_usize(obj, "slots")? {
         entry.serve.slots = v;
         entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::SLOTS);
@@ -529,6 +548,9 @@ fn apply_model_fields(
     if let Some(v) = opt_bool(obj, "embeddings")? {
         entry.serve.embeddings_only = v;
     }
+    let guard = json_io::LoopGuardFields::read(obj.get("loop_guard"), obj.get("loop_guard_close_ratio"),
+        obj.get("effort_elasticity"), obj.get("effort_default"))
+        .map_err(|message| Error::InvalidArgument(format!("{scope}: {message}")))?;
     if let Some(v) = opt_str(obj, "pooling")? {
         entry.serve.default_pooling = if v.eq_ignore_ascii_case("auto") {
             None
@@ -712,38 +734,8 @@ fn apply_model_fields(
     if let Some(v) = obj.get("wsp_mtp_scale").filter(|v| !v.is_null()) {
         entry.wsp_scales.mtp_scale = Some(parse_wsp_scale_json(v, "wsp-mtp-scale")?);
     }
-    Ok((cpu, exact))
+    Ok((cpu, exact, guard))
 }
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-#[test]
-fn router_merges_cpu_and_exact_before_normalization() {
-    for (defaults, model, device, mode) in [
-        ("{}", "", Device::Gpu, ExecMode::Fast),
-        (r#"{"cpu":true}"#, "", Device::Cpu, ExecMode::Exact),
-        (r#"{"cpu":true}"#, r#","cpu":false"#, Device::Gpu, ExecMode::Fast),
-        (r#"{"cpu":true,"exact":true}"#, r#","cpu":false"#, Device::Gpu, ExecMode::Exact),
-        (r#"{"cpu":true,"exact":true}"#, r#","cpu":false,"exact":false"#, Device::Gpu, ExecMode::Fast),
-        (r#"{"cpu":true,"exact":false}"#, r#","exact":true"#, Device::Cpu, ExecMode::Exact),
-    ] {
-        let json = format!(r#"{{"defaults":{defaults},"models":[{{"path":"demo.gguf"{model}}}]}}"#);
-        let cfg = parse_router_config_json(&json).unwrap_or_else(|err| panic!("{json}: {err}"));
-        assert_eq!((cfg.models[0].device, cfg.models[0].exec_mode), (device, mode), "{json}");
-    }
-}
-
-impl super::ServeConfig {
-    pub(super) fn build_chat_render(
-        &self, tok: &crate::tokenizer::Tokenizer, is_qwen4: bool,
-    ) -> Result<super::chat::ChatRenderConfig> {
-        let mut render = super::chat::ChatRenderConfig::build(
-            tok, is_qwen4, self.jinja, self.chat_template.as_deref(), self.chat_template_kwargs.as_deref(),
-        )?;
-        render.sort_tools = self.sort_tools;
-        render.reasoning_policy = self.reasoning_cache_policy;
-        Ok(render)
-    }
-}

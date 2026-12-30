@@ -19,6 +19,7 @@ mod ingress;
 mod kv_spill_lagrangian_lru;
 mod kv_spill_recall;
 mod logprobs;
+mod loop_guard;
 mod loop_guard_boundaries;
 mod mistral_think;
 mod muse15;

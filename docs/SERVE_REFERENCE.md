@@ -374,6 +374,41 @@ See [SERVE_PERSISTENCE.md](SERVE_PERSISTENCE.md): `--slot-save-path DIR` (llama.
 
 **Turn-boundary rewind ring** (`--rewind-slots N`, `0..=16`, default `4`; `--rewind-budget-mib MIB`, default `512`; either `0` turns the ring off). `--low-mem` uses `1` slot and `128` MiB unless those flags are set. With several `-m`, the flags are copied onto every model; under `--models-config` set `rewind_slots` and `rewind_budget_mib` per model or under `defaults` (the CLI flags are refused, naming those keys). The ring runs only when prefix reuse is on (no `--kv-window`, and not dynamic NTK). If a non-zero ring is requested while prefix reuse is off, startup logs `rewind ring disabled: prefix reuse is disabled for this model / KV mode` and stores nothing. Snapshots are taken only for caches with recurrent state (`LinearState` — including NemoChonk GDP-3 state — Qwen4 PLE conv, Qwen4 previous tokens, or Inkling 2 shortconv), when the request has `cache_prompt`, the boundary is not inside an image, and the slot is not context-shifted: one pinned anchor at a system anchor, a shared anchor, or the end of the prompt, and one turn-end snapshot after a request that was not cancelled. Inactive entries are pageable host `Box<[u8]>` (`0 B` wired Metal). Reuse picks the longest eligible checkpoint whose tokens match both the cached prefix and the new prompt. Checkpoints longer than the prompt are skipped. A snapshot that fails or does not fit the budget is dropped on stderr and the request continues; a rejected restore falls back to a fresh prefill (HTTP 200). For caches with model-defined SWA rings, each snapshot includes the retained local K/V suffix and counts its bytes against the same budget. [Rewind contract](fp-contract/kvcache.md). Encoder models refuse `--rewind-*` at startup.
 
+## Reasoning and tool loop guard
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--loop-guard` | Off | Closes a looping or over-budget thought and suppresses duplicate tool calls. Decoder models only. |
+| `--loop-guard-close-ratio RATIO` | `0.85` | Reserves answer tokens by closing an active thought at `floor(max_tokens * RATIO)`. Requires the guard. Range `[0.50, 0.95]`. |
+| `--effort-elasticity` | Off | Scales the thought budget from request effort. Requires the guard. |
+| `--effort-default LEVEL` | Unset | Fallback effort when the request omits effort. Requires elasticity. Accepted levels are `none`, `off`, `minimal`, `low`, `medium`, `high`, and `max`, case-insensitively. |
+
+Enabled Anthropic `thinking.budget_tokens` takes precedence over an effort
+ceiling even when elasticity is off. With elasticity on, the first non-null
+effort wins in this order: `chat_template_kwargs.reasoning_effort`, Responses
+`reasoning.effort`, top-level `reasoning_effort`, top-level `effort`, Ollama
+string `think`, and the server default. An unrecognized selected effort or
+invalid budget returns HTTP 400 before generation starts.
+
+Low and minimal effort use 20% of the effective output budget, medium 50%, and
+high 75%. At an output budget of at least 128 tokens, their thought ceilings
+are at least 64 tokens for low/minimal and 128 tokens for medium/high,
+subject to the answer reserve. Max or unset effort uses the reserve cutoff.
+Forced close is disabled for output budgets below 32 tokens. Paged KV and
+answer-start grammar are supported, with grammar consuming answer tokens
+after the protocol close.
+
+Cross-turn tool deduplication compares the tool name, canonical arguments,
+and prior output. A polling call with changing results may run again.
+Duplicate calls are dropped before streaming. Earlier retained calls keep the
+usual tool-call finish reason.
+
+The response header `X-RustyMetal-LoopGuard` reports the outcome known when
+headers are sent. Values are `none`, `thought_cycle`, `effort_budget`,
+`max_tokens_reserve`, and `dup_tool_call`. For triggers after streaming headers
+were sent, see the `rustymetal_loop_guard_triggers_total{reason="…"}` counters
+on `/metrics`.
+
 ## Prompt cache isolation, reasoning policy & diagnostics
 
 Multi-turn chat serving includes four prompt-cache controls and diagnostics (`serve/chat/reasoning_cache.rs`, `serve/chat/reasoning_replay.rs`, `serve/aux_lane.rs`, `serve/radix/prefix_diag.rs`):

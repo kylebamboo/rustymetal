@@ -5,8 +5,9 @@ use super::chat::{
     ChatMessage, ThoughtProtocol, json_quote, thinking_disabled_with_defaults,
 };
 use super::embed::EmbedJob;
+use super::loop_guard::{GuardRequest, GuardStatus, Wire};
 use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
-use super::http::{HttpRequest, begin_ndjson, write_json, write_ndjson_line};
+use super::http::{HttpRequest, begin_ndjson_with_guard, write_json, write_json_with_headers, write_ndjson_line};
 use super::params::{ParsedGenOpts, parse_gen_opts};
 use super::sampling::SamplingContext;
 use super::tools::{
@@ -113,14 +114,16 @@ fn parse_ollama_opts(
     root: &Json,
     sched: &SharedScheduler,
     apply_presets: bool,
+    loop_guard: Option<&GuardRequest>,
 ) -> std::result::Result<(ParsedGenOpts, bool), (u16, String)> {
     let disable_think = match root.get("think").filter(|v| !v.is_null()) {
         Some(Json::Bool(b)) => !b,
         Some(Json::String(l)) if THINK_LEVELS.contains(&l.to_ascii_lowercase().as_str()) => false,
+        Some(_) if sched.loop_guard().is_some_and(|cfg| cfg.effort_elasticity) => false,
         Some(_) => return Err((400u16, "\"think\" must be a boolean or \"low\" / \"medium\" / \"high\" / \"max\"".into())),
         None => thinking_disabled_with_defaults(root, &sched.chat_render.default_kwargs),
     };
-    // Ollama defaults `stream` to `true` when omitted!
+    let disable_think = loop_guard.map_or(disable_think, |g| g.thinking_disabled(disable_think));
     let stream_default_true = match root.get("stream").filter(|v| !v.is_null()) {
         None => true,
         Some(v) => v
@@ -232,8 +235,9 @@ pub fn handle_chat(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, String)> {
     let root = parse_body(req)?;
+    let loop_guard = GuardRequest::resolve(sched.loop_guard(), &root, Wire::Ollama).map_err(|(code, _, message)| (code, message))?;
     let loop_depth = super::loop_depth::parse_ollama(&root, sched)?;
-    let (opts, disable_think) = parse_ollama_opts(&root, sched, true)?;
+    let (opts, disable_think) = parse_ollama_opts(&root, sched, true, loop_guard.as_ref())?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
     let raw_messages: Vec<ChatMessage> =
         super::chat::parse_messages_media(&root, media.as_mut()).map_err(|e| (400u16, e.to_string()))?;
@@ -286,6 +290,7 @@ pub fn handle_chat(
     let req_id = sched.alloc_req_id();
     let cancelled = Arc::new(AtomicBool::new(false));
     let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
+    let guard_status = loop_guard.as_ref().map(|g| g.status.clone());
     let (tx, rx) = mpsc::channel();
     sched
         .try_enqueue(GenerationJob {
@@ -300,6 +305,7 @@ pub fn handle_chat(
             protocol: enc.protocol,
             split_reasoning: sched.reasoning_split && !disable_think,
             max_new,
+            loop_guard,
             params: opts.params,
             custom_dry_breakers: opts.custom_dry_breakers,
             seed: opts.seed,
@@ -317,7 +323,7 @@ pub fn handle_chat(
             (code, msg)
         })?;
 
-    stream_or_collect_ollama(stream, rx, cancelled, &model_name, opts.stream, true)
+    stream_or_collect_ollama(stream, rx, cancelled, &model_name, opts.stream, true, guard_status.as_ref())
 }
 
 pub fn handle_generate(
@@ -327,8 +333,9 @@ pub fn handle_generate(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, String)> {
     let root = parse_body(req)?;
+    let loop_guard = GuardRequest::resolve(sched.loop_guard(), &root, Wire::Ollama).map_err(|(code, _, message)| (code, message))?;
     let loop_depth = super::loop_depth::parse_ollama(&root, sched)?;
-    let (opts, disable_think) = parse_ollama_opts(&root, sched, false)?;
+    let (opts, disable_think) = parse_ollama_opts(&root, sched, false, loop_guard.as_ref())?;
     let prompt_str = root
         .get("prompt")
         .and_then(Json::as_str)
@@ -417,6 +424,7 @@ pub fn handle_generate(
     let req_id = sched.alloc_req_id();
     let cancelled = Arc::new(AtomicBool::new(false));
     let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
+    let guard_status = loop_guard.as_ref().map(|g| g.status.clone());
     let (tx, rx) = mpsc::channel();
     let mut cache = GenerationCache::default();
     cache.loop_depth = loop_depth;
@@ -433,6 +441,7 @@ pub fn handle_generate(
             protocol,
             split_reasoning: !is_raw && sched.reasoning_split && !disable_think,
             max_new,
+            loop_guard,
             params: opts.params,
             custom_dry_breakers: opts.custom_dry_breakers,
             seed: opts.seed,
@@ -450,7 +459,7 @@ pub fn handle_generate(
             (code, msg)
         })?;
 
-    stream_or_collect_ollama(stream, rx, cancelled, &model_name, opts.stream, false)
+    stream_or_collect_ollama(stream, rx, cancelled, &model_name, opts.stream, false, guard_status.as_ref())
 }
 
 fn stream_or_collect_ollama(
@@ -460,6 +469,7 @@ fn stream_or_collect_ollama(
     model_name: &str,
     is_stream: bool,
     is_chat: bool,
+    guard_status: Option<&GuardStatus>,
 ) -> std::result::Result<(), (u16, String)> {
     let q_model = json_quote(model_name);
     if is_stream {
@@ -476,7 +486,7 @@ fn stream_or_collect_ollama(
                         continue;
                     }
                     if !started {
-                        if begin_ndjson(stream).is_err() {
+                        if begin_ndjson_with_guard(stream, GuardStatus::header(guard_status)).is_err() {
                             cancelled.store(true, Ordering::Relaxed);
                             return Ok(());
                         }
@@ -519,7 +529,7 @@ fn stream_or_collect_ollama(
                     tool_calls,
                     ..
                 } => {
-                    if !started && begin_ndjson(stream).is_err() {
+                    if !started && begin_ndjson_with_guard(stream, GuardStatus::header(guard_status)).is_err() {
                         return Ok(());
                     }
                     let dr = json_quote(map_done_reason(finish_reason));
@@ -598,7 +608,7 @@ fn stream_or_collect_ollama(
                         json_quote(&content_acc)
                     )
                 };
-                let _ = write_json(stream, 200, &body);
+                let _ = write_json_with_headers(stream, 200, &body, None, None, GuardStatus::header(guard_status));
                 return Ok(());
             }
             JobEvent::Error { code, message } => return Err((code, message)),

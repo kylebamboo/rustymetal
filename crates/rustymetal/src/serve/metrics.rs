@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub struct ServeMetrics {
     enabled: AtomicBool,
     prefix_breaks: [AtomicU64; 5],
+    loop_guard_triggers: [AtomicU64; 4],
     prompt_tokens: AtomicU64,
     prompt_us: AtomicU64,
     predicted_tokens: AtomicU64,
@@ -111,6 +112,10 @@ impl Drop for ReplayHostBytes {
 }
 
 impl ServeMetrics {
+    pub(super) fn record_loop_guard(&self, reason: &super::loop_guard::LoopGuardTrigger) {
+        self.loop_guard_triggers[reason.index() - 1].fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn record_prefix_break(&self, reason: PrefixBreakReason) {
         self.prefix_breaks[reason as usize].fetch_add(1, Ordering::Relaxed);
     }
@@ -343,6 +348,14 @@ fn write_prefix_metrics<'a>(out: &mut String, models: impl Iterator<Item = &'a S
     }
 }
 
+fn write_loop_guard_metrics<'a>(out: &mut String, models: impl Iterator<Item = &'a SharedScheduler> + Clone) {
+    let _ = writeln!(out, "# TYPE rustymetal_loop_guard_triggers_total counter");
+    for (index, reason) in super::loop_guard::TRIGGER_TAGS[1..].iter().enumerate() {
+        let count = models.clone().map(|sched| sched.metrics.loop_guard_triggers[index].load(Ordering::Relaxed)).sum::<u64>();
+        let _ = writeln!(out, "rustymetal_loop_guard_triggers_total{{reason=\"{reason}\"}} {count}");
+    }
+}
+
 fn render(sched: &SharedScheduler) -> String {
     let m = &sched.metrics;
     let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
@@ -507,6 +520,7 @@ pub(super) fn handle_metrics(stream: &mut TcpStream, sched: &SharedScheduler) {
     }
     let mut body = render(sched);
     write_prefix_metrics(&mut body, std::iter::once(sched));
+    write_loop_guard_metrics(&mut body, std::iter::once(sched));
     write_prometheus(stream, &body);
 }
 
@@ -545,6 +559,7 @@ fn render_router_metrics(
          rustymetal:router_memory_budget_bytes {memory_budget_bytes}"
     );
     write_prefix_metrics(&mut out, models.iter().filter_map(|model| model.1));
+    write_loop_guard_metrics(&mut out, models.iter().filter_map(|model| model.1));
     let vision: Vec<_> = models.iter().map(|(alias, sched, ..)| {
         let snapshot = vision_snapshot(sched.and_then(SharedScheduler::vision));
         (prom_escape(alias), vision_metric_values(snapshot))

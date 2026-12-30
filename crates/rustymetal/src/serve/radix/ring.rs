@@ -702,7 +702,7 @@ mod tests {
                 req_id: 1, prompt_tokens: vec![10, 20, 30, 40], system_prefix_len: 0,
                 history_calls: 0, explicit_prefix_len: None, cache_prompt: true, stream: true,
                 protocol: crate::serve::chat::ThoughtProtocol::XmlThink { prefilled_open: false },
-                split_reasoning: false, max_new: 8, params: Default::default(), custom_dry_breakers: false,
+                split_reasoning: false, max_new: 8, loop_guard: None, params: Default::default(), custom_dry_breakers: false,
                 seed: 0, stop_strings: Vec::new(), grammar: None, tools: None, ext: Default::default(),
                 lora: Default::default(), media: Vec::new(), audio: Vec::new(),
                 cancelled: Arc::new(std::sync::atomic::AtomicBool::new(true)), tx,
@@ -714,6 +714,7 @@ mod tests {
             decoder: crate::serve::chat::TokenStreamDecoder::new(
                 crate::serve::chat::ThoughtProtocol::XmlThink { prefilled_open: false }, false, Vec::new(),
             ),
+            loop_guard: None,
             emitted_answer: String::new(), grammar_session: None,
             tool_parser: crate::serve::tools::ToolStreamParser::new(false, crate::serve::tools::ToolFamily::QwenJson, Vec::new(), 1),
             call_opener: None, enqueued_at: std::time::Instant::now(), started_at: std::time::Instant::now(),

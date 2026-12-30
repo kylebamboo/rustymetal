@@ -382,7 +382,7 @@ pub(super) fn resolve_for_generation(
     }
     let mut linked = store::resolve_snapshot(root, previous, sanitized)?;
     if active.is_some() && linked.items.is_empty() {
-        super::translate_request(&linked.root)?;
+        super::translate_input(&linked.root)?;
     }
     if active.is_some() {
         let payloads = payloads?;

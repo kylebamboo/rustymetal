@@ -7,6 +7,24 @@
 //! the engine job), this module performs zero allocations and zero mutations.
 
 mod cycle;
+mod request;
+pub use request::GuardRequest;
+pub(super) use request::Wire;
+
+pub(super) const TRIGGER_TAGS: [&str; 5] = [
+    "none", "thought_cycle", "effort_budget", "max_tokens_reserve", "dup_tool_call",
+];
+
+/// Latest outcome shared with the HTTP writer, which may send its headers early.
+#[derive(Clone, Debug, Default)]
+pub(super) struct GuardStatus(Arc<AtomicUsize>);
+
+impl GuardStatus {
+    pub(super) fn header(status: Option<&Self>) -> Option<&'static str> {
+        status.map(|status| TRIGGER_TAGS[status.0.load(Ordering::Acquire)])
+    }
+}
+
 mod tool_dedup;
 
 pub use cycle::{
@@ -26,6 +44,7 @@ use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use std::collections::VecDeque;
 use std::str::FromStr;
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
 /// Response header carrying the `LoopGuard` outcome (`none` or trigger tag).
 pub const LOOP_GUARD_HEADER: &str = "X-RustyMetal-LoopGuard";
@@ -133,9 +152,7 @@ impl LoopGuardConfig {
     /// Validate configuration invariants before server startup or job admission.
     pub fn validate(&self) -> Result<()> {
         if !self.close_ratio.is_finite() || !(MIN_CLOSE_RATIO..=MAX_CLOSE_RATIO).contains(&self.close_ratio) {
-            return Err(Error::InvalidArgument(format!(
-                "--loop-guard-close-ratio must be finite and in [{MIN_CLOSE_RATIO:.2}, {MAX_CLOSE_RATIO:.2}]"
-            )));
+            return Err(Error::InvalidArgument(RATIO_REFUSAL.into()));
         }
         if self.max_same_turn_dups == 0 {
             return Err(Error::InvalidArgument("loop guard max_same_turn_dups must be >= 1".into()));
@@ -147,6 +164,63 @@ impl LoopGuardConfig {
             return Err(Error::InvalidArgument("loop guard max_history_dups must be >= 1".into()));
         }
         Ok(())
+    }
+}
+
+/// Shared serve and daemon startup arguments.
+#[derive(Default)]
+pub struct LoopGuardFlags {
+    pub enabled: bool,
+    pub close_ratio: Option<String>,
+    pub elasticity: bool,
+    pub effort_default: Option<String>,
+}
+
+pub const EMBEDDINGS_REFUSAL: &str = "--loop-guard cannot be combined with --embeddings";
+pub const ENCODER_REFUSAL: &str = "--loop-guard does not apply to a bidirectional encoder model";
+
+/// Inspect only the model header. Guarded startup can refuse encoders before loading weights.
+pub fn check_encoder_path(path: &std::path::Path) -> std::result::Result<(), &'static str> {
+    if crate::encoder::is_encoder_path(path) { Err(ENCODER_REFUSAL) } else { Ok(()) }
+}
+const RATIO_REFUSAL: &str = "--loop-guard-close-ratio must be finite and in [0.50, 0.95]";
+
+impl LoopGuardFlags {
+    pub fn resolve(self, embeddings: bool) -> std::result::Result<Option<LoopGuardConfig>, String> {
+        if !self.enabled {
+            if self.close_ratio.is_some() {
+                return Err("--loop-guard-close-ratio requires --loop-guard".into());
+            }
+            if self.elasticity {
+                return Err("--effort-elasticity requires --loop-guard".into());
+            }
+        }
+        if self.effort_default.is_some() && !self.elasticity {
+            return Err("--effort-default requires --effort-elasticity".into());
+        }
+        if !self.enabled {
+            return Ok(None);
+        }
+        if embeddings {
+            return Err(EMBEDDINGS_REFUSAL.into());
+        }
+        let mut config = LoopGuardConfig { effort_elasticity: self.elasticity, ..Default::default() };
+        if let Some(ratio) = self.close_ratio {
+            config.close_ratio = ratio.parse().map_err(|_| RATIO_REFUSAL.to_string())?;
+            config.validate().map_err(argument_message)?;
+        }
+        if let Some(level) = self.effort_default {
+            config.default_effort = Some(EffortLevel::parse(&level)
+                .map_err(|err| format!("--effort-default: {}", argument_message(err)))?);
+        }
+        Ok(Some(config))
+    }
+}
+
+pub(super) fn argument_message(err: Error) -> String {
+    match err {
+        Error::InvalidArgument(message) => message,
+        other => other.to_string(),
     }
 }
 
@@ -214,11 +288,15 @@ pub enum LoopGuardTrigger {
 impl LoopGuardTrigger {
     /// Pinned header/metric tag for `X-RustyMetal-LoopGuard` and Prometheus labels.
     pub fn header_tag(&self) -> &'static str {
+        TRIGGER_TAGS[self.index()]
+    }
+
+    pub(super) fn index(&self) -> usize {
         match self {
-            Self::ThoughtCycle { .. } => "thought_cycle",
-            Self::EffortBudget { .. } => "effort_budget",
-            Self::MaxTokensReserve { .. } => "max_tokens_reserve",
-            Self::DuplicateToolCall { .. } => "dup_tool_call",
+            Self::ThoughtCycle { .. } => 1,
+            Self::EffortBudget { .. } => 2,
+            Self::MaxTokensReserve { .. } => 3,
+            Self::DuplicateToolCall { .. } => 4,
         }
     }
 }
@@ -360,6 +438,8 @@ pub struct LoopGuardState {
     cycle: CycleDetector,
     tools: ToolCallDedupTracker,
     last_trigger: Option<LoopGuardTrigger>,
+    status: Option<GuardStatus>,
+    hard_stop: bool,
 }
 
 impl LoopGuardState {
@@ -415,7 +495,45 @@ impl LoopGuardState {
             cycle: CycleDetector::new(),
             tools,
             last_trigger: None,
+            status: None,
+            hard_stop: false,
         })
+    }
+
+    fn report(&mut self, reason: &LoopGuardTrigger) {
+        if let Some(status) = &self.status {
+            status.0.store(reason.index(), Ordering::Release);
+        }
+        self.last_trigger = Some(reason.clone());
+    }
+
+    /// Plan a run without consuming tokens. Batch fallback may use a different run length.
+    pub(super) fn close_run(&mut self, remaining: usize, max_run: usize) -> Vec<u32> {
+        let GuardPhase::InjectingClose { queue, .. } = &mut self.phase else {
+            return Vec::new();
+        };
+        if queue.len() > remaining {
+            self.hard_stop = true;
+            let stop = self.protocol_tokens.hard_stop_id.or_else(|| queue.front().copied());
+            queue.clear();
+            queue.extend(stop);
+        }
+        queue.iter().take(max_run).copied().collect()
+    }
+
+    /// Advance the queue for one emitted forced token. A hard stop ends the turn without
+    /// feeding a partial protocol sequence into the decoder.
+    pub(super) fn accept_close(&mut self, sampled: u32) -> bool {
+        let GuardPhase::InjectingClose { queue, reason } = &mut self.phase else { return false };
+        debug_assert_eq!(queue.front().copied(), Some(sampled));
+        queue.pop_front();
+        if queue.is_empty() {
+            self.phase = GuardPhase::AnswerOnly {
+                reason: reason.clone(),
+                ban_open_ids: self.protocol_tokens.ban_open_ids.clone(),
+            };
+        }
+        self.hard_stop
     }
 
     /// Seed cross-turn tool-call history from prior assistant/tool turns.
@@ -494,16 +612,27 @@ impl LoopGuardState {
         in_thought_channel: bool,
         grammar_engaged: bool,
     ) -> Option<&LoopGuardTrigger> {
+        self.observe_token(token_id, in_thought_channel, in_thought_channel, grammar_engaged)
+    }
+
+    /// An opener starts the channel and counts toward the reserve, without consuming thought budget.
+    pub(super) fn observe_token(
+        &mut self, token_id: u32, was_thought: bool, in_thought_channel: bool, grammar_engaged: bool,
+    ) -> Option<&LoopGuardTrigger> {
         self.completion_tokens += 1;
         if !matches!(self.phase, GuardPhase::Monitoring) || !in_thought_channel {
             return None;
         }
-        self.thought_tokens += 1;
+        if was_thought {
+            self.thought_tokens += 1;
+        } else {
+            self.cycle.clear();
+        }
         if self.max_new < MIN_MAX_NEW_FOR_CLOSE {
             return None;
         }
 
-        let trigger = if let Some((period, repeats)) = self.cycle.push(token_id) {
+        let trigger = if was_thought && let Some((period, repeats)) = self.cycle.push(token_id) {
             Some(LoopGuardTrigger::ThoughtCycle { period, repeats })
         } else if self.has_explicit_effort_ceiling
             && let Some(ceiling) = self.thought_ceiling
@@ -530,7 +659,7 @@ impl LoopGuardState {
             return None;
         }
 
-        self.last_trigger = Some(reason.clone());
+        self.report(&reason);
         if self.protocol_tokens.close_seq.is_empty() {
             self.phase = GuardPhase::AnswerOnly {
                 reason,
@@ -585,11 +714,11 @@ impl LoopGuardState {
     /// On duplicate detection, transitions to [`GuardPhase::Halted`] and returns the trigger.
     pub fn on_completed_tool_call(&mut self, call: &ParsedToolCall) -> Option<LoopGuardTrigger> {
         let trigger = self.tools.record_call(&call.name, &call.arguments_json)?;
-        self.last_trigger = Some(trigger.clone());
+        self.report(&trigger);
         self.phase = GuardPhase::Halted { reason: trigger.clone() };
         Some(trigger)
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::serve) mod tests;

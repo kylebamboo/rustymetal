@@ -84,6 +84,7 @@ impl EncoderLimits {
 pub fn refuse_decoder_options(cfg: &ServeConfig) -> Result<()> {
     let kv = &cfg.kv_config;
     for (set, what) in [
+        (cfg.loop_guard.is_some(), "--loop-guard"),
         (!cfg.lora.is_empty() || cfg.lora_init_without_apply, "--lora (LoRA adapters)"),
         (cfg.fuse_adapter.is_some(), "--fuse-adapter"),
         (cfg.wsp_patch.is_some() || cfg.wsp_scales.is_any_set(), "WSP patch / scale options"),

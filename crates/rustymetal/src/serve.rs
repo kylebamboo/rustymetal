@@ -121,6 +121,8 @@ pub struct ServeConfig {
     pub alias: String,
     pub api_key: Option<String>,
     pub reasoning_split: bool,
+    /// Optional thinking and tool-loop guard for decoder generation.
+    pub loop_guard: Option<loop_guard::LoopGuardConfig>,
     pub kv_config: KvCacheConfig,
     /// Optional NextN/MTP speculative draft depth override (`None` = default `3`; `Some(0)` disables).
     pub mtp_draft_k: Option<usize>,
@@ -214,6 +216,7 @@ impl Default for ServeConfig {
             alias: "rustymetal".into(),
             api_key: None,
             reasoning_split: true,
+            loop_guard: None,
             kv_config: KvCacheConfig::default(),
             mtp_draft_k: None,
             mtp_model: None,
@@ -263,6 +266,12 @@ impl ServeConfig {
     pub fn effective_rewind_budget_mib(&self) -> u64 { self.rewind_budget_mib.unwrap_or(DEFAULT_REWIND_BUDGET_MIB) }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(guard) = &self.loop_guard {
+            if self.embeddings_only {
+                return Err(Error::InvalidArgument(loop_guard::EMBEDDINGS_REFUSAL.into()));
+            }
+            guard.validate()?;
+        }
         if !self.embeddings_only && self.slots == 0 {
             return Err(Error::InvalidArgument("--slots must be >= 1".into()));
         }
@@ -441,6 +450,7 @@ pub fn serve_with_listener_spec(
     if let Some(dir) = &cfg.persist.slot_save_path {
         std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("--slot-save-path {}: {e}", dir.display())))?;
     }
+    sched.set_loop_guard(cfg.loop_guard.clone());
     sched.set_persist(persist);
     sched.set_rewind_options(cfg.effective_rewind_slots(), cfg.effective_rewind_budget_mib());
     sched.set_max_queue_depth(cfg.max_queue_depth);
@@ -713,37 +723,4 @@ fn parse_json_body(req: &HttpRequest) -> std::result::Result<Json, (u16, &'stati
 }
 
 #[cfg(test)]
-mod tests {
-    use super::ServeConfig;
-    use crate::{Device, Error, ExecMode, Result, T1Thresholds, T1ThresholdsGuard, active_t1_thresholds};
-
-    #[test]
-    fn single_model_t1_configuration_rejects_oob_and_scopes_bypasses() -> Result<()> {
-        let mut cfg = ServeConfig {
-            t1_thresholds: T1Thresholds { t1_gemm_min_m: 4, ..T1Thresholds::DEFAULT },
-            ..Default::default()
-        };
-        assert!(matches!(
-            cfg.validate(),
-            Err(Error::InvalidArgument(msg)) if msg == "eval: T1 threshold t1_gemm_min_m=4 outside tested bounds [5..=16]"
-        ));
-        cfg.t1_thresholds.t1_gemm_min_m = 12;
-        cfg.validate()?;
-        let outer = T1Thresholds { t1_gemm_min_m: 16, ..T1Thresholds::DEFAULT };
-        let _outer = T1ThresholdsGuard::new(outer)?;
-        for (no_tune_profile, exec_mode, device, want) in [
-            (false, ExecMode::Fast, Device::Gpu, cfg.t1_thresholds),
-            (true, ExecMode::Fast, Device::Gpu, T1Thresholds::DEFAULT),
-            (false, ExecMode::Exact, Device::Gpu, T1Thresholds::DEFAULT),
-            (false, ExecMode::Fast, Device::Cpu, T1Thresholds::DEFAULT),
-        ] {
-            cfg.no_tune_profile = no_tune_profile;
-            {
-                let _guard = cfg.t1_guard(exec_mode, device)?;
-                assert_eq!(active_t1_thresholds(), want);
-            }
-            assert_eq!(active_t1_thresholds(), outer);
-        }
-        Ok(())
-    }
-}
+mod tests;

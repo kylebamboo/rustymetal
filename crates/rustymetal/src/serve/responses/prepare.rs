@@ -12,6 +12,7 @@ use crate::grammar::{Grammar, GrammarActivation};
 
 pub(super) struct Prepared {
     pub(super) chat_root: Json,
+    pub(super) loop_guard: Option<GuardRequest>,
     pub(super) opts: ParsedGenOpts,
     pub(super) enc: EncodedChat,
     pub(super) grammar: Option<(Grammar, GrammarActivation)>,
@@ -28,10 +29,14 @@ pub(super) fn prepare(
     loop_depth: Option<usize>,
     sched: &SharedScheduler,
     tok: &Tokenizer,
+    mut loop_guard: Option<GuardRequest>,
 ) -> Result<Prepared, HttpErr> {
-    let chat_root = translate_request(&linked.root)?;
+    let effort = loop_guard.as_ref().and_then(GuardRequest::effort_for_responses);
+    let chat_root = translate_request_with_effort(&linked.root, effort)?;
+    if let Some(guard) = &mut loop_guard { guard.set_history(&chat_root, Wire::Responses); }
     let disable_think =
         thinking_disabled_with_defaults(&chat_root, &sched.chat_render.default_kwargs);
+    let disable_think = loop_guard.as_ref().map_or(disable_think, |g| g.thinking_disabled(disable_think));
     let opts = parse_gen_opts(&chat_root, sched, SamplingContext::chat(disable_think))?;
     // `logit_bias` applies as on chat; per-token logprobs have no Responses output shape here yet.
     if chat_root.get("top_logprobs").is_some_and(|v| !v.is_null())
@@ -144,6 +149,7 @@ pub(super) fn prepare(
     };
     Ok(Prepared {
         chat_root,
+        loop_guard,
         opts,
         enc,
         grammar,

@@ -1,7 +1,7 @@
 //! Single-slot MTP speculative decode step (Qwen4, DeepSeek2 / GLM, GLM-5) and keeping a slot's
 //! MTP state in step with tokens committed by other drafters (n-gram lookup).
 
-use super::{ActiveJob, EngineSlot, emit_verified_token, sample_one};
+use super::{ActiveJob, EngineSlot, emit_verified_token};
 use crate::grammar::{GrammarSession, VocabByteTrie};
 use crate::mtp::{DEFAULT_MTP_DEPTH_FLOOR, MtpHeadRef, PrunedDraftHead};
 use crate::nn::LlamaModel;
@@ -121,13 +121,12 @@ pub(in crate::serve) fn mtp_verify_step(
     let mut step_accepted = 0usize;
     for (i, &d_tok) in draft.iter().enumerate() {
         let row = all_logits.try_slice(0, i, i + 1)?;
-        let g_step = act.grammar_session.as_mut().zip(vocab_trie);
-        let v_tok = sample_one(&row, &act.job.params, &mut act.sampler, g_step, act.job.seed, act.completion_tokens, &mut act.job.ext)?;
+        let v_tok = act.sample_one(&row, vocab_trie)?;
         let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok, metrics)?;
         if v_tok == d_tok {
             step_accepted += 1;
         }
-        if done || v_tok != d_tok {
+        if done || v_tok != d_tok || act.has_pending_close() {
             act.mtp_stats.record_step(draft.len(), step_accepted);
             let keep = base_len + 1 + i;
             slot.cache.require_contiguous_mut()?.truncate_speculative(keep)?;
@@ -227,6 +226,7 @@ mod tests {
                 protocol: ThoughtProtocol::XmlThink { prefilled_open: false },
                 split_reasoning: false,
                 max_new: 16,
+                loop_guard: None,
                 params: Default::default(),
                 custom_dry_breakers: false,
                 seed: 0,
@@ -255,6 +255,7 @@ mod tests {
                 false,
                 Vec::new(),
             ),
+            loop_guard: None,
             emitted_answer: String::new(),
             grammar_session: None,
             tool_parser: ToolStreamParser::new(false, ToolFamily::QwenJson, Vec::new(), 1),
@@ -290,6 +291,59 @@ mod tests {
             cache_gen: 0,
             rewind_ring: SlotRewindRing::new(id, RewindRingConfig::default()),
         }
+    }
+
+    #[test]
+    fn loop_guard_verified_tail_stops_after_trigger_with_untriggered_bit_parity() -> Result<()> {
+        use crate::Array;
+        use crate::serve::batch_sample::verify_mtp_slots;
+        use crate::serve::radix::capture_sample_logits;
+        use crate::serve::loop_guard::{LoopGuardConfig, LoopGuardState, tests::build_test_tokenizer};
+
+        let tok = build_test_tokenizer(&["<think>", "</think>"], &[])?;
+        let protocol = ThoughtProtocol::XmlThink { prefilled_open: true };
+        let draft = [u32::from(b'x'), u32::from(b'y')];
+        let mut rows = Vec::new();
+        for &token in &draft {
+            let mut values = vec![f32::NEG_INFINITY; tok.vocab_size()];
+            values[token as usize] = 1.0;
+            rows.push(Array::from_slice(&values, &[1, values.len()], crate::Device::Cpu)?);
+        }
+
+        let run = |guard, budget| -> Result<_> {
+            let mut act = make_active_job(0);
+            let (tx, _rx) = std::sync::mpsc::channel();
+            act.job.tx = tx;
+            act.decoder = TokenStreamDecoder::new(protocol, true, Vec::new());
+            act.job.max_new = 64;
+            act.loop_guard = if guard {
+                Some(LoopGuardState::new(LoopGuardConfig::default(), protocol, &tok, &[], 64, None, budget)?)
+            } else {
+                None
+            };
+            let mut slots = [make_slot(0, Some(act))];
+            let (mut outcomes, bits) = capture_sample_logits(|| {
+                verify_mtp_slots(&tok, &[], None, &mut slots, &[(0, 1, &draft, rows.clone())], None)
+            });
+            let outcome = outcomes.remove(0)?;
+            let act = slots[0].active.as_ref().ok_or_else(|| crate::Error::Internal("missing test slot".into()))?;
+            Ok((outcome, bits, act.has_pending_close(), act.completion_tokens, slots[0].cached_tokens.clone()))
+        };
+        let (off, off_bits, off_pending, off_count, off_kv) = run(false, None)?;
+        let (monitoring, monitor_bits, monitor_pending, monitor_count, monitor_kv) = run(true, None)?;
+        assert_eq!(off_bits, monitor_bits);
+        assert_eq!(off_kv, monitor_kv);
+        assert_eq!(off_count, monitor_count);
+        assert_eq!(off.step_accepted, monitoring.step_accepted);
+        assert!(!off_pending && !monitor_pending && !monitoring.rejected_or_done);
+        assert_eq!(monitor_count, 2);
+
+        let (cut, bits, pending, count, kv) = run(true, Some(1))?;
+        assert!(cut.rejected_or_done && !cut.done && pending);
+        assert_eq!((cut.step_accepted, cut.stop_idx, cut.rejected_tok, count), (1, 0, draft[0], 1));
+        assert_eq!(bits, off_bits[..1]);
+        assert_eq!(kv, [1]);
+        Ok(())
     }
 
     #[test]

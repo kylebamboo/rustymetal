@@ -337,6 +337,7 @@ fn make_job(req_id: u64, prompt_tokens: Vec<u32>, cancelled: Arc<AtomicBool>) ->
         protocol: ThoughtProtocol::XmlThink { prefilled_open: false },
         split_reasoning: false,
         max_new: 2,
+        loop_guard: None,
         params: SamplerChainParams::default(),
         custom_dry_breakers: false,
         seed: 0,

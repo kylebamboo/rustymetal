@@ -1,8 +1,6 @@
 //! Multi-slot OpenAI- and reference-server-compatible HTTP server (`rustymetal serve`).
 //!
-//! Loads a safetensors directory or `.gguf` (including multi-shard `*-00001-of-0000N.gguf`) once
-//! into unified memory and shares it across `--slots N` (`-np N`, default `1` in standalone mode) cooperative KV
-//! cache slots on `http://<host>:<port>`.
+//! Shares safetensors or GGUF weights (including shards) across cooperative KV slots.
 
 mod args;
 mod cli;
@@ -57,6 +55,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut wsp_scales = rustymetal::wsp::WspScaleArgs::default();
     let mut allow_routed_experts = false;
     let mut mmproj: Vec<std::path::PathBuf> = Vec::new();
+    let mut guard = rustymetal::serve::loop_guard::LoopGuardFlags::default();
     let mut vision = args::VisionFlags::default();
     let mut allow_mmproj_mismatch = false;
     let mut tq4_protect_explicit = false;
@@ -118,6 +117,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cfg.spec.ngram = Some(true);
         } else if a == "--no-spec-ngram" {
             cfg.spec.ngram = Some(false);
+        } else if a == "--loop-guard" {
+            guard.enabled = true;
+        } else if a == "--effort-elasticity" {
+            guard.elasticity = true;
         } else if a == "--sort-tools" {
             cfg.sort_tools = true;
         } else if a == "--context-shift" {
@@ -167,6 +170,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     }
                 }
                 "--models-config" => models_config_path = Some(val),
+                "--loop-guard-close-ratio" => guard.close_ratio = Some(val),
+                "--effort-default" => guard.effort_default = Some(val),
                 "--memory-budget" => {
                     memory_budget = Some(parse_byte_size(&val).unwrap_or_else(|| bad("a byte count (K/M/G suffix allowed)")));
                 }
@@ -366,6 +371,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
     }
 
+    cfg.loop_guard = args::resolve_loop_guard_cli(
+        guard, cfg.embeddings_only, models_config_path.is_some(), model_opt.as_deref(), &multi_models,
+    );
     args::check_vision_flags(vision.validate(models_config_path.is_some() || !multi_models.is_empty(), &seen_flags, &mmproj));
 
     let api_key_cli_set = cfg.api_key.is_some();
@@ -391,9 +399,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
 
     if let Some(cfg_path) = models_config_path {
         if model_opt.is_some() {
-            return Err(Error::InvalidArgument("with --models-config, list the models in the file's \"models\" array".into()));
+            eprintln!("with --models-config, list the models in the file's \"models\" array");
+            std::process::exit(2);
         }
-        rustymetal::serve::check_models_config_cli_flags(seen_flags.iter().map(String::as_str))?;
+        args::check_models_config_flags(&seen_flags);
         let mut loaded = args::load_router_config_cli(Path::new(&cfg_path))?;
         if host_set {
             loaded.router.host = cfg.host;
@@ -532,17 +541,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         ));
     }
     cfg.validate()?;
-    if let Some(p) = cfg.loop_passes {
-        let check = if rustymetal::encoder::is_encoder_path(path) {
-            rustymetal::serve::refuse_decoder_options(&cfg)
-        } else {
-            rustymetal::nn::precheck_loop_passes_path(path, p)
-        };
-        if let Err(Error::InvalidArgument(msg) | Error::Unsupported(msg)) = check {
-            eprintln!("{msg}");
-            std::process::exit(2);
-        }
-    }
+    args::check_loop_passes_startup(path, &cfg);
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
     let device = if cpu { Device::Cpu } else { Device::Gpu };
     let kv_res = args::precheck_paged_admission_cli(path, device, cpu || exact_t2, attn, f32_residual, &cfg, &offload, explicit.slots_auto)?;

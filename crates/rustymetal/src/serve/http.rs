@@ -357,13 +357,14 @@ pub fn write_json(stream: &mut TcpStream, code: u16, body: &str) -> std::io::Res
 }
 
 pub(super) fn write_json_prefix(stream: &mut TcpStream, code: u16, body: &str, prefix: Option<&str>) -> std::io::Result<()> {
-    write_json_with_headers(stream, code, body, prefix, None)
+    write_json_with_headers(stream, code, body, prefix, None, None)
 }
 
 pub(super) fn write_json_with_headers(
     stream: &mut TcpStream, code: u16, body: &str, prefix: Option<&str>, kv_spill: Option<&str>,
+    loop_guard: Option<&str>,
 ) -> std::io::Result<()> {
-    let extra = extra_headers(prefix, kv_spill);
+    let extra = extra_headers(prefix, kv_spill, loop_guard);
     let reason = status_reason(code);
     let bytes = body.as_bytes();
     let retry_after = if code == 429 { "Retry-After: 1\r\n" } else { "" };
@@ -410,27 +411,30 @@ pub fn write_error(stream: &mut TcpStream, code: u16, err_type: &str, message: &
 }
 
 /// Begin an HTTP/1.1 Server-Sent Events (`text/event-stream`) stream.
-fn extra_headers(prefix: Option<&str>, kv_spill: Option<&str>) -> String {
+fn extra_headers(prefix: Option<&str>, kv_spill: Option<&str>, loop_guard: Option<&str>) -> String {
+    use super::loop_guard::LOOP_GUARD_HEADER;
     let mut expose = Vec::new();
     let mut out = String::new();
     if prefix.is_some() { expose.push("x-rustymetal-prefix-break"); }
     if kv_spill.is_some() { expose.push("X-RustyMetal-Kv-Spill"); }
+    if loop_guard.is_some() { expose.push(LOOP_GUARD_HEADER); }
     if !expose.is_empty() {
         out.push_str(&format!("Access-Control-Expose-Headers: {}\r\n", expose.join(", ")));
     }
     if let Some(p) = prefix { out.push_str(&format!("x-rustymetal-prefix-break: {p}\r\n")); }
     if let Some(s) = kv_spill { out.push_str(&format!("X-RustyMetal-Kv-Spill: {s}\r\n")); }
+    if let Some(tag) = loop_guard { out.push_str(&format!("{LOOP_GUARD_HEADER}: {tag}\r\n")); }
     out
 }
 
 pub fn begin_sse(stream: &mut TcpStream) -> std::io::Result<()> {
-    begin_sse_with_headers(stream, None, None)
+    begin_sse_with_headers(stream, None, None, None)
 }
 
 pub(super) fn begin_sse_with_headers(
-    stream: &mut TcpStream, prefix: Option<&str>, kv_spill: Option<&str>,
+    stream: &mut TcpStream, prefix: Option<&str>, kv_spill: Option<&str>, loop_guard: Option<&str>,
 ) -> std::io::Result<()> {
-    let extra = extra_headers(prefix, kv_spill);
+    let extra = extra_headers(prefix, kv_spill, loop_guard);
     write!(
         stream,
         "HTTP/1.1 200 OK\r\n\
@@ -456,6 +460,11 @@ pub fn write_sse_data(stream: &mut TcpStream, data: &str) -> std::io::Result<()>
 
 /// Begin an HTTP/1.1 newline-delimited JSON (`application/x-ndjson`) stream (Ollama `/api/*`).
 pub fn begin_ndjson(stream: &mut TcpStream) -> std::io::Result<()> {
+    begin_ndjson_with_guard(stream, None)
+}
+
+pub(super) fn begin_ndjson_with_guard(stream: &mut TcpStream, loop_guard: Option<&str>) -> std::io::Result<()> {
+    let extra = extra_headers(None, None, loop_guard);
     write!(
         stream,
         "HTTP/1.1 200 OK\r\n\
@@ -465,6 +474,7 @@ pub fn begin_ndjson(stream: &mut TcpStream) -> std::io::Result<()> {
          Access-Control-Allow-Headers: *\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
          X-Accel-Buffering: no\r\n\
+         {extra}\
          Connection: close\r\n\r\n"
     )?;
     stream.flush()

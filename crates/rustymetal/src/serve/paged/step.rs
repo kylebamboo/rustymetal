@@ -13,7 +13,6 @@ use crate::serve::engine::tick::{EngineCtx, EngineState};
 use crate::serve::engine::{JobEvent, SharedScheduler};
 use crate::serve::radix::{
     ActiveJob, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, emit_verified_token, next_prefill_end,
-    sample_one,
 };
 use crate::{Array, Error};
 use std::sync::atomic::Ordering;
@@ -390,23 +389,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
             );
             return evaluated;
         };
-        if let Some(gs) = act.grammar_session.as_mut() {
-            gs.update_channel_gate(act.decoder.answer_preamble_allowlist(ctx.tok), &act.emitted_answer);
-        }
-        let step_idx = act.completion_tokens;
-        let g_arg = match (act.grammar_session.as_mut(), st.vocab_trie.as_ref()) {
-            (Some(gs), Some(tr)) => Some((gs, tr)),
-            _ => None,
-        };
-        let s = match sample_one(
-            &logits,
-            &act.job.params,
-            &mut act.sampler,
-            g_arg,
-            act.job.seed,
-            step_idx,
-            &mut act.job.ext,
-        ) {
+        let s = match act.select_token(ctx.tok, st.vocab_trie.as_ref(), &logits) {
             Ok(tok) => tok,
             Err(e) => {
                 fail_paged_slot_error(
@@ -453,11 +436,8 @@ pub(in crate::serve) fn step_fallback_slot_paged(
         rem_budget = rem_budget.min(cap.saturating_sub(1));
     }
     let mut batch_in = vec![sampled];
-    if rem_budget > 0
-        && act.job.stop_strings.is_empty()
-        && let (Some(gs), Some(trie)) = (act.grammar_session.as_ref(), st.vocab_trie.as_ref())
     {
-        match gs.peek_forced_run(trie, rem_budget) {
+        match act.forced_run(st.vocab_trie.as_ref(), rem_budget) {
             Ok(forced_run) => {
                 for ftok in forced_run {
                     if act.job.params.mirostat == 2 {
