@@ -12,9 +12,8 @@ fn qmm_t_small_tile_rule_is_locked() {
     }
 }
 
-/// Locks the static `GGUF_PREFILL_DEQUANT_MIN_M` / `GGUF_PREFILL_DEQUANT_CAP` crossover rule
-/// and verifies 0-ULP `GPU == CPU` bit-identity across `M = 4096` (`gguf_qmatmul`) and
-/// `M = 4112` (`gguf_dequantize_seg16_<fmt>_f32` + `seg_matmul_f32`).
+/// Locks the format-specific transient dequant crossover and scratch cap. Checks 0-ULP CPU/Metal
+/// parity at each row threshold (direct quantized matmul) and 16 rows above it (dequant scratch).
 #[test]
 fn gguf_prefill_transient_dequant_rule_and_zero_ulp_parity() {
     use crate::gguf::GgmlType;
@@ -22,18 +21,28 @@ fn gguf_prefill_transient_dequant_rule_and_zero_ulp_parity() {
     assert_eq!(gguf_prefill_dequant_min_m(GgufFormat::Q8_0), 4096);
     assert_eq!(gguf_prefill_dequant_min_m(GgufFormat::Q4K), 1024);
     assert_eq!(gguf_prefill_dequant_min_m(GgufFormat::Q6K), 512);
+    assert_eq!(gguf_prefill_dequant_min_m(GgufFormat::Q3K), 512);
     assert_eq!(GGUF_PREFILL_DEQUANT_CAP, 128 << 20);
-    let (n, k) = (16usize, 256usize);
-    let w_f32: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.137).sin() * 1.25).collect();
+    let n = 16;
     for (fmt, ty) in [
         (GgufFormat::Q8_0, GgmlType::Q8_0),
         (GgufFormat::Q4K, GgmlType::Q4_K),
         (GgufFormat::Q6K, GgmlType::Q6_K),
         (GgufFormat::Q2K, GgmlType::Q2_K),
+        (GgufFormat::Q3K, GgmlType::Q3_K),
         (GgufFormat::IQ4XS, GgmlType::IQ4_XS),
     ] {
+        let k = if fmt == GgufFormat::Q3K { 768 } else { 256 };
+        let w_f32: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.137).sin() * 1.25).collect();
         let min_m = gguf_prefill_dequant_min_m(fmt);
         let raw = crate::gguf_quantize::encode(ty, &w_f32, k, 1, None).unwrap();
+        if fmt == GgufFormat::Q3K {
+            for row in raw.chunks_exact(3 * fmt.block_bytes()) {
+                let (blocks, _) = row.as_chunks::<110>();
+                assert_ne!(blocks[0][32..96], blocks[1][32..96]);
+                assert_ne!(blocks[1][32..96], blocks[2][32..96]);
+            }
+        }
         let wg = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
         let wc = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Cpu).unwrap();
         for m in [min_m, min_m + 16] {
@@ -42,9 +51,9 @@ fn gguf_prefill_transient_dequant_rule_and_zero_ulp_parity() {
                 let xg = Array::from_slice(&x_vals, &shape, Device::Gpu).unwrap();
                 let xc = Array::from_slice(&x_vals, &shape, Device::Cpu).unwrap();
                 let yg = xg.try_gguf_matmul(&wg).unwrap();
-                if let Some((p, ins)) = yg.pending() {
-                    assert_eq!(gguf_prefill_dequant_bytes(p, &yg, &ins).is_some(), m > min_m);
-                }
+                let (p, ins) = yg.pending().unwrap();
+                let scratch_bytes = (m > min_m).then_some(n * k * size_of::<f32>());
+                assert_eq!(gguf_prefill_dequant_bytes(p, &yg, &ins), scratch_bytes, "fmt={fmt:?} shape={shape:?}");
                 let yc = xc.try_gguf_matmul(&wc).unwrap();
                 assert_eq!(yg.to_bits().unwrap(), yc.to_bits().unwrap(), "0-ULP mismatch fmt={fmt:?} shape={shape:?}");
             }

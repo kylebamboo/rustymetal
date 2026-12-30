@@ -21,13 +21,60 @@ fn t1_gguf_mm16_q3k_zero_with_max_f16_scale() {
     let xa = Array::from_slice(&x, &[m as usize, k as usize], Device::Gpu).unwrap();
     let exact = xa.try_gguf_matmul(&w).unwrap().to_bits().unwrap();
     assert_eq!(exact, vec![0; (m * n) as usize]);
+    assert_q3k_mm16_bits(&raw, &x, m, n, k, &exact);
+    assert_eq!(
+        xa.try_fast_gguf_matmul(&w).unwrap().to_bits().unwrap(),
+        exact
+    );
+}
 
+#[test]
+fn t1_gguf_q3k_second_block_qmv_and_mm16() {
+    let mut first = [0u8; 110];
+    first[..32].fill(0xff);
+    // Element 0 has hb = 1 and s = 33, so its weight is just the low crumb.
+    first[96] = 1;
+    first[104] = 2;
+    first[108..].copy_from_slice(&0x3c00u16.to_le_bytes());
+    let mut second = first;
+    second[32] = 1;
+
+    let (m, n, k) = (8u32, 3u32, 512u32);
+    let raw = [first, second].as_flattened().repeat(n as usize);
+    let w = GgufWeight::from_blocks(
+        &raw,
+        GgufFormat::Q3K,
+        &[n as usize, k as usize],
+        Device::Gpu,
+    )
+    .unwrap();
+    let mut row = [0.0f32; 512];
+    row[256] = 1.0;
+    let xa = Array::from_slice(&row, &[1, k as usize], Device::Gpu).unwrap();
+    let exact = xa.try_gguf_matmul(&w).unwrap().to_bits().unwrap();
+    assert_eq!(exact, vec![1.0f32.to_bits(); n as usize]);
+    assert_eq!(
+        xa.try_fast_gguf_matmul(&w).unwrap().to_bits().unwrap(),
+        exact,
+        "QMV must read the low crumb from Q3_K block 1"
+    );
+    assert_q3k_mm16_bits(
+        &raw,
+        &row.repeat(m as usize),
+        m,
+        n,
+        k,
+        &exact.repeat(m as usize),
+    );
+}
+
+fn assert_q3k_mm16_bits(raw: &[u8], x: &[f32], m: u32, n: u32, k: u32, exact: &[u32]) {
     // Select the production mm16 entry point directly so no capability- or
     // shape-triggered fallback can satisfy the assertion.
     let ctx = rustymetal::context().unwrap();
     if ctx.caps.simdgroup_f16_f32 {
         let pso = ctx.pipeline("t1_gguf_mm16_q3_k_f32").unwrap();
-        let a = ctx.buffer(&x).unwrap();
+        let a = ctx.buffer(x).unwrap();
         let words: Vec<_> = raw
             .as_chunks::<2>()
             .0
@@ -65,10 +112,6 @@ fn t1_gguf_mm16_q3k_zero_with_max_f16_scale() {
         });
         assert_eq!(out.to_vec::<u32>(0, exact.len()).unwrap(), exact);
     }
-    assert_eq!(
-        xa.try_fast_gguf_matmul(&w).unwrap().to_bits().unwrap(),
-        exact
-    );
 }
 
 #[test]
