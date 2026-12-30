@@ -284,10 +284,12 @@ pub fn check_cuda(code: CUresult, op: &'static str) -> Result<()> {
 
 /// Validate a CUDA module image before passing it to `cuModuleLoadDataEx`.
 ///
-/// Accepts ELF CUBIN images (`\x7fELF`), NVIDIA fatbin containers (`0xba55ed50` or `0x466243b1`
-/// little-endian), or non-empty NUL-terminated PTX text. Rejects empty slices and non-ELF /
-/// non-fatbin images lacking a trailing NUL so `cuModuleLoadDataEx` cannot perform an unbounded
-/// `strlen` read past the slice.
+/// Accepts bounds-checked 64-bit little-endian ELF CUBIN images (`\x7fELF`, `ELFCLASS64`,
+/// `ELFDATA2LSB`), bounds-checked NVIDIA fatbin v2 containers (`0xba55ed50` little-endian),
+/// or non-empty NUL-terminated PTX text. Explicitly rejects pointer-bearing `__fatBinC_Wrapper_t`
+/// headers (`0x466243b1`), truncated/overflowing ELF or fatbin headers, empty slices, and
+/// non-ELF / non-fatbin images lacking a trailing NUL so `cuModuleLoadDataEx` cannot perform
+/// an unbounded `strlen` or out-of-bounds header read.
 pub fn validate_module_image(image: &[u8]) -> Result<()> {
     const FATBIN_MAGIC_V2: [u8; 4] = 0xba55_ed50u32.to_le_bytes();
     const FATBIN_MAGIC_WRAPPER: [u8; 4] = 0x4662_43b1u32.to_le_bytes();
@@ -295,12 +297,86 @@ pub fn validate_module_image(image: &[u8]) -> Result<()> {
     if image.is_empty() {
         return Err(Error::InvalidArgument("empty CUDA module image".into()));
     }
+    if image.starts_with(&FATBIN_MAGIC_WRAPPER) {
+        return Err(Error::InvalidArgument(
+            "pointer-bearing CUDA fatbin wrapper (0x466243b1) is not permitted".into(),
+        ));
+    }
     if image.starts_with(b"\x7fELF") {
+        if image.len() < 64 {
+            return Err(Error::InvalidArgument("truncated CUDA ELF64 header".into()));
+        }
+        if image[4] != 2 || image[5] != 1 {
+            return Err(Error::InvalidArgument(
+                "CUDA ELF image must be 64-bit little-endian (ELFCLASS64/ELFDATA2LSB)".into(),
+            ));
+        }
+        let u16_le = |off: usize| u16::from_le_bytes([image[off], image[off + 1]]);
+        let u64_le = |off: usize| {
+            u64::from_le_bytes([
+                image[off],
+                image[off + 1],
+                image[off + 2],
+                image[off + 3],
+                image[off + 4],
+                image[off + 5],
+                image[off + 6],
+                image[off + 7],
+            ])
+        };
+        let table_fits = |off: u64, entsize: u16, num: u16| -> bool {
+            if num == 0 {
+                return true;
+            }
+            usize::try_from(off)
+                .ok()
+                .and_then(|o| {
+                    usize::from(entsize)
+                        .checked_mul(usize::from(num))
+                        .and_then(|sz| o.checked_add(sz))
+                })
+                .is_some_and(|end| end <= image.len())
+        };
+        let e_phoff = u64_le(32);
+        let e_shoff = u64_le(40);
+        let e_phentsize = u16_le(54);
+        let e_phnum = u16_le(56);
+        let e_shentsize = u16_le(58);
+        let e_shnum = u16_le(60);
+        if !table_fits(e_phoff, e_phentsize, e_phnum) {
+            return Err(Error::InvalidArgument(
+                "CUDA ELF64 program header table exceeds image length".into(),
+            ));
+        }
+        if !table_fits(e_shoff, e_shentsize, e_shnum) {
+            return Err(Error::InvalidArgument(
+                "CUDA ELF64 section header table exceeds image length".into(),
+            ));
+        }
         return Ok(());
     }
-    if image.len() >= 4
-        && (image[..4] == FATBIN_MAGIC_V2 || image[..4] == FATBIN_MAGIC_WRAPPER)
-    {
+    if image.starts_with(&FATBIN_MAGIC_V2) {
+        if image.len() < 16 {
+            return Err(Error::InvalidArgument("truncated CUDA fatbin v2 header".into()));
+        }
+        let header_size = usize::from(u16::from_le_bytes([image[6], image[7]]));
+        if header_size < 16 {
+            return Err(Error::InvalidArgument(
+                "invalid CUDA fatbin v2 headerSize (< 16)".into(),
+            ));
+        }
+        let fat_size = u64::from_le_bytes([
+            image[8], image[9], image[10], image[11], image[12], image[13], image[14], image[15],
+        ]);
+        let total_ok = usize::try_from(fat_size)
+            .ok()
+            .and_then(|s| header_size.checked_add(s))
+            .is_some_and(|total| total <= image.len());
+        if !total_ok {
+            return Err(Error::InvalidArgument(
+                "CUDA fatbin v2 payload exceeds image length".into(),
+            ));
+        }
         return Ok(());
     }
     if image.last() != Some(&0) {

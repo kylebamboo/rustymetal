@@ -8,7 +8,7 @@ use super::cache::{
     CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_VERSION, PtxCache, PtxCacheKey, decode_entry,
     encode_entry, sha256,
 };
-use super::command::{CommandState, latch_first_error};
+use super::command::CommandState;
 use super::slot::{InlineSlot, MAX_INLINE_BYTES, MAX_SLOTS, SlotArg, SlotTable};
 use super::compile::{
     CompileOptions, CompiledArtifact, CompiledArtifactKind, NVRTC_ERROR_BUILTIN_OPERATION_FAILURE,
@@ -305,10 +305,48 @@ fn module_image_and_ptx_validators_reject_empty_and_unterminated_inputs() -> cra
         Err(Error::InvalidArgument(ref m)) if m.contains("NUL-terminated")
     ));
 
-    // Valid ELF, fatbin v2 (0xba55ed50 LE), fatbin wrapper (0x466243b1 LE), and NUL PTX pass.
-    assert_eq!(validate_module_image(b"\x7fELF\x02\x01\x01\x00"), Ok(()));
-    assert_eq!(validate_module_image(&0xba55_ed50u32.to_le_bytes()), Ok(()));
-    assert_eq!(validate_module_image(&0x4662_43b1u32.to_le_bytes()), Ok(()));
+    // Pointer-bearing fatbin wrapper (0x466243b1 LE) is rejected even with trailing NUL or >= 24 bytes.
+    let mut wrapper = vec![0u8; 32];
+    wrapper[..4].copy_from_slice(&0x4662_43b1u32.to_le_bytes());
+    assert!(matches!(validate_module_image(&wrapper[..4]), Err(Error::InvalidArgument(_))));
+    assert!(matches!(validate_module_image(&wrapper), Err(Error::InvalidArgument(_))));
+
+    // Fatbin v2 (0xba55ed50 LE): truncated header, headerSize < 16, overflowing/OOB fatSize rejected.
+    let make_fatbin = |hdr_sz: u16, fat_sz: u64, total_len: usize| -> Vec<u8> {
+        let mut buf = vec![0u8; total_len];
+        buf[..4].copy_from_slice(&0xba55_ed50u32.to_le_bytes());
+        buf[4..6].copy_from_slice(&1u16.to_le_bytes());
+        buf[6..8].copy_from_slice(&hdr_sz.to_le_bytes());
+        buf[8..16].copy_from_slice(&fat_sz.to_le_bytes());
+        buf
+    };
+    assert!(matches!(validate_module_image(&0xba55_ed50u32.to_le_bytes()), Err(Error::InvalidArgument(_))));
+    assert!(matches!(validate_module_image(&make_fatbin(12, 0, 32)), Err(Error::InvalidArgument(_))));
+    assert!(matches!(validate_module_image(&make_fatbin(16, 17, 32)), Err(Error::InvalidArgument(_))));
+    assert!(matches!(validate_module_image(&make_fatbin(16, u64::MAX, 32)), Err(Error::InvalidArgument(_))));
+    assert_eq!(validate_module_image(&make_fatbin(16, 16, 32)), Ok(()));
+
+    // ELF64: truncated, wrong class/endian, overflowing/OOB phdr or shdr rejected; valid ELF64 accepted.
+    let make_elf64 = |class: u8, data: u8, ph: (u64, u16, u16), sh: (u64, u16, u16), len: usize| {
+        let mut elf = vec![0u8; len];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[4] = class;
+        elf[5] = data;
+        elf[32..40].copy_from_slice(&ph.0.to_le_bytes());
+        elf[40..48].copy_from_slice(&sh.0.to_le_bytes());
+        elf[54..56].copy_from_slice(&ph.1.to_le_bytes());
+        elf[56..58].copy_from_slice(&ph.2.to_le_bytes());
+        elf[58..60].copy_from_slice(&sh.1.to_le_bytes());
+        elf[60..62].copy_from_slice(&sh.2.to_le_bytes());
+        elf
+    };
+    assert!(matches!(validate_module_image(b"\x7fELF\x02\x01\x01\x00"), Err(Error::InvalidArgument(_))));
+    assert!(matches!(validate_module_image(&make_elf64(1, 1, (0, 0, 0), (0, 0, 0), 64)), Err(Error::InvalidArgument(_))));
+    assert!(matches!(validate_module_image(&make_elf64(2, 2, (0, 0, 0), (0, 0, 0), 64)), Err(Error::InvalidArgument(_))));
+    assert!(matches!(validate_module_image(&make_elf64(2, 1, (64, 56, 1), (0, 0, 0), 100)), Err(Error::InvalidArgument(_))));
+    assert!(matches!(validate_module_image(&make_elf64(2, 1, (u64::MAX, 56, 1), (0, 0, 0), 64)), Err(Error::InvalidArgument(_))));
+    assert!(matches!(validate_module_image(&make_elf64(2, 1, (0, 0, 0), (64, 64, 2), 160)), Err(Error::InvalidArgument(_))));
+    assert_eq!(validate_module_image(&make_elf64(2, 1, (64, 56, 1), (120, 64, 1), 184)), Ok(()));
     assert_eq!(validate_module_image(b".version 8.4\n\0"), Ok(()));
 
     // `prepare_ptx_bytes` rejects empty string and interior NUL, and NUL-terminates valid PTX.
@@ -321,45 +359,69 @@ fn module_image_and_ptx_validators_reject_empty_and_unterminated_inputs() -> cra
 }
 
 #[test]
-fn command_state_latches_first_error_and_preserves_error_status_across_wait() {
-    // Happy path: Enqueued -> Committed -> Completed.
-    let ok_state = CommandState::new();
-    assert_eq!(ok_state.status(), CommandBufferStatus::Enqueued);
-    ok_state.finish_commit(Ok(()));
-    assert_eq!(ok_state.status(), CommandBufferStatus::Committed);
-    assert!(ok_state.end_recorded());
-    assert!(ok_state.finish_wait(Some(Ok(()))));
-    assert_eq!(ok_state.status(), CommandBufferStatus::Completed);
-    assert!(ok_state.synced());
-    assert_eq!(ok_state.error_message(), None);
+fn command_state_closes_encoding_and_preserves_first_error_across_lifecycle() {
+    use std::rc::Rc;
 
-    // Latched encoder error wins over subsequent errors, commit, and wait_until_completed.
-    let err_state = CommandState::new();
-    let enc_latch = err_state.error_latch_rc();
-    latch_first_error(&enc_latch, "first launch error".into());
-    latch_first_error(&enc_latch, "second launch error".into());
-    assert_eq!(err_state.status(), CommandBufferStatus::Error);
-    assert_eq!(err_state.error_message().as_deref(), Some("first launch error"));
-    err_state.finish_commit(Ok(()));
-    assert_eq!(err_state.status(), CommandBufferStatus::Error);
-    assert!(err_state.finish_wait(Some(Ok(()))));
-    assert_eq!(err_state.status(), CommandBufferStatus::Error);
-    assert_eq!(err_state.error_message().as_deref(), Some("first launch error"));
+    // 1. Happy path: open -> dispatch -> commit closes encoding -> repeat commit is no-op -> wait.
+    let ok = Rc::new(CommandState::new());
+    assert!(ok.encoding_open());
+    assert!(ok.try_open_encoder().is_ok());
+    let mut launches = 0usize;
+    ok.guard_dispatch(false, "ended", || { launches += 1; Ok(()) });
+    assert_eq!(launches, 1);
+    assert!(ok.begin_commit());
+    assert!(!ok.encoding_open());
+    assert!(matches!(ok.try_open_encoder(), Err(Error::Internal(_))));
+    ok.finish_commit(Ok(()));
+    assert_eq!(ok.status(), CommandBufferStatus::Committed);
+    assert!(!ok.begin_commit(), "repeated commit must be a strict no-op");
+    assert!(ok.finish_wait(Some(Ok(()))));
+    assert!(ok.synced());
+    assert_eq!(ok.status(), CommandBufferStatus::Completed);
+    assert!(!ok.begin_commit(), "commit after Completed must not flip status");
+    assert_eq!(ok.status(), CommandBufferStatus::Completed);
+    // Post-close dispatch never invokes launch callback and latches closed error.
+    ok.guard_dispatch(false, "ended", || { launches += 1; Ok(()) });
+    assert_eq!(launches, 1);
+    assert_eq!(ok.status(), CommandBufferStatus::Error);
+    assert_eq!(ok.error_message().as_deref(), Some("CUDA dispatch called after command buffer closed"));
 
-    // Failed commit does NOT record end_ev; subsequent wait never overwrites Error with Completed.
+    // 2. First encoder error wins across subsequent errors, commit, and wait.
+    let err = Rc::new(CommandState::new());
+    err.latch_error("first launch error".into());
+    err.latch_error("second launch error".into());
+    assert!(err.begin_commit());
+    err.finish_commit(Ok(()));
+    assert!(err.finish_wait(Some(Ok(()))));
+    assert_eq!(err.status(), CommandBufferStatus::Error);
+    assert_eq!(err.error_message().as_deref(), Some("first launch error"));
+
+    // 3. Failed commit + uncommitted wait close encoding and never overwrite Error with Completed.
     let commit_fail = CommandState::new();
+    assert!(commit_fail.begin_commit());
     commit_fail.finish_commit(Err("cuEventRecord failed".into()));
-    assert!(!commit_fail.end_recorded());
-    assert_eq!(commit_fail.status(), CommandBufferStatus::Error);
+    assert!(!commit_fail.end_recorded() && !commit_fail.begin_commit());
     assert!(!commit_fail.finish_wait(None));
-    assert_eq!(commit_fail.status(), CommandBufferStatus::Error);
     assert_eq!(commit_fail.error_message().as_deref(), Some("cuEventRecord failed"));
 
-    // Waiting without commit latches an error instead of returning Completed.
-    let uncommitted = CommandState::new();
-    assert!(!uncommitted.finish_wait(None));
-    assert_eq!(uncommitted.status(), CommandBufferStatus::Error);
-    assert!(uncommitted.error_message().is_some());
+    let uncomm = CommandState::new();
+    assert!(!uncomm.finish_wait(None));
+    assert!(!uncomm.encoding_open() && !uncomm.begin_commit());
+    assert_eq!(uncomm.status(), CommandBufferStatus::Error);
+
+    // 4. Parent drop closes encoding; surviving encoder handle cannot launch or open new encoders.
+    struct ParentDropGuard(Rc<CommandState>);
+    impl Drop for ParentDropGuard {
+        fn drop(&mut self) { self.0.close_encoding(); }
+    }
+    let shared = Rc::new(CommandState::new());
+    { let _parent = ParentDropGuard(Rc::clone(&shared)); assert!(shared.encoding_open()); }
+    assert!(!shared.encoding_open());
+    assert!(matches!(shared.try_open_encoder(), Err(Error::Internal(_))));
+    let mut after_drop = 0usize;
+    shared.guard_dispatch(false, "ended", || { after_drop += 1; Ok(()) });
+    assert_eq!(after_drop, 0);
+    assert_eq!(shared.status(), CommandBufferStatus::Error);
 }
 
 // ---------------------------------------------------------------------------------------

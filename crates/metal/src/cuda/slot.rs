@@ -30,16 +30,6 @@ use crate::CommandBufferStatus;
     test
 ))]
 use core::cell::{Cell, RefCell};
-#[cfg(any(
-    all(
-        target_os = "linux",
-        feature = "cuda",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    test
-))]
-use std::rc::Rc;
 
 /// Maximum indexed argument slots supported by [`SlotTable`] (matches Metal's 31 buffer slots + headroom).
 pub const MAX_SLOTS: usize = 32;
@@ -272,7 +262,8 @@ impl SlotTable {
 // ---------------------------------------------------------------------------------------
 // Shared command-buffer status & first-error latch (compiled & unit-tested cross-platform)
 
-/// Shared status and first-error latch between a `CommandBuffer` and its `ComputeEncoder`s.
+/// Shared lifecycle, encoding-open gate, and first-error latch between a `CommandBuffer`
+/// and every `ComputeEncoder` created from it (shared via `Rc<CommandState>`).
 #[cfg(any(
     all(
         target_os = "linux",
@@ -284,9 +275,11 @@ impl SlotTable {
 ))]
 pub(crate) struct CommandState {
     status: Cell<CommandBufferStatus>,
+    encoding_open: Cell<bool>,
+    committed: Cell<bool>,
     end_recorded: Cell<bool>,
     synced: Cell<bool>,
-    error_latch: Rc<RefCell<Option<String>>>,
+    error_latch: RefCell<Option<String>>,
 }
 
 #[cfg(any(
@@ -302,18 +295,67 @@ impl CommandState {
     pub(crate) fn new() -> Self {
         Self {
             status: Cell::new(CommandBufferStatus::Enqueued),
+            encoding_open: Cell::new(true),
+            committed: Cell::new(false),
             end_recorded: Cell::new(false),
             synced: Cell::new(false),
-            error_latch: Rc::new(RefCell::new(None)),
+            error_latch: RefCell::new(None),
         }
     }
 
-    pub(crate) fn error_latch_rc(&self) -> Rc<RefCell<Option<String>>> {
-        Rc::clone(&self.error_latch)
+    pub(crate) fn encoding_open(&self) -> bool {
+        self.encoding_open.get()
+    }
+
+    pub(crate) fn close_encoding(&self) {
+        self.encoding_open.set(false);
+    }
+
+    pub(crate) fn try_open_encoder(&self) -> Result<()> {
+        if !self.encoding_open.get() {
+            return Err(Error::Internal("CUDA command buffer is closed for encoding".into()));
+        }
+        Ok(())
+    }
+
+    /// Close encoding and claim the one-shot `commit()` transition.
+    ///
+    /// Returns `true` only for the first `commit()` attempt while encoding is still open;
+    /// repeated `commit()` calls or commits after `wait()`/`drop()` return `false` (strict no-op).
+    pub(crate) fn begin_commit(&self) -> bool {
+        let was_open = self.encoding_open.replace(false);
+        let already_committed = self.committed.replace(true);
+        was_open && !already_committed
+    }
+
+    /// Gate a compute dispatch against encoder-ended and command-buffer-closed state.
+    ///
+    /// Invokes `launch` ONLY when `!encoder_ended && self.encoding_open()`. Otherwise latches the
+    /// first error and returns without invoking `launch`.
+    pub(crate) fn guard_dispatch(
+        &self,
+        encoder_ended: bool,
+        ended_msg: &'static str,
+        launch: impl FnOnce() -> core::result::Result<(), String>,
+    ) {
+        if encoder_ended {
+            self.latch_error(ended_msg.into());
+            return;
+        }
+        if !self.encoding_open.get() {
+            self.latch_error("CUDA dispatch called after command buffer closed".into());
+            return;
+        }
+        if let Err(msg) = launch() {
+            self.latch_error(msg);
+        }
     }
 
     pub(crate) fn latch_error(&self, msg: String) {
-        latch_first_error(&self.error_latch, msg);
+        let mut slot = self.error_latch.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(msg);
+        }
         self.status.set(CommandBufferStatus::Error);
     }
 
@@ -352,9 +394,10 @@ impl CommandState {
         }
     }
 
-    /// Record the outcome of `wait_until_completed()`, never overwriting `Error` with `Completed`
-    /// and never completing on an unrecorded end event.
+    /// Record the outcome of `wait_until_completed()`, closing encoding, never overwriting `Error`
+    /// with `Completed`, and never completing on an unrecorded end event.
     pub(crate) fn finish_wait(&self, sync_result: Option<core::result::Result<(), String>>) -> bool {
+        self.close_encoding();
         let had_error = self.status() == CommandBufferStatus::Error;
         match sync_result {
             Some(Ok(())) => {
@@ -378,21 +421,5 @@ impl CommandState {
                 false
             }
         }
-    }
-}
-
-#[cfg(any(
-    all(
-        target_os = "linux",
-        feature = "cuda",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    test
-))]
-pub(crate) fn latch_first_error(latch: &RefCell<Option<String>>, msg: String) {
-    let mut slot = latch.borrow_mut();
-    if slot.is_none() {
-        *slot = Some(msg);
     }
 }
