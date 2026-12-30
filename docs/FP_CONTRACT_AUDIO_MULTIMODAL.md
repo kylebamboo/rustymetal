@@ -198,13 +198,17 @@ slots or for one-frame clips in frame lists.
 The canvas starts at transparent black. When the first `fcTL` precedes IDAT,
 IDAT supplies the full-canvas first frame. Otherwise IDAT is the default still
 and the animation starts with the first fdAT frame. Each frame unfilters its
-own rows or Adam7 passes. Use raw samples to match grayscale and RGB transparency
-keys. Convert 16-bit channels to their high byte, scale packed grayscale to
-8 bits, and use palette alpha where supplied. SOURCE replaces RGBA8 pixels.
-OVER uses the WebP animation integer source-over rule. Emit RGB8 by dropping
-alpha before disposal. NONE keeps the canvas, BACKGROUND clears the rectangle
-to transparent black, and PREVIOUS restores the rectangle. First-frame PREVIOUS
-acts as BACKGROUND. Delays and play counts have no effect.
+own rows or Adam7 passes, with the prior row treated as zero at the start of
+each pass. Average uses `floor((left + up) / 2)` as its predictor. Reconstruct
+each byte by adding the predictor to the filtered byte modulo 256. Use raw
+samples to match grayscale and RGB transparency keys. Convert 16-bit channels
+to their high byte, scale packed grayscale to 8 bits, and use palette alpha where
+supplied. SOURCE replaces RGBA8 pixels. OVER uses the WebP animation integer
+source-over rule. [WebP `src_over`](../crates/rustymetal/src/image/webp/anim.rs#L159)
+
+Emit RGB8 by dropping alpha before disposal. NONE keeps the canvas, BACKGROUND
+clears the rectangle to transparent black, and PREVIOUS restores the rectangle.
+First-frame PREVIOUS acts as BACKGROUND. Delays and play counts have no effect.
 
 T0 canvas bytes are exact. On CPU and Metal in `ExecMode::Exact` (T2), the
 ordered lossless PNG canvas embedding and cold replay match the APNG embedding

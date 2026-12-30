@@ -72,6 +72,19 @@ fn video_apng_t0_color_depth_matrix_and_filters() -> Result<()> {
 }
 
 #[test]
+fn video_apng_t0_paeth_and_average_rounding() -> Result<()> {
+    // Paeth picks left, upper-left, and up. Average floors odd sums and wraps bytes.
+    let filtered = [
+        [0, 10, 50, 10, 240],
+        [4, 60, 20, 80, 17],
+        [3, 232, 51, 56, 191],
+    ];
+    let expected = [10, 50, 10, 240, 70, 90, 130, 1, 11, 101, 171, 21].map(|gray| [gray; 3]);
+    let png = case_one(4, 3, 8, 0, &stored(filtered.as_flattened()));
+    expect_pixels(&png, &[expected.as_flattened()])
+}
+
+#[test]
 fn video_apng_t0_raw_transparency_and_source_over() -> Result<()> {
     for (color, depth, key, background, foreground, want) in [
         (
