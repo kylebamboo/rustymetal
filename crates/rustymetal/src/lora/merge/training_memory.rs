@@ -93,17 +93,25 @@ pub fn attn_vjp_scratch_bytes(
         offset: 0,
         window: u32::try_from(layer.sliding_window).unwrap_or(u32::MAX),
     };
+    // `key_range(Causal { offset: 0, window }, lo, hi, seq_len)` has monotonically non-decreasing
+    // `kc = khi - klo` across all full 256-row chunks `lo = k * C`, so the global max of both
+    // `tc * kc` and `kc` is always attained at the last full chunk and/or the final partial tail.
+    // Evaluating only those <=2 candidate chunks is exact and O(1) even at `seq_len = usize::MAX`.
+    let full_end = (seq_len / ATTN_BWD_CHUNK_ROWS) * ATTN_BWD_CHUNK_ROWS;
     let mut max_tile_elems = 0usize;
     let mut max_kc = 0usize;
-    let mut lo = 0usize;
-    while lo < seq_len {
-        let hi = lo.saturating_add(ATTN_BWD_CHUNK_ROWS).min(seq_len);
-        let tc = hi - lo;
+    let mut observe = |lo: usize, hi: usize| {
+        let tc = hi.saturating_sub(lo);
         let (klo, khi) = key_range(mask, lo, hi, seq_len);
         let kc = khi.saturating_sub(klo);
         max_tile_elems = max_tile_elems.max(tc.saturating_mul(kc));
         max_kc = max_kc.max(kc);
-        lo = hi;
+    };
+    if full_end >= ATTN_BWD_CHUNK_ROWS {
+        observe(full_end - ATTN_BWD_CHUNK_ROWS, full_end);
+    }
+    if full_end < seq_len {
+        observe(full_end, seq_len);
     }
     let b = sat_u64(batch);
     let hq = sat_u64(layer.num_heads);

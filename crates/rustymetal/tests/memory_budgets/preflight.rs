@@ -10,9 +10,11 @@ pub(crate) use crate::tmp_path;
 use reference::rng::Rng;
 use rustymetal::dpo::{DpoConfig, DpoTrainer, PreferenceBatch, PreferencePair};
 use rustymetal::lora::{
-    LOSS_CHUNK_ROWS, LoraAdapter, LoraConfig, TrainShape, estimate_memory, estimate_memory_for,
+    LOSS_CHUNK_ROWS, LoraAdapter, LoraConfig, TrainShape, TrainingMemorySpec,
+    attn_vjp_scratch_bytes, checkpoint_boundary_bytes, estimate_memory, estimate_memory_for,
+    layer_live_tape_bytes, single_side_exact_activation_bytes,
 };
-use rustymetal::nn::{Config, LlamaModel, Weights};
+use rustymetal::nn::{Config, LlamaModel, TrainingCheckpointSchedule, Weights};
 use rustymetal::preflight::{
     EPERM_NOTE, Facts, GpuProcess, Level, Need, PeakMemTrace, PeakMemTracer, assess, estimate_weight_bytes,
     multiplier_for, override_line, probe_cpu, render, render_preflight_only, run_with_facts, weight_multiplier,
@@ -462,23 +464,64 @@ fn estimate_memory_for_activation_checkpoint_logits_and_adamw_terms() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let m = tiny_model(3, Device::Cpu);
     let cfg = LoraConfig::all_linear();
-    // shape: batch 2, seq 8 -> tokens 16, hidden 32, intermediate 64, layers 3:
-    // per_layer = 16 * 4 * (32*32 + 12*64) = 114_688; boundary = 3*16*32*4 = 6_144;
-    // attn_mask = 3*2*8*8*4 = 1_536.
+    // Proven-Exact 3-layer BF16 Qwen3 (act_dt=2, batch=2, seq=8 -> tokens=16, hidden=32,
+    // intermediate=64, 2 Q heads, 2 KV heads, head_dim=16):
+    //   layer_live_tape_bytes = 16*2*(32*8 + 32*4 + 32*4) + 16*2*(64*6 + 32*4) = 32_768
+    //   checkpoint_boundary_bytes = 2 * 2 * 8 * 32 * 4 = 4_096 (F32 carry)
+    //   attn_vjp_scratch_bytes (1 tile of 8x8 <= 256 rows) = 3_072 + 128 + 2_048 + 4_096 + 4_096 + 3_072 = 16_512
     let shape = TrainShape { seq_len: 8, batch: 2, is_dpo: false };
+    let spec = TrainingMemorySpec::from_model(&m).unwrap();
+    let per_layer = layer_live_tape_bytes(&spec.layers[0], spec.hidden_size, 2, 8, 2);
+    let boundary = checkpoint_boundary_bytes(spec.hidden_size, 2, 8, 2);
+    let vjp_scratch = attn_vjp_scratch_bytes(&spec.layers[0], 2, 8, 2);
+    assert_eq!(per_layer, 32_768);
+    assert_eq!(boundary, 4_096);
+    assert_eq!(vjp_scratch, 16_512);
     let est0 = estimate_memory_for(&m, &cfg, 0, shape).unwrap();
     let est1 = estimate_memory_for(&m, &cfg, 1, shape).unwrap();
     let est2 = estimate_memory_for(&m, &cfg, 2, shape).unwrap();
+    let est3 = estimate_memory_for(&m, &cfg, 3, shape).unwrap();
     let est4 = estimate_memory_for(&m, &cfg, 4, shape).unwrap();
-    assert_eq!(est0.activation_bytes, 3 * 114_688 + 6_144 + 1_536);
-    assert_eq!(est0.activation_bytes, 351_744);
-    assert_eq!(est1.activation_bytes, 114_688 + 6_144 + 1_536);
-    assert_eq!(est1.activation_bytes, 122_368);
-    assert_eq!(est2.activation_bytes, 2 * 114_688 + 6_144 + 1_536);
-    assert_eq!(est2.activation_bytes, 237_056);
-    assert_eq!(est4.activation_bytes, est0.activation_bytes, "min(4, 3) == 3 layers live");
-    let dpo = estimate_memory_for(&m, &cfg, 0, TrainShape { is_dpo: true, ..shape }).unwrap();
-    assert_eq!(dpo.activation_bytes, 2 * est0.activation_bytes, "DPO holds chosen+rejected graphs live");
+    assert_eq!(est0.activation_bytes, 3 * per_layer + vjp_scratch);
+    assert_eq!(est0.activation_bytes, 114_816);
+    assert_eq!(
+        est0.activation_bytes,
+        single_side_exact_activation_bytes(&spec, &TrainingCheckpointSchedule::Interval(0), 2, 8)
+    );
+    assert_eq!(est1.activation_bytes, 3 * boundary + per_layer + vjp_scratch);
+    assert_eq!(est1.activation_bytes, 61_568);
+    assert_eq!(
+        est1.activation_bytes,
+        single_side_exact_activation_bytes(&spec, &TrainingCheckpointSchedule::Interval(1), 2, 8)
+    );
+    assert_eq!(est2.activation_bytes, 2 * boundary + 2 * per_layer + vjp_scratch);
+    assert_eq!(est2.activation_bytes, 90_240);
+    assert_eq!(
+        est2.activation_bytes,
+        single_side_exact_activation_bytes(&spec, &TrainingCheckpointSchedule::Interval(2), 2, 8)
+    );
+    assert!(est1.activation_bytes < est2.activation_bytes && est2.activation_bytes < est0.activation_bytes);
+    assert_eq!(est3.activation_bytes, boundary + 3 * per_layer + vjp_scratch);
+    assert_eq!(est3.activation_bytes, 118_912);
+    assert_eq!(
+        est4.activation_bytes, est3.activation_bytes,
+        "Interval(4) on 3 layers wraps all 3 layers in 1 checkpoint chunk (1 boundary + 3 live layers)"
+    );
+    assert_eq!(est4.activation_bytes, est0.activation_bytes + boundary);
+    let dpo0 = estimate_memory_for(&m, &cfg, 0, TrainShape { is_dpo: true, ..shape }).unwrap();
+    assert_eq!(
+        dpo0.activation_bytes,
+        2 * est0.activation_bytes,
+        "uncheckpointed DPO holds chosen+rejected graphs live jointly"
+    );
+    let dpo1 = estimate_memory_for(&m, &cfg, 1, TrainShape { is_dpo: true, ..shape }).unwrap();
+    let n = est0.total_trainable_elements as u64;
+    assert_eq!(
+        dpo1.activation_bytes,
+        est1.activation_bytes + 4 * n,
+        "checkpointed proven-Exact DPO runs sequential backward (1 side + retained first-side F32 grads)"
+    );
+    assert!(dpo1.activation_bytes < 2 * est1.activation_bytes);
     // Chunked logits: 5 * LOSS_CHUNK_ROWS * vocab * 4; single-chunk 128k vocab = 128 MiB x 5.
     assert_eq!(LOSS_CHUNK_ROWS, 128);
     assert_eq!(128 * 262_144 * 4, 128 << 20);
@@ -486,7 +529,6 @@ fn estimate_memory_for_activation_checkpoint_logits_and_adamw_terms() {
     assert_eq!(est0.logit_bytes, 128 * 64 * 20);
     assert_eq!(est0.logit_bytes, 163_840);
     // AdamW state: 20 * trainable params (12 f32 master/m/v + 8 f32 grad/accum).
-    let n = est0.total_trainable_elements as u64;
     assert_eq!(est0.master_and_optim_bytes, 12 * n);
     assert_eq!(est0.grad_and_accum_bytes, 8 * n);
     assert_eq!(est0.master_and_optim_bytes + est0.grad_and_accum_bytes, 20 * n);
