@@ -581,7 +581,10 @@ fn handle_ollama_embed(
         .map_err(|_| (503, "server_error", "encoder worker unavailable".into()))?;
     let vectors = match rx.recv() {
         Ok(Ok(v)) => v,
-        Ok(Err((code, msg))) => return Err((code, if code == 400 { "invalid_request_error" } else { "server_error" }, msg)),
+        Ok(Err((code, msg))) => {
+            let kind = if code == 400 { "invalid_request_error" } else { "server_error" };
+            return Err((code, super::media::vision_error_type(code, &msg, kind), msg));
+        }
         Err(_) => return Err((500, "server_error", "encoder worker channel closed".into())),
     };
     let rows: Vec<String> = vectors.iter().map(|v| format_f32_array(v)).collect();

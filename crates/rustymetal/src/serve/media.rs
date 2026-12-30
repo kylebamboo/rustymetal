@@ -4,7 +4,7 @@
 mod residency;
 pub(super) mod tags;
 
-pub use residency::configure_vision;
+pub use residency::{configure_vision, configure_vision_with_headroom};
 pub(super) use residency::{vision_error_type, vision_props, vision_snapshot, vision_worker_error};
 
 use crate::json::Json;

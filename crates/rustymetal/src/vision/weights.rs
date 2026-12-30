@@ -28,13 +28,20 @@ impl TensorShape for Array {
     }
 }
 
-impl TensorShape for Vec<usize> {
+#[derive(Clone)]
+pub(crate) struct HeaderTensor {
+    shape: Vec<usize>,
+    dtype: Dtype,
+}
+
+impl TensorShape for HeaderTensor {
     fn shape(&self) -> &[usize] {
-        self
+        &self.shape
     }
-    fn reshape(self, shape: &[usize]) -> Result<Self> {
-        debug_assert_eq!(self.iter().product::<usize>(), shape.iter().product());
-        Ok(shape.to_vec())
+    fn reshape(mut self, shape: &[usize]) -> Result<Self> {
+        debug_assert_eq!(self.shape.iter().product::<usize>(), shape.iter().product());
+        self.shape = shape.to_vec();
+        Ok(self)
     }
     fn host_values(&self) -> Result<Vec<f32>> {
         Ok(Vec::new())
@@ -55,12 +62,17 @@ impl LinearShape for Linear {
     }
 }
 
-impl LinearShape for [usize; 2] {
+pub(crate) struct HeaderLinear {
+    shape: [usize; 2],
+    dense_dtype: Option<Dtype>,
+}
+
+impl LinearShape for HeaderLinear {
     fn in_features(&self) -> usize {
-        self[1]
+        self.shape[1]
     }
     fn out_features(&self) -> usize {
-        self[0]
+        self.shape[0]
     }
 }
 
@@ -165,6 +177,11 @@ pub(crate) trait ProjectorWeights {
 pub(crate) struct HeaderWeights<'a> {
     header: &'a Header,
     tensors: HashMap<&'a str, &'a TensorInfo>,
+    bytes: Cell<u64>,
+}
+
+fn payload_bytes(shape: &[usize], element_bytes: usize) -> u64 {
+    shape.iter().fold(element_bytes as u64, |bytes, &dim| bytes.saturating_mul(dim as u64))
 }
 
 impl<'a> HeaderWeights<'a> {
@@ -176,13 +193,27 @@ impl<'a> HeaderWeights<'a> {
                 .iter()
                 .map(|t| (t.name.as_str(), t))
                 .collect(),
+            bytes: Cell::new(0),
         }
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes.get()
+    }
+
+    fn add_bytes(&self, bytes: u64) {
+        self.bytes.set(self.bytes.get().saturating_add(bytes));
+    }
+
+    fn generated_f32(&self, shape: &[usize]) -> HeaderTensor {
+        self.add_bytes(payload_bytes(shape, Dtype::F32.size()));
+        HeaderTensor { shape: shape.to_vec(), dtype: Dtype::F32 }
     }
 }
 
 impl ProjectorWeights for HeaderWeights<'_> {
-    type Tensor = Vec<usize>;
-    type Linear = [usize; 2];
+    type Tensor = HeaderTensor;
+    type Linear = HeaderLinear;
 
     fn header(&self) -> &Header {
         self.header
@@ -190,22 +221,31 @@ impl ProjectorWeights for HeaderWeights<'_> {
     fn info(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.get(name).copied()
     }
-    fn tensor_data(&self, info: &TensorInfo, _: bool) -> Result<Self::Tensor> {
-        Ok(info.shape())
+    fn tensor_data(&self, info: &TensorInfo, f32: bool) -> Result<Self::Tensor> {
+        let stored = info.ty.dtype().ok_or_else(|| Error::Unsupported(format!("mmproj: {} is not a dense float tensor", info.name)))?;
+        let dtype = if f32 { Dtype::F32 } else { stored };
+        let shape = info.shape();
+        self.add_bytes(payload_bytes(&shape, dtype.size()));
+        Ok(HeaderTensor { shape, dtype })
     }
     fn quantized(
         &self,
-        _: &TensorInfo,
+        info: &TensorInfo,
         _: GgufFormat,
         shape: [usize; 2],
         _: Option<Self::Tensor>,
     ) -> Result<Self::Linear> {
-        Ok(shape)
+        self.add_bytes(info.nbytes as u64);
+        Ok(HeaderLinear { shape, dense_dtype: None })
     }
     fn dense(&self, w: Self::Tensor, _: Option<Self::Tensor>) -> Self::Linear {
-        [w[0], w[1]]
+        HeaderLinear { shape: [w.shape[0], w.shape[1]], dense_dtype: Some(w.dtype) }
     }
-    fn widen_dense(&self, layer: Self::Linear) -> Result<Self::Linear> {
+    fn widen_dense(&self, mut layer: Self::Linear) -> Result<Self::Linear> {
+        if let Some(dtype) = layer.dense_dtype {
+            self.add_bytes(payload_bytes(&layer.shape, Dtype::F32.size() - dtype.size()));
+            layer.dense_dtype = Some(Dtype::F32);
+        }
         Ok(layer)
     }
     fn generated(
@@ -213,22 +253,23 @@ impl ProjectorWeights for HeaderWeights<'_> {
         shape: &[usize],
         _: impl FnOnce() -> Result<Array>,
     ) -> Result<Self::Tensor> {
-        Ok(shape.to_vec())
+        Ok(self.generated_f32(shape))
     }
     fn generated_pair(
         &self,
         shape: &[usize],
         _: impl FnOnce() -> Result<(Array, Array)>,
     ) -> Result<(Self::Tensor, Self::Tensor)> {
-        Ok((shape.to_vec(), shape.to_vec()))
+        Ok((self.generated_f32(shape), self.generated_f32(shape)))
     }
     fn transform(
         &self,
-        _: Self::Tensor,
+        tensor: Self::Tensor,
         shape: &[usize],
         _: impl FnOnce(Array) -> Result<Array>,
     ) -> Result<Self::Tensor> {
-        Ok(shape.to_vec())
+        // Projector transforms preserve the element count and dtype, as in MappedWeights.
+        tensor.reshape(shape)
     }
 }
 

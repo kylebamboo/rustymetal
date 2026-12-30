@@ -366,7 +366,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
     }
 
-    args::check_vision_flags(vision.validate(models_config_path.is_some() || !multi_models.is_empty(), &seen_flags));
+    args::check_vision_flags(vision.validate(models_config_path.is_some() || !multi_models.is_empty(), &seen_flags, &mmproj));
 
     let api_key_cli_set = cfg.api_key.is_some();
     if !api_key_cli_set {

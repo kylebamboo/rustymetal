@@ -382,9 +382,10 @@ impl<T: TensorShape, L: LinearShape> WhisperAudio<T, L> {
 
 }
 
-pub(super) fn read_position_rows(header: &Header, config: &AudioConfig) -> Result<usize> {
-    let encoder = WhisperAudio::load(&HeaderWeights::new(header), config, Device::Cpu)?;
-    Ok(encoder.pos_embd.shape()[0])
+pub(super) fn read_position_rows(header: &Header, config: &AudioConfig) -> Result<(usize, u64)> {
+    let weights = HeaderWeights::new(header);
+    let encoder = WhisperAudio::load(&weights, config, Device::Cpu)?;
+    Ok((encoder.pos_embd.shape()[0], weights.bytes()))
 }
 
 pub(super) fn plan_mel_frames(stack_factor: usize, max_pos: usize, t_in: usize) -> Result<usize> {

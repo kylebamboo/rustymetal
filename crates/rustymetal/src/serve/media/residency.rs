@@ -11,13 +11,9 @@ const VISION_HEADROOM_ERROR: &str = "mmproj: insufficient vision projector headr
 /// Apply residency at standalone server startup. The unreserved policy checks the projector
 /// estimate and image cache together, immediately before opening any projector weights.
 pub fn configure_vision(
-    store: &MediaStore, residency: VisionResidency, idle_ttl: Duration, device: Device, projector_bytes: u64,
+    store: &MediaStore, residency: VisionResidency, idle_ttl: Duration, device: Device,
 ) -> Result<()> {
-    let needed = projector_bytes.saturating_add(store.budget_bytes() as u64);
-    store.configure_vision(residency, idle_ttl, move || {
-        if residency != VisionResidency::LazyUnreserved {
-            return Ok(());
-        }
+    configure_vision_with_headroom(store, residency, idle_ttl, move || {
         let (facts, allocated) = match device {
             Device::Gpu => (
                 crate::preflight::probe(),
@@ -25,12 +21,27 @@ pub fn configure_vision(
             ),
             Device::Cpu => (crate::preflight::probe_cpu(), None),
         };
-        check_vision_headroom(&facts, allocated, needed)
+        available_vision_headroom(&facts, allocated)
+    })
+}
+
+/// Configure serving with a caller-provided live headroom probe.
+#[doc(hidden)]
+pub fn configure_vision_with_headroom(
+    store: &MediaStore, residency: VisionResidency, idle_ttl: Duration,
+    headroom: impl Fn() -> Option<u64> + Send + Sync + 'static,
+) -> Result<()> {
+    let needed = store.vision_projector_bytes().saturating_add(store.budget_bytes() as u64);
+    store.configure_vision(residency, idle_ttl, move || {
+        if residency == VisionResidency::LazyUnreserved {
+            check_vision_headroom(headroom(), needed)?;
+        }
+        Ok(())
     }, crate::alloc::clear_cache)
 }
 
-fn check_vision_headroom(facts: &Facts, allocated: Option<u64>, needed: u64) -> Result<()> {
-    let available = if facts.cpu {
+fn available_vision_headroom(facts: &Facts, allocated: Option<u64>) -> Option<u64> {
+    if facts.cpu {
         facts.reclaimable_bytes
     } else {
         let limit = crate::serve::usable_memory(facts.physical_memory, facts.effective_wired_limit());
@@ -38,7 +49,10 @@ fn check_vision_headroom(facts: &Facts, allocated: Option<u64>, needed: u64) -> 
             let room = limit.saturating_sub(current);
             facts.reclaimable_bytes.map_or(room, |bytes| bytes.min(room))
         })
-    };
+    }
+}
+
+fn check_vision_headroom(available: Option<u64>, needed: u64) -> Result<()> {
     if available.is_some_and(|bytes| bytes >= needed) {
         return Ok(());
     }
@@ -79,7 +93,7 @@ pub(in crate::serve) fn vision_error_type(code: u16, message: &str, fallback: &'
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, Facts, check_vision_headroom};
+    use super::{Error, Facts, available_vision_headroom, check_vision_headroom};
 
     #[test]
     fn vision_headroom_checks_live_wired_and_host_limits() {
@@ -88,18 +102,18 @@ mod tests {
             reclaimable_bytes: Some(40),
             ..Default::default()
         };
-        assert_eq!(check_vision_headroom(&facts, Some(65), 32), Err(Error::ResourceExhausted(
+        assert_eq!(check_vision_headroom(available_vision_headroom(&facts, Some(65)), 32), Err(Error::ResourceExhausted(
             "mmproj: insufficient vision projector headroom (need 32 bytes, available 31)".into(),
         )));
-        assert_eq!(check_vision_headroom(&facts, Some(10), 41), Err(Error::ResourceExhausted(
+        assert_eq!(check_vision_headroom(available_vision_headroom(&facts, Some(10)), 41), Err(Error::ResourceExhausted(
             "mmproj: insufficient vision projector headroom (need 41 bytes, available 40)".into(),
         )));
-        assert_eq!(check_vision_headroom(&Facts::default(), None, 32), Err(Error::ResourceExhausted(
+        assert_eq!(check_vision_headroom(available_vision_headroom(&Facts::default(), None), 32), Err(Error::ResourceExhausted(
             "mmproj: insufficient vision projector headroom (need 32 bytes, available unknown)".into(),
         )));
-        assert_eq!(check_vision_headroom(&facts, Some(64), 32), Ok(()));
+        assert_eq!(check_vision_headroom(available_vision_headroom(&facts, Some(64)), 32), Ok(()));
         let cpu = Facts { cpu: true, ..facts };
-        assert_eq!(check_vision_headroom(&cpu, None, 40), Ok(()));
-        assert!(matches!(check_vision_headroom(&cpu, None, 41), Err(Error::ResourceExhausted(_))));
+        assert_eq!(check_vision_headroom(available_vision_headroom(&cpu, None), 40), Ok(()));
+        assert!(matches!(check_vision_headroom(available_vision_headroom(&cpu, None), 41), Err(Error::ResourceExhausted(_))));
     }
 }

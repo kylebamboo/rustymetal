@@ -59,6 +59,19 @@ impl Drop for VisionRequestLease {
 }
 
 impl MediaStore {
+    /// Logical vision tensor bytes calculated from the validated header at attachment.
+    pub fn vision_projector_bytes(&self) -> u64 {
+        self.encoder.as_ref().map_or(0, |slot| slot.weight_bytes)
+    }
+
+    /// Startup reservation as (projector weight bytes, number of media-cache budgets).
+    /// Count the tensors each modality uses, including when both use one GGUF file.
+    pub fn projector_reservation(&self, residency: VisionResidency) -> (u64, usize) {
+        let vision = self.encoder.as_ref().map(|slot| slot.weight_bytes);
+        let audio = self.audio.get().map(super::super::lazy::AudioSlot::weight_bytes);
+        projector_reservation(vision, audio, residency)
+    }
+
     pub fn is_vision_loaded(&self) -> bool {
         self.encoder.as_ref().is_some_and(LazyVisionSlot::is_loaded)
     }
@@ -133,7 +146,7 @@ impl MediaStore {
             row_bytes += entry.embeds.size() * 4;
             false
         });
-        inner.bytes -= row_bytes;
+        inner.bytes = inner.bytes.saturating_sub(row_bytes);
         drop(inner);
         let freed = projector_bytes.saturating_add(row_bytes as u64);
         if freed > 0 {
@@ -141,4 +154,24 @@ impl MediaStore {
         }
         freed
     }
+}
+
+fn projector_reservation(vision: Option<u64>, audio: Option<u64>, residency: VisionResidency) -> (u64, usize) {
+    let vision = vision.filter(|_| residency != VisionResidency::LazyUnreserved);
+    let weights = vision.unwrap_or(0).saturating_add(audio.unwrap_or(0));
+    (weights, usize::from(vision.is_some()) + usize::from(audio.is_some()))
+}
+
+#[cfg(test)]
+#[test]
+fn vision_projector_reservation_preserves_audio_and_cache_policy() {
+    for mode in [VisionResidency::Lazy, VisionResidency::Eager] {
+        assert_eq!(projector_reservation(Some(120), Some(60), mode), (180, 2));
+        assert_eq!(projector_reservation(Some(120), None, mode), (120, 1));
+        assert_eq!(projector_reservation(None, Some(60), mode), (60, 1));
+    }
+    let mode = VisionResidency::LazyUnreserved;
+    assert_eq!(projector_reservation(Some(120), Some(60), mode), (60, 1));
+    assert_eq!(projector_reservation(Some(120), None, mode), (0, 0));
+    assert_eq!(projector_reservation(None, Some(60), mode), (60, 1));
 }

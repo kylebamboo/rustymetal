@@ -166,7 +166,7 @@ fn read_vision_config(
     path: &Path,
     limits: (Option<usize>, Option<usize>),
     nemochonk: bool,
-) -> Result<VisionConfig> {
+) -> Result<(VisionConfig, u64)> {
     let header = read_split_tensor_header(path)?;
     let mut config = VisionModel::read_config(&header)?;
     let weights = HeaderWeights::new(&header);
@@ -176,7 +176,7 @@ fn read_vision_config(
     Encoder::load(&weights, &config, Device::Cpu)?;
     let max_tiles = config.size.max_pixels / config.size.min_pixels;
     set_config_token_limits(&mut config, max_tiles, limits.0, limits.1)?;
-    Ok(config)
+    Ok((config, weights.bytes()))
 }
 
 fn set_config_token_limits(c: &mut VisionConfig, max_tiles: usize, min_tokens: Option<usize>, max_tokens: Option<usize>) -> Result<()> {
@@ -262,14 +262,14 @@ pub fn load_store_for_encoder(
     hidden_size: usize,
     tok: &crate::tokenizer::Tokenizer,
 ) -> Result<std::sync::Arc<media::MediaStore>> {
-    let config = read_vision_config(path, limits, false)?;
+    let (config, weight_bytes) = read_vision_config(path, limits, false)?;
     if config.kind != ProjectorKind::Qwen3Vl {
         return Err(Error::Unsupported(format!(
             "--mmproj: a {:?} projector is not supported on a bidirectional encoder model",
             config.kind
         )));
     }
-    finalize_attach_store(lazy::LazyVisionSpec::new(path, device, exec, limits, config), None, hidden_size, tok)
+    finalize_attach_store(lazy::LazyVisionSpec::new(path, device, exec, limits, config, weight_bytes), None, hidden_size, tok)
 }
 
 /// Load the mmproj at `path` and give `model` image input (`model.media`): checks that the
@@ -288,7 +288,7 @@ pub fn attach(
             "--mmproj: attach vision projector before audio projector (existing audio MediaStore would be overwritten)".into(),
         ));
     }
-    let c = read_vision_config(path, limits, model.nemochonk.is_some())?;
+    let (c, weight_bytes) = read_vision_config(path, limits, model.nemochonk.is_some())?;
     let fits = match c.kind {
         ProjectorKind::Qwen3Vl => model.qwen4.is_some() || is_standard_causal(model),
         ProjectorKind::Gemma4V => model.gemma4.is_some(),
@@ -302,7 +302,7 @@ pub fn attach(
     if c.kind == ProjectorKind::Qwen3Vl && model.qwen4.is_some() {
         crate::qwen4::mm::check_sections(model).map_err(|e| Error::Unsupported(format!("--mmproj: {e}")))?;
     }
-    let spec = lazy::LazyVisionSpec::new(path, model.device, exec, limits, c);
+    let spec = lazy::LazyVisionSpec::new(path, model.device, exec, limits, c, weight_bytes);
     let store = finalize_attach_store(spec, Some(model), model.config.hidden_size, tok)?;
     model.media = Some(store.clone());
     Ok(store)

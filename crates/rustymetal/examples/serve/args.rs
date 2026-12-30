@@ -2,6 +2,7 @@
 
 use rustymetal::vision::media::VisionResidency;
 use rustymetal::{Error, Result};
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Default)]
@@ -36,12 +37,20 @@ impl VisionFlags {
         Ok(())
     }
 
-    pub(super) fn validate(self, routed: bool, flags: &[String]) -> Result<()> {
+    pub(super) fn validate(self, routed: bool, flags: &[String], mmproj: &[PathBuf]) -> Result<()> {
         self.residency.validate_idle_ttl(self.idle_ttl)?;
-        if routed && flags.iter().any(|flag| matches!(flag.as_str(), "--vision-residency" | "--vision-idle-ttl")) {
+        let Some(flag) = flags.iter().find(|flag| matches!(flag.as_str(), "--vision-residency" | "--vision-idle-ttl")) else {
+            return Ok(());
+        };
+        if routed {
             return Err(Error::InvalidArgument("--vision-residency and --vision-idle-ttl require a standalone model".into()));
         }
-        Ok(())
+        for path in mmproj {
+            if rustymetal::mmproj::inspect_header(path)?.has_vision {
+                return Ok(());
+            }
+        }
+        Err(Error::InvalidArgument(format!("{flag} requires a vision --mmproj")))
     }
 }
 

@@ -14,6 +14,7 @@ pub(super) struct LazyVisionSpec {
     device: Device,
     exec: ExecMode,
     limits: (Option<usize>, Option<usize>),
+    weight_bytes: u64,
     pub(super) config: VisionConfig,
     pub(super) llama4_separators: Option<Array>,
 }
@@ -25,12 +26,14 @@ impl LazyVisionSpec {
         exec: ExecMode,
         limits: (Option<usize>, Option<usize>),
         config: VisionConfig,
+        weight_bytes: u64,
     ) -> Self {
         Self {
             path: path.to_owned(),
             device,
             exec,
             limits,
+            weight_bytes,
             config,
             llama4_separators: None,
         }
@@ -62,7 +65,7 @@ impl LazyVisionSpec {
     }
 
     pub(super) fn into_slot(self) -> LazyVisionSlot {
-        LazySlot::new(move || self.load())
+        LazySlot::new(self.weight_bytes, move || self.load())
     }
 }
 
@@ -97,10 +100,11 @@ impl AudioSlot {
         pad_str: &'static str,
         n_layer: usize,
         preparation: AudioPreparation,
+        weight_bytes: u64,
         load: impl Fn() -> Result<(AudioEncoder, u64)> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            encoder: LazySlot::new(load),
+            encoder: LazySlot::new(weight_bytes, load),
             markers,
             prompt_marker,
             pad_str,
@@ -135,6 +139,10 @@ impl AudioSlot {
         self.encoder.resident_bytes()
     }
 
+    pub(super) fn weight_bytes(&self) -> u64 {
+        self.encoder.weight_bytes
+    }
+
     pub(super) fn plan_wav(&self, bytes: &[u8]) -> Result<usize> {
         if let Some(preparation) = &self.preparation {
             return (preparation.plan)(bytes);
@@ -162,6 +170,7 @@ type Loader<T> = dyn Fn() -> Result<(T, u64)> + Send + Sync;
 
 pub(super) struct LazySlot<T> {
     load: Option<Box<Loader<T>>>,
+    pub(super) weight_bytes: u64,
     state: Mutex<State<T>>,
     ready: Condvar,
     loads: AtomicU64,
@@ -189,9 +198,10 @@ enum State<T> {
 }
 
 impl<T> LazySlot<T> {
-    fn new(load: impl Fn() -> Result<(T, u64)> + Send + Sync + 'static) -> Self {
+    fn new(weight_bytes: u64, load: impl Fn() -> Result<(T, u64)> + Send + Sync + 'static) -> Self {
         Self {
             load: Some(Box::new(load)),
+            weight_bytes,
             state: Mutex::new(State::Unloaded),
             ready: Condvar::new(),
             loads: AtomicU64::new(0),
@@ -208,6 +218,7 @@ impl<T> LazySlot<T> {
         };
         Self {
             load: None,
+            weight_bytes: resident_bytes,
             state: Mutex::new(state),
             ready: Condvar::new(),
             loads: AtomicU64::new(1),

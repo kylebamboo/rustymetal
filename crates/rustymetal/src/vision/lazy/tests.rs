@@ -12,7 +12,7 @@ fn verified<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
 fn projector_slot_single_flight_across_eight_threads() {
     let loads = Arc::new(AtomicUsize::new(0));
     let loader_count = Arc::clone(&loads);
-    let slot = LazySlot::new(move || {
+    let slot = LazySlot::new(64, move || {
         loader_count.fetch_add(1, Ordering::SeqCst);
         Ok((42, 64))
     });
@@ -49,7 +49,7 @@ fn projector_slot_load_error_allows_waiters_to_retry() {
     let start = Barrier::new(8);
     let fail = Arc::new(Barrier::new(2));
     let (loader_started, loader_fail) = (Arc::clone(&loading), Arc::clone(&fail));
-    let slot = LazySlot::new(move || {
+    let slot = LazySlot::new(32, move || {
         if loader_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
             loader_started.wait();
             loader_fail.wait();
@@ -88,7 +88,7 @@ fn projector_slot_load_error_allows_waiters_to_retry() {
 
 #[test]
 fn projector_slot_idle_eviction_requires_no_in_flight_encode() {
-    let slot = LazySlot::new(|| Ok((12, 32)));
+    let slot = LazySlot::new(32, || Ok((12, 32)));
     let ttl = Duration::from_secs(1);
     let lease = verified(slot.acquire());
     assert_eq!(slot.evict_idle(Instant::now() + ttl, ttl), None);
@@ -113,7 +113,7 @@ fn projector_slot_idle_eviction_requires_no_in_flight_encode() {
 #[test]
 fn unreserved_projector_headroom_precedes_load_and_can_retry() {
     let attempts = AtomicUsize::new(0);
-    let slot = LazySlot::new(move || Ok((attempts.fetch_add(1, Ordering::Relaxed), 32)));
+    let slot = LazySlot::new(32, move || Ok((attempts.fetch_add(1, Ordering::Relaxed), 32)));
     let refuse = || Err(Error::ResourceExhausted("mocked low headroom".into()));
     assert!(matches!(
         slot.acquire_with(refuse),

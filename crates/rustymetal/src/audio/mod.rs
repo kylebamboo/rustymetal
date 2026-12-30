@@ -197,6 +197,7 @@ struct LazyAudioSpec {
     exec: ExecMode,
     config: AudioConfig,
     position_rows: usize,
+    weight_bytes: u64,
     markers: AudioMarkers,
 }
 
@@ -211,7 +212,7 @@ impl LazyAudioSpec {
             decode: wav::decode_wav_mono_16k,
         };
         AudioSlot::lazy(
-            self.markers.marker_ids(), self.markers.prompt_marker(), self.markers.pad_str, self.config.n_layer, preparation,
+            self.markers.marker_ids(), self.markers.prompt_marker(), self.markers.pad_str, self.config.n_layer, preparation, self.weight_bytes,
             move || {
                 let mut model = AudioModel::load(&self.path, self.device)?;
                 if model.config() != &self.config || model.enc.position_rows() != self.position_rows {
@@ -258,7 +259,7 @@ pub fn attach_to_store(
 ) -> Result<Arc<MediaStore>> {
     let header = read_split_tensor_header(path)?;
     let config = whisper::read_audio_header(&header)?;
-    let position_rows = whisper::read_position_rows(&header, &config)?;
+    let (position_rows, weight_bytes) = whisper::read_position_rows(&header, &config)?;
     if config.projection_dim != hidden_size {
         return Err(Error::InvalidArgument(format!(
             "--mmproj: audio projection_dim {} != model hidden_size {hidden_size}",
@@ -268,7 +269,7 @@ pub fn attach_to_store(
     let markers = resolve_audio_markers(tok)?;
     check_distinct_delimiters(existing.map(Arc::as_ref), &markers)?;
     let ids = markers.marker_ids();
-    let slot = LazyAudioSpec { path: path.to_owned(), device, exec, config, position_rows, markers }.into_slot();
+    let slot = LazyAudioSpec { path: path.to_owned(), device, exec, config, position_rows, weight_bytes, markers }.into_slot();
     let store = existing.cloned().unwrap_or_else(|| Arc::new(MediaStore::new(ids.1, DEFAULT_MEDIA_BUDGET)));
     store.attach_audio_slot(slot)?;
     Ok(store)

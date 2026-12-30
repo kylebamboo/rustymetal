@@ -4,7 +4,6 @@ use super::args::VisionFlags;
 use rustymetal::serve::ServeConfig;
 use rustymetal::serve::http::{read_request, write_error};
 use rustymetal::serve::media::configure_vision;
-use rustymetal::vision::media::VisionResidency;
 use rustymetal::{AttnImpl, Device, Error, ExecMode, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -136,12 +135,7 @@ pub fn run_encoder_serve(
                 enc_model.hidden_size(),
                 &tok,
             )?;
-            let bytes = if flags.vision.residency == VisionResidency::LazyUnreserved {
-                projector_weight_bytes(&vis.path)?
-            } else {
-                0
-            };
-            configure_vision(&store, flags.vision.residency, flags.vision.idle_ttl, enc_model.device(), bytes)?;
+            configure_vision(&store, flags.vision.residency, flags.vision.idle_ttl, enc_model.device())?;
             if let Some(vc) = store.config() {
                 let action = if store.is_vision_loaded() { "loaded" } else { "attached lazy" };
                 eprintln!(
@@ -226,35 +220,22 @@ pub(super) fn attach_causal_mmproj(
     let classified = rustymetal::mmproj::classify_and_validate_with_image_limits(
         mmproj, &meta, allow_mmproj_mismatch, image_tokens,
     )?;
-    let mut modalities = 0;
-    let mut weight_bytes = 0u64;
     let exec = model.exec_mode;
     if let Some(vis) = classified.vision {
-        let bytes = projector_weight_bytes(&vis.path)?;
-        if vision.residency != VisionResidency::LazyUnreserved {
-            modalities += 1;
-            weight_bytes = bytes;
-        }
         let tm = Instant::now();
         let store = rustymetal::vision::attach(model, tok, &vis.path, exec, (img_min, img_max))?;
-        configure_vision(&store, vision.residency, vision.idle_ttl, model.device, bytes)?;
+        configure_vision(&store, vision.residency, vision.idle_ttl, model.device)?;
         if let Some(vc) = store.config() {
             let action = if store.is_vision_loaded() { "loaded" } else { "attached lazy" };
             eprintln!("{action} vision projector {} ({:?}, {} layers) in {:.2?}", vis.path.display(), vc.kind, vc.n_layer, tm.elapsed());
         }
     }
     if let Some(aud) = classified.audio {
-        modalities += 1;
-        weight_bytes = weight_bytes.saturating_add(projector_weight_bytes(&aud.path)?);
         let tm = Instant::now();
         let store = rustymetal::audio::attach(model, tok, &aud.path, exec)?;
         if let Some(nl) = store.audio_layers() {
             eprintln!("loaded audio projector {} (qwen2.5o, {} layers) in {:.2?}", aud.path.display(), nl, tm.elapsed());
         }
     }
-    Ok((weight_bytes, modalities))
-}
-
-fn projector_weight_bytes(path: &Path) -> Result<u64> {
-    rustymetal::preflight::estimate_weight_bytes_with(path, rustymetal::map_weight_files())
+    Ok(model.media.as_ref().map_or((0, 0), |store| store.projector_reservation(vision.residency)))
 }
