@@ -7,12 +7,12 @@
 
 use crate::cuda::compile::{CompiledArtifact, CompiledArtifactKind};
 use crate::dir_ops::{open_dir_at_nofollow, rename_exclusive_at, unlink_at};
-use crate::posix_consts::O_NOFOLLOW;
+use crate::posix_consts::{O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW};
 use crate::{Error, Result};
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -294,8 +294,16 @@ impl Drop for TempFileGuard<'_> {
     }
 }
 
+fn open_dir_nofollow(dir: &Path) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| Error::Io(format!("open CUDA cache dir {}: {e}", dir.display())))
+}
+
 impl PtxCache {
-    /// Open or create a cache rooted at `dir`, rejecting a symlink at `dir`.
+    /// Open or create a private (`0o700`) cache rooted at `dir`, rejecting symlinks.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
         let dir = dir.into();
         if dir.as_os_str().is_empty() {
@@ -317,19 +325,23 @@ impl PtxCache {
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                fs::create_dir_all(&dir)
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&dir)
                     .map_err(|e| Error::Io(format!("create CUDA cache dir {}: {e}", dir.display())))?;
             }
             Err(e) => {
                 return Err(Error::Io(format!("stat CUDA cache dir {}: {e}", dir.display())));
             }
         }
-        // Re-verify the leaf directory without following symlinks when a parent exists.
+        // Re-verify the leaf directory without following symlinks.
+        let _verified = open_dir_nofollow(&dir)?;
         if let (Some(parent), Some(leaf)) = (dir.parent(), dir.file_name())
             && !parent.as_os_str().is_empty()
             && let Some(leaf_str) = leaf.to_str()
             && let Ok(c_leaf) = CString::new(leaf_str)
-            && let Ok(parent_fd) = File::open(parent)
+            && let Ok(parent_fd) = open_dir_nofollow(parent)
         {
             open_dir_at_nofollow(&parent_fd, &c_leaf)
                 .map_err(|e| Error::Io(format!("open CUDA cache dir {}: {e}", dir.display())))?;
@@ -338,7 +350,7 @@ impl PtxCache {
     }
 
     /// Resolve the default cache directory from `RUSTYMETAL_CUDA_CACHE_DIR`, `XDG_CACHE_HOME`,
-    /// or `std::env::temp_dir()`.
+    /// `$HOME/.cache/rustymetal/cuda-cache`, or a UID-scoped private temp directory.
     pub fn default_dir() -> PathBuf {
         if let Ok(custom) = std::env::var("RUSTYMETAL_CUDA_CACHE_DIR")
             && !custom.is_empty()
@@ -350,7 +362,17 @@ impl PtxCache {
         {
             return PathBuf::from(xdg).join("rustymetal").join("cuda-cache");
         }
-        std::env::temp_dir().join("rustymetal-cuda-cache")
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home).join(".cache").join("rustymetal").join("cuda-cache");
+        }
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: POSIX `geteuid()` takes no arguments and always succeeds.
+        let uid = unsafe { geteuid() };
+        std::env::temp_dir().join(format!("rustymetal-cuda-cache-{uid}"))
     }
 
     pub fn dir(&self) -> &Path {
@@ -388,8 +410,7 @@ impl PtxCache {
             )));
         }
         let encoded = encode_entry(kind, payload);
-        let dir_fd = File::open(&self.dir)
-            .map_err(|e| Error::Io(format!("open CUDA cache dir {}: {e}", self.dir.display())))?;
+        let dir_fd = open_dir_nofollow(&self.dir)?;
         let final_name = key.file_name();
         let c_final = CString::new(final_name.as_str())
             .map_err(|_| Error::InvalidArgument("cache filename contains NUL".into()))?;
@@ -438,7 +459,7 @@ impl PtxCache {
             Ok(None) => {}
             Err(Error::Format(_)) => {
                 // Remove corrupted file so the freshly compiled replacement can be published.
-                if let Ok(dir_fd) = File::open(&self.dir)
+                if let Ok(dir_fd) = open_dir_nofollow(&self.dir)
                     && let Ok(c_name) = CString::new(key.file_name())
                 {
                     let _ = unlink_at(&dir_fd, &c_name);

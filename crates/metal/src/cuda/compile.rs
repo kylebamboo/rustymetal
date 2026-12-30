@@ -143,7 +143,8 @@ pub struct NvrtcCompileOptions {
 
 impl NvrtcCompileOptions {
     /// Tier T2 Exact compilation options (`--fmad=false`, `--ftz=true`, `--prec-div=true`,
-    /// `--prec-sqrt=true`) matching `crates/reference` FTZ/RNE parity.
+    /// `--prec-sqrt=true`); runtime 0-ULP tininess-before-rounding parity against
+    /// `crates/reference` is verified on NVIDIA hardware in Slice C4.
     pub fn bit_exact(sm_major: u32, sm_minor: u32) -> Self {
         Self {
             sm_major,
@@ -279,9 +280,11 @@ mod runtime {
     use crate::cuda::device::DeviceInner;
     use crate::cuda::ffi::{
         CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
-        CU_FUNC_ATTRIBUTE_NUM_REGS, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, CUDA_ERROR_NOT_FOUND,
-        CUfunction, CUmodule, DynLib, check_cuda,
+        CU_FUNC_ATTRIBUTE_NUM_REGS, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, CUDA_ERROR_INVALID_VALUE,
+        CUDA_ERROR_NOT_FOUND, CUDA_SUCCESS, CUfunction, CUmodule, CudaDriverApi, DynLib,
+        check_cuda,
     };
+    use crate::cuda::slot::MAX_SLOTS;
     use core::ffi::{CStr, c_char};
     use std::ffi::CString;
     use std::sync::Arc;
@@ -489,7 +492,7 @@ mod runtime {
     // -----------------------------------------------------------------------------------
     // Library (`CUmodule`), Function (`CUfunction`), ComputePipeline
 
-    struct ModuleInner {
+    pub(crate) struct ModuleInner {
         module: CUmodule,
         device: Arc<DeviceInner>,
     }
@@ -519,6 +522,32 @@ mod runtime {
         }
     }
 
+    fn query_param_sizes(api: &CudaDriverApi, func: CUfunction) -> Result<Option<Arc<[usize]>>> {
+        let Some(get_param_info) = api.cu_func_get_param_info else {
+            return Ok(None);
+        };
+        let mut sizes = Vec::new();
+        for idx in 0..=MAX_SLOTS {
+            let (mut offset, mut size) = (0usize, 0usize);
+            // SAFETY: Context is current, `func` is a live `CUfunction`, and `offset`/`size` are
+            // valid writable out-pointers matching `cuFuncGetParamInfo` (CUDA 12.4+).
+            let rc = unsafe { get_param_info(func, idx, &raw mut offset, &raw mut size) };
+            match rc {
+                CUDA_SUCCESS => {
+                    if idx == MAX_SLOTS {
+                        return Err(Error::Unsupported(format!(
+                            "CUDA kernel parameter count exceeds {MAX_SLOTS}-slot limit"
+                        )));
+                    }
+                    sizes.push(size);
+                }
+                CUDA_ERROR_INVALID_VALUE => break,
+                other => check_cuda(other, "cuFuncGetParamInfo")?,
+            }
+        }
+        Ok(Some(Arc::from(sizes)))
+    }
+
     impl Library {
         pub(crate) fn from_raw(module: CUmodule, device: Arc<DeviceInner>) -> Self {
             Self { inner: Arc::new(ModuleInner { module, device }) }
@@ -544,7 +573,13 @@ mod runtime {
                 return Err(Error::FunctionNotFound(name.to_string()));
             }
             check_cuda(rc, "cuModuleGetFunction")?;
-            Ok(Function { func, name: name.to_string(), module: Arc::clone(&self.inner) })
+            let param_sizes = query_param_sizes(self.inner.device.api, func)?;
+            Ok(Function {
+                func,
+                name: name.to_string(),
+                module: Arc::clone(&self.inner),
+                param_sizes,
+            })
         }
     }
 
@@ -553,6 +588,7 @@ mod runtime {
         func: CUfunction,
         name: String,
         module: Arc<ModuleInner>,
+        param_sizes: Option<Arc<[usize]>>,
     }
 
     impl core::fmt::Debug for Function {
@@ -612,7 +648,8 @@ mod runtime {
         max_threads: usize,
         static_smem: usize,
         warp_size: usize,
-        _module: Arc<ModuleInner>,
+        module: Arc<ModuleInner>,
+        param_sizes: Option<Arc<[usize]>>,
     }
 
     impl core::fmt::Debug for ComputePipeline {
@@ -621,6 +658,7 @@ mod runtime {
                 .field("max_threads", &self.max_threads)
                 .field("static_smem", &self.static_smem)
                 .field("warp_size", &self.warp_size)
+                .field("param_count", &self.param_sizes.as_ref().map(|s| s.len()))
                 .finish()
         }
     }
@@ -637,12 +675,21 @@ mod runtime {
                 max_threads: f.max_threads_per_block()?,
                 static_smem: f.static_shared_mem_bytes()?,
                 warp_size,
-                _module: Arc::clone(&f.module),
+                module: Arc::clone(&f.module),
+                param_sizes: f.param_sizes.clone(),
             })
         }
 
         pub(crate) fn raw_func(&self) -> CUfunction {
             self.func
+        }
+
+        pub(crate) fn module_arc(&self) -> Arc<ModuleInner> {
+            Arc::clone(&self.module)
+        }
+
+        pub(crate) fn param_sizes_arc(&self) -> Option<Arc<[usize]>> {
+            self.param_sizes.clone()
         }
 
         pub fn max_total_threads_per_threadgroup(&self) -> usize {
@@ -659,6 +706,13 @@ mod runtime {
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    feature = "cuda",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) use runtime::ModuleInner;
 #[cfg(all(
     target_os = "linux",
     feature = "cuda",

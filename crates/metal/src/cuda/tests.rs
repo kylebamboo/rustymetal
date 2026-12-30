@@ -8,7 +8,8 @@ use super::cache::{
     CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_VERSION, PtxCache, PtxCacheKey, decode_entry,
     encode_entry, sha256,
 };
-use super::command::{MAX_INLINE_BYTES, MAX_SLOTS, SlotArg, SlotTable};
+use super::command::{CommandState, latch_first_error};
+use super::slot::{InlineSlot, MAX_INLINE_BYTES, MAX_SLOTS, SlotArg, SlotTable};
 use super::compile::{
     CompileOptions, CompiledArtifact, CompiledArtifactKind, NVRTC_ERROR_BUILTIN_OPERATION_FAILURE,
     NVRTC_ERROR_COMPILATION, NVRTC_ERROR_INTERNAL_ERROR, NVRTC_ERROR_INVALID_INPUT,
@@ -40,7 +41,7 @@ use super::ffi::{
     CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, CUDA_ERROR_UNKNOWN,
     CUDA_ERROR_UNSUPPORTED_PTX_VERSION, CUDA_SUCCESS, CUcontext, CUdevice, CUdeviceptr, CUevent,
     CUfunction, CUgraph, CUgraphExec, CUmodule, CUresult, CUstream, CUuuid, Dim3, cast_fn_ptr,
-    check_cuda, cuda_error_name,
+    check_cuda, cuda_error_name, prepare_ptx_bytes, validate_module_image,
 };
 use super::{check_range, checked_elem_range};
 use crate::tmp_path::TmpPath;
@@ -214,6 +215,151 @@ fn slot_table_packs_buffers_values_and_inline_bytes_for_cu_launch_kernel() -> cr
     assert_eq!(table.bound_len(), 0);
     assert_eq!(table.slot(0), Some(&SlotArg::Empty));
     Ok(())
+}
+
+#[test]
+fn inline_slot_encapsulation_and_checked_kernel_params_enforce_abi() -> crate::Result<()> {
+    // Encapsulated InlineSlot enforces length invariants and empty/boundary cases.
+    let empty_inline = InlineSlot::new(&[])?;
+    assert!(empty_inline.is_empty());
+    assert_eq!(empty_inline.len(), 0);
+    assert_eq!(empty_inline.as_bytes(), &[]);
+    let sample_inline = InlineSlot::new(&[1u8, 2, 3, 4, 5])?;
+    assert!(!sample_inline.is_empty());
+    assert_eq!(sample_inline.len(), 5);
+    assert_eq!(sample_inline.as_bytes(), &[1, 2, 3, 4, 5]);
+    assert!(matches!(
+        InlineSlot::new(&vec![0u8; MAX_INLINE_BYTES + 1]),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // 0-argument kernel: empty table succeeds with empty Vec (null kernelParams allowed).
+    let mut table = SlotTable::new();
+    assert!(table.build_kernel_params_checked(&[])?.is_empty());
+
+    // Extra slot bound on a 0-argument kernel fails closed.
+    table.set_value(0, 1u32)?;
+    assert!(matches!(
+        table.build_kernel_params_checked(&[]),
+        Err(Error::InvalidArgument(ref m)) if m.contains("extra")
+    ));
+
+    // Exact match: [buffer(8), u32(4), inline(5), f32(4)].
+    table.clear();
+    table.set_buffer_addr(0, 0x1000)?;
+    table.set_value(1, 99u32)?;
+    table.set_bytes(2, &[1, 2, 3, 4, 5])?;
+    table.set_value(3, 2.5f32)?;
+    let ptrs = table.build_kernel_params_checked(&[8, 4, 5, 4])?;
+    assert_eq!(ptrs.len(), 4);
+
+    // Missing trailing slot fails closed.
+    assert!(matches!(
+        table.build_kernel_params_checked(&[8, 4, 5, 4, 8]),
+        Err(Error::InvalidArgument(ref m)) if m.contains("slot 4")
+    ));
+
+    // Extra trailing slot fails closed.
+    assert!(matches!(
+        table.build_kernel_params_checked(&[8, 4, 5]),
+        Err(Error::InvalidArgument(ref m)) if m.contains("extra")
+    ));
+
+    // Mismatched width (inline 5 bytes vs expected 8, or buffer 8 bytes vs expected 4) fails closed.
+    assert!(matches!(
+        table.build_kernel_params_checked(&[8, 4, 8, 4]),
+        Err(Error::InvalidArgument(ref m)) if m.contains("slot 2") && m.contains("width mismatch")
+    ));
+    assert!(matches!(
+        table.build_kernel_params_checked(&[4, 4, 5, 4]),
+        Err(Error::InvalidArgument(ref m)) if m.contains("slot 0") && m.contains("width mismatch")
+    ));
+
+    // Interior hole fails closed.
+    let mut hole = SlotTable::new();
+    hole.set_buffer_addr(0, 0x2000)?;
+    hole.set_value(2, 7u32)?;
+    assert!(matches!(
+        hole.build_kernel_params_checked(&[8, 4, 4]),
+        Err(Error::InvalidArgument(ref m)) if m.contains("slot 1")
+    ));
+
+    // Kernel signature exceeding MAX_SLOTS fails closed.
+    let too_many = vec![8usize; MAX_SLOTS + 1];
+    assert!(matches!(
+        hole.build_kernel_params_checked(&too_many),
+        Err(Error::InvalidArgument(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn module_image_and_ptx_validators_reject_empty_and_unterminated_inputs() -> crate::Result<()> {
+    // Empty and bare-NUL images fail closed.
+    assert!(matches!(validate_module_image(&[]), Err(Error::InvalidArgument(_))));
+    assert!(matches!(validate_module_image(b"\0"), Err(Error::InvalidArgument(_))));
+
+    // Non-ELF / non-fatbin bytes without a trailing NUL fail closed (prevents strlen OOB read).
+    assert!(matches!(
+        validate_module_image(b".version 8.4\n.target sm_89\n"),
+        Err(Error::InvalidArgument(ref m)) if m.contains("NUL-terminated")
+    ));
+
+    // Valid ELF, fatbin v2 (0xba55ed50 LE), fatbin wrapper (0x466243b1 LE), and NUL PTX pass.
+    assert_eq!(validate_module_image(b"\x7fELF\x02\x01\x01\x00"), Ok(()));
+    assert_eq!(validate_module_image(&0xba55_ed50u32.to_le_bytes()), Ok(()));
+    assert_eq!(validate_module_image(&0x4662_43b1u32.to_le_bytes()), Ok(()));
+    assert_eq!(validate_module_image(b".version 8.4\n\0"), Ok(()));
+
+    // `prepare_ptx_bytes` rejects empty string and interior NUL, and NUL-terminates valid PTX.
+    assert!(matches!(prepare_ptx_bytes(""), Err(Error::InvalidArgument(_))));
+    assert!(matches!(prepare_ptx_bytes(".version\0 8.4"), Err(Error::InvalidArgument(_))));
+    let ptx_bytes = prepare_ptx_bytes(".version 8.4\n")?;
+    assert_eq!(ptx_bytes, b".version 8.4\n\0");
+    assert_eq!(validate_module_image(&ptx_bytes), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn command_state_latches_first_error_and_preserves_error_status_across_wait() {
+    // Happy path: Enqueued -> Committed -> Completed.
+    let ok_state = CommandState::new();
+    assert_eq!(ok_state.status(), CommandBufferStatus::Enqueued);
+    ok_state.finish_commit(Ok(()));
+    assert_eq!(ok_state.status(), CommandBufferStatus::Committed);
+    assert!(ok_state.end_recorded());
+    assert!(ok_state.finish_wait(Some(Ok(()))));
+    assert_eq!(ok_state.status(), CommandBufferStatus::Completed);
+    assert!(ok_state.synced());
+    assert_eq!(ok_state.error_message(), None);
+
+    // Latched encoder error wins over subsequent errors, commit, and wait_until_completed.
+    let err_state = CommandState::new();
+    let enc_latch = err_state.error_latch_rc();
+    latch_first_error(&enc_latch, "first launch error".into());
+    latch_first_error(&enc_latch, "second launch error".into());
+    assert_eq!(err_state.status(), CommandBufferStatus::Error);
+    assert_eq!(err_state.error_message().as_deref(), Some("first launch error"));
+    err_state.finish_commit(Ok(()));
+    assert_eq!(err_state.status(), CommandBufferStatus::Error);
+    assert!(err_state.finish_wait(Some(Ok(()))));
+    assert_eq!(err_state.status(), CommandBufferStatus::Error);
+    assert_eq!(err_state.error_message().as_deref(), Some("first launch error"));
+
+    // Failed commit does NOT record end_ev; subsequent wait never overwrites Error with Completed.
+    let commit_fail = CommandState::new();
+    commit_fail.finish_commit(Err("cuEventRecord failed".into()));
+    assert!(!commit_fail.end_recorded());
+    assert_eq!(commit_fail.status(), CommandBufferStatus::Error);
+    assert!(!commit_fail.finish_wait(None));
+    assert_eq!(commit_fail.status(), CommandBufferStatus::Error);
+    assert_eq!(commit_fail.error_message().as_deref(), Some("cuEventRecord failed"));
+
+    // Waiting without commit latches an error instead of returning Completed.
+    let uncommitted = CommandState::new();
+    assert!(!uncommitted.finish_wait(None));
+    assert_eq!(uncommitted.status(), CommandBufferStatus::Error);
+    assert!(uncommitted.error_message().is_some());
 }
 
 // ---------------------------------------------------------------------------------------
@@ -500,6 +646,17 @@ fn ptx_cache_roundtrip_self_heal_and_symlink_hygiene() -> crate::Result<()> {
     let root = TmpPath::dir("rustymetal-cuda-cache", "roundtrip");
     let cache_dir = root.join("cache");
     let cache = PtxCache::open(&cache_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&cache_dir)
+            .map_err(|e| Error::Io(e.to_string()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "newly created CUDA cache dir must be private 0700");
+    }
+    assert!(!PtxCache::default_dir().as_os_str().is_empty());
 
     let key = PtxCacheKey::compute(
         "extern \"C\" __global__ void noop() {}",

@@ -1,202 +1,22 @@
-//! `[SlotArg; 32]` kernel argument staging and CUDA `CommandQueue`, `CommandBuffer`,
-//! `ComputeEncoder`, `CudaEvent`, `CudaGraph`, and `CudaGraphExec`.
+//! CUDA `CommandQueue`, `CommandBuffer`, `ComputeEncoder`, and shared error-latch state machine.
+//!
+//! `CUstream` ownership is reference-counted via [`StreamInner`] so dropping a `CommandQueue`
+//! cannot invalidate live `CommandBuffer` or `ComputeEncoder` handles. Bound `Arc<ModuleInner>`
+//! and `Arc<BufferBacking>` handles are retained on the parent `CommandBuffer` until GPU
+//! completion/drop, and all encoder/commit failures latch onto a shared `Rc<RefCell<Option<String>>>`
+//! that is never overwritten by `wait_until_completed`.
 
-use super::ffi::CUdeviceptr;
-use crate::{Error, Pod, Result};
-use core::ffi::c_void;
-
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+pub use super::slot::{InlineSlot, MAX_INLINE_BYTES, MAX_SLOTS, SlotArg, SlotTable};
+#[cfg(any(
+    all(
+        target_os = "linux",
+        feature = "cuda",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    test
 ))]
-use super::{
-    buffer::Buffer,
-    compile::ComputePipeline,
-    device::DeviceInner,
-    ffi::{
-        CU_EVENT_DEFAULT, CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_CAPTURE_MODE_RELAXED,
-        CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CU_STREAM_CAPTURE_STATUS_ACTIVE,
-        CU_STREAM_CAPTURE_STATUS_INVALIDATED, CU_STREAM_CAPTURE_STATUS_NONE, CUDA_ERROR_NOT_READY,
-        CUDA_SUCCESS, CUevent, CUfunction, CUgraph, CUstream, check_cuda,
-    },
-};
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-use crate::{CommandBufferStatus, CommandBufferTimes, MTLSize};
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-use core::cell::{Cell, RefCell};
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-use core::ffi::c_int;
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-use core::marker::PhantomData;
-#[cfg(all(
-    target_os = "linux",
-    feature = "cuda",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-use std::sync::Arc;
-
-// ---------------------------------------------------------------------------------------
-// Fixed `[SlotArg; 32]` staging table (compiled & unit-tested on both macOS and Linux)
-
-/// Maximum indexed argument slots supported by [`SlotTable`] (matches Metal's 31 buffer slots + headroom).
-pub const MAX_SLOTS: usize = 32;
-/// Maximum inline constant payload accepted by `set_bytes` (matches Metal's 4 KiB inline limit).
-pub const MAX_INLINE_BYTES: usize = 4096;
-
-/// One staged kernel argument bound at an indexed slot (`set_buffer` / `set_bytes` / `set_value`).
-///
-/// Inline bytes are stored in an 8-byte-aligned `Vec<u64>` so `cuLaunchKernel`'s `void**`
-/// parameter pointers are always naturally aligned for any scalar or `#[repr(C)]` parameter struct.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum SlotArg {
-    #[default]
-    Empty,
-    /// 64-bit CUDA device pointer (`CUdeviceptr + byte_offset`).
-    Buffer(CUdeviceptr),
-    /// Inline constant bytes (<= [`MAX_INLINE_BYTES`]), stored 8-byte-aligned.
-    Inline { words: Vec<u64>, len: usize },
-}
-
-impl SlotArg {
-    /// Pack arbitrary bytes into an 8-byte-aligned [`SlotArg::Inline`].
-    pub fn inline_bytes(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_INLINE_BYTES {
-            return Err(Error::InvalidArgument(format!(
-                "inline slot length {} exceeds {MAX_INLINE_BYTES}-byte limit",
-                bytes.len()
-            )));
-        }
-        let word_count = bytes.len().div_ceil(size_of::<u64>()).max(1);
-        let mut words = vec![0u64; word_count];
-        if !bytes.is_empty() {
-            let dst = words.as_mut_ptr().cast::<u8>();
-            // SAFETY: `dst` points to `word_count * 8 >= bytes.len()` writable zeroed bytes and
-            // cannot alias `bytes`.
-            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
-        }
-        Ok(Self::Inline { words, len: bytes.len() })
-    }
-
-    /// Read back the exact byte payload stored in this slot (`None` for [`SlotArg::Empty`]).
-    pub fn as_bytes(&self) -> Option<&[u8]> {
-        match self {
-            Self::Empty => None,
-            Self::Buffer(ptr) => {
-                let p = core::ptr::from_ref(ptr).cast::<u8>();
-                // SAFETY: `ptr` is a live `u64` (8 initialized bytes).
-                Some(unsafe { core::slice::from_raw_parts(p, size_of::<CUdeviceptr>()) })
-            }
-            Self::Inline { words, len } => {
-                let p = words.as_ptr().cast::<u8>();
-                // SAFETY: `words` holds at least `*len` initialized bytes.
-                Some(unsafe { core::slice::from_raw_parts(p, *len) })
-            }
-        }
-    }
-
-    fn as_param_ptr(&mut self) -> Option<*mut c_void> {
-        match self {
-            Self::Empty => None,
-            Self::Buffer(ptr) => Some(core::ptr::from_mut(ptr).cast::<c_void>()),
-            Self::Inline { words, .. } => Some(words.as_mut_ptr().cast::<c_void>()),
-        }
-    }
-}
-
-/// Fixed 32-slot staging array mapping Metal-style indexed bindings onto `cuLaunchKernel` `kernelParams`.
-#[derive(Clone, Debug)]
-pub struct SlotTable {
-    slots: [SlotArg; MAX_SLOTS],
-    max_bound: Option<usize>,
-}
-
-impl Default for SlotTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SlotTable {
-    pub fn new() -> Self {
-        Self { slots: core::array::from_fn(|_| SlotArg::Empty), max_bound: None }
-    }
-
-    pub fn clear(&mut self) {
-        self.slots.fill(SlotArg::Empty);
-        self.max_bound = None;
-    }
-
-    pub fn bound_len(&self) -> usize {
-        self.max_bound.map_or(0, |m| m + 1)
-    }
-
-    pub fn slot(&self, index: usize) -> Option<&SlotArg> {
-        self.slots.get(index)
-    }
-
-    pub fn set_buffer_addr(&mut self, index: usize, addr: CUdeviceptr) -> Result<()> {
-        let slot = self.slots.get_mut(index).ok_or_else(|| {
-            Error::InvalidArgument(format!("kernel slot index {index} >= {MAX_SLOTS}"))
-        })?;
-        *slot = SlotArg::Buffer(addr);
-        self.max_bound = Some(self.max_bound.map_or(index, |m| m.max(index)));
-        Ok(())
-    }
-
-    pub fn set_bytes(&mut self, index: usize, bytes: &[u8]) -> Result<()> {
-        let slot = self.slots.get_mut(index).ok_or_else(|| {
-            Error::InvalidArgument(format!("kernel slot index {index} >= {MAX_SLOTS}"))
-        })?;
-        *slot = SlotArg::inline_bytes(bytes)?;
-        self.max_bound = Some(self.max_bound.map_or(index, |m| m.max(index)));
-        Ok(())
-    }
-
-    pub fn set_value<T: Pod>(&mut self, index: usize, value: T) -> Result<()> {
-        let ptr = core::ptr::from_ref(&value).cast::<u8>();
-        // SAFETY: `T: Pod` has no padding or uninitialized bytes.
-        let bytes = unsafe { core::slice::from_raw_parts(ptr, size_of::<T>()) };
-        self.set_bytes(index, bytes)
-    }
-
-    /// Assemble a contiguous `void*` parameter table for slots `0..bound_len()`.
-    ///
-    /// Fails closed if any slot below the highest bound slot was left empty.
-    pub fn build_kernel_params(&mut self) -> Result<Vec<*mut c_void>> {
-        let count = self.bound_len();
-        let mut ptrs = Vec::with_capacity(count);
-        for (i, slot) in self.slots[..count].iter_mut().enumerate() {
-            let ptr = slot.as_param_ptr().ok_or_else(|| {
-                Error::InvalidArgument(format!("unbound CUDA kernel argument slot {i}"))
-            })?;
-            ptrs.push(ptr);
-        }
-        Ok(ptrs)
-    }
-}
+pub(crate) use super::slot::{CommandState, latch_first_error};
 
 /// Stream graph capture mode (`CUstreamCaptureMode`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -225,11 +45,78 @@ pub enum CaptureStatus {
 ))]
 mod runtime {
     use super::*;
+    use crate::CommandBufferStatus;
+    use core::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use crate::cuda::{
+        buffer::{Buffer, BufferBacking},
+        compile::{ComputePipeline, ModuleInner},
+        device::DeviceInner,
+        ffi::{
+            CU_EVENT_DEFAULT, CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_CAPTURE_MODE_RELAXED,
+            CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CU_STREAM_CAPTURE_STATUS_ACTIVE,
+            CU_STREAM_CAPTURE_STATUS_INVALIDATED, CU_STREAM_CAPTURE_STATUS_NONE,
+            CUDA_ERROR_NOT_READY, CUDA_SUCCESS, CUevent, CUfunction, CUgraph, CUstream,
+            check_cuda,
+        },
+        graph::{CudaEvent, CudaGraph},
+    };
+    use crate::{CommandBufferTimes, Error, MTLSize, Pod, Result};
+    use core::ffi::c_int;
+    use core::marker::PhantomData;
+    use std::sync::Arc;
+
+    /// Reference-counted `CUstream` owner shared by `CommandQueue`, `CommandBuffer`, and
+    /// `ComputeEncoder` so dropping a queue cannot destroy an in-use stream.
+    pub(crate) struct StreamInner {
+        pub stream: CUstream,
+        pub device: Arc<DeviceInner>,
+    }
+
+    impl Drop for StreamInner {
+        fn drop(&mut self) {
+            if !self.stream.is_null() && self.device.make_current().is_ok() {
+                // SAFETY: `self.stream` was created by `cuStreamCreate` and is destroyed once
+                // after all `CommandQueue`, `CommandBuffer`, and `ComputeEncoder` holders drop.
+                let _ = unsafe { (self.device.api.cu_stream_destroy)(self.stream) };
+            }
+        }
+    }
+
+    // SAFETY: CUDA streams are thread-safe handles; `Arc<DeviceInner>` keeps the context alive.
+    unsafe impl Send for StreamInner {}
+    // SAFETY: Same as `Send`.
+    unsafe impl Sync for StreamInner {}
+
+    struct RetainedResources {
+        modules: Vec<Arc<ModuleInner>>,
+        buffers: Vec<Arc<BufferBacking>>,
+    }
+
+    impl RetainedResources {
+        fn new() -> Self {
+            Self { modules: Vec::new(), buffers: Vec::new() }
+        }
+
+        fn is_empty(&self) -> bool {
+            self.modules.is_empty() && self.buffers.is_empty()
+        }
+
+        fn clear(&mut self) {
+            self.modules.clear();
+            self.buffers.clear();
+        }
+    }
+
+    struct BoundPipeline {
+        func: CUfunction,
+        _module: Arc<ModuleInner>,
+        param_sizes: Option<Arc<[usize]>>,
+    }
 
     /// Safe RAII handle to a CUDA stream (`CUstream`), matching `metal::CommandQueue`.
     pub struct CommandQueue {
-        stream: CUstream,
-        inner: Arc<DeviceInner>,
+        stream: Arc<StreamInner>,
     }
 
     impl core::fmt::Debug for CommandQueue {
@@ -238,77 +125,72 @@ mod runtime {
         }
     }
 
-    impl Drop for CommandQueue {
-        fn drop(&mut self) {
-            if !self.stream.is_null() && self.inner.make_current().is_ok() {
-                // SAFETY: `self.stream` was created by `cuStreamCreate` and is destroyed once.
-                let _ = unsafe { (self.inner.api.cu_stream_destroy)(self.stream) };
-            }
-        }
-    }
-
-    // SAFETY: CUDA streams are thread-safe handles in the CUDA Driver API.
+    // SAFETY: `Arc<StreamInner>` is `Send + Sync`.
     unsafe impl Send for CommandQueue {}
     // SAFETY: Same as `Send`.
     unsafe impl Sync for CommandQueue {}
 
     impl CommandQueue {
-        pub(crate) fn from_raw(stream: CUstream, inner: Arc<DeviceInner>) -> Self {
-            Self { stream, inner }
+        pub(crate) fn from_raw(stream: CUstream, device: Arc<DeviceInner>) -> Self {
+            Self { stream: Arc::new(StreamInner { stream, device }) }
         }
 
         pub(crate) fn raw_stream(&self) -> CUstream {
-            self.stream
+            self.stream.stream
         }
 
         pub fn command_buffer(&self) -> Result<CommandBuffer> {
-            self.inner.make_current()?;
+            self.stream.device.make_current()?;
             let mut start_ev: CUevent = core::ptr::null_mut();
             let mut end_ev: CUevent = core::ptr::null_mut();
             // SAFETY: Context is current; `start_ev` is a valid out-pointer.
-            let rc = unsafe { (self.inner.api.cu_event_create)(&raw mut start_ev, CU_EVENT_DEFAULT) };
+            let rc = unsafe {
+                (self.stream.device.api.cu_event_create)(&raw mut start_ev, CU_EVENT_DEFAULT)
+            };
             check_cuda(rc, "cuEventCreate")?;
             // SAFETY: Context is current; `end_ev` is a valid out-pointer.
-            let rc = unsafe { (self.inner.api.cu_event_create)(&raw mut end_ev, CU_EVENT_DEFAULT) };
+            let rc = unsafe {
+                (self.stream.device.api.cu_event_create)(&raw mut end_ev, CU_EVENT_DEFAULT)
+            };
             if rc != CUDA_SUCCESS {
                 // SAFETY: Clean up `start_ev` on failure.
-                let _ = unsafe { (self.inner.api.cu_event_destroy)(start_ev) };
+                let _ = unsafe { (self.stream.device.api.cu_event_destroy)(start_ev) };
                 check_cuda(rc, "cuEventCreate")?;
             }
-            // SAFETY: Both `start_ev` and `self.stream` are live CUDA handles.
-            let rc = unsafe { (self.inner.api.cu_event_record)(start_ev, self.stream) };
+            // SAFETY: Both `start_ev` and `self.stream.stream` are live CUDA handles.
+            let rc =
+                unsafe { (self.stream.device.api.cu_event_record)(start_ev, self.stream.stream) };
             if rc != CUDA_SUCCESS {
                 // SAFETY: Clean up both events on failure.
                 unsafe {
-                    let _ = (self.inner.api.cu_event_destroy)(start_ev);
-                    let _ = (self.inner.api.cu_event_destroy)(end_ev);
+                    let _ = (self.stream.device.api.cu_event_destroy)(start_ev);
+                    let _ = (self.stream.device.api.cu_event_destroy)(end_ev);
                 }
                 check_cuda(rc, "cuEventRecord")?;
             }
             Ok(CommandBuffer {
-                stream: self.stream,
-                inner: Arc::clone(&self.inner),
+                stream: Arc::clone(&self.stream),
                 start_ev,
                 end_ev,
-                status: Cell::new(CommandBufferStatus::Enqueued),
+                state: CommandState::new(),
                 host_start: crate::sys::host_time(),
                 host_end: Cell::new(0.0),
-                last_err: RefCell::new(None),
+                retained: Rc::new(RefCell::new(RetainedResources::new())),
                 _not_send_sync: PhantomData,
             })
         }
 
         pub fn synchronize(&self) -> Result<()> {
-            self.inner.make_current()?;
-            // SAFETY: `self.stream` is a live `CUstream`.
-            let rc = unsafe { (self.inner.api.cu_stream_synchronize)(self.stream) };
+            self.stream.device.make_current()?;
+            // SAFETY: `self.stream.stream` is a live `CUstream`.
+            let rc = unsafe { (self.stream.device.api.cu_stream_synchronize)(self.stream.stream) };
             check_cuda(rc, "cuStreamSynchronize")
         }
 
         pub fn is_complete(&self) -> Result<bool> {
-            self.inner.make_current()?;
-            // SAFETY: `self.stream` is a live `CUstream`.
-            match unsafe { (self.inner.api.cu_stream_query)(self.stream) } {
+            self.stream.device.make_current()?;
+            // SAFETY: `self.stream.stream` is a live `CUstream`.
+            match unsafe { (self.stream.device.api.cu_stream_query)(self.stream.stream) } {
                 CUDA_SUCCESS => Ok(true),
                 CUDA_ERROR_NOT_READY => Ok(false),
                 rc => check_cuda(rc, "cuStreamQuery").map(|()| false),
@@ -316,38 +198,46 @@ mod runtime {
         }
 
         pub fn wait_event(&self, event: &CudaEvent) -> Result<()> {
-            self.inner.make_current()?;
-            // SAFETY: Both `self.stream` and `event.event` are live handles; flags must be 0.
-            let rc = unsafe { (self.inner.api.cu_stream_wait_event)(self.stream, event.event, 0) };
+            self.stream.device.make_current()?;
+            // SAFETY: Both `self.stream.stream` and `event.event` are live handles; flags = 0.
+            let rc = unsafe {
+                (self.stream.device.api.cu_stream_wait_event)(self.stream.stream, event.event, 0)
+            };
             check_cuda(rc, "cuStreamWaitEvent")
         }
 
         pub fn begin_capture(&self, mode: CaptureMode) -> Result<()> {
-            self.inner.make_current()?;
+            self.stream.device.make_current()?;
             let raw_mode = match mode {
                 CaptureMode::Global => CU_STREAM_CAPTURE_MODE_GLOBAL,
                 CaptureMode::ThreadLocal => CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
                 CaptureMode::Relaxed => CU_STREAM_CAPTURE_MODE_RELAXED,
             };
-            // SAFETY: `self.stream` is a live stream and `raw_mode` is a valid capture mode.
-            let rc = unsafe { (self.inner.api.cu_stream_begin_capture)(self.stream, raw_mode) };
+            // SAFETY: `self.stream.stream` is a live stream and `raw_mode` is a valid capture mode.
+            let rc = unsafe {
+                (self.stream.device.api.cu_stream_begin_capture)(self.stream.stream, raw_mode)
+            };
             check_cuda(rc, "cuStreamBeginCapture_v2")
         }
 
         pub fn end_capture(&self) -> Result<CudaGraph> {
-            self.inner.make_current()?;
+            self.stream.device.make_current()?;
             let mut graph: CUgraph = core::ptr::null_mut();
-            // SAFETY: `self.stream` is a live capturing stream and `graph` is a valid out-pointer.
-            let rc = unsafe { (self.inner.api.cu_stream_end_capture)(self.stream, &raw mut graph) };
+            // SAFETY: `self.stream.stream` is a live capturing stream and `graph` is an out-pointer.
+            let rc = unsafe {
+                (self.stream.device.api.cu_stream_end_capture)(self.stream.stream, &raw mut graph)
+            };
             check_cuda(rc, "cuStreamEndCapture")?;
-            Ok(CudaGraph::from_raw(graph, Arc::clone(&self.inner)))
+            Ok(CudaGraph::from_raw(graph, Arc::clone(&self.stream.device)))
         }
 
         pub fn capture_status(&self) -> Result<CaptureStatus> {
-            self.inner.make_current()?;
+            self.stream.device.make_current()?;
             let mut status: c_int = CU_STREAM_CAPTURE_STATUS_NONE;
-            // SAFETY: `self.stream` is live and `status` is a valid out-pointer.
-            let rc = unsafe { (self.inner.api.cu_stream_is_capturing)(self.stream, &raw mut status) };
+            // SAFETY: `self.stream.stream` is live and `status` is a valid out-pointer.
+            let rc = unsafe {
+                (self.stream.device.api.cu_stream_is_capturing)(self.stream.stream, &raw mut status)
+            };
             check_cuda(rc, "cuStreamIsCapturing")?;
             match status {
                 CU_STREAM_CAPTURE_STATUS_NONE => Ok(CaptureStatus::None),
@@ -360,33 +250,45 @@ mod runtime {
 
     /// Stream-scoped submission batch matching `metal::CommandBuffer` (`!Send`, `!Sync`).
     pub struct CommandBuffer {
-        stream: CUstream,
-        inner: Arc<DeviceInner>,
+        stream: Arc<StreamInner>,
         start_ev: CUevent,
         end_ev: CUevent,
-        status: Cell<CommandBufferStatus>,
+        state: CommandState,
         host_start: f64,
         host_end: Cell<f64>,
-        last_err: RefCell<Option<String>>,
+        retained: Rc<RefCell<RetainedResources>>,
         _not_send_sync: PhantomData<*mut ()>,
     }
 
     impl core::fmt::Debug for CommandBuffer {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.debug_struct("CommandBuffer").field("status", &self.status.get()).finish()
+            f.debug_struct("CommandBuffer").field("status", &self.status()).finish()
         }
     }
 
     impl Drop for CommandBuffer {
         fn drop(&mut self) {
-            if self.inner.make_current().is_ok() {
+            if self.stream.device.make_current().is_ok() {
+                if !self.state.synced() && !self.retained.borrow().is_empty() {
+                    if self.state.end_recorded() {
+                        // SAFETY: `self.end_ev` was recorded on `self.stream.stream`; wait so
+                        // retained modules and buffers stay alive until GPU kernels complete.
+                        let _ = unsafe { (self.stream.device.api.cu_event_synchronize)(self.end_ev) };
+                    } else {
+                        // SAFETY: Drain uncommitted dispatches on `self.stream.stream` before
+                        // releasing retained modules and buffers.
+                        let _ = unsafe {
+                            (self.stream.device.api.cu_stream_synchronize)(self.stream.stream)
+                        };
+                    }
+                }
                 if !self.start_ev.is_null() {
                     // SAFETY: `self.start_ev` was created in `command_buffer` and is destroyed once.
-                    let _ = unsafe { (self.inner.api.cu_event_destroy)(self.start_ev) };
+                    let _ = unsafe { (self.stream.device.api.cu_event_destroy)(self.start_ev) };
                 }
                 if !self.end_ev.is_null() {
                     // SAFETY: `self.end_ev` was created in `command_buffer` and is destroyed once.
-                    let _ = unsafe { (self.inner.api.cu_event_destroy)(self.end_ev) };
+                    let _ = unsafe { (self.stream.device.api.cu_event_destroy)(self.end_ev) };
                 }
             }
         }
@@ -395,12 +297,13 @@ mod runtime {
     impl CommandBuffer {
         pub fn compute_encoder(&self) -> Result<ComputeEncoder> {
             Ok(ComputeEncoder {
-                stream: self.stream,
-                inner: Arc::clone(&self.inner),
+                stream: Arc::clone(&self.stream),
                 pipeline: RefCell::new(None),
                 slots: RefCell::new(SlotTable::new()),
                 dynamic_smem: Cell::new(0),
                 ended: Cell::new(false),
+                error_latch: self.state.error_latch_rc(),
+                retained: Rc::clone(&self.retained),
                 _not_send_sync: PhantomData,
             })
         }
@@ -410,51 +313,58 @@ mod runtime {
         }
 
         pub fn commit(&self) {
-            if self.inner.make_current().is_ok() {
-                // SAFETY: `self.end_ev` and `self.stream` are live CUDA handles.
-                let rc = unsafe { (self.inner.api.cu_event_record)(self.end_ev, self.stream) };
-                if rc == CUDA_SUCCESS {
-                    self.status.set(CommandBufferStatus::Committed);
-                } else {
-                    self.status.set(CommandBufferStatus::Error);
-                    *self.last_err.borrow_mut() = Some(format!("cuEventRecord failed ({rc})"));
+            let record_res = match self.stream.device.make_current() {
+                Err(e) => Err(e.to_string()),
+                Ok(()) => {
+                    // SAFETY: `self.end_ev` and `self.stream.stream` are live CUDA handles.
+                    let rc = unsafe {
+                        (self.stream.device.api.cu_event_record)(self.end_ev, self.stream.stream)
+                    };
+                    check_cuda(rc, "cuEventRecord").map_err(|e| e.to_string())
                 }
-            } else {
-                self.status.set(CommandBufferStatus::Error);
-            }
+            };
+            self.state.finish_commit(record_res);
         }
 
         pub fn wait_until_completed(&self) {
-            if self.inner.make_current().is_ok() {
-                // SAFETY: `self.end_ev` is a live `CUevent`.
-                let rc = unsafe { (self.inner.api.cu_event_synchronize)(self.end_ev) };
-                self.host_end.set(crate::sys::host_time());
-                if rc == CUDA_SUCCESS {
-                    self.status.set(CommandBufferStatus::Completed);
-                } else {
-                    self.status.set(CommandBufferStatus::Error);
-                    *self.last_err.borrow_mut() = Some(format!("cuEventSynchronize failed ({rc})"));
-                }
+            let sync_res = if self.state.end_recorded() {
+                Some(match self.stream.device.make_current() {
+                    Err(e) => Err(e.to_string()),
+                    Ok(()) => {
+                        // SAFETY: `self.end_ev` was recorded by `commit()` and is a live `CUevent`.
+                        let rc =
+                            unsafe { (self.stream.device.api.cu_event_synchronize)(self.end_ev) };
+                        self.host_end.set(crate::sys::host_time());
+                        check_cuda(rc, "cuEventSynchronize").map_err(|e| e.to_string())
+                    }
+                })
             } else {
-                self.status.set(CommandBufferStatus::Error);
+                None
+            };
+            if self.state.finish_wait(sync_res) {
+                self.retained.borrow_mut().clear();
             }
         }
 
         pub fn status(&self) -> CommandBufferStatus {
-            self.status.get()
+            self.state.status()
         }
 
         pub fn gpu_time(&self) -> f64 {
-            if self.status.get() != CommandBufferStatus::Completed {
+            if self.status() != CommandBufferStatus::Completed {
                 return 0.0;
             }
-            if self.inner.make_current().is_err() {
+            if self.stream.device.make_current().is_err() {
                 return 0.0;
             }
             let mut ms = 0.0f32;
             // SAFETY: Both events completed and `ms` is a valid out-pointer.
             let rc = unsafe {
-                (self.inner.api.cu_event_elapsed_time)(&raw mut ms, self.start_ev, self.end_ev)
+                (self.stream.device.api.cu_event_elapsed_time)(
+                    &raw mut ms,
+                    self.start_ev,
+                    self.end_ev,
+                )
             };
             if rc == CUDA_SUCCESS && ms.is_finite() {
                 (f64::from(ms) * 1e-3).max(0.0)
@@ -485,9 +395,8 @@ mod runtime {
                 CommandBufferStatus::Completed => Ok(()),
                 status => {
                     let message = self
-                        .last_err
-                        .borrow()
-                        .clone()
+                        .state
+                        .error_message()
                         .unwrap_or_else(|| "CUDA command buffer execution failed".into());
                     Err(Error::CommandBuffer { status, message })
                 }
@@ -497,12 +406,13 @@ mod runtime {
 
     /// Indexed-slot compute dispatch encoder mapping `[SlotArg; 32]` onto `cuLaunchKernel`.
     pub struct ComputeEncoder {
-        stream: CUstream,
-        inner: Arc<DeviceInner>,
-        pipeline: RefCell<Option<CUfunction>>,
+        stream: Arc<StreamInner>,
+        pipeline: RefCell<Option<BoundPipeline>>,
         slots: RefCell<SlotTable>,
         dynamic_smem: Cell<usize>,
         ended: Cell<bool>,
+        error_latch: Rc<RefCell<Option<String>>>,
+        retained: Rc<RefCell<RetainedResources>>,
         _not_send_sync: PhantomData<*mut ()>,
     }
 
@@ -519,18 +429,52 @@ mod runtime {
     }
 
     impl ComputeEncoder {
+        fn latch_error(&self, msg: String) {
+            latch_first_error(&self.error_latch, msg);
+        }
+
         pub fn set_pipeline(&self, p: &ComputePipeline) {
-            *self.pipeline.borrow_mut() = Some(p.raw_func());
+            // Reset per-dispatch state so multi-node `OpenBatch` reuse cannot leak dynamic shared
+            // memory or stale trailing slots from an earlier kernel.
+            self.dynamic_smem.set(0);
+            self.slots.borrow_mut().clear();
+            if self.ended.get() {
+                return;
+            }
+            let module = p.module_arc();
+            self.retained.borrow_mut().modules.push(Arc::clone(&module));
+            *self.pipeline.borrow_mut() = Some(BoundPipeline {
+                func: p.raw_func(),
+                _module: module,
+                param_sizes: p.param_sizes_arc(),
+            });
         }
 
         pub fn set_buffer(&self, index: usize, buf: &Buffer, offset: usize) {
             assert!(index < MAX_SLOTS, "CUDA slot index {index} >= {MAX_SLOTS}");
-            let addr = buf.gpu_address().saturating_add(offset as u64);
-            let _ = self.slots.borrow_mut().set_buffer_addr(index, addr);
+            assert!(offset <= buf.len(), "CUDA buffer offset {offset} exceeds buffer len {}", buf.len());
+            if self.ended.get() {
+                return;
+            }
+            let Some(addr) = buf.gpu_address().checked_add(offset as u64) else {
+                self.latch_error(format!(
+                    "CUDA buffer address overflow: {:#x} + {offset}",
+                    buf.gpu_address()
+                ));
+                return;
+            };
+            self.retained.borrow_mut().buffers.push(buf.backing_arc());
+            if let Err(e) = self.slots.borrow_mut().set_buffer_addr(index, addr) {
+                self.latch_error(e.to_string());
+            }
         }
 
-        /// No-op on CUDA: `CUdeviceptr` addresses are natively resident in the context VA space.
-        pub fn use_resource(&self, _buf: &Buffer, _write: bool) {}
+        /// Retain `buf` on the parent command buffer (`CUdeviceptr` is already context-resident).
+        pub fn use_resource(&self, buf: &Buffer, _write: bool) {
+            if !self.ended.get() {
+                self.retained.borrow_mut().buffers.push(buf.backing_arc());
+            }
+        }
 
         pub fn set_bytes(&self, index: usize, bytes: &[u8]) {
             assert!(
@@ -539,22 +483,35 @@ mod runtime {
                 bytes.len()
             );
             assert!(index < MAX_SLOTS, "CUDA slot index {index} >= {MAX_SLOTS}");
-            let _ = self.slots.borrow_mut().set_bytes(index, bytes);
+            if self.ended.get() {
+                return;
+            }
+            if let Err(e) = self.slots.borrow_mut().set_bytes(index, bytes) {
+                self.latch_error(e.to_string());
+            }
         }
 
         pub fn set_value<T: Pod>(&self, index: usize, value: T) {
             assert!(index < MAX_SLOTS, "CUDA slot index {index} >= {MAX_SLOTS}");
-            let _ = self.slots.borrow_mut().set_value(index, value);
+            if self.ended.get() {
+                return;
+            }
+            if let Err(e) = self.slots.borrow_mut().set_value(index, value) {
+                self.latch_error(e.to_string());
+            }
         }
 
         pub fn set_threadgroup_memory_length(&self, _index: usize, len: usize) {
-            self.dynamic_smem.set(len);
+            if !self.ended.get() {
+                self.dynamic_smem.set(len);
+            }
         }
 
         pub fn dispatch_threadgroups(&self, groups: MTLSize, threads_per_group: MTLSize) {
-            let Some(func) = *self.pipeline.borrow() else {
+            if self.ended.get() {
+                self.latch_error("CUDA dispatch called after end_encoding".into());
                 return;
-            };
+            }
             if groups.width == 0
                 || groups.height == 0
                 || groups.depth == 0
@@ -564,35 +521,83 @@ mod runtime {
             {
                 return;
             }
-            if self.inner.make_current().is_err() {
+            let pipe_ref = self.pipeline.borrow();
+            let Some(bound) = pipe_ref.as_ref() else {
+                self.latch_error("CUDA dispatch with no pipeline bound".into());
+                return;
+            };
+            let Some(expected_sizes) = bound.param_sizes.as_deref() else {
+                self.latch_error(
+                    "CUDA driver lacks cuFuncGetParamInfo; refusing unchecked kernel launch".into(),
+                );
+                return;
+            };
+            let to_u32 = |v: usize, label: &str| -> Result<u32> {
+                u32::try_from(v)
+                    .map_err(|_| Error::InvalidArgument(format!("CUDA {label} {v} exceeds u32::MAX")))
+            };
+            let (gx, gy, gz, bx, by, bz, smem) = match (
+                to_u32(groups.width, "grid.x"),
+                to_u32(groups.height, "grid.y"),
+                to_u32(groups.depth, "grid.z"),
+                to_u32(threads_per_group.width, "block.x"),
+                to_u32(threads_per_group.height, "block.y"),
+                to_u32(threads_per_group.depth, "block.z"),
+                to_u32(self.dynamic_smem.get(), "shared_mem_bytes"),
+            ) {
+                (Ok(gx), Ok(gy), Ok(gz), Ok(bx), Ok(by), Ok(bz), Ok(smem)) => {
+                    (gx, gy, gz, bx, by, bz, smem)
+                }
+                (Err(e), _, _, _, _, _, _)
+                | (_, Err(e), _, _, _, _, _)
+                | (_, _, Err(e), _, _, _, _)
+                | (_, _, _, Err(e), _, _, _)
+                | (_, _, _, _, Err(e), _, _)
+                | (_, _, _, _, _, Err(e), _)
+                | (_, _, _, _, _, _, Err(e)) => {
+                    self.latch_error(e.to_string());
+                    return;
+                }
+            };
+            if let Err(e) = self.stream.device.make_current() {
+                self.latch_error(e.to_string());
                 return;
             }
             let mut slots = self.slots.borrow_mut();
-            let Ok(mut params) = slots.build_kernel_params() else {
-                return;
+            let mut params = match slots.build_kernel_params_checked(expected_sizes) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.latch_error(e.to_string());
+                    return;
+                }
             };
             let params_ptr = if params.is_empty() {
                 core::ptr::null_mut()
             } else {
                 params.as_mut_ptr()
             };
-            // SAFETY: Context is current; `func` and `self.stream` are live; `params` holds valid
-            // pointers into `slots` (which stays borrowed and pinned for the duration of the call).
-            let _ = unsafe {
-                (self.inner.api.cu_launch_kernel)(
-                    func,
-                    groups.width as u32,
-                    groups.height as u32,
-                    groups.depth as u32,
-                    threads_per_group.width as u32,
-                    threads_per_group.height as u32,
-                    threads_per_group.depth as u32,
-                    self.dynamic_smem.get() as u32,
-                    self.stream,
+            // SAFETY: Context is current; `bound.func` (module retained in `bound._module` and
+            // `self.retained`) and `self.stream.stream` are live; `params` was validated against
+            // `cuFuncGetParamInfo` exact parameter count and byte widths and points into `slots`
+            // (which stays borrowed for the duration of `cuLaunchKernel`).
+            let rc = unsafe {
+                (self.stream.device.api.cu_launch_kernel)(
+                    bound.func,
+                    gx,
+                    gy,
+                    gz,
+                    bx,
+                    by,
+                    bz,
+                    smem,
+                    self.stream.stream,
                     params_ptr,
                     core::ptr::null_mut(),
                 )
             };
+            if let Err(e) = check_cuda(rc, "cuLaunchKernel") {
+                self.latch_error(e.to_string());
+            }
         }
 
         pub fn dispatch_threadgroups_indirect(
@@ -607,19 +612,31 @@ mod runtime {
                 "indirect dispatch offset {indirect_offset} out of bounds or unaligned for buffer len {}",
                 indirect.len()
             );
-            if self.inner.make_current().is_err() {
+            if self.ended.get() {
+                self.latch_error("CUDA indirect dispatch called after end_encoding".into());
+                return;
+            }
+            self.retained.borrow_mut().buffers.push(indirect.backing_arc());
+            if let Err(e) = self.stream.device.make_current() {
+                self.latch_error(e.to_string());
                 return;
             }
             // Synchronize prior stream producers before reading `{grid.x, grid.y, grid.z}` on host.
-            // SAFETY: `self.stream` is a live `CUstream`.
-            let _ = unsafe { (self.inner.api.cu_stream_synchronize)(self.stream) };
-            let mut dims = [0u32; 3];
-            if indirect.read(indirect_offset / 4, &mut dims).is_ok() {
-                self.dispatch_threadgroups(
-                    MTLSize::new(dims[0] as usize, dims[1] as usize, dims[2] as usize),
-                    threads_per_group,
-                );
+            // SAFETY: `self.stream.stream` is a live `CUstream`.
+            let rc = unsafe { (self.stream.device.api.cu_stream_synchronize)(self.stream.stream) };
+            if let Err(e) = check_cuda(rc, "cuStreamSynchronize") {
+                self.latch_error(e.to_string());
+                return;
             }
+            let mut dims = [0u32; 3];
+            if let Err(e) = indirect.read(indirect_offset / 4, &mut dims) {
+                self.latch_error(e.to_string());
+                return;
+            }
+            self.dispatch_threadgroups(
+                MTLSize::new(dims[0] as usize, dims[1] as usize, dims[2] as usize),
+                threads_per_group,
+            );
         }
 
         /// No-op on a single in-order `CUstream` (dispatches are strictly serialized by CUDA).
@@ -637,6 +654,8 @@ mod runtime {
         pub fn end_encoding(&self) {
             if !self.ended.replace(true) {
                 self.slots.borrow_mut().clear();
+                *self.pipeline.borrow_mut() = None;
+                self.dynamic_smem.set(0);
             }
         }
     }

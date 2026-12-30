@@ -155,7 +155,7 @@ fn hostmem_read_file_preserves_exact_bytes_and_shift_padding() {
     assert_eq!(HOSTMEM_LIVE.load(Ordering::SeqCst), live);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 #[test]
 fn linux_cpu_stub_device_buffer_and_no_device_contract() {
     let _serial = HOSTMEM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());

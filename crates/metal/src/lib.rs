@@ -445,7 +445,10 @@ pub use device::PipelineArchive;
 #[cfg(all(target_os = "linux", not(feature = "cuda"), target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use linux_stub::*;
 #[cfg(all(target_os = "linux", feature = "cuda", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub use cuda::*;
+pub use cuda::{
+    BinaryArchive, Buffer, CommandBuffer, CommandQueue, CompileOptions, ComputeEncoder,
+    ComputePipeline, Device, Function, Library, PipelineArchive, autorelease_pool,
+};
 
 /// The tests' temp-file guard (shared with the other crates' tests).
 #[cfg(test)]

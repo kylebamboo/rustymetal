@@ -22,6 +22,7 @@ pub mod cache;
 pub mod command;
 pub mod compile;
 pub mod ffi;
+pub mod slot;
 
 #[cfg(all(
     target_os = "linux",
@@ -81,7 +82,6 @@ pub use compile::{CompileOptions, ComputePipeline, Function, Library, NvrtcCompi
 pub use device::{BinaryArchive, Device, PipelineArchive};
 
 pub use cache::{CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_VERSION, PtxCache, PtxCacheKey};
-pub use command::{MAX_INLINE_BYTES, MAX_SLOTS, SlotArg, SlotTable};
 pub use compile::{
     CompiledArtifact, CompiledArtifactKind, NvrtcCompileOptions, NvrtcResult, check_nvrtc,
     nvrtc_error_name,
@@ -89,7 +89,9 @@ pub use compile::{
 pub use ffi::{
     CUcontext, CUdevice, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec, CUmodule,
     CUresult, CUstream, CUuuid, CudaDeviceProps, Dim3, check_cuda, cuda_error_name,
+    prepare_ptx_bytes, validate_module_image,
 };
+pub use slot::{InlineSlot, MAX_INLINE_BYTES, MAX_SLOTS, SlotArg, SlotTable};
 
 #[cfg(any(
     all(

@@ -17,6 +17,7 @@ use super::ffi::{
     CU_MEMHOSTREGISTER_PORTABLE, CU_MEMHOSTREGISTER_READ_ONLY, CU_STREAM_NON_BLOCKING,
     CUDA_ERROR_OUT_OF_MEMORY, CUDA_SUCCESS, CUcontext, CUdevice, CUdeviceptr, CUevent, CUgraph,
     CUmodule, CUstream, CudaDriverApi, CudaDeviceProps, Dim3, check_cuda, driver,
+    prepare_ptx_bytes, validate_module_image,
 };
 use crate::{Error, GpuFamily, HostMem, MTLSize, Pod, ResourceOptions, Result, SpillFlags};
 use core::ffi::{c_char, c_int, c_void};
@@ -220,7 +221,7 @@ impl Device {
             });
         }
         self.inner.allocated_bytes.fetch_add(alloc_len as u64, Ordering::Relaxed);
-        Ok(Buffer::from_device_alloc(ptr, len, alloc_len, false, Arc::clone(&self.inner)))
+        Ok(Buffer::from_device_alloc(ptr, alloc_len, alloc_len, false, Arc::clone(&self.inner)))
     }
 
     pub fn new_buffer_with_data<T: Pod>(&self, data: &[T], options: ResourceOptions) -> Result<Buffer> {
@@ -249,7 +250,7 @@ impl Device {
                 if let Some(dev_ptr) = reg.device_ptr() {
                     return Ok(Buffer::from_registered(reg, dev_ptr, read_only));
                 }
-                let mut buf = self.new_buffer_with_data(reg.as_bytes(), ResourceOptions::SHARED)?;
+                let mut buf = self.new_buffer_with_data(reg.mem.as_slice::<u8>(), ResourceOptions::SHARED)?;
                 if read_only {
                     buf.mark_read_only();
                 }
@@ -371,22 +372,25 @@ impl Device {
         self.load_module_bytes(&artifact.bytes)
     }
 
-    /// Load a compiled PTX (NUL-terminated) or CUBIN image via `cuModuleLoadDataEx`.
+    /// Load a compiled PTX (NUL-terminated) or CUBIN/fatbin image via `cuModuleLoadDataEx`.
     pub fn load_module_bytes(&self, image: &[u8]) -> Result<Library> {
-        if image.is_empty() {
-            return Err(Error::InvalidArgument("empty CUDA module image".into()));
-        }
+        const JIT_ERR_BUF_LEN: usize = 8192;
+        const _: () = assert!(JIT_ERR_BUF_LEN <= u32::MAX as usize);
+
+        validate_module_image(image)?;
         self.inner.make_current()?;
         let mut module: CUmodule = core::ptr::null_mut();
-        let mut err_buf = vec![0u8; 8192];
-        let mut err_size = err_buf.len();
+        let mut err_buf = vec![0u8; JIT_ERR_BUF_LEN];
         let mut jit_opts = [CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES];
+        // `CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES` takes the buffer capacity BY VALUE cast to `void*`
+        // (and on return receives the written byte count by value in `jit_vals[1]`).
         let mut jit_vals: [*mut c_void; 2] = [
             err_buf.as_mut_ptr().cast::<c_void>(),
-            (&raw mut err_size).cast::<c_void>(),
+            core::ptr::without_provenance_mut(err_buf.len()),
         ];
-        // SAFETY: Context is current; `image` is non-empty, `jit_opts`/`jit_vals` are 2-element
-        // JIT option arrays, and `err_buf` is writable for `err_size` bytes.
+        // SAFETY: Context is current; `image` was validated as ELF, fatbin, or NUL-terminated PTX;
+        // `jit_opts`/`jit_vals` are 2-element JIT option arrays; and `err_buf` is writable for
+        // `JIT_ERR_BUF_LEN` bytes matching the value passed in `jit_vals[1]`.
         let rc = unsafe {
             (self.inner.api.cu_module_load_data_ex)(
                 &raw mut module,
@@ -397,7 +401,8 @@ impl Device {
             )
         };
         if rc != CUDA_SUCCESS {
-            let nul = err_buf.iter().position(|&b| b == 0).unwrap_or(err_size.min(err_buf.len()));
+            let written = (jit_vals[1] as usize).min(err_buf.len());
+            let nul = err_buf[..written].iter().position(|&b| b == 0).unwrap_or(written);
             let log = String::from_utf8_lossy(&err_buf[..nul]).trim().to_string();
             if !log.is_empty() {
                 return Err(Error::ShaderCompile { log });
@@ -409,9 +414,8 @@ impl Device {
 
     /// Load precompiled PTX text directly via `cuModuleLoadDataEx` without invoking NVRTC.
     pub fn load_ptx(&self, ptx: &str) -> Result<Library> {
-        let c_ptx = std::ffi::CString::new(ptx)
-            .map_err(|_| Error::InvalidArgument("PTX source contains interior NUL".into()))?;
-        self.load_module_bytes(c_ptx.as_bytes_with_nul())
+        let bytes = prepare_ptx_bytes(ptx)?;
+        self.load_module_bytes(&bytes)
     }
 
     pub fn new_compute_pipeline(&self, f: &Function) -> Result<ComputePipeline> {
@@ -419,7 +423,16 @@ impl Device {
     }
 
     pub fn new_binary_archive(&self, existing_path: Option<&str>) -> Option<BinaryArchive> {
-        let dir = existing_path.map(PathBuf::from).unwrap_or_else(PtxCache::default_dir);
+        let dir = match existing_path {
+            None => PtxCache::default_dir(),
+            Some(p) => {
+                let path = Path::new(p);
+                if path.extension().is_some_and(|e| e == "metallib") {
+                    return None;
+                }
+                path.to_path_buf()
+            }
+        };
         PtxCache::open(dir).ok().map(BinaryArchive)
     }
 
@@ -450,17 +463,19 @@ impl BinaryArchive {
 }
 
 /// Persistent shader archive facade mirroring `metal::PipelineArchive`.
+///
+/// Metal's `.metallib` PSO binary archives have no 1:1 equivalent on CUDA (PTX/CUBIN caching is
+/// handled transparently by [`PtxCache`] inside [`Device::new_library_with_source`]), so
+/// [`PipelineArchive::open`] returns `None` cleanly without creating `.metallib/` directories.
 #[derive(Debug)]
 pub struct PipelineArchive {
-    _cache: PtxCache,
     hits: AtomicUsize,
     misses: AtomicUsize,
 }
 
 impl PipelineArchive {
-    pub fn open(_device: &Device, base_path: PathBuf) -> Option<Self> {
-        let cache = PtxCache::open(base_path).ok()?;
-        Some(Self { _cache: cache, hits: AtomicUsize::new(0), misses: AtomicUsize::new(0) })
+    pub fn open(_device: &Device, _base_path: PathBuf) -> Option<Self> {
+        None
     }
 
     pub fn stats(&self) -> (usize, usize) {

@@ -282,6 +282,48 @@ pub fn check_cuda(code: CUresult, op: &'static str) -> Result<()> {
     }
 }
 
+/// Validate a CUDA module image before passing it to `cuModuleLoadDataEx`.
+///
+/// Accepts ELF CUBIN images (`\x7fELF`), NVIDIA fatbin containers (`0xba55ed50` or `0x466243b1`
+/// little-endian), or non-empty NUL-terminated PTX text. Rejects empty slices and non-ELF /
+/// non-fatbin images lacking a trailing NUL so `cuModuleLoadDataEx` cannot perform an unbounded
+/// `strlen` read past the slice.
+pub fn validate_module_image(image: &[u8]) -> Result<()> {
+    const FATBIN_MAGIC_V2: [u8; 4] = 0xba55_ed50u32.to_le_bytes();
+    const FATBIN_MAGIC_WRAPPER: [u8; 4] = 0x4662_43b1u32.to_le_bytes();
+
+    if image.is_empty() {
+        return Err(Error::InvalidArgument("empty CUDA module image".into()));
+    }
+    if image.starts_with(b"\x7fELF") {
+        return Ok(());
+    }
+    if image.len() >= 4
+        && (image[..4] == FATBIN_MAGIC_V2 || image[..4] == FATBIN_MAGIC_WRAPPER)
+    {
+        return Ok(());
+    }
+    if image.last() != Some(&0) {
+        return Err(Error::InvalidArgument(
+            "CUDA PTX module image must be NUL-terminated".into(),
+        ));
+    }
+    if image.len() == 1 || image[0] == 0 {
+        return Err(Error::InvalidArgument("empty CUDA PTX module image".into()));
+    }
+    Ok(())
+}
+
+/// Validate and NUL-terminate PTX source text for direct loading via `cuModuleLoadDataEx`.
+pub fn prepare_ptx_bytes(ptx: &str) -> Result<Vec<u8>> {
+    if ptx.is_empty() {
+        return Err(Error::InvalidArgument("empty PTX source".into()));
+    }
+    let c_ptx = std::ffi::CString::new(ptx)
+        .map_err(|_| Error::InvalidArgument("PTX source contains interior NUL".into()))?;
+    Ok(c_ptx.into_bytes_with_nul())
+}
+
 /// Reinterpret a non-null `dlsym` address as a typed C-ABI function pointer `F`.
 ///
 /// Uses `ptr::read` over a const-checked pointer cast so `crates/policy` Rule 2 stays unmodified.
@@ -418,6 +460,8 @@ pub(crate) struct CudaDriverApi {
     pub cu_module_get_function:
         unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
     pub cu_func_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, CUfunction) -> CUresult,
+    pub cu_func_get_param_info:
+        Option<unsafe extern "C" fn(CUfunction, usize, *mut usize, *mut usize) -> CUresult>,
     pub cu_launch_kernel: unsafe extern "C" fn(
         CUfunction,
         c_uint,
@@ -502,6 +546,7 @@ fn load_driver_api() -> Result<CudaDriverApi> {
                 cu_module_unload: lib.sym(c"cuModuleUnload")?,
                 cu_module_get_function: lib.sym(c"cuModuleGetFunction")?,
                 cu_func_get_attribute: lib.sym(c"cuFuncGetAttribute")?,
+                cu_func_get_param_info: lib.sym(c"cuFuncGetParamInfo"),
                 cu_launch_kernel: lib.sym(c"cuLaunchKernel")?,
                 cu_stream_begin_capture: lib.sym(c"cuStreamBeginCapture_v2")?,
                 cu_stream_end_capture: lib.sym(c"cuStreamEndCapture")?,
