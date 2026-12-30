@@ -8,6 +8,7 @@ use rustymetal::lora::{CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WE
 use rustymetal::{Error, json};
 use std::fs;
 use std::os::unix::fs::symlink;
+use std::path::Path;
 use std::process::Command;
 
 #[test]
@@ -63,6 +64,34 @@ fn stale_partial_staging_does_not_shadow_a_new_commit_or_latest_recovery() {
     write_latest_checkpoint(&out, &latest).unwrap();
     assert_eq!(read_latest_checkpoint(&out).unwrap(), latest);
 
+    // The staging function validates regular files before publication.
+    let files = [
+        TRAINER_STATE_FILE,
+        OPTIMIZER_STATE_FILE,
+        CONFIG_FILE,
+        WEIGHTS_FILE,
+    ];
+    let write_staged_files = |stage: &Path| {
+        assert_ne!(stage, stale);
+        for file in files {
+            fs::write(stage.join(file), file.as_bytes()).unwrap();
+        }
+        Ok(())
+    };
+    let sidecar = "loop_depth_ref.json";
+    let err = save_periodic_checkpoint(&out, 3, 6, Some(1), &[sidecar], |stage| {
+        write_staged_files(stage)?;
+        symlink(stale.join(TRAINER_STATE_FILE), stage.join(sidecar)).unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(s) if s.contains("unsafe file or symlink") && s.contains(sidecar))
+    );
+    assert!(!checkpoints.join("step-000003").exists());
+    assert_eq!(read_latest_checkpoint(&out).unwrap(), latest);
+    assert_eq!(fs::read_dir(&checkpoints).unwrap().count(), 2);
+
     let pointer = checkpoints.join(LATEST_CHECKPOINT_FILE);
     let json::Json::Object(mut fields) = json::parse(&latest.to_json()).unwrap() else {
         panic!("latest checkpoint must serialize to an object");
@@ -75,21 +104,7 @@ fn stale_partial_staging_does_not_shadow_a_new_commit_or_latest_recovery() {
         Err(Error::Format(s)) if s.contains("unsupported version 2"),
     ));
 
-    // The staging function publishes regular files. Their content belongs to the trainer.
-    let files = [
-        TRAINER_STATE_FILE,
-        OPTIMIZER_STATE_FILE,
-        CONFIG_FILE,
-        WEIGHTS_FILE,
-    ];
-    let committed = save_periodic_checkpoint(&out, 4, 6, Some(1), &[], |stage| {
-        assert_ne!(stage, stale);
-        for file in files {
-            fs::write(stage.join(file), file.as_bytes()).unwrap();
-        }
-        Ok(())
-    })
-    .unwrap();
+    let committed = save_periodic_checkpoint(&out, 4, 6, Some(1), &[], write_staged_files).unwrap();
     let step = checkpoints.join("step-000004");
     assert!(committed.pruned_steps.is_empty());
     assert_eq!(

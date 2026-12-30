@@ -168,6 +168,21 @@ fn identical_prompts_keep_lora_namespaces_isolated_and_recover_after_reclaim() {
                 );
             }
         }
+
+        if !paged {
+            // A one-slot server has six contiguous radix entries. Distinct first
+            // tokens prevent reuse while unrelated prompts fill that budget.
+            for marker in 'm'..='t' {
+                let other = format!("{marker}{prompt}");
+                assert_eq!(request(addr, &other, None, true, 2).1, 0);
+            }
+            let (got, hit) = request(addr, &prompt, Some(0), true, 2);
+            assert_eq!(hit, 0, "the old adapter prefix must be evicted");
+            assert_eq!(got, cold[1], "rebuild after contiguous radix eviction");
+            let (got, hit) = request(addr, &prompt, Some(0), true, 2);
+            assert_eq!(hit, warmed[1], "rebuild must publish a replacement prefix");
+            assert_eq!(got, cold[1]);
+        }
     }
 }
 
