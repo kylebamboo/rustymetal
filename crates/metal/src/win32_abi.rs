@@ -32,6 +32,8 @@ pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 pub(crate) const GENERIC_READ: u32 = 0x8000_0000;
 pub(crate) const GENERIC_WRITE: u32 = 0x4000_0000;
 pub(crate) const FILE_APPEND_DATA: u32 = 0x0000_0004;
+pub(crate) const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+pub(crate) const SYNCHRONIZE: u32 = 0x0010_0000;
 pub(crate) const FILE_SHARE_READ: u32 = 0x0000_0001;
 pub(crate) const FILE_SHARE_WRITE: u32 = 0x0000_0002;
 pub(crate) const FILE_SHARE_DELETE: u32 = 0x0000_0004;
@@ -280,11 +282,62 @@ pub(crate) fn validate_win32_component(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Pure-Rust `CreateFileW` parameter plan for `open_nofollow_windows`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Win32OpenPlan {
+    pub access: u32,
+    pub disposition: u32,
+    pub flags: u32,
+    pub post_truncate: bool,
+}
+
+/// Compute Win32 `CreateFileW` access/disposition/flags for `open_nofollow_windows`.
+///
+/// Safety invariants:
+/// - Always includes `FILE_READ_ATTRIBUTES` so `GetFileInformationByHandle` succeeds on write/append handles.
+/// - Uses `FILE_APPEND_DATA | SYNCHRONIZE` (never `FILE_WRITE_DATA`/`GENERIC_WRITE`) for append opens.
+/// - Never passes `CREATE_ALWAYS` or `TRUNCATE_EXISTING` with `FILE_FLAG_OPEN_REPARSE_POINT`,
+///   deferring truncation (`post_truncate`) until after reparse-point and handle-type verification.
+/// - Always sets `FILE_FLAG_BACKUP_SEMANTICS` so directory junctions/symlinks open as reparse
+///   handles (yielding `nofollow_refusal()`) and real directories classify as `IsADirectory`.
+pub(crate) const fn plan_open_nofollow_windows(
+    opts: crate::fs_ops::OpenNofollowOptions,
+) -> Win32OpenPlan {
+    let mut access: u32 = FILE_READ_ATTRIBUTES;
+    if opts.read {
+        access |= GENERIC_READ;
+    }
+    if opts.append {
+        access |= FILE_APPEND_DATA | SYNCHRONIZE;
+    } else if opts.write {
+        access |= GENERIC_WRITE;
+    }
+    let disposition = match (opts.create_new, opts.create) {
+        (true, _) => CREATE_NEW,
+        (false, true) => OPEN_ALWAYS,
+        (false, false) => OPEN_EXISTING,
+    };
+    let flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+    let post_truncate = opts.truncate && !opts.create_new && !opts.directory;
+    Win32OpenPlan {
+        access,
+        disposition,
+        flags,
+        post_truncate,
+    }
+}
+
 /// Extract the final executable basename from a Win32 full image path (`QueryFullProcessImageNameW`).
 pub(crate) fn image_path_basename(full_path: &str) -> Option<String> {
     let trimmed = full_path.trim_end_matches(['\0', '\\', '/']);
     let name = trimmed.rsplit(['\\', '/']).next().unwrap_or("");
     (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Case-insensitive Windows executable basename match shared by daemon verification and
+/// `signal_term_verified`.
+pub(crate) fn windows_proc_name_matches(actual: &str, expected: &str) -> bool {
+    !actual.is_empty() && !expected.is_empty() && actual.eq_ignore_ascii_case(expected)
 }
 
 /// Clamped pagefile-minus-physical swap calculation from `MEMORYSTATUSEX`.
@@ -311,6 +364,7 @@ pub(crate) fn windows_nvrtc_candidate_paths(
     let mut out = Vec::new();
     if let Some(cp) = cuda_path
         && !cp.as_os_str().is_empty()
+        && cp.is_absolute()
     {
         let bin = cp.join("bin");
         for dll in DLLS {
@@ -319,6 +373,7 @@ pub(crate) fn windows_nvrtc_candidate_paths(
     }
     if let Some(ed) = exe_dir
         && !ed.as_os_str().is_empty()
+        && ed.is_absolute()
     {
         let wheel_here = ed.join("nvidia").join("cuda_nvrtc").join("bin");
         for dll in DLLS {
@@ -400,6 +455,16 @@ mod tests {
         assert!(cands[1].ends_with("bin/nvrtc64_120_0.dll"));
         assert!(cands.iter().all(|p| p.is_absolute()));
 
+        // Relative CUDA_PATH or exe_dir must never emit CWD-relative DLL paths.
+        assert!(windows_nvrtc_candidate_paths(Some(Path::new(".")), None).is_empty());
+        assert!(windows_nvrtc_candidate_paths(Some(Path::new("cuda")), Some(Path::new("./bin"))).is_empty());
+
+        assert!(windows_proc_name_matches("rustymetal.exe", "rustymetal.exe"));
+        assert!(windows_proc_name_matches("RUSTYMETAL.EXE", "rustymetal.exe"));
+        assert!(!windows_proc_name_matches("rustymetal.exe", "rustymetal"));
+        assert!(!windows_proc_name_matches("notepad.exe", "rustymetal.exe"));
+        assert!(!windows_proc_name_matches("", "rustymetal.exe"));
+
         let err = format_user_mapped_replace_error(Path::new("weights.gguf"));
         assert_eq!(
             err,
@@ -408,5 +473,47 @@ mod tests {
                     .into()
             )
         );
+    }
+
+    #[test]
+    fn win32_open_nofollow_plan_enforces_read_attrs_sync_append_deferred_truncate_and_backup_semantics() {
+        use crate::fs_ops::OpenNofollowOptions;
+
+        let write_only = plan_open_nofollow_windows(
+            OpenNofollowOptions::new().write(true).create(true).truncate(true),
+        );
+        assert_eq!(write_only.access, FILE_READ_ATTRIBUTES | GENERIC_WRITE);
+        assert_eq!(write_only.disposition, OPEN_ALWAYS);
+        assert_ne!(write_only.disposition, CREATE_ALWAYS);
+        assert_ne!(write_only.disposition, TRUNCATE_EXISTING);
+        assert!(write_only.post_truncate);
+        assert_eq!(
+            write_only.flags,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
+        );
+
+        let trunc_existing = plan_open_nofollow_windows(
+            OpenNofollowOptions::new().write(true).truncate(true),
+        );
+        assert_eq!(trunc_existing.disposition, OPEN_EXISTING);
+        assert!(trunc_existing.post_truncate);
+
+        let create_new = plan_open_nofollow_windows(
+            OpenNofollowOptions::new().write(true).create_new(true).truncate(true),
+        );
+        assert_eq!(create_new.disposition, CREATE_NEW);
+        assert!(!create_new.post_truncate);
+
+        let append_only = plan_open_nofollow_windows(
+            OpenNofollowOptions::new().create(true).append(true),
+        );
+        assert_eq!(append_only.access, FILE_READ_ATTRIBUTES | FILE_APPEND_DATA | SYNCHRONIZE);
+        assert_eq!(append_only.access & GENERIC_WRITE, 0);
+        assert_eq!(append_only.disposition, OPEN_ALWAYS);
+        assert!(!append_only.post_truncate);
+
+        let read_only = plan_open_nofollow_windows(OpenNofollowOptions::new().read(true));
+        assert_eq!(read_only.access, FILE_READ_ATTRIBUTES | GENERIC_READ);
+        assert_ne!(read_only.flags & FILE_FLAG_BACKUP_SEMANTICS, 0);
     }
 }

@@ -124,6 +124,9 @@ impl DynLib {
     fn load_verified_dll_path(path: &std::path::Path) -> Option<Self> {
         use crate::win32_abi::{LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32};
         use std::os::windows::ffi::OsStrExt;
+        if !path.is_absolute() {
+            return None;
+        }
         // Verify non-reparse regular disk file before loading from an explicit path.
         let _verified = crate::sys::fs::open_nofollow(path).ok()?;
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();

@@ -200,7 +200,11 @@ pub fn save_ref_cache_atomic(
 ) -> Result<()> {
     save_ref_cache_atomic_with_sync(path, ref_w, ref_l, key, compute_device, |tmp| {
         let io = |e| Error::Io(format!("{}: {e}", tmp.display()));
-        let file = std::fs::File::open(tmp).map_err(io)?;
+        let file = kernels::metal::sys::fs::OpenNofollowOptions::new()
+            .read(true)
+            .write(true)
+            .open(tmp)
+            .map_err(io)?;
         file.sync_all().map_err(io)
     })
 }
@@ -267,7 +271,8 @@ fn save_ref_cache_atomic_with_sync(
     let res = (|| -> Result<()> {
         safetensors::save(&tmp, &[("ref_nll_w", ref_w), ("ref_nll_l", ref_l), ("pair_sha256", &pair_arr)], &metadata)?;
         sync_tmp(&tmp)?;
-        std::fs::rename(&tmp, path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+        std::fs::rename(&tmp, path)
+            .map_err(|e| kernels::metal::sys::fs::format_replace_io_err(path, e))?;
         Ok(())
     })();
     if res.is_err() {

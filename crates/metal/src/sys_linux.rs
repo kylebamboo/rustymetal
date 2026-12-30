@@ -10,7 +10,7 @@ pub use crate::dir_ops::{
 };
 pub use crate::file_lock::{FileLock, FileLockKind, nofile_limit};
 pub use crate::fs_ops as fs;
-pub use crate::fs_ops::{is_nofollow_err, sync_dir};
+pub use crate::fs_ops::{is_nofollow_err, sync_dir, system_directory};
 pub use crate::posix_consts::*;
 use core::ffi::{CStr, c_int, c_long, c_void};
 use core::mem::offset_of;

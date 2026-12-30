@@ -29,6 +29,7 @@ pub use tune_profile::{
     TUNE_PROFILE_SCHEMA_VERSION, TuneProfileBypassReason, TuneProfileEntryOutcome, TuneProfileKey, TuneProfileKeyV2,
     TuneProfileLoadOutcome, TunedServeKnobs, apply_serve_tune_profile,
     apply_serve_tune_profile_entry, current_tune_profile_key, default_tune_profile_path,
+    default_tune_profile_path_from,
     format_ignore_warning, format_skip_notice, resolve_checkpoint_tune_profile, resolve_tune_profile, resolve_tune_profile_entry, wired_ram_bucket_gib,
 };
 

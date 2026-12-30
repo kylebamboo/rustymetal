@@ -145,9 +145,10 @@ pub(super) fn create_stage_dir(
 }
 
 pub(super) fn sync_staged_file(path: &Path, writable: bool) -> Result<()> {
+    let open_write = writable || cfg!(windows);
     let f = OpenNofollowOptions::new()
-        .write(writable)
-        .read(!writable)
+        .write(open_write)
+        .read(!open_write)
         .open(path)
         .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     f.sync_all()

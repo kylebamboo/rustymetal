@@ -32,7 +32,14 @@ pub(super) fn calibrate_profile(
         mode,
         || {
             let dir = UnifiedProfileStore::default_dir().ok_or_else(|| {
-                Error::Io("tune: cannot determine profiles path (set XDG_CACHE_HOME or HOME)".into())
+                if cfg!(windows) {
+                    Error::Io(
+                        "tune: cannot determine profiles path (set XDG_CACHE_HOME, HOME, or LOCALAPPDATA)"
+                            .into(),
+                    )
+                } else {
+                    Error::Io("tune: cannot determine profiles path (set XDG_CACHE_HOME or HOME)".into())
+                }
             })?;
             let identity = CheckpointProfileIdentity::current(facts);
             let fingerprint = compute_checkpoint_fingerprint(path, &identity)?;

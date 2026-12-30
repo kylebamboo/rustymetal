@@ -601,10 +601,7 @@ pub fn run_extent_step(
         }
         drop(rwf);
         let _ = std::fs::remove_file(rb_dir.join("pending.json"));
-        let rb_fd = std::fs::File::open(&rb_dir)
-            .map_err(|e| Error::Io(format!("extent rollback dir open: {e}")))?;
-        rb_fd
-            .sync_all()
+        kernels::metal::sys::sync_dir(&rb_dir)
             .map_err(|e| Error::Io(format!("extent rollback dir sync: {e}")))?;
         let rb_msg = format!(
             "extent: ROLLED BACK step gen-{to_gen} -> gen-{from_gen} (exit 30): breached [{}]",
@@ -662,10 +659,7 @@ pub fn run_extent_step(
     staging.commit_manifest(next_manifest.clone())?;
 
     let _ = std::fs::remove_file(rb_dir.join("pending.json"));
-    let rb_fd = std::fs::File::open(&rb_dir)
-        .map_err(|e| Error::Io(format!("extent rollback dir open: {e}")))?;
-    rb_fd
-        .sync_all()
+    kernels::metal::sys::sync_dir(&rb_dir)
         .map_err(|e| Error::Io(format!("extent rollback dir sync: {e}")))?;
 
     let doc_count = next_manifest.doc_sha256s.len() as u32;

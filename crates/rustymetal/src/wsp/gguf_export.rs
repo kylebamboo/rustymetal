@@ -321,8 +321,12 @@ where
         .map_err(|e| Error::Io(format!("{}: {e}", base_canon.display())))?;
     let src_len = base_md.len();
 
-    let out_raw = out_gguf.to_string_lossy();
-    if out_raw.ends_with('/') {
+    if out_gguf
+        .as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|&b| std::path::is_separator(b as char))
+    {
         return Err(Error::InvalidArgument(format!(
             "save_patched_gguf_cow: out_gguf ({}) is a directory, expected a file path",
             out_gguf.display()

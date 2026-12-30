@@ -2,14 +2,14 @@
 //!
 //! Mirrors [`crate::sys`] (`VirtualAlloc`/`VirtualFree`, `CreateFileMappingW`/`MapViewOfFile`,
 //! `SetConsoleCtrlHandler`, `WSAPoll` [`Poller`], `LockFileEx` [`FileLock`], `dir_ops`, and
-//! hardened Win32 filesystem primitives) linking only `kernel32`, `ws2_32`, and `psapi`.
+//! hardened Win32 filesystem primitives) linking only `kernel32` and `ws2_32`.
 //! Zero `c_long`/`c_ulong` types; all Win32 calls use `unsafe extern "system"`.
 
 #[path = "sys_windows_fs.rs"]
 mod win_fs;
 
 pub use crate::fs_ops as fs;
-pub use crate::fs_ops::{is_nofollow_err, sync_dir};
+pub use crate::fs_ops::{is_nofollow_err, sync_dir, system_directory};
 pub use win_fs::{
     FileLock, FileLockKind, create_dir_at_private, nofile_limit, open_dir_at_nofollow,
     remove_empty_dir_at, rename_exclusive_at, unlink_at,
@@ -77,15 +77,12 @@ unsafe extern "system" {
         handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
         add: i32,
     ) -> i32;
-}
-
-#[link(name = "psapi")]
-unsafe extern "system" {
     fn K32GetProcessMemoryInfo(
         process: *mut c_void,
         ppsmem_counters: *mut ProcessMemoryCountersEx,
         cb: u32,
     ) -> i32;
+    fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
 }
 
 #[link(name = "ws2_32")]
@@ -142,6 +139,26 @@ pub fn vm_page_size() -> Option<usize> {
 pub fn vm_alloc_granularity() -> Option<usize> {
     let g = system_info().dw_allocation_granularity as usize;
     (g > 0).then_some(g)
+}
+
+/// Query the absolute Windows system directory (`System32`) via `GetSystemDirectoryW`.
+pub(crate) fn system_directory_windows() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut cap = 260u32;
+    let mut buf = vec![0u16; cap as usize];
+    loop {
+        // SAFETY: `buf` holds `cap` writable UTF-16 code units for `GetSystemDirectoryW`.
+        let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), cap) };
+        if n == 0 {
+            return None;
+        }
+        if n < cap {
+            let p = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..n as usize]));
+            return p.is_absolute().then_some(p);
+        }
+        cap = n.saturating_add(1);
+        buf.resize(cap as usize, 0);
+    }
 }
 
 pub fn physical_memory() -> Option<u64> {

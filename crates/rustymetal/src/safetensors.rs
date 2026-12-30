@@ -409,7 +409,7 @@ pub fn save(path: impl AsRef<Path>, tensors: &[(&str, &Array)], metadata: &[(&st
     std::fs::write(&tmp, out).map_err(io)?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        io(e)
+        kernels::metal::sys::fs::format_replace_io_err(path, e)
     })
 }
 

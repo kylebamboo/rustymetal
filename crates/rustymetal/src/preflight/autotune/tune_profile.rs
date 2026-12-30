@@ -210,14 +210,55 @@ pub fn format_skip_notice(reason: TuneProfileBypassReason) -> String {
     format!("serve: skipping tune_profile.json ({}); using default static T1", reason.as_str())
 }
 
-/// Default path: `$XDG_CACHE_HOME/rustymetal/tune_profile.json`, falling back to
-/// `$HOME/.cache/rustymetal/tune_profile.json`.
-pub fn default_tune_profile_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("rustymetal").join("tune_profile.json"));
+fn windows_local_app_data_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        {
+            return Some(local);
+        }
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+            .map(|p| p.join("AppData").join("Local"))
     }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(home).join(".cache").join("rustymetal").join("tune_profile.json"))
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Pure resolver for the default `tune_profile.json` path.
+pub fn default_tune_profile_path_from(
+    xdg_cache_home: Option<&Path>,
+    home: Option<&Path>,
+    windows_local_app_data: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_cache_home.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(xdg.join("rustymetal").join("tune_profile.json"));
+    }
+    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(h.join(".cache").join("rustymetal").join("tune_profile.json"));
+    }
+    if let Some(local) = windows_local_app_data.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) {
+        return Some(local.join("rustymetal").join("cache").join("tune_profile.json"));
+    }
+    None
+}
+
+/// Default path: `$XDG_CACHE_HOME/rustymetal/tune_profile.json`, falling back to
+/// `$HOME/.cache/rustymetal/tune_profile.json` (or `%LOCALAPPDATA%\rustymetal\cache\tune_profile.json` on Windows).
+pub fn default_tune_profile_path() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty());
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty());
+    let local = windows_local_app_data_root();
+    default_tune_profile_path_from(xdg.as_deref(), home.as_deref(), local.as_deref())
 }
 
 /// Bucket the effective wired memory in GiB, with 0 reserved for unknown hosts.

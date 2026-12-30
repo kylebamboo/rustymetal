@@ -168,7 +168,12 @@ fn open_and_validate_export_paths(base_gguf: &Path, out_gguf: &Path) -> Result<(
     let base_canon = std::fs::canonicalize(base_gguf).map_err(|e| Error::Io(format!("{}: {e}", base_gguf.display())))?;
     let src_file = crate::filemap::open_file_nonblocking(&base_canon).map_err(|e| Error::Io(format!("{}: {e}", base_canon.display())))?;
     let base_id = file_id(&src_file).map_err(|e| Error::Io(format!("{}: {e}", base_canon.display())))?;
-    if out_gguf.to_string_lossy().ends_with('/') {
+    if out_gguf
+        .as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|&b| std::path::is_separator(b as char))
+    {
         return Err(Error::InvalidArgument(format!("save_patched_encoder_gguf_cow: out_gguf ({}) is a directory, expected a file path", out_gguf.display())));
     }
     let out_parent_raw = out_gguf.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));

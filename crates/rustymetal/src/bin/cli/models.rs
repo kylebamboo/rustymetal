@@ -207,7 +207,7 @@ pub fn render_pull_plan_json(plan: &PullPlan, dry_run: bool) -> String {
         ("part".into(), Json::String(plan.part_path.display().to_string())),
         ("expected_sha256".into(), opt_str_json(plan.expected_sha256.as_deref())),
         ("send_hf_token".into(), Json::Bool(plan.send_hf_token)),
-        ("curl_bin".into(), Json::String(curl::CURL_BIN.into())),
+        ("curl_bin".into(), Json::String(curl::resolve_curl_bin_for_plan())),
         ("curl_args".into(), Json::Array(args.into_iter().map(Json::String).collect())),
     ])
     .to_json()

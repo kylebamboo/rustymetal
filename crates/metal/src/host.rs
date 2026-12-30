@@ -310,6 +310,12 @@ pub fn proc_name_for_pid(pid: i32) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// Platform-appropriate process basename comparison shared between daemon verification and
+/// `signal_term_verified` (exact match on Unix).
+pub fn proc_name_matches(actual: &str, expected: &str) -> bool {
+    actual == expected
+}
+
 /// Send `SIGTERM` to `pid` only after refusing `pid <= 1` and re-verifying both
 /// `start_abstime` (`proc_pid_rusage`) and `proc_name` to prevent PID-reuse mis-signaling.
 pub fn signal_term_verified(
@@ -330,7 +336,7 @@ pub fn signal_term_verified(
     let Some(actual_name) = proc_name_for_pid(pid) else {
         return Err(HostError::IdentityMismatch);
     };
-    if actual_name != expected_proc_name {
+    if !proc_name_matches(&actual_name, expected_proc_name) {
         return Err(HostError::IdentityMismatch);
     }
     // SAFETY: `pid > 1` has been verified to match both `expected_start_abstime` and

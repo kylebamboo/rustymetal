@@ -557,8 +557,8 @@ pub(super) fn write_compacted_extent_gguf(
         f.sync_all().map_err(|e| Error::Io(format!("extent compact fsync {}: {e}", output_path.display())))?;
         Ok(())
     })?;
-    let dir_fd = File::open(parent).map_err(|e| Error::Io(format!("extent compact open dir {}: {e}", parent.display())))?;
-    dir_fd.sync_all().map_err(|e| Error::Io(format!("extent compact dir fsync {}: {e}", parent.display())))?;
+    kernels::metal::sys::sync_dir(parent)
+        .map_err(|e| Error::Io(format!("extent compact dir fsync {}: {e}", parent.display())))?;
     Ok(crate::sha256::format_hex(&crate::sha256::sha256(&buf)))
 }
 

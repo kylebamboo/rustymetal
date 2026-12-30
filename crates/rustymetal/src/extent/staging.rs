@@ -97,11 +97,15 @@ fn atomic_write_reader(dir: &Path, rel_name: &str, reader: &mut impl Read) -> Re
         .map_err(|e| Error::Io(format!("extent fsync {}: {e}", tmp_path.display())))?;
     drop(f);
     std::fs::rename(&tmp_path, &target).map_err(|e| {
-        Error::Io(format!(
-            "extent rename {} -> {}: {e}",
-            tmp_path.display(),
-            target.display()
-        ))
+        if kernels::metal::sys::fs::is_user_mapped_file_err(&e) {
+            kernels::metal::sys::fs::format_replace_io_err(&target, e)
+        } else {
+            Error::Io(format!(
+                "extent rename {} -> {}: {e}",
+                tmp_path.display(),
+                target.display()
+            ))
+        }
     })?;
     guard.0 = None;
     sync_dir(dir)

@@ -6,8 +6,8 @@ use super::{KvChoice, TunedServeKnobs, default_tune_profile_path};
 use crate::json::Json;
 use crate::{AttnImpl, Device, Error, ExecMode, Result, T1Thresholds};
 use kernels::metal::sys::fs::{
-    FileId, OpenNofollowOptions, create_dir_private, file_id, open_dir_nofollow, open_nofollow,
-    path_file_id_nofollow, sync_dir_file,
+    FileId, OpenNofollowOptions, create_dir_private, file_id, format_replace_io_err,
+    open_dir_nofollow, open_nofollow, path_file_id_nofollow, sync_dir_file,
 };
 use reference::kvcache::Quant as KvQuant;
 use std::fs::{self, File};
@@ -298,7 +298,7 @@ impl UnifiedProfileStore {
             )));
         }
         let path = self.path();
-        fs::rename(&temp.path, &path).map_err(|e| io(&path, e))?;
+        fs::rename(&temp.path, &path).map_err(|e| format_replace_io_err(&path, e))?;
         temp.renamed = true;
         sync_dir_file(&dir).map_err(|e| io(&self.dir, e))
     }

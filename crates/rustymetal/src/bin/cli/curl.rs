@@ -22,6 +22,59 @@ use std::process::{Command, Stdio};
 pub const CURL_BIN: &str = "/usr/bin/curl";
 pub const MAX_REDIRECT_HOPS: usize = 5;
 
+const NULL_SINK: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// Pure resolver for the hardened system `curl` executable path.
+///
+/// On Unix, always returns `/usr/bin/curl`. On Windows, resolves `<System32>\curl.exe` from an
+/// absolute system directory (`GetSystemDirectoryW`) and verifies it exists as a regular
+/// non-reparse file, failing with an explicit platform diagnostic when absent.
+pub fn resolve_curl_bin_from<F>(
+    windows: bool,
+    system_dir: Option<&Path>,
+    mut is_regular_file: F,
+) -> Result<PathBuf, CurlError>
+where
+    F: FnMut(&Path) -> bool,
+{
+    if !windows {
+        return Ok(PathBuf::from(CURL_BIN));
+    }
+    let Some(sys_dir) = system_dir.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) else {
+        return Err(CurlError::Runtime(
+            "models pull: cannot locate Windows System32 curl.exe (GetSystemDirectoryW failed)"
+                .into(),
+        ));
+    };
+    let path = sys_dir.join("curl.exe");
+    if !is_regular_file(&path) {
+        return Err(CurlError::Runtime(format!(
+            "models pull: required Windows curl binary not found at {}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+/// Resolve the absolute hardened system `curl` executable for live invocations.
+pub fn resolve_curl_bin() -> Result<PathBuf, CurlError> {
+    let sys_dir = kernels::metal::sys::system_directory();
+    resolve_curl_bin_from(cfg!(windows), sys_dir.as_deref(), |p| {
+        fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    })
+}
+
+/// Resolved curl path displayed in dry-run plan output (matches [`resolve_curl_bin`]).
+pub fn resolve_curl_bin_for_plan() -> String {
+    match resolve_curl_bin() {
+        Ok(p) => p.display().to_string(),
+        Err(_) if cfg!(windows) => kernels::metal::sys::system_directory()
+            .map(|d| d.join("curl.exe").display().to_string())
+            .unwrap_or_else(|| "curl.exe".to_string()),
+        Err(_) => CURL_BIN.to_string(),
+    }
+}
+
 pub const DOWNLOAD_ALLOWLIST: &[&str] = &[
     "huggingface.co",
     "hf.co",
@@ -259,7 +312,7 @@ pub fn head_probe_args(url: &str, use_stdin_config: bool) -> Vec<String> {
     args.extend([
         "--head".into(),
         "--output".into(),
-        "/dev/null".into(),
+        NULL_SINK.into(),
         "-w".into(),
         "%{http_code}\n%{redirect_url}\n".into(),
     ]);
@@ -368,7 +421,8 @@ where
 }
 
 fn run_curl_command(args: &[String], stdin_cfg: Option<&str>) -> Result<String, CurlError> {
-    let mut cmd = Command::new(CURL_BIN);
+    let curl_bin = resolve_curl_bin()?;
+    let mut cmd = Command::new(&curl_bin);
     cmd.args(args)
         .env_remove("HF_TOKEN")
         .stdout(Stdio::piped())
@@ -379,7 +433,10 @@ fn run_curl_command(args: &[String], stdin_cfg: Option<&str>) -> Result<String, 
         cmd.stdin(Stdio::null());
     }
     let mut child = cmd.spawn().map_err(|e| {
-        CurlError::Runtime(format!("models pull: failed to spawn {CURL_BIN}: {e}"))
+        CurlError::Runtime(format!(
+            "models pull: failed to spawn {}: {e}",
+            curl_bin.display()
+        ))
     })?;
     if let Some(cfg) = stdin_cfg {
         let Some(mut stdin) = child.stdin.take() else {

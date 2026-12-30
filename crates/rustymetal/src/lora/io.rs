@@ -520,6 +520,6 @@ pub(super) fn write_atomic_text(path: &Path, text: &str) -> Result<()> {
     std::fs::write(&tmp, text).map_err(io)?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        io(e)
+        kernels::metal::sys::fs::format_replace_io_err(path, e)
     })
 }

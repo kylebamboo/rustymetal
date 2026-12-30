@@ -570,7 +570,13 @@ pub fn run_cli(args: Vec<String>) {
         .clone()
         .or_else(default_tune_profile_path)
         .unwrap_or_else(|| {
-            eprintln!("tune: cannot determine tune_profile.json path (set XDG_CACHE_HOME, HOME, or --out)");
+            if cfg!(windows) {
+                eprintln!(
+                    "tune: cannot determine tune_profile.json path (set XDG_CACHE_HOME, HOME, LOCALAPPDATA, or --out)"
+                );
+            } else {
+                eprintln!("tune: cannot determine tune_profile.json path (set XDG_CACHE_HOME, HOME, or --out)");
+            }
             std::process::exit(1);
         });
     let ledger_path = cfg.ledger_path.clone().unwrap_or_else(|| default_ledger_path(&out_path));

@@ -4,12 +4,12 @@
 
 use crate::fs_ops::{FileId, FileStamp, OpenNofollowOptions};
 use crate::win32_abi::{
-    ByHandleFileInformation, CREATE_ALWAYS, CREATE_NEW, ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION,
-    FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TYPE_DISK, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, NOFOLLOW_REFUSAL_MSG, OPEN_ALWAYS,
-    OPEN_EXISTING, Overlapped, TRUNCATE_EXISTING, VOLUME_NAME_GUID, validate_win32_component,
+    ByHandleFileInformation, ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TYPE_DISK, GENERIC_READ, INVALID_HANDLE_VALUE, LOCKFILE_EXCLUSIVE_LOCK,
+    LOCKFILE_FAIL_IMMEDIATELY, NOFOLLOW_REFUSAL_MSG, OPEN_EXISTING, Overlapped, VOLUME_NAME_GUID,
+    plan_open_nofollow_windows, validate_win32_component,
 };
 use core::ffi::{CStr, c_void};
 use std::fs::File;
@@ -95,36 +95,18 @@ fn get_file_info_handle(handle: *mut c_void) -> io::Result<ByHandleFileInformati
 
 pub(crate) fn open_nofollow_windows(path: &Path, opts: OpenNofollowOptions) -> io::Result<File> {
     let wide = to_wide(path)?;
-    let mut access: u32 = 0;
-    if opts.read {
-        access |= GENERIC_READ;
-    }
-    if opts.append {
-        access |= FILE_APPEND_DATA;
-    } else if opts.write {
-        access |= GENERIC_WRITE;
-    }
-    let disposition = match (opts.create_new, opts.create, opts.truncate) {
-        (true, _, _) => CREATE_NEW,
-        (false, true, true) => CREATE_ALWAYS,
-        (false, true, false) => OPEN_ALWAYS,
-        (false, false, true) => TRUNCATE_EXISTING,
-        (false, false, false) => OPEN_EXISTING,
-    };
-    let mut flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT;
-    if opts.directory {
-        flags |= FILE_FLAG_BACKUP_SEMANTICS;
-    }
+    let plan = plan_open_nofollow_windows(opts);
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    // SAFETY: `wide` is a NUL-terminated UTF-16 path; Win32 flags/access/disposition are valid.
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path; Win32 flags/access/disposition are valid
+    // and never truncate before reparse-point verification.
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            access,
+            plan.access,
             share,
             core::ptr::null_mut(),
-            disposition,
-            flags,
+            plan.disposition,
+            plan.flags,
             core::ptr::null_mut(),
         )
     };
@@ -147,6 +129,9 @@ pub(crate) fn open_nofollow_windows(path: &Path, opts: OpenNofollowOptions) -> i
     }
     if !opts.directory && is_dir {
         return Err(io::Error::new(ErrorKind::IsADirectory, "path is a directory"));
+    }
+    if plan.post_truncate {
+        file.set_len(0)?;
     }
     Ok(file)
 }

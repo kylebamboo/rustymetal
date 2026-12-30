@@ -23,7 +23,11 @@ mod state_json;
 pub use state_json::{format_state_json, parse_state_json};
 use state_json::state_json_fields;
 
-pub const EXPECTED_PROC_NAME: &str = "rustymetal";
+pub const EXPECTED_PROC_NAME: &str = if cfg!(windows) {
+    "rustymetal.exe"
+} else {
+    "rustymetal"
+};
 const DEFAULT_STOP_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_LOG_LINES: usize = 50;
 
@@ -132,19 +136,28 @@ enum LoadedState {
     Incomplete { pid: i32 },
 }
 
-/// Default daemon state directory: `$XDG_STATE_HOME/rustymetal` or `$HOME/.local/state/rustymetal`.
+/// Default daemon state directory: `$XDG_STATE_HOME/rustymetal`, `$HOME/.local/state/rustymetal`,
+/// or `%LOCALAPPDATA%\rustymetal\state` on Windows when neither is set.
 pub fn state_dir() -> PathBuf {
     let xdg = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
     let home = std::env::var_os("HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
-    state_dir_from(xdg.as_deref(), home.as_deref())
+    let local = config::windows_local_app_data_root();
+    state_dir_from_with_local_app_data(xdg.as_deref(), home.as_deref(), local.as_deref())
 }
 
-pub fn state_dir_from(xdg_state_home: Option<&Path>, home: Option<&Path>) -> PathBuf {
-    if let Some(xdg) = xdg_state_home {
+pub fn state_dir_from_with_local_app_data(
+    xdg_state_home: Option<&Path>,
+    home: Option<&Path>,
+    windows_local_app_data: Option<&Path>,
+) -> PathBuf {
+    if let Some(xdg) = xdg_state_home.filter(|p| !p.as_os_str().is_empty()) {
         return xdg.join("rustymetal");
     }
-    if let Some(h) = home {
+    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
         return h.join(".local").join("state").join("rustymetal");
+    }
+    if let Some(local) = windows_local_app_data.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) {
+        return local.join("rustymetal").join("state");
     }
     PathBuf::from(".local").join("state").join("rustymetal")
 }
@@ -311,7 +324,10 @@ where
     }
     match rusage_fn(state.pid) {
         Ok(ru) if ru.start_abstime == state.start_abstime => {
-            if name_fn(state.pid).as_deref() == Some(EXPECTED_PROC_NAME) {
+            if name_fn(state.pid)
+                .as_deref()
+                .is_some_and(|n| host::proc_name_matches(n, EXPECTED_PROC_NAME))
+            {
                 VerifyStatus::Running(ru)
             } else {
                 VerifyStatus::Stale { pid: state.pid }

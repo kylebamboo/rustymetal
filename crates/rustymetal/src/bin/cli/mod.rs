@@ -332,3 +332,242 @@ mod tests {
         assert!(!state_dir.join("serve.pid").exists() && !state_dir.join("serve.json").exists());
     }
 }
+
+#[cfg(test)]
+mod windows_cli_tests {
+    use super::{config, curl, daemon, models, tune};
+    use kernels::metal::host::{HostError, PidRusage};
+    use rustymetal::json::{self, Json};
+    use rustymetal::preflight::autotune::{TuneProfileKey, default_tune_profile_path_from};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "rustymetal-win-cli-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            if let Err(e) = fs::create_dir_all(&dir) {
+                panic!("create temp dir {}: {e}", dir.display());
+            }
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn windows_daemon_identity_keeps_live_state_and_signals() {
+        let dir = TempDir::new("daemon-id");
+        let state_dir = dir.0.join("state");
+        let state = daemon::DaemonState {
+            pid: 5150,
+            start_abstime: 777_888_999,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            model: "qwen3-8b.gguf".into(),
+            api_key_set: false,
+        };
+        daemon::write_state(&state_dir, &state).unwrap_or_else(|e| panic!("write_state: {e}"));
+
+        let expected_name = daemon::EXPECTED_PROC_NAME;
+        if cfg!(windows) {
+            assert_eq!(expected_name, "rustymetal.exe");
+        } else {
+            assert_eq!(expected_name, "rustymetal");
+        }
+        let ru = PidRusage {
+            resident_size: 4096,
+            phys_footprint: 4096,
+            peak_phys_footprint: None,
+            start_abstime: state.start_abstime,
+        };
+
+        let checked = daemon::check_and_clean_state_with(
+            &state_dir,
+            |_| Ok(ru),
+            |_| Some(expected_name.to_string()),
+        );
+        assert!(matches!(checked, daemon::CheckedState::Running { .. }));
+        assert!(state_dir.join("serve.pid").exists());
+        assert!(state_dir.join("serve.json").exists());
+
+        let mut signaled: Option<(i32, u64, String)> = None;
+        let alive = std::sync::atomic::AtomicBool::new(true);
+        let outcome = daemon::stop_daemon_with(
+            &state_dir,
+            Duration::from_millis(200),
+            |_| if alive.load(Ordering::SeqCst) { Ok(ru) } else { Err(HostError::NoSuchProcess) },
+            |_| Some(expected_name.to_string()),
+            |pid, start, proc_name| {
+                signaled = Some((pid, start, proc_name.to_string()));
+                alive.store(false, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap_or_else(|e| panic!("stop_daemon_with: {e}"));
+        assert_eq!(signaled, Some((state.pid, state.start_abstime, expected_name.to_string())));
+        assert_eq!(
+            outcome,
+            daemon::StopOutcome::Stopped {
+                pid: state.pid,
+                signaled: true,
+                stale_note: None,
+            }
+        );
+        assert!(!state_dir.join("serve.pid").exists() && !state_dir.join("serve.json").exists());
+    }
+
+    #[test]
+    fn windows_cli_defaults_use_local_app_data() {
+        let dir = TempDir::new("local-app-data");
+        let abs_local = dir.0.as_path();
+        assert!(abs_local.is_absolute());
+
+        // When neither XDG_* nor HOME is set, absolute LocalAppData anchors config, state, and cache.
+        assert_eq!(
+            config::config_path_from_with_local_app_data(None, None, Some(abs_local)),
+            abs_local.join("rustymetal").join("config").join("config.json")
+        );
+        assert_eq!(
+            daemon::state_dir_from_with_local_app_data(None, None, Some(abs_local)),
+            abs_local.join("rustymetal").join("state")
+        );
+        assert_eq!(
+            default_tune_profile_path_from(None, None, Some(abs_local)),
+            Some(abs_local.join("rustymetal").join("cache").join("tune_profile.json"))
+        );
+
+        // Relative LocalAppData must be refused (never fall into CWD via relative env var).
+        let rel = Path::new("relative-local-appdata");
+        assert_eq!(default_tune_profile_path_from(None, None, Some(rel)), None);
+        assert_eq!(
+            config::config_path_from_with_local_app_data(None, None, Some(rel)),
+            PathBuf::from(".config").join("rustymetal").join("config.json")
+        );
+        assert_eq!(
+            daemon::state_dir_from_with_local_app_data(None, None, Some(rel)),
+            PathBuf::from(".local").join("state").join("rustymetal")
+        );
+
+        // Explicit XDG_* and HOME overrides retain precedence over LocalAppData.
+        let xdg = dir.0.join("xdg");
+        let home = dir.0.join("home");
+        assert_eq!(
+            config::config_path_from_with_local_app_data(Some(&xdg), Some(&home), Some(abs_local)),
+            xdg.join("rustymetal").join("config.json")
+        );
+        assert_eq!(
+            config::config_path_from_with_local_app_data(None, Some(&home), Some(abs_local)),
+            home.join(".config").join("rustymetal").join("config.json")
+        );
+        assert_eq!(
+            daemon::state_dir_from_with_local_app_data(Some(&xdg), Some(&home), Some(abs_local)),
+            xdg.join("rustymetal")
+        );
+        assert_eq!(
+            daemon::state_dir_from_with_local_app_data(None, Some(&home), Some(abs_local)),
+            home.join(".local").join("state").join("rustymetal")
+        );
+        assert_eq!(
+            default_tune_profile_path_from(Some(&xdg), Some(&home), Some(abs_local)),
+            Some(xdg.join("rustymetal").join("tune_profile.json"))
+        );
+        assert_eq!(
+            default_tune_profile_path_from(None, Some(&home), Some(abs_local)),
+            Some(home.join(".cache").join("rustymetal").join("tune_profile.json"))
+        );
+    }
+
+    #[test]
+    fn windows_curl_uses_system_directory() {
+        let dir = TempDir::new("sys32");
+        let sys_dir = dir.0.as_path();
+        let fake_curl = sys_dir.join("curl.exe");
+        if let Err(e) = fs::write(&fake_curl, b"stub") {
+            panic!("write stub curl.exe: {e}");
+        }
+
+        // Unix keeps /usr/bin/curl unchanged.
+        assert_eq!(
+            curl::resolve_curl_bin_from(false, Some(sys_dir), |_| false),
+            Ok(PathBuf::from("/usr/bin/curl"))
+        );
+        // Windows resolves absolute <System32>\curl.exe when present.
+        assert_eq!(
+            curl::resolve_curl_bin_from(true, Some(sys_dir), |p| p.is_file()),
+            Ok(fake_curl.clone())
+        );
+        // Missing curl.exe returns explicit platform diagnostic.
+        let missing = curl::resolve_curl_bin_from(true, Some(sys_dir), |_| false)
+            .err()
+            .unwrap_or_else(|| panic!("expected missing curl.exe error"));
+        assert_eq!(missing.exit_code(), 1);
+        assert!(missing.message().contains("required Windows curl binary not found"));
+        assert!(missing.message().contains(&fake_curl.display().to_string()));
+        // Relative or absent SystemDirectory fails closed.
+        assert!(curl::resolve_curl_bin_from(true, None, |_| true).is_err());
+        assert!(curl::resolve_curl_bin_from(true, Some(Path::new("System32")), |_| true).is_err());
+
+        // Plan JSON matches resolve_curl_bin_for_plan.
+        let plan = models::prepare_pull_plan("qwen3-8b", sys_dir, None, None)
+            .unwrap_or_else(|e| panic!("plan: {e}"));
+        let js = models::render_pull_plan_json(&plan, true);
+        let parsed = json::parse(&js).unwrap_or_else(|e| panic!("json: {e}"));
+        assert_eq!(
+            parsed.get("curl_bin").and_then(Json::as_str),
+            Some(curl::resolve_curl_bin_for_plan().as_str())
+        );
+    }
+
+    #[test]
+    fn windows_tune_ledger_appends_and_flushes() {
+        let dir = TempDir::new("ledger");
+        let ledger_path = dir.0.join("cache").join("ledger.jsonl");
+        let make_entry = |ts: u64, candidate: &str| tune::profile_io::LedgerEntry {
+            ts_unix_secs: ts,
+            key: TuneProfileKey {
+                topology_key: "qwen3-8b".into(),
+                ..Default::default()
+            },
+            lever: "slots".into(),
+            candidate: candidate.into(),
+            accepted: true,
+            gate: Some("ci".into()),
+            detail: "ok".into(),
+            message: None,
+            primary_ci_lo_a1: Some(1.05),
+            primary_ci_lo_a2: None,
+            secondary_ratio_a1: Some(0.99),
+            secondary_ratio_a2: None,
+            thermal_state: None,
+            power_source: None,
+            invalidations: 0,
+            command: "rustymetal tune".into(),
+        };
+        let e1 = make_entry(100, "2");
+        let e2 = make_entry(200, "4");
+        tune::profile_io::append_ledger_entry(&ledger_path, &e1)
+            .unwrap_or_else(|e| panic!("first append: {e}"));
+        tune::profile_io::append_ledger_entry(&ledger_path, &e2)
+            .unwrap_or_else(|e| panic!("second append: {e}"));
+        let text = fs::read_to_string(&ledger_path).unwrap_or_else(|e| panic!("read ledger: {e}"));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], e1.to_json_line());
+        assert_eq!(lines[1], e2.to_json_line());
+    }
+}

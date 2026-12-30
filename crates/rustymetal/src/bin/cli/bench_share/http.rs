@@ -1,7 +1,7 @@
 //! Hardened `/usr/bin/curl` leaderboard submission transport and firewall/proxy/HTTP diagnostics.
 
 use super::{SHARE_ALLOWLIST, ShareError};
-use crate::cli::curl::{self, CURL_BIN};
+use crate::cli::curl;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -101,17 +101,21 @@ pub fn format_share_http_error(status: u16, body: &str) -> String {
     }
 }
 
-/// Submit signed `wire_json` over hardened `/usr/bin/curl` to `url` (must be on `rustymetal.org`).
+/// Submit signed `wire_json` over hardened system `curl` to `url` (must be on `rustymetal.org`).
 pub fn submit_signed_payload(url: &str, wire_json: &str) -> Result<(u16, String), ShareError> {
     let args = build_share_curl_args(url)?;
-    let mut child = Command::new(CURL_BIN)
+    let curl_bin = curl::resolve_curl_bin().map_err(|e| {
+        let msg = e.message().strip_prefix("models pull: ").unwrap_or(e.message());
+        ShareError::Runtime(format!("bench: {msg}"))
+    })?;
+    let mut child = Command::new(&curl_bin)
         .args(&args)
         .env_remove("HF_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| ShareError::Runtime(format!("bench: failed to spawn {CURL_BIN}: {e}")))?;
+        .map_err(|e| ShareError::Runtime(format!("bench: failed to spawn {}: {e}", curl_bin.display())))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         if let Err(e) = stdin.write_all(wire_json.as_bytes()) {

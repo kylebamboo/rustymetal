@@ -84,7 +84,30 @@ pub struct ResolvedConfig {
     pub api_key: Option<String>,
 }
 
-/// Default config path: `$XDG_CONFIG_HOME/rustymetal/config.json` or `$HOME/.config/rustymetal/config.json`.
+/// Per-user absolute `%LOCALAPPDATA%` root on Windows (`None` on Unix).
+/// Falls back to `%USERPROFILE%\AppData\Local` when `LOCALAPPDATA` is unset.
+pub(crate) fn windows_local_app_data_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        {
+            return Some(local);
+        }
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+            .map(|p| p.join("AppData").join("Local"))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Default config path: `$XDG_CONFIG_HOME/rustymetal/config.json`, `$HOME/.config/rustymetal/config.json`,
+/// or `%LOCALAPPDATA%\rustymetal\config\config.json` on Windows when neither is set.
 pub fn config_path() -> PathBuf {
     let xdg = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -92,15 +115,28 @@ pub fn config_path() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty());
-    config_path_from(xdg.as_deref(), home.as_deref())
+    let local = windows_local_app_data_root();
+    config_path_from_with_local_app_data(xdg.as_deref(), home.as_deref(), local.as_deref())
 }
 
+#[cfg(test)]
 pub fn config_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> PathBuf {
-    if let Some(xdg) = xdg_config_home {
+    config_path_from_with_local_app_data(xdg_config_home, home, None)
+}
+
+pub fn config_path_from_with_local_app_data(
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+    windows_local_app_data: Option<&Path>,
+) -> PathBuf {
+    if let Some(xdg) = xdg_config_home.filter(|p| !p.as_os_str().is_empty()) {
         return xdg.join("rustymetal").join("config.json");
     }
-    if let Some(h) = home {
+    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
         return h.join(".config").join("rustymetal").join("config.json");
+    }
+    if let Some(local) = windows_local_app_data.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) {
+        return local.join("rustymetal").join("config").join("config.json");
     }
     PathBuf::from(".config").join("rustymetal").join("config.json")
 }
@@ -113,16 +149,20 @@ pub fn default_models_dir(home: Option<&str>) -> PathBuf {
     }
 }
 
-/// Read `RUSTYMETAL_*` and `HOME` from the process environment.
+/// Read `RUSTYMETAL_*` and `HOME` (or `%USERPROFILE%` on Windows) from the process environment.
 pub fn read_env() -> EnvOverrides {
     let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    #[cfg(windows)]
+    let home = get("HOME").or_else(|| get("USERPROFILE").filter(|p| Path::new(p).is_absolute()));
+    #[cfg(not(windows))]
+    let home = get("HOME");
     EnvOverrides {
         host: get("RUSTYMETAL_HOST"),
         port: get("RUSTYMETAL_PORT"),
         models_dir: get("RUSTYMETAL_MODELS_DIR"),
         default_model: get("RUSTYMETAL_DEFAULT_MODEL"),
         api_key: get("RUSTYMETAL_API_KEY"),
-        home: get("HOME"),
+        home,
     }
 }
 

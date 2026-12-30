@@ -1,7 +1,8 @@
 //! Cross-platform safe filesystem helpers (`crates/metal::sys::fs`).
 //!
 //! Confines all OS-specific file opening (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`),
-//! positional I/O (`read_at`/`write_at` vs `seek_read`/`seek_write`), file identity (`FileId` /
+//! cursor-preserving positional I/O (`read_at`/`write_at` on Unix; cursor-saved
+//! `seek_read`/`seek_write` on Windows), file identity (`FileId` /
 //! `FileStamp`), directory fsync (`sync_dir`), permissions, and mapped-file overwrite error
 //! formatting inside `crates/metal` so `crates/rustymetal` stays `#![deny(unsafe_code)]` with
 //! zero `std::os::{unix,fd}` imports in production code.
@@ -331,8 +332,39 @@ pub fn path_file_stamp(path: &Path) -> io::Result<FileStamp> {
     }
 }
 
-/// Single positional read at `offset` (capped at `1 GiB`).
-pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+#[cfg(windows)]
+struct CursorRestoreGuard<'a> {
+    file: &'a File,
+    saved: u64,
+}
+
+#[cfg(windows)]
+impl<'a> CursorRestoreGuard<'a> {
+    fn save(file: &'a File) -> io::Result<Self> {
+        use std::io::Seek;
+        let saved = (&*file).stream_position()?;
+        Ok(Self { file, saved })
+    }
+
+    fn restore(self) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let file = self.file;
+        let saved = self.saved;
+        core::mem::forget(self);
+        (&*file).seek(SeekFrom::Start(saved))?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CursorRestoreGuard<'_> {
+    fn drop(&mut self) {
+        use std::io::{Seek, SeekFrom};
+        let _ = (&*self.file).seek(SeekFrom::Start(self.saved));
+    }
+}
+
+fn read_at_raw(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     let take = buf.len().min(MAX_IO_CHUNK);
     #[cfg(unix)]
     {
@@ -346,8 +378,7 @@ pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     }
 }
 
-/// Single positional write at `offset` (capped at `1 GiB`).
-pub fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
+fn write_at_raw(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
     let take = buf.len().min(MAX_IO_CHUNK);
     #[cfg(unix)]
     {
@@ -361,11 +392,58 @@ pub fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
     }
 }
 
-/// Positional read of exactly `buf.len()` bytes starting at `offset` in `<= 1 GiB` chunks.
-pub fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+/// Single positional read at `offset` (capped at `1 GiB`), preserving the handle cursor.
+pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    #[cfg(windows)]
+    {
+        let guard = CursorRestoreGuard::save(file)?;
+        let res = read_at_raw(file, buf, offset);
+        let restore = guard.restore();
+        match res {
+            Ok(n) => {
+                restore?;
+                Ok(n)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(unix)]
+    {
+        read_at_raw(file, buf, offset)
+    }
+}
+
+/// Single positional write at `offset` (capped at `1 GiB`), preserving the handle cursor.
+pub fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    #[cfg(windows)]
+    {
+        let guard = CursorRestoreGuard::save(file)?;
+        let res = write_at_raw(file, buf, offset);
+        let restore = guard.restore();
+        match res {
+            Ok(n) => {
+                restore?;
+                Ok(n)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(unix)]
+    {
+        write_at_raw(file, buf, offset)
+    }
+}
+
+fn read_exact_at_loop(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
     while !buf.is_empty() {
         let take = buf.len().min(MAX_IO_CHUNK);
-        match read_at(file, &mut buf[..take], offset) {
+        match read_at_raw(file, &mut buf[..take], offset) {
             Ok(0) => {
                 return Err(io::Error::new(
                     ErrorKind::UnexpectedEof,
@@ -385,11 +463,35 @@ pub fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Re
     Ok(())
 }
 
-/// Positional write of all `buf` bytes starting at `offset` in `<= 1 GiB` chunks.
-pub fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+/// Positional read of exactly `buf.len()` bytes starting at `offset` in `<= 1 GiB` chunks,
+/// preserving the handle cursor.
+pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let guard = CursorRestoreGuard::save(file)?;
+        let res = read_exact_at_loop(file, buf, offset);
+        let restore = guard.restore();
+        match res {
+            Ok(()) => {
+                restore?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(unix)]
+    {
+        read_exact_at_loop(file, buf, offset)
+    }
+}
+
+fn write_all_at_loop(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
     while !buf.is_empty() {
         let take = buf.len().min(MAX_IO_CHUNK);
-        match write_at(file, &buf[..take], offset) {
+        match write_at_raw(file, &buf[..take], offset) {
             Ok(0) => {
                 return Err(io::Error::new(
                     ErrorKind::WriteZero,
@@ -407,6 +509,31 @@ pub fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<
         }
     }
     Ok(())
+}
+
+/// Positional write of all `buf` bytes starting at `offset` in `<= 1 GiB` chunks,
+/// preserving the handle cursor.
+pub fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let guard = CursorRestoreGuard::save(file)?;
+        let res = write_all_at_loop(file, buf, offset);
+        let restore = guard.restore();
+        match res {
+            Ok(()) => {
+                restore?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(unix)]
+    {
+        write_all_at_loop(file, buf, offset)
+    }
 }
 
 /// Flush directory metadata to durable storage.
@@ -541,62 +668,18 @@ pub fn create_symlink_io(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-    use crate::tmp_path::TmpPath;
-
-    #[test]
-    fn open_nofollow_file_id_stamp_sync_dir_and_positional_io_roundtrip() {
-        let dir = TmpPath::dir("rustymetal-sys-fs", "roundtrip");
-        let sub = dir.join("priv");
-        create_dir_private(&sub, true).unwrap();
-        let file_path = sub.join("data.bin");
-
-        let f = OpenNofollowOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&file_path)
-            .unwrap();
-        write_all_at(&f, b"hello world!", 0).unwrap();
-        write_all_at(&f, b"RUST", 6).unwrap();
-
-        let mut buf = [0u8; 12];
-        read_exact_at(&f, &mut buf, 0).unwrap();
-        assert_eq!(&buf, b"hello RUSTd!");
-
-        // Reading past EOF returns UnexpectedEof.
-        let mut oob = [0u8; 4];
-        assert_eq!(read_exact_at(&f, &mut oob, 10).unwrap_err().kind(), ErrorKind::UnexpectedEof);
-
-        // FileId and FileStamp match open handle and path.
-        let id_fd = file_id(&f).unwrap();
-        let id_path = path_file_id_nofollow(&file_path).unwrap();
-        let id_follow = path_file_id(&file_path).unwrap();
-        assert_eq!(id_fd, id_path);
-        assert_eq!(id_fd, id_follow);
-        let stamp = file_stamp(&f).unwrap();
-        assert_eq!(stamp.id, id_fd);
-        assert_eq!(stamp.len, 12);
-        assert_eq!(path_file_stamp(&file_path).unwrap(), stamp);
-
-        // sync_dir & sync_dir_file succeed on real directory.
-        sync_dir(&sub).unwrap();
-        let dir_f = open_dir_nofollow(&sub).unwrap();
-        sync_dir_file(&dir_f).unwrap();
-
-        // Symlink refusal check + is_nofollow_err.
-        let synthetic = io::Error::new(ErrorKind::InvalidInput, NOFOLLOW_REFUSAL_MSG);
-        assert!(is_nofollow_err(&synthetic));
-        #[cfg(unix)]
-        {
-            let link = sub.join("sym.bin");
-            std::os::unix::fs::symlink(&file_path, &link).unwrap();
-            let err = open_nofollow(&link).expect_err("open_nofollow must reject symlink");
-            assert!(is_nofollow_err(&err), "expected is_nofollow_err, got {err:?}");
-        }
+/// Query the absolute Windows system directory (`System32`); `None` on Unix.
+pub fn system_directory() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        crate::sys::system_directory_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
+
+#[cfg(test)]
+#[path = "fs_ops_tests.rs"]
+mod tests;

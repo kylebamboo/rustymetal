@@ -6,7 +6,10 @@
 //! - Written atomically via `O_CREAT | O_EXCL` sibling temp file + `sync_all` + `rename`
 //! - Refuses symlinks and enforces `0o700` dir / `0o600` file permissions and the `4 MiB` cap.
 
-use kernels::metal::sys::fs::{OpenNofollowOptions, create_dir_private, open_nofollow, set_file_mode};
+use kernels::metal::sys::fs::{
+    OpenNofollowOptions, create_dir_private, format_replace_io_err, is_user_mapped_file_err,
+    open_nofollow, set_file_mode,
+};
 use rustymetal::T1Thresholds;
 use rustymetal::json::{self, Json};
 use rustymetal::preflight::autotune::{
@@ -309,8 +312,16 @@ pub fn write_tune_profile_atomic(path: &Path, entry: &TuneProfileEntry) -> Resul
             .map_err(|e| format!("tune: sync temp {}: {e}", tmp.display()))?;
         drop(f);
         reject_non_regular_target(path)?;
-        fs::rename(&tmp, path)
-            .map_err(|e| format!("tune: rename {} -> {}: {e}", tmp.display(), path.display()))?;
+        fs::rename(&tmp, path).map_err(|e| {
+            if is_user_mapped_file_err(&e) {
+                match format_replace_io_err(path, e) {
+                    rustymetal::Error::Io(msg) => format!("tune: {msg}"),
+                    other => format!("tune: {other}"),
+                }
+            } else {
+                format!("tune: rename {} -> {}: {e}", tmp.display(), path.display())
+            }
+        })?;
         Ok(())
     })();
     if write_res.is_err() {

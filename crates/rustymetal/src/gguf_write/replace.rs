@@ -54,7 +54,12 @@ fn io(path: &Path, e: std::io::Error) -> Error {
 /// a path ending in a separator, a missing directory, a target that is not a regular file and one
 /// this process may not write. Changes nothing.
 fn resolve(output: &Path) -> Result<(PathBuf, Option<u32>)> {
-    if output.as_os_str().as_encoded_bytes().last() == Some(&b'/') {
+    if output
+        .as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|&b| std::path::is_separator(b as char))
+    {
         return Err(bad(output, "names a directory (ends with '/')"));
     }
     let mut p = output.to_path_buf();

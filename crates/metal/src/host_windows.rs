@@ -8,7 +8,7 @@
 use crate::win32_abi::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FileTime, MemoryStatusEx,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, ProcessMemoryCountersEx, STILL_ACTIVE,
-    compute_windows_swap, image_path_basename,
+    compute_windows_swap, image_path_basename, windows_proc_name_matches,
 };
 use core::ffi::c_void;
 
@@ -34,10 +34,6 @@ unsafe extern "system" {
     fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
     fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
     fn GetLastError() -> u32;
-}
-
-#[link(name = "psapi")]
-unsafe extern "system" {
     fn K32GetProcessMemoryInfo(
         process: *mut c_void,
         ppsmem_counters: *mut ProcessMemoryCountersEx,
@@ -256,6 +252,12 @@ pub fn proc_name_for_pid(pid: i32) -> Option<String> {
     query_image_basename(proc.0)
 }
 
+/// Platform-appropriate process basename comparison shared between daemon verification and
+/// `signal_term_verified` (case-insensitive ASCII on Windows).
+pub fn proc_name_matches(actual: &str, expected: &str) -> bool {
+    windows_proc_name_matches(actual, expected)
+}
+
 /// Terminate `pid` only after refusing `pid <= 4`, opening ONE handle with
 /// `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE`, verifying `start_abstime`,
 /// image basename, and `GetExitCodeProcess == STILL_ACTIVE (259)`, then calling
@@ -282,7 +284,7 @@ pub fn signal_term_verified(
     let Some(actual_name) = query_image_basename(proc.0) else {
         return Err(HostError::IdentityMismatch);
     };
-    if actual_name != expected_proc_name {
+    if !proc_name_matches(&actual_name, expected_proc_name) {
         return Err(HostError::IdentityMismatch);
     }
     let mut exit_code: u32 = 0;

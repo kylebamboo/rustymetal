@@ -9,7 +9,7 @@ pub use crate::dir_ops::{
 pub use crate::file_lock::{FileLock, FileLockKind, nofile_limit};
 pub use crate::file_nocache::set_file_nocache;
 pub use crate::fs_ops as fs;
-pub use crate::fs_ops::{is_nofollow_err, sync_dir};
+pub use crate::fs_ops::{is_nofollow_err, sync_dir, system_directory};
 pub use crate::posix_consts::*;
 pub use crate::power_thermal::{PowerSource, ThermalState, power_source, thermal_state};
 use core::ffi::{CStr, c_char, c_int, c_void};
