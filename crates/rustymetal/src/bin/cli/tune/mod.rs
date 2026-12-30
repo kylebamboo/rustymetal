@@ -577,17 +577,36 @@ pub fn run_cli(args: Vec<String>) {
 
     if cfg.dry_run {
         let cand_count = closed_lever_candidates(&initial, bounds).len();
-        println!(
-            "tune (dry-run): arch={} chip={} os={} sha={} candidates={} out={}",
-            seed.inventory.model_arch,
-            key.chip_name,
-            key.macos_build,
-            &key.rustymetal_git_sha[..key.rustymetal_git_sha.len().min(12)],
-            cand_count,
-            if cfg.legacy_search { out_path.clone() } else {
-                rustymetal::preflight::autotune::UnifiedProfileStore::default_dir().unwrap_or(out_path.clone())
-            }.display()
-        );
+        let out_dir = if cfg.legacy_search {
+            out_path.clone()
+        } else {
+            rustymetal::preflight::autotune::UnifiedProfileStore::default_dir()
+                .unwrap_or(out_path.clone())
+        };
+        let sha = &key.rustymetal_git_sha[..key.rustymetal_git_sha.len().min(12)];
+        if cfg.as_json {
+            use rustymetal::json::Json;
+            let doc = Json::Object(vec![
+                ("dry_run".into(), Json::Bool(true)),
+                ("arch".into(), Json::String(seed.inventory.model_arch.clone())),
+                ("chip".into(), Json::String(key.chip_name.clone())),
+                ("os".into(), Json::String(key.macos_build.clone())),
+                ("sha".into(), Json::String(sha.to_string())),
+                ("candidates".into(), Json::from_u64(cand_count as u64)),
+                ("out".into(), Json::String(out_dir.display().to_string())),
+            ]);
+            println!("{}", doc.to_json());
+        } else {
+            println!(
+                "tune (dry-run): arch={} chip={} os={} sha={} candidates={} out={}",
+                seed.inventory.model_arch,
+                key.chip_name,
+                key.macos_build,
+                sha,
+                cand_count,
+                out_dir.display()
+            );
+        }
         return;
     }
     if let Err(e) = validate_output_paths(&out_path, &ledger_path) {

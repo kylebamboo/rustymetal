@@ -284,13 +284,7 @@ fn load_model_and_meta(
         }
         let active_bytes = bench_share::compute_gguf_active_bytes(&g, file_bytes);
         let family = g.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
-        let quant = g
-            .get("general.file_type")
-            .and_then(|v| v.as_u64())
-            .and_then(doctor::gguf_file_type_name)
-            .map(String::from)
-            .or_else(|| g.tensors().first().map(|t| t.ty.name()))
-            .unwrap_or_else(|| "UNKNOWN".into());
+        let quant = doctor::resolve_gguf_quant(&g);
         let tok = Tokenizer::from_gguf(&g).map_err(|e| format!("bench: failed loading GGUF tokenizer: {e}"))?;
         let model = g.load_model_with_offload(GgufLoadOptions::default(), offload)
             .map_err(|e| format!("bench: failed loading GGUF model: {e}"))?;

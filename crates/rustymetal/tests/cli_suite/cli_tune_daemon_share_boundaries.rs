@@ -122,6 +122,24 @@ fn tune_cli_refuses_unsafe_outputs_before_loading_weights() {
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert!(String::from_utf8_lossy(&result.stdout).contains("tune (dry-run): arch=llama"));
     assert!(!parent.parent().unwrap().exists());
+
+    let json_res = isolated_cli(&root)
+        .args(["tune", "--dry-run", "--json", "--model"])
+        .arg(&model)
+        .arg("--out")
+        .arg(&out)
+        .arg("--ledger")
+        .arg(&ledger)
+        .output()
+        .unwrap();
+    assert!(json_res.status.success(), "{}", String::from_utf8_lossy(&json_res.stderr));
+    use rustymetal::json::Json;
+    let parsed = rustymetal::json::parse(&String::from_utf8_lossy(&json_res.stdout)).expect("tune --dry-run --json must emit valid JSON");
+    assert_eq!(parsed.get("dry_run").and_then(Json::as_bool), Some(true));
+    assert_eq!(parsed.get("arch").and_then(Json::as_str), Some("llama"));
+    assert!(parsed.get("candidates").and_then(Json::as_u64).unwrap_or(0) > 0);
+    assert_eq!(parsed.get("out").and_then(Json::as_str), Some(out.to_str().unwrap()));
+    assert!(!parent.parent().unwrap().exists());
 }
 
 #[test]

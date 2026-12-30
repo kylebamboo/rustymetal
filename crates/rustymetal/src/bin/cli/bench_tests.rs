@@ -10,7 +10,35 @@ fn gguf_file_type_lookup_maps_presets_before_tensor_fallback() {
     assert_eq!(doctor::gguf_file_type_name(37), Some("TQ2_0"));
     assert_eq!(doctor::gguf_file_type_name(38), Some("MXFP4_MOE"));
     assert_eq!(doctor::gguf_file_type_name(39), Some("NVFP4"));
+    assert_eq!(doctor::gguf_file_type_name(40), Some("Q1_0"));
+    assert_eq!(doctor::gguf_file_type_name(41), Some("Q2_0"));
     assert_eq!(doctor::gguf_file_type_name(999), None);
+}
+
+#[test]
+fn resolve_gguf_quant_maps_q1_0_and_never_falls_back_unknown_file_type_to_f32() {
+    use rustymetal::gguf::{GgmlType, Gguf, Value};
+    use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+
+    let dir = std::env::temp_dir().join(format!("rmx-bench-quant-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    for (ft, want) in [(40u32, "Q1_0"), (41u32, "Q2_0"), (999u32, "unknown(999)")] {
+        let p = dir.join(format!("ft-{ft}.gguf"));
+        let md = [
+            ("general.architecture".to_string(), Value::String("llama".into())),
+            ("general.file_type".into(), Value::U32(ft)),
+        ];
+        // First tensor is a 1D F32 norm (matching real low-bit GGUFs like qwen3.5-0.8b-q1_0.gguf).
+        let spec = TensorSpec { name: "output_norm.weight".into(), ty: GgmlType::F32, dims: vec![4] };
+        let mut w = GgufWriter::new(fs::File::create(&p).unwrap(), &md, vec![spec]).unwrap();
+        w.write_tensor(&[0u8; 16]).unwrap();
+        w.finish().unwrap();
+        let g = Gguf::open_header_only(&p, Device::Cpu).unwrap();
+        assert_eq!(doctor::resolve_gguf_quant(&g), want);
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

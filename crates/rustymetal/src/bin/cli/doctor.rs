@@ -189,8 +189,30 @@ pub(crate) fn gguf_file_type_name(ft: u64) -> Option<&'static str> {
         37 => Some("TQ2_0"),
         38 => Some("MXFP4_MOE"),
         39 => Some("NVFP4"),
+        40 => Some("Q1_0"),
+        41 => Some("Q2_0"),
         _ => None,
     }
+}
+
+/// Resolve a GGUF checkpoint's quantisation label without falling back to a 1D `F32` norm weight.
+///
+/// Known `general.file_type` presets return their canonical name; unknown numeric IDs return
+/// `"unknown(<id>)"` so unmapped sub-2-bit formats are never bucketed under `"F32"`.
+pub(crate) fn resolve_gguf_quant(g: &Gguf) -> String {
+    if let Some(ft) = g.get("general.file_type").and_then(|v| v.as_u64()) {
+        return gguf_file_type_name(ft)
+            .map(String::from)
+            .unwrap_or_else(|| format!("unknown({ft})"));
+    }
+    use rustymetal::gguf::GgmlType;
+    g.tensors()
+        .iter()
+        .find(|t| t.dims.len() >= 2 && !matches!(t.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16))
+        .or_else(|| g.tensors().iter().find(|t| t.dims.len() >= 2))
+        .or_else(|| g.tensors().first())
+        .map(|t| t.ty.name())
+        .unwrap_or_else(|| "UNKNOWN".into())
 }
 
 /// Inspect a single GGUF path header-only (`Gguf::open_header_only`).
@@ -213,12 +235,11 @@ pub fn inspect_gguf_header_only(path: &Path, facts: &preflight::Facts) -> LocalM
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .unwrap_or(fallback_name);
-            let quant = g
-                .get("general.file_type")
-                .and_then(|v| v.as_u64())
-                .and_then(gguf_file_type_name)
-                .map(String::from)
-                .or_else(|| g.tensors().first().map(|t| t.ty.name().to_string()));
+            let quant = if g.get("general.file_type").is_none() && g.tensors().is_empty() {
+                None
+            } else {
+                Some(resolve_gguf_quant(&g))
+            };
             let context_length = arch.as_deref().and_then(|a| {
                 g.get(&format!("{a}.context_length"))
                     .and_then(|v| v.as_u64())
