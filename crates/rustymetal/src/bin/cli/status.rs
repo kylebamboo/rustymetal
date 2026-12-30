@@ -109,16 +109,21 @@ where
 }
 
 fn discover_managed_pid() -> Option<i32> {
-    let state_base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|h| h.join(".local").join("state"))
-        })?;
-    let pid_file = state_base.join("rustymetal").join("serve.pid");
+    let state_dir = if cfg!(windows) {
+        crate::cli::daemon::optional_state_dir()?
+    } else {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|d| d.join("rustymetal"))
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|h| h.join(".local").join("state").join("rustymetal"))
+            })?
+    };
+    let pid_file = state_dir.join("serve.pid");
     let text = fs::read_to_string(pid_file).ok()?;
     text.trim().parse::<i32>().ok().filter(|&p| p > 0)
 }

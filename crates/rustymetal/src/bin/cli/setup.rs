@@ -371,7 +371,7 @@ pub fn run_cli(args: Vec<String>) {
         i += 1;
     }
 
-    let cfg_path = config::config_path();
+    let cfg_path = config::try_config_path().unwrap_or_else(|e| fail(&e));
     let resolved = config::load_resolved(&CliOverrides {
         host: host_ov,
         port: port_ov,

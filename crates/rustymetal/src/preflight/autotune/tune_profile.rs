@@ -210,39 +210,26 @@ pub fn format_skip_notice(reason: TuneProfileBypassReason) -> String {
     format!("serve: skipping tune_profile.json ({}); using default static T1", reason.as_str())
 }
 
-fn windows_local_app_data_root() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
-        {
-            return Some(local);
-        }
-        std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
-            .map(|p| p.join("AppData").join("Local"))
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
-}
-
 /// Pure resolver for the default `tune_profile.json` path.
+///
+/// On Windows, requires an absolute path for `XDG_CACHE_HOME`, `HOME`, or `LocalAppData`
+/// and returns `None` when none is available (never falling back to CWD).
 pub fn default_tune_profile_path_from(
+    windows: bool,
     xdg_cache_home: Option<&Path>,
     home: Option<&Path>,
     windows_local_app_data: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_cache_home.filter(|p| !p.as_os_str().is_empty()) {
+    let valid = |p: &Path| !p.as_os_str().is_empty() && (!windows || p.is_absolute());
+    if let Some(xdg) = xdg_cache_home.filter(|p| valid(p)) {
         return Some(xdg.join("rustymetal").join("tune_profile.json"));
     }
-    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(h) = home.filter(|p| valid(p)) {
         return Some(h.join(".cache").join("rustymetal").join("tune_profile.json"));
     }
-    if let Some(local) = windows_local_app_data.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) {
+    if windows
+        && let Some(local) = windows_local_app_data.filter(|p| valid(p))
+    {
         return Some(local.join("rustymetal").join("cache").join("tune_profile.json"));
     }
     None
@@ -257,8 +244,13 @@ pub fn default_tune_profile_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty());
-    let local = windows_local_app_data_root();
-    default_tune_profile_path_from(xdg.as_deref(), home.as_deref(), local.as_deref())
+    let local = kernels::metal::sys::fs::windows_local_app_data_root();
+    default_tune_profile_path_from(
+        cfg!(windows),
+        xdg.as_deref(),
+        home.as_deref(),
+        local.as_deref(),
+    )
 }
 
 /// Bucket the effective wired memory in GiB, with 0 reserved for unknown hosts.

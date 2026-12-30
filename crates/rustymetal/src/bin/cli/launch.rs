@@ -108,11 +108,18 @@ pub struct DisconnectRecord {
     pub forced: bool,
 }
 
-pub fn backups_dir() -> PathBuf {
-    daemon::state_dir().join("backups")
+pub fn optional_backups_dir() -> Option<PathBuf> {
+    daemon::optional_state_dir().map(|d| d.join("backups"))
+}
+
+pub fn try_backups_dir() -> Result<PathBuf, String> {
+    daemon::try_state_dir().map(|d| d.join("backups"))
 }
 
 fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
+    if cfg!(windows) && !dir.is_absolute() {
+        return Err(format!("launch: refusing relative backup directory on Windows: {}", dir.display()));
+    }
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(format!("launch: unsafe directory {}", dir.display()));
@@ -393,7 +400,9 @@ fn env_path(key: &str) -> Option<PathBuf> {
 
 fn run_list(as_json: bool) {
     let (xdg, home) = (env_path("XDG_CONFIG_HOME"), env_path("HOME"));
-    let manifest = load_manifest(&backups_dir()).unwrap_or_default();
+    let manifest = optional_backups_dir()
+        .and_then(|b| load_manifest(&b).ok())
+        .unwrap_or_default();
     if as_json {
         let items: Vec<Json> = AGENTS
             .iter()
@@ -505,8 +514,13 @@ pub fn run_cli(args: Vec<String>) {
             let cfg_dir = cfg_dir_ov
                 .or_else(|| launch_agents::default_config_dir(agent.id, xdg.as_deref(), home.as_deref()))
                 .unwrap_or_else(|| fail("launch", "cannot determine config directory"));
+            let backups = if dry_run {
+                PathBuf::new()
+            } else {
+                try_backups_dir().unwrap_or_else(|e| fail("launch", &e))
+            };
             let res = apply_config_launch(
-                agent.id, &cfg_dir, agent.config_filename.unwrap_or("config.json"), &backups_dir(),
+                agent.id, &cfg_dir, agent.config_filename.unwrap_or("config.json"), &backups,
                 &resolved.host, resolved.port, &model_alias, resolved.api_key.as_deref(), dry_run,
             )
             .unwrap_or_else(|e| fail("launch", &e));
@@ -543,7 +557,8 @@ pub fn run_disconnect_cli(args: Vec<String>) {
         }
     }
     if all && tool_filter.is_some() { usage(DISCONNECT_USAGE); }
-    let records = disconnect_entries(&backups_dir(), tool_filter.as_deref(), force)
+    let backups = try_backups_dir().unwrap_or_else(|e| fail("disconnect", &e));
+    let records = disconnect_entries(&backups, tool_filter.as_deref(), force)
         .unwrap_or_else(|e| fail("disconnect", &e));
     if as_json {
         let items: Vec<Json> = records

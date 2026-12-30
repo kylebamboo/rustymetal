@@ -437,59 +437,87 @@ mod windows_cli_tests {
         let abs_local = dir.0.as_path();
         assert!(abs_local.is_absolute());
 
-        // When neither XDG_* nor HOME is set, absolute LocalAppData anchors config, state, and cache.
+        // When neither XDG_* nor HOME is set on Windows, absolute LocalAppData anchors
+        // config, daemon state/backups, and tune cache.
         assert_eq!(
-            config::config_path_from_with_local_app_data(None, None, Some(abs_local)),
-            abs_local.join("rustymetal").join("config").join("config.json")
+            config::resolve_config_path_from(true, None, None, Some(abs_local)),
+            Some(abs_local.join("rustymetal").join("config").join("config.json"))
         );
         assert_eq!(
-            daemon::state_dir_from_with_local_app_data(None, None, Some(abs_local)),
-            abs_local.join("rustymetal").join("state")
+            daemon::resolve_state_dir_from(true, None, None, Some(abs_local)),
+            Some(abs_local.join("rustymetal").join("state"))
         );
         assert_eq!(
-            default_tune_profile_path_from(None, None, Some(abs_local)),
+            default_tune_profile_path_from(true, None, None, Some(abs_local)),
             Some(abs_local.join("rustymetal").join("cache").join("tune_profile.json"))
         );
 
-        // Relative LocalAppData must be refused (never fall into CWD via relative env var).
+        // Scrubbed or relative Windows env must NEVER fall back to CWD (.config / .local).
         let rel = Path::new("relative-local-appdata");
-        assert_eq!(default_tune_profile_path_from(None, None, Some(rel)), None);
-        assert_eq!(
-            config::config_path_from_with_local_app_data(None, None, Some(rel)),
-            PathBuf::from(".config").join("rustymetal").join("config.json")
-        );
-        assert_eq!(
-            daemon::state_dir_from_with_local_app_data(None, None, Some(rel)),
-            PathBuf::from(".local").join("state").join("rustymetal")
-        );
+        for (xdg, home, local) in [
+            (None, None, None),
+            (None, None, Some(rel)),
+            (Some(rel), None, None),
+            (None, Some(rel), None),
+            (Some(Path::new("")), Some(Path::new("")), Some(Path::new(""))),
+        ] {
+            assert_eq!(config::resolve_config_path_from(true, xdg, home, local), None);
+            assert_eq!(daemon::resolve_state_dir_from(true, xdg, home, local), None);
+            assert_eq!(default_tune_profile_path_from(true, xdg, home, local), None);
+        }
 
-        // Explicit XDG_* and HOME overrides retain precedence over LocalAppData.
+        // Read-only config load treats an unresolved Windows config path (`None`) as absent
+        // instead of reading a CWD `.config/rustymetal/config.json`.
+        let resolved = config::load_resolved_with_path(
+            None,
+            &config::EnvOverrides::default(),
+            &config::CliOverrides::default(),
+        )
+        .unwrap_or_else(|e| panic!("load_resolved_with_path(None): {e}"));
+        assert_eq!(resolved.host, config::DEFAULT_HOST);
+        assert_eq!(resolved.port, config::DEFAULT_PORT);
+        assert_eq!(resolved.api_key, None);
+
+        // Unix defaults remain unchanged when XDG_* and HOME are unset.
+        assert_eq!(
+            config::resolve_config_path_from(false, None, None, None),
+            Some(PathBuf::from(".config").join("rustymetal").join("config.json"))
+        );
+        assert_eq!(
+            daemon::resolve_state_dir_from(false, None, None, None),
+            Some(PathBuf::from(".local").join("state").join("rustymetal"))
+        );
+        assert_eq!(default_tune_profile_path_from(false, None, None, Some(abs_local)), None);
+
+        // Explicit absolute XDG_* and HOME overrides retain precedence over LocalAppData.
         let xdg = dir.0.join("xdg");
         let home = dir.0.join("home");
-        assert_eq!(
-            config::config_path_from_with_local_app_data(Some(&xdg), Some(&home), Some(abs_local)),
-            xdg.join("rustymetal").join("config.json")
-        );
-        assert_eq!(
-            config::config_path_from_with_local_app_data(None, Some(&home), Some(abs_local)),
-            home.join(".config").join("rustymetal").join("config.json")
-        );
-        assert_eq!(
-            daemon::state_dir_from_with_local_app_data(Some(&xdg), Some(&home), Some(abs_local)),
-            xdg.join("rustymetal")
-        );
-        assert_eq!(
-            daemon::state_dir_from_with_local_app_data(None, Some(&home), Some(abs_local)),
-            home.join(".local").join("state").join("rustymetal")
-        );
-        assert_eq!(
-            default_tune_profile_path_from(Some(&xdg), Some(&home), Some(abs_local)),
-            Some(xdg.join("rustymetal").join("tune_profile.json"))
-        );
-        assert_eq!(
-            default_tune_profile_path_from(None, Some(&home), Some(abs_local)),
-            Some(home.join(".cache").join("rustymetal").join("tune_profile.json"))
-        );
+        for windows in [false, true] {
+            assert_eq!(
+                config::resolve_config_path_from(windows, Some(&xdg), Some(&home), Some(abs_local)),
+                Some(xdg.join("rustymetal").join("config.json"))
+            );
+            assert_eq!(
+                config::resolve_config_path_from(windows, None, Some(&home), Some(abs_local)),
+                Some(home.join(".config").join("rustymetal").join("config.json"))
+            );
+            assert_eq!(
+                daemon::resolve_state_dir_from(windows, Some(&xdg), Some(&home), Some(abs_local)),
+                Some(xdg.join("rustymetal"))
+            );
+            assert_eq!(
+                daemon::resolve_state_dir_from(windows, None, Some(&home), Some(abs_local)),
+                Some(home.join(".local").join("state").join("rustymetal"))
+            );
+            assert_eq!(
+                default_tune_profile_path_from(windows, Some(&xdg), Some(&home), Some(abs_local)),
+                Some(xdg.join("rustymetal").join("tune_profile.json"))
+            );
+            assert_eq!(
+                default_tune_profile_path_from(windows, None, Some(&home), Some(abs_local)),
+                Some(home.join(".cache").join("rustymetal").join("tune_profile.json"))
+            );
+        }
     }
 
     #[test]
@@ -522,15 +550,41 @@ mod windows_cli_tests {
         assert!(curl::resolve_curl_bin_from(true, None, |_| true).is_err());
         assert!(curl::resolve_curl_bin_from(true, Some(Path::new("System32")), |_| true).is_err());
 
-        // Plan JSON matches resolve_curl_bin_for_plan.
+        // Plan JSON surfaces the shared resolution result verbatim (both available and unavailable).
         let plan = models::prepare_pull_plan("qwen3-8b", sys_dir, None, None)
             .unwrap_or_else(|e| panic!("plan: {e}"));
-        let js = models::render_pull_plan_json(&plan, true);
-        let parsed = json::parse(&js).unwrap_or_else(|e| panic!("json: {e}"));
+        let ok_js = models::render_pull_plan_json_with_curl(&plan, true, Ok(fake_curl.as_path()));
+        let ok_parsed = json::parse(&ok_js).unwrap_or_else(|e| panic!("ok json: {e}"));
         assert_eq!(
-            parsed.get("curl_bin").and_then(Json::as_str),
-            Some(curl::resolve_curl_bin_for_plan().as_str())
+            ok_parsed.get("curl_bin").and_then(Json::as_str),
+            Some(fake_curl.display().to_string().as_str())
         );
+        assert_eq!(ok_parsed.get("curl_available").and_then(Json::as_bool), Some(true));
+        assert!(ok_parsed.get("curl_error").is_some_and(Json::is_null));
+
+        let err_js = models::render_pull_plan_json_with_curl(&plan, true, Err(missing.message()));
+        let err_parsed = json::parse(&err_js).unwrap_or_else(|e| panic!("err json: {e}"));
+        assert!(err_parsed.get("curl_bin").is_some_and(Json::is_null));
+        assert_eq!(err_parsed.get("curl_available").and_then(Json::as_bool), Some(false));
+        assert_eq!(err_parsed.get("curl_error").and_then(Json::as_str), Some(missing.message()));
+
+        let live_js = models::render_pull_plan_json(&plan, true);
+        let live_parsed = json::parse(&live_js).unwrap_or_else(|e| panic!("live json: {e}"));
+        match curl::resolve_curl_bin() {
+            Ok(p) => {
+                assert_eq!(
+                    live_parsed.get("curl_bin").and_then(Json::as_str),
+                    Some(p.display().to_string().as_str())
+                );
+                assert_eq!(live_parsed.get("curl_available").and_then(Json::as_bool), Some(true));
+                assert!(live_parsed.get("curl_error").is_some_and(Json::is_null));
+            }
+            Err(e) => {
+                assert!(live_parsed.get("curl_bin").is_some_and(Json::is_null));
+                assert_eq!(live_parsed.get("curl_available").and_then(Json::as_bool), Some(false));
+                assert_eq!(live_parsed.get("curl_error").and_then(Json::as_str), Some(e.message()));
+            }
+        }
     }
 
     #[test]

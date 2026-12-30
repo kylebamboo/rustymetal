@@ -17,7 +17,8 @@ pub use win_fs::{
 pub(crate) use win_fs::{
     ensure_writable_windows, file_id_windows, file_stamp_windows, open_nofollow_windows,
     open_read_disk_windows, path_file_id_follow_windows, path_file_id_nofollow_windows,
-    path_file_stamp_windows, sync_dir_handle_windows, sync_dir_windows,
+    path_file_stamp_windows, reopen_for_positional_io_windows, sync_dir_handle_windows,
+    sync_dir_windows,
 };
 
 use crate::win32_abi::{

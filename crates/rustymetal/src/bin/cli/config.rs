@@ -2,7 +2,9 @@
 //! `schema_version: 1` validation, `0o700`/`0o600` atomic writes, `api_key` masking, and
 //! deterministic precedence (`CLI > RUSTYMETAL_* > config.json > defaults`).
 
-use kernels::metal::sys::fs::{OpenNofollowOptions, create_dir_private, set_file_mode, set_mode};
+use kernels::metal::sys::fs::{
+    OpenNofollowOptions, create_dir_private, set_file_mode, set_mode, windows_local_app_data_root,
+};
 use rustymetal::json::{self, Json};
 use std::fs;
 use std::io::Write;
@@ -84,31 +86,38 @@ pub struct ResolvedConfig {
     pub api_key: Option<String>,
 }
 
-/// Per-user absolute `%LOCALAPPDATA%` root on Windows (`None` on Unix).
-/// Falls back to `%USERPROFILE%\AppData\Local` when `LOCALAPPDATA` is unset.
-pub(crate) fn windows_local_app_data_root() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
-        {
-            return Some(local);
-        }
-        std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
-            .map(|p| p.join("AppData").join("Local"))
+/// Explicit error returned on Windows when no absolute per-user config directory can be resolved.
+pub const WINDOWS_CONFIG_PATH_ERR: &str = "config: cannot determine per-user config directory on Windows (set LOCALAPPDATA, USERPROFILE, XDG_CONFIG_HOME, or HOME to an absolute path)";
+
+/// Pure resolver for `config.json`.
+///
+/// Preserves `XDG_CONFIG_HOME > HOME` overrides and Unix defaults unchanged. On Windows, falls
+/// back to absolute `%LOCALAPPDATA%\rustymetal\config\config.json` and returns `None` (never a
+/// CWD-relative path) when no absolute per-user root is available.
+pub fn resolve_config_path_from(
+    windows: bool,
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+    windows_local_app_data: Option<&Path>,
+) -> Option<PathBuf> {
+    let valid = |p: &Path| !p.as_os_str().is_empty() && (!windows || p.is_absolute());
+    if let Some(xdg) = xdg_config_home.filter(|p| valid(p)) {
+        return Some(xdg.join("rustymetal").join("config.json"));
     }
-    #[cfg(not(windows))]
-    {
-        None
+    if let Some(h) = home.filter(|p| valid(p)) {
+        return Some(h.join(".config").join("rustymetal").join("config.json"));
     }
+    if windows {
+        return windows_local_app_data
+            .filter(|p| valid(p))
+            .map(|local| local.join("rustymetal").join("config").join("config.json"));
+    }
+    Some(PathBuf::from(".config").join("rustymetal").join("config.json"))
 }
 
-/// Default config path: `$XDG_CONFIG_HOME/rustymetal/config.json`, `$HOME/.config/rustymetal/config.json`,
-/// or `%LOCALAPPDATA%\rustymetal\config\config.json` on Windows when neither is set.
-pub fn config_path() -> PathBuf {
+/// Optional config path for read-only callers (`None` on Windows when no absolute per-user root
+/// is available, treating config as absent rather than reading CWD).
+pub fn optional_config_path() -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty());
@@ -116,29 +125,18 @@ pub fn config_path() -> PathBuf {
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty());
     let local = windows_local_app_data_root();
-    config_path_from_with_local_app_data(xdg.as_deref(), home.as_deref(), local.as_deref())
+    resolve_config_path_from(cfg!(windows), xdg.as_deref(), home.as_deref(), local.as_deref())
+}
+
+/// Resolve `config.json` path, failing closed on Windows when no absolute per-user root exists.
+pub fn try_config_path() -> Result<PathBuf, String> {
+    optional_config_path().ok_or_else(|| WINDOWS_CONFIG_PATH_ERR.to_string())
 }
 
 #[cfg(test)]
 pub fn config_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> PathBuf {
-    config_path_from_with_local_app_data(xdg_config_home, home, None)
-}
-
-pub fn config_path_from_with_local_app_data(
-    xdg_config_home: Option<&Path>,
-    home: Option<&Path>,
-    windows_local_app_data: Option<&Path>,
-) -> PathBuf {
-    if let Some(xdg) = xdg_config_home.filter(|p| !p.as_os_str().is_empty()) {
-        return xdg.join("rustymetal").join("config.json");
-    }
-    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
-        return h.join(".config").join("rustymetal").join("config.json");
-    }
-    if let Some(local) = windows_local_app_data.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) {
-        return local.join("rustymetal").join("config").join("config.json");
-    }
-    PathBuf::from(".config").join("rustymetal").join("config.json")
+    resolve_config_path_from(false, xdg_config_home, home, None)
+        .unwrap_or_else(|| PathBuf::from(".config").join("rustymetal").join("config.json"))
 }
 
 /// Default models directory (`$HOME/models`).
@@ -339,12 +337,25 @@ fn explicit_cli_port_skips_invalid_environment_port() {
     }
 }
 
+/// Load `config.json` (treating an unresolved `None` path as absent without reading CWD)
+/// and resolve with `env` + `cli` overrides.
+pub fn load_resolved_with_path(
+    path: Option<&Path>,
+    env: &EnvOverrides,
+    cli: &CliOverrides,
+) -> Result<ResolvedConfig, String> {
+    let file = match path {
+        Some(p) => load_config_from(p)?,
+        None => None,
+    };
+    resolve_with(file.as_ref(), env, cli)
+}
+
 /// Load `config.json` and resolve with process env + CLI overrides.
 pub fn load_resolved(cli: &CliOverrides) -> Result<ResolvedConfig, String> {
-    let path = config_path();
-    let file = load_config_from(&path)?;
+    let path = optional_config_path();
     let env = read_env();
-    resolve_with(file.as_ref(), &env, cli)
+    load_resolved_with_path(path.as_deref(), &env, cli)
 }
 
 /// Format `ConfigFile` as pretty JSON with `schema_version: 1`.
@@ -383,6 +394,12 @@ pub fn format_config_json(cfg: &ConfigFile) -> String {
 /// Atomically save `cfg` to `path`: ensures parent dir `0o700`, writes `.config.json.tmp.<pid>`
 /// with `mode(0o600)` + `create_new(true)` + `sync_all()`, then atomically renames into place.
 pub fn save_config_to(path: &Path, cfg: &ConfigFile) -> Result<(), String> {
+    if cfg!(windows) && !path.is_absolute() {
+        return Err(format!(
+            "config: refusing relative config path on Windows: {}",
+            path.display()
+        ));
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -434,10 +451,18 @@ pub fn save_config_to(path: &Path, cfg: &ConfigFile) -> Result<(), String> {
 }
 
 /// Render resolved config as a masked JSON object (never exposes plaintext `api_key`).
+#[cfg(test)]
 pub fn render_resolved_json(cfg: &ResolvedConfig, path: &Path) -> String {
+    render_resolved_json_opt(cfg, Some(path))
+}
+
+fn render_resolved_json_opt(cfg: &ResolvedConfig, path: Option<&Path>) -> String {
     let fields = vec![
         ("schema_version".into(), Json::from_u64(SCHEMA_VERSION)),
-        ("path".into(), Json::String(path.display().to_string())),
+        (
+            "path".into(),
+            path.map_or(Json::Null, |p| Json::String(p.display().to_string())),
+        ),
         ("host".into(), Json::String(cfg.host.clone())),
         ("port".into(), Json::from_u64(u64::from(cfg.port))),
         ("models_dir".into(), Json::String(cfg.models_dir.display().to_string())),
@@ -455,12 +480,18 @@ pub fn render_resolved_json(cfg: &ResolvedConfig, path: &Path) -> String {
 }
 
 /// Render resolved config as human-readable lines (never exposes plaintext `api_key`).
+#[cfg(test)]
 pub fn render_resolved_text(cfg: &ResolvedConfig, path: &Path) -> String {
+    render_resolved_text_opt(cfg, Some(path))
+}
+
+fn render_resolved_text_opt(cfg: &ResolvedConfig, path: Option<&Path>) -> String {
+    let path_str = path.map_or_else(|| "(unavailable)".to_string(), |p| p.display().to_string());
     let default_model = cfg.default_model.as_deref().unwrap_or("(unset)");
     let api_key = mask_api_key(cfg.api_key.as_deref()).unwrap_or("(unset)");
     format!(
         "path:          {}\nhost:          {}\nport:          {}\nmodels_dir:    {}\ndefault_model: {}\napi_key:       {}\n",
-        path.display(),
+        path_str,
         cfg.host,
         cfg.port,
         cfg.models_dir.display(),
@@ -488,16 +519,16 @@ pub fn run_cli(args: Vec<String>) {
         println!("{HELP}");
         return;
     }
-    let path = config_path();
+    let opt_path = optional_config_path();
     let Some(first) = args.first().map(String::as_str) else {
         let cfg = load_resolved(&CliOverrides::default()).unwrap_or_else(|e| fail(&e));
-        print!("{}", render_resolved_text(&cfg, &path));
+        print!("{}", render_resolved_text_opt(&cfg, opt_path.as_deref()));
         return;
     };
     match first {
         "--json" if args.len() == 1 => {
             let cfg = load_resolved(&CliOverrides::default()).unwrap_or_else(|e| fail(&e));
-            println!("{}", render_resolved_json(&cfg, &path));
+            println!("{}", render_resolved_json_opt(&cfg, opt_path.as_deref()));
         }
         "show" => {
             let mut as_json = false;
@@ -509,15 +540,16 @@ pub fn run_cli(args: Vec<String>) {
             }
             let cfg = load_resolved(&CliOverrides::default()).unwrap_or_else(|e| fail(&e));
             if as_json {
-                println!("{}", render_resolved_json(&cfg, &path));
+                println!("{}", render_resolved_json_opt(&cfg, opt_path.as_deref()));
             } else {
-                print!("{}", render_resolved_text(&cfg, &path));
+                print!("{}", render_resolved_text_opt(&cfg, opt_path.as_deref()));
             }
         }
         "path" => {
             if args.len() != 1 {
                 usage();
             }
+            let path = try_config_path().unwrap_or_else(|e| fail(&e));
             println!("{}", path.display());
         }
         "get" => {
@@ -534,13 +566,16 @@ pub fn run_cli(args: Vec<String>) {
             }
             let Some(k) = key else { usage() };
             let cfg = load_resolved(&CliOverrides::default()).unwrap_or_else(|e| fail(&e));
+            let path_display = opt_path
+                .as_ref()
+                .map_or_else(|| "(unresolved config path)".to_string(), |p| p.display().to_string());
             let val: Option<String> = match k {
                 "host" => Some(cfg.host),
                 "port" => Some(cfg.port.to_string()),
                 "models_dir" => Some(cfg.models_dir.display().to_string()),
                 "default_model" => cfg.default_model,
                 "api_key" => mask_api_key(cfg.api_key.as_deref()).map(String::from),
-                _ => fail(&format!("config: unknown key \"{k}\" in {}", path.display())),
+                _ => fail(&format!("config: unknown key \"{k}\" in {path_display}")),
             };
             if as_json {
                 let jv = val.map_or(Json::Null, Json::String);
@@ -553,6 +588,7 @@ pub fn run_cli(args: Vec<String>) {
             if args.len() != 3 {
                 usage();
             }
+            let path = try_config_path().unwrap_or_else(|e| fail(&e));
             let k = args[1].as_str();
             let v = args[2].as_str();
             let mut file = load_config_from(&path)
@@ -586,6 +622,7 @@ pub fn run_cli(args: Vec<String>) {
             if args.len() != 2 {
                 usage();
             }
+            let path = try_config_path().unwrap_or_else(|e| fail(&e));
             let k = args[1].as_str();
             let mut file = load_config_from(&path)
                 .unwrap_or_else(|e| fail(&e))

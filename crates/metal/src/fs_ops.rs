@@ -1,8 +1,8 @@
 //! Cross-platform safe filesystem helpers (`crates/metal::sys::fs`).
 //!
 //! Confines all OS-specific file opening (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`),
-//! cursor-preserving positional I/O (`read_at`/`write_at` on Unix; cursor-saved
-//! `seek_read`/`seek_write` on Windows), file identity (`FileId` /
+//! cursor-independent positional I/O (`read_at`/`write_at` on Unix; independent `ReOpenFile`
+//! `seek_read`/`seek_write` handles on Windows), file identity (`FileId` /
 //! `FileStamp`), directory fsync (`sync_dir`), permissions, and mapped-file overwrite error
 //! formatting inside `crates/metal` so `crates/rustymetal` stays `#![deny(unsafe_code)]` with
 //! zero `std::os::{unix,fd}` imports in production code.
@@ -332,38 +332,6 @@ pub fn path_file_stamp(path: &Path) -> io::Result<FileStamp> {
     }
 }
 
-#[cfg(windows)]
-struct CursorRestoreGuard<'a> {
-    file: &'a File,
-    saved: u64,
-}
-
-#[cfg(windows)]
-impl<'a> CursorRestoreGuard<'a> {
-    fn save(file: &'a File) -> io::Result<Self> {
-        use std::io::Seek;
-        let saved = (&*file).stream_position()?;
-        Ok(Self { file, saved })
-    }
-
-    fn restore(self) -> io::Result<()> {
-        use std::io::{Seek, SeekFrom};
-        let file = self.file;
-        let saved = self.saved;
-        core::mem::forget(self);
-        (&*file).seek(SeekFrom::Start(saved))?;
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-impl Drop for CursorRestoreGuard<'_> {
-    fn drop(&mut self) {
-        use std::io::{Seek, SeekFrom};
-        let _ = (&*self.file).seek(SeekFrom::Start(self.saved));
-    }
-}
-
 fn read_at_raw(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     let take = buf.len().min(MAX_IO_CHUNK);
     #[cfg(unix)]
@@ -392,23 +360,15 @@ fn write_at_raw(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
     }
 }
 
-/// Single positional read at `offset` (capped at `1 GiB`), preserving the handle cursor.
+/// Single positional read at `offset` (capped at `1 GiB`), never mutating the caller handle cursor.
 pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     if buf.is_empty() {
         return Ok(0);
     }
     #[cfg(windows)]
     {
-        let guard = CursorRestoreGuard::save(file)?;
-        let res = read_at_raw(file, buf, offset);
-        let restore = guard.restore();
-        match res {
-            Ok(n) => {
-                restore?;
-                Ok(n)
-            }
-            Err(e) => Err(e),
-        }
+        let independent = crate::sys::reopen_for_positional_io_windows(file, false)?;
+        read_at_raw(&independent, buf, offset)
     }
     #[cfg(unix)]
     {
@@ -416,23 +376,15 @@ pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     }
 }
 
-/// Single positional write at `offset` (capped at `1 GiB`), preserving the handle cursor.
+/// Single positional write at `offset` (capped at `1 GiB`), never mutating the caller handle cursor.
 pub fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
     if buf.is_empty() {
         return Ok(0);
     }
     #[cfg(windows)]
     {
-        let guard = CursorRestoreGuard::save(file)?;
-        let res = write_at_raw(file, buf, offset);
-        let restore = guard.restore();
-        match res {
-            Ok(n) => {
-                restore?;
-                Ok(n)
-            }
-            Err(e) => Err(e),
-        }
+        let independent = crate::sys::reopen_for_positional_io_windows(file, true)?;
+        write_at_raw(&independent, buf, offset)
     }
     #[cfg(unix)]
     {
@@ -464,23 +416,15 @@ fn read_exact_at_loop(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::R
 }
 
 /// Positional read of exactly `buf.len()` bytes starting at `offset` in `<= 1 GiB` chunks,
-/// preserving the handle cursor.
+/// never mutating the caller handle cursor.
 pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     if buf.is_empty() {
         return Ok(());
     }
     #[cfg(windows)]
     {
-        let guard = CursorRestoreGuard::save(file)?;
-        let res = read_exact_at_loop(file, buf, offset);
-        let restore = guard.restore();
-        match res {
-            Ok(()) => {
-                restore?;
-                Ok(())
-            }
-            Err(e) => Err(e),
-        }
+        let independent = crate::sys::reopen_for_positional_io_windows(file, false)?;
+        read_exact_at_loop(&independent, buf, offset)
     }
     #[cfg(unix)]
     {
@@ -512,23 +456,15 @@ fn write_all_at_loop(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result
 }
 
 /// Positional write of all `buf` bytes starting at `offset` in `<= 1 GiB` chunks,
-/// preserving the handle cursor.
+/// never mutating the caller handle cursor.
 pub fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     if buf.is_empty() {
         return Ok(());
     }
     #[cfg(windows)]
     {
-        let guard = CursorRestoreGuard::save(file)?;
-        let res = write_all_at_loop(file, buf, offset);
-        let restore = guard.restore();
-        match res {
-            Ok(()) => {
-                restore?;
-                Ok(())
-            }
-            Err(e) => Err(e),
-        }
+        let independent = crate::sys::reopen_for_positional_io_windows(file, true)?;
+        write_all_at_loop(&independent, buf, offset)
     }
     #[cfg(unix)]
     {
@@ -673,6 +609,37 @@ pub fn system_directory() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     {
         crate::sys::system_directory_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Resolve an absolute Windows per-user LocalAppData root from `LOCALAPPDATA` or `USERPROFILE`.
+/// Rejects empty or relative paths so callers never fall back into the current working directory.
+pub fn windows_local_app_data_root_from(
+    local_app_data: Option<&Path>,
+    user_profile: Option<&Path>,
+) -> Option<std::path::PathBuf> {
+    if let Some(local) =
+        local_app_data.filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+    {
+        return Some(local.to_path_buf());
+    }
+    user_profile
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .map(|p| p.join("AppData").join("Local"))
+}
+
+/// Shared per-user absolute `%LOCALAPPDATA%` root on Windows (`None` on Unix).
+/// Falls back to `%USERPROFILE%\AppData\Local` when `LOCALAPPDATA` is absent/invalid.
+pub fn windows_local_app_data_root() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+        let profile = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+        windows_local_app_data_root_from(local.as_deref(), profile.as_deref())
     }
     #[cfg(not(windows))]
     {

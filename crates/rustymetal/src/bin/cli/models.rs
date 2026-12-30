@@ -195,8 +195,16 @@ fn opt_str_json(s: Option<&str>) -> Json {
     s.map_or(Json::Null, |v| Json::String(v.to_string()))
 }
 
-pub fn render_pull_plan_json(plan: &PullPlan, dry_run: bool) -> String {
+pub fn render_pull_plan_json_with_curl(
+    plan: &PullPlan,
+    dry_run: bool,
+    curl_res: Result<&Path, &str>,
+) -> String {
     let args = curl::download_args(&plan.url, &plan.part_path, false, plan.send_hf_token);
+    let (curl_bin, curl_available, curl_error) = match curl_res {
+        Ok(p) => (Json::String(p.display().to_string()), Json::Bool(true), Json::Null),
+        Err(e) => (Json::Null, Json::Bool(false), Json::String(e.to_string())),
+    };
     Json::Object(vec![
         ("dry_run".into(), Json::Bool(dry_run)),
         ("catalog_id".into(), opt_str_json(plan.catalog_id.as_deref())),
@@ -207,18 +215,30 @@ pub fn render_pull_plan_json(plan: &PullPlan, dry_run: bool) -> String {
         ("part".into(), Json::String(plan.part_path.display().to_string())),
         ("expected_sha256".into(), opt_str_json(plan.expected_sha256.as_deref())),
         ("send_hf_token".into(), Json::Bool(plan.send_hf_token)),
-        ("curl_bin".into(), Json::String(curl::resolve_curl_bin_for_plan())),
+        ("curl_bin".into(), curl_bin),
+        ("curl_available".into(), curl_available),
+        ("curl_error".into(), curl_error),
         ("curl_args".into(), Json::Array(args.into_iter().map(Json::String).collect())),
     ])
     .to_json()
 }
 
+pub fn render_pull_plan_json(plan: &PullPlan, dry_run: bool) -> String {
+    let resolved = curl::resolve_curl_bin();
+    let res_ref = resolved.as_deref().map_err(CurlError::message);
+    render_pull_plan_json_with_curl(plan, dry_run, res_ref)
+}
+
 fn render_pull_plan_text(plan: &PullPlan) -> String {
     let sha = plan.expected_sha256.as_deref().unwrap_or("(compute only)");
     let auth = if plan.send_hf_token { "yes (stdin --config - to HF host only)" } else { "no" };
+    let curl_line = match curl::resolve_curl_bin() {
+        Ok(p) => p.display().to_string(),
+        Err(e) => format!("unavailable ({})", e.message()),
+    };
     format!(
-        "models pull (dry-run — zero network I/O):\n  url:      {}\n  host:     {} (allowlisted)\n  dest:     {}\n  part:     {}\n  sha256:   {}\n  hf_token: {}\n",
-        plan.url, plan.host, plan.final_path.display(), plan.part_path.display(), sha, auth
+        "models pull (dry-run — zero network I/O):\n  url:      {}\n  host:     {} (allowlisted)\n  dest:     {}\n  part:     {}\n  sha256:   {}\n  hf_token: {}\n  curl:     {}\n",
+        plan.url, plan.host, plan.final_path.display(), plan.part_path.display(), sha, auth, curl_line
     )
 }
 
@@ -607,7 +627,7 @@ fn run_use(args: &[String]) {
     let Some(found) = resolve_local_model(&opts.query, &cfg.models_dir, &facts) else {
         exit_err("models use", &format!("model '{}' not found in {}", opts.query, cfg.models_dir.display()));
     };
-    let cfg_path = config::config_path();
+    let cfg_path = config::try_config_path().unwrap_or_else(|e| exit_err("models use", &e));
     let mut file_cfg = config::load_config_from(&cfg_path)
         .unwrap_or_else(|e| exit_err("models use", &e))
         .unwrap_or_default();

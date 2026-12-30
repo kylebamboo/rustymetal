@@ -31,6 +31,8 @@ pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 pub(crate) const GENERIC_READ: u32 = 0x8000_0000;
 pub(crate) const GENERIC_WRITE: u32 = 0x4000_0000;
+pub(crate) const FILE_READ_DATA: u32 = 0x0000_0001;
+pub(crate) const FILE_WRITE_DATA: u32 = 0x0000_0002;
 pub(crate) const FILE_APPEND_DATA: u32 = 0x0000_0004;
 pub(crate) const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 pub(crate) const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -327,6 +329,18 @@ pub(crate) const fn plan_open_nofollow_windows(
     }
 }
 
+/// Compute Win32 `ReOpenFile` `(desired_access, share_mode, flags)` for cursor-independent
+/// positional I/O on an already-open file handle.
+pub(crate) const fn plan_reopen_positional_io_windows(write: bool) -> (u32, u32, u32) {
+    let access = if write {
+        FILE_WRITE_DATA | SYNCHRONIZE
+    } else {
+        FILE_READ_DATA | SYNCHRONIZE
+    };
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    (access, share, 0)
+}
+
 /// Extract the final executable basename from a Win32 full image path (`QueryFullProcessImageNameW`).
 pub(crate) fn image_path_basename(full_path: &str) -> Option<String> {
     let trimmed = full_path.trim_end_matches(['\0', '\\', '/']);
@@ -515,5 +529,24 @@ mod tests {
         let read_only = plan_open_nofollow_windows(OpenNofollowOptions::new().read(true));
         assert_eq!(read_only.access, FILE_READ_ATTRIBUTES | GENERIC_READ);
         assert_ne!(read_only.flags & FILE_FLAG_BACKUP_SEMANTICS, 0);
+
+        let reopen_read = plan_reopen_positional_io_windows(false);
+        assert_eq!(
+            reopen_read,
+            (
+                FILE_READ_DATA | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                0
+            )
+        );
+        let reopen_write = plan_reopen_positional_io_windows(true);
+        assert_eq!(
+            reopen_write,
+            (
+                FILE_WRITE_DATA | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                0
+            )
+        );
     }
 }

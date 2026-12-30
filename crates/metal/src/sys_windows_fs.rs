@@ -9,7 +9,7 @@ use crate::win32_abi::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_TYPE_DISK, GENERIC_READ, INVALID_HANDLE_VALUE, LOCKFILE_EXCLUSIVE_LOCK,
     LOCKFILE_FAIL_IMMEDIATELY, NOFOLLOW_REFUSAL_MSG, OPEN_EXISTING, Overlapped, VOLUME_NAME_GUID,
-    plan_open_nofollow_windows, validate_win32_component,
+    plan_open_nofollow_windows, plan_reopen_positional_io_windows, validate_win32_component,
 };
 use core::ffi::{CStr, c_void};
 use std::fs::File;
@@ -28,6 +28,12 @@ unsafe extern "system" {
         dw_creation_disposition: u32,
         dw_flags_and_attributes: u32,
         h_template_file: *mut c_void,
+    ) -> *mut c_void;
+    fn ReOpenFile(
+        h_original_file: *mut c_void,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        dw_flags_and_attributes: u32,
     ) -> *mut c_void;
     fn GetFileInformationByHandle(
         h_file: *mut c_void,
@@ -161,6 +167,21 @@ pub(crate) fn open_read_disk_windows(path: &Path) -> io::Result<File> {
         return Err(nofollow_refusal());
     }
     Ok(file)
+}
+
+/// Reopen an existing file handle via `ReOpenFile` to obtain an independent kernel file object
+/// with its own file position pointer (zero path TOCTOU; never mutates the caller's `&File` cursor
+/// even under concurrent positional I/O or cloned handles).
+pub(crate) fn reopen_for_positional_io_windows(file: &File, write: bool) -> io::Result<File> {
+    let (access, share, flags) = plan_reopen_positional_io_windows(write);
+    // SAFETY: `file.as_raw_handle()` is a live Win32 file handle borrowed for this call;
+    // `ReOpenFile` returns either `INVALID_HANDLE_VALUE` or a fresh handle owned by `OwnedHandle`.
+    let raw = unsafe { ReOpenFile(file.as_raw_handle(), access, share, flags) };
+    if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh valid Win32 handle returned by `ReOpenFile`.
+    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(raw) }))
 }
 
 pub(crate) fn file_id_windows(file: &File) -> io::Result<FileId> {

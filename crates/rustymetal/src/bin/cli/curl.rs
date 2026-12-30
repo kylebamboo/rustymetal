@@ -56,23 +56,12 @@ where
     Ok(path)
 }
 
-/// Resolve the absolute hardened system `curl` executable for live invocations.
+/// Resolve the absolute hardened system `curl` executable for live invocations and dry-run plans.
 pub fn resolve_curl_bin() -> Result<PathBuf, CurlError> {
     let sys_dir = kernels::metal::sys::system_directory();
     resolve_curl_bin_from(cfg!(windows), sys_dir.as_deref(), |p| {
         fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
     })
-}
-
-/// Resolved curl path displayed in dry-run plan output (matches [`resolve_curl_bin`]).
-pub fn resolve_curl_bin_for_plan() -> String {
-    match resolve_curl_bin() {
-        Ok(p) => p.display().to_string(),
-        Err(_) if cfg!(windows) => kernels::metal::sys::system_directory()
-            .map(|d| d.join("curl.exe").display().to_string())
-            .unwrap_or_else(|| "curl.exe".to_string()),
-        Err(_) => CURL_BIN.to_string(),
-    }
 }
 
 pub const DOWNLOAD_ALLOWLIST: &[&str] = &[

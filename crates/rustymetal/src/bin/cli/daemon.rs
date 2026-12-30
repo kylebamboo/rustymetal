@@ -7,7 +7,9 @@ use crate::cli::config::{self, CliOverrides};
 use crate::cli::models;
 use kernels::metal::host::{self, HostError, PidRusage};
 use rustymetal::json::Json;
-use kernels::metal::sys::fs::{OpenNofollowOptions, create_dir_private, set_file_mode, set_mode};
+use kernels::metal::sys::fs::{
+    OpenNofollowOptions, create_dir_private, set_file_mode, set_mode, windows_local_app_data_root,
+};
 use rustymetal::preflight;
 use std::fs;
 use std::io::Write;
@@ -136,30 +138,30 @@ enum LoadedState {
     Incomplete { pid: i32 },
 }
 
-/// Default daemon state directory: `$XDG_STATE_HOME/rustymetal`, `$HOME/.local/state/rustymetal`,
-/// or `%LOCALAPPDATA%\rustymetal\state` on Windows when neither is set.
-pub fn state_dir() -> PathBuf {
-    let xdg = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
-    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
-    let local = config::windows_local_app_data_root();
-    state_dir_from_with_local_app_data(xdg.as_deref(), home.as_deref(), local.as_deref())
+pub const WINDOWS_STATE_DIR_ERR: &str = "daemon: cannot determine per-user state directory on Windows (set LOCALAPPDATA, USERPROFILE, XDG_STATE_HOME, or HOME to an absolute path)";
+
+/// Pure resolver for the daemon state directory (never falls back to CWD on Windows).
+pub fn resolve_state_dir_from(
+    windows: bool, xdg_state_home: Option<&Path>, home: Option<&Path>, windows_local_app_data: Option<&Path>,
+) -> Option<PathBuf> {
+    let valid = |p: &Path| !p.as_os_str().is_empty() && (!windows || p.is_absolute());
+    if let Some(xdg) = xdg_state_home.filter(|p| valid(p)) { return Some(xdg.join("rustymetal")); }
+    if let Some(h) = home.filter(|p| valid(p)) { return Some(h.join(".local").join("state").join("rustymetal")); }
+    if windows {
+        return windows_local_app_data.filter(|p| valid(p)).map(|l| l.join("rustymetal").join("state"));
+    }
+    Some(PathBuf::from(".local").join("state").join("rustymetal"))
 }
 
-pub fn state_dir_from_with_local_app_data(
-    xdg_state_home: Option<&Path>,
-    home: Option<&Path>,
-    windows_local_app_data: Option<&Path>,
-) -> PathBuf {
-    if let Some(xdg) = xdg_state_home.filter(|p| !p.as_os_str().is_empty()) {
-        return xdg.join("rustymetal");
-    }
-    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
-        return h.join(".local").join("state").join("rustymetal");
-    }
-    if let Some(local) = windows_local_app_data.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) {
-        return local.join("rustymetal").join("state");
-    }
-    PathBuf::from(".local").join("state").join("rustymetal")
+pub fn optional_state_dir() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
+    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
+    let local = windows_local_app_data_root();
+    resolve_state_dir_from(cfg!(windows), xdg.as_deref(), home.as_deref(), local.as_deref())
+}
+
+pub fn try_state_dir() -> Result<PathBuf, String> {
+    optional_state_dir().ok_or_else(|| WINDOWS_STATE_DIR_ERR.to_string())
 }
 
 /// True when `host` is syntactically a loopback address (`127.0.0.0/8`, `::1`, `localhost`).
@@ -238,6 +240,9 @@ pub fn format_startup_log_line(spec: &ServeSpawnSpec, pid: i32) -> String {
 }
 
 fn ensure_state_dir(dir: &Path) -> Result<(), String> {
+    if cfg!(windows) && !dir.is_absolute() {
+        return Err(format!("daemon: refusing relative state directory on Windows: {}", dir.display()));
+    }
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(format!("daemon: unsafe state directory {}", dir.display()));
@@ -598,7 +603,7 @@ fn spawn_prepared(opts: StartOpts, spec: ServeSpawnSpec, dir: &Path) {
 
 fn run_start(args: &[String], usage_str: &str) {
     let (opts, spec) = prepare_start(args, usage_str);
-    let dir = state_dir();
+    let dir = try_state_dir().unwrap_or_else(|e| fail(&e));
     if opts.dry_run {
         print_dry_run_plan(&opts, &spec, &dir);
         return;
@@ -619,8 +624,9 @@ fn run_stop(args: &[String]) {
         }
         i += 1;
     }
+    let dir = try_state_dir().unwrap_or_else(|e| fail(&e));
     let outcome = stop_daemon_with(
-        &state_dir(),
+        &dir,
         Duration::from_millis(timeout_ms),
         host::pid_rusage,
         host::proc_name_for_pid,
@@ -652,7 +658,8 @@ fn run_status(args: &[String]) {
     for a in args {
         if a == "--json" { as_json = true; } else { usage(STATUS_USAGE); }
     }
-    match check_and_clean_state_with(&state_dir(), host::pid_rusage, host::proc_name_for_pid) {
+    let dir = try_state_dir().unwrap_or_else(|e| fail(&e));
+    match check_and_clean_state_with(&dir, host::pid_rusage, host::proc_name_for_pid) {
         CheckedState::Running { state, rusage } => {
             if as_json {
                 let mut fields = vec![("running".into(), Json::Bool(true))];
@@ -687,7 +694,7 @@ fn run_logs(args: &[String]) {
         }
         i += 1;
     }
-    let log_path = state_dir().join("serve.log");
+    let log_path = try_state_dir().unwrap_or_else(|e| fail(&e)).join("serve.log");
     let text = fs::read_to_string(&log_path).unwrap_or_else(|e| fail(&format!("cannot read {}: {e}", log_path.display())));
     let all: Vec<&str> = text.lines().collect();
     for line in &all[all.len().saturating_sub(lines)..] {
@@ -717,7 +724,7 @@ pub fn run_cli(args: Vec<String>) {
         "restart" => {
             if wants_help { println!("{RESTART_HELP}"); return; }
             let (opts, spec) = prepare_start(rest, RESTART_USAGE);
-            let dir = state_dir();
+            let dir = try_state_dir().unwrap_or_else(|e| fail(&e));
             if opts.dry_run {
                 print_dry_run_plan(&opts, &spec, &dir);
                 return;

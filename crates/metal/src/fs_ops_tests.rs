@@ -59,6 +59,7 @@ fn open_nofollow_file_id_stamp_sync_dir_and_positional_io_roundtrip() {
 #[test]
 fn windows_positional_io_preserves_cursor() {
     use std::io::{Read, Seek, SeekFrom, Write};
+    use std::sync::Barrier;
 
     let dir = TmpPath::dir("rustymetal-sys-fs", "cursor");
     let file_path = dir.join("cursor.bin");
@@ -71,11 +72,13 @@ fn windows_positional_io_preserves_cursor() {
         .unwrap();
     f.write_all(b"0123456789abcdef").unwrap();
     f.seek(SeekFrom::Start(4)).unwrap();
+    let mut clone = f.try_clone().unwrap();
 
     let mut single = [0u8; 4];
     assert_eq!(read_at(&f, &mut single, 10).unwrap(), 4);
     assert_eq!(&single, b"abcd");
     assert_eq!(f.stream_position().unwrap(), 4);
+    assert_eq!(clone.stream_position().unwrap(), 4);
 
     let mut exact = [0u8; 4];
     read_exact_at(&f, &mut exact, 12).unwrap();
@@ -93,7 +96,74 @@ fn windows_positional_io_preserves_cursor() {
     assert_eq!(read_exact_at(&f, &mut oob, 12).unwrap_err().kind(), ErrorKind::UnexpectedEof);
     assert_eq!(f.stream_position().unwrap(), 4);
 
+    // Overlapping concurrent positional I/O on the same `&File` and a cursor-sharing clone
+    // (plus error paths) must never perturb the shared sequential cursor.
+    let f_ref = &f;
+    let clone_ref = &clone;
+    let barrier = Barrier::new(4);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            barrier.wait();
+            for _ in 0..64 {
+                let mut b = [0u8; 4];
+                read_exact_at(f_ref, &mut b, 8).unwrap();
+                assert_eq!(&b, b"89ab");
+            }
+        });
+        s.spawn(|| {
+            barrier.wait();
+            for _ in 0..64 {
+                let mut b = [0u8; 2];
+                assert_eq!(read_at(clone_ref, &mut b, 0).unwrap(), 2);
+                assert_eq!(&b, b"XY");
+            }
+        });
+        s.spawn(|| {
+            barrier.wait();
+            for _ in 0..64 {
+                write_all_at(clone_ref, b"ZW", 14).unwrap();
+                assert_eq!(write_at(f_ref, b"XY", 0).unwrap(), 2);
+            }
+        });
+        s.spawn(|| {
+            barrier.wait();
+            for _ in 0..64 {
+                let mut b = [0u8; 8];
+                assert_eq!(
+                    read_exact_at(f_ref, &mut b, 12).unwrap_err().kind(),
+                    ErrorKind::UnexpectedEof
+                );
+            }
+        });
+    });
+
+    assert_eq!(f.stream_position().unwrap(), 4);
+    assert_eq!(clone.stream_position().unwrap(), 4);
+
     let mut seq = [0u8; 4];
     f.read_exact(&mut seq).unwrap();
     assert_eq!(&seq, b"4567");
+    assert_eq!(clone.stream_position().unwrap(), 8);
+
+    // Shared Windows LocalAppData resolver prefers absolute LOCALAPPDATA, falls back to
+    // absolute USERPROFILE\AppData\Local, and rejects empty or relative values.
+    let abs = dir.join("local");
+    let prof = dir.join("profile");
+    assert_eq!(
+        windows_local_app_data_root_from(Some(&abs), Some(&prof)),
+        Some(abs.clone())
+    );
+    assert_eq!(
+        windows_local_app_data_root_from(None, Some(&prof)),
+        Some(prof.join("AppData").join("Local"))
+    );
+    assert_eq!(
+        windows_local_app_data_root_from(Some(Path::new("rel-local")), Some(&prof)),
+        Some(prof.join("AppData").join("Local"))
+    );
+    assert_eq!(
+        windows_local_app_data_root_from(Some(Path::new("rel-local")), Some(Path::new("rel-prof"))),
+        None
+    );
+    assert_eq!(windows_local_app_data_root_from(None, None), None);
 }
