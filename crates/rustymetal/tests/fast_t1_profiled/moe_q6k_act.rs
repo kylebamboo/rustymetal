@@ -1,4 +1,4 @@
-//! Direct F32 and four-row F16 bucketed Q6_K gate/up QMV.
+//! Direct F32 and four-row F16 and BF16 bucketed Q6_K gate/up QMV.
 
 use kernels::Context;
 use reference::rng::Rng;
@@ -13,9 +13,13 @@ fn tail_threshold() -> rustymetal::Result<T1ThresholdsGuard> {
 }
 
 #[test]
-fn t1_q6k_act_direct_f32_and_bucket_f16_have_zero_lane_spill_and_sram() -> rustymetal::Result<()> {
+fn t1_q6k_act_direct_f32_and_bucket_f16_bf16_have_zero_lane_spill_and_sram() -> rustymetal::Result<()> {
     let ctx = Context::new()?;
-    let names = ["t1_moe_gguf_qmv_act_q6_k_f32", "t1_moe_gguf_bucket_qmv_act_q6_k_f16"];
+    let names = [
+        "t1_moe_gguf_qmv_act_q6_k_f32",
+        "t1_moe_gguf_bucket_qmv_act_q6_k_f16",
+        "t1_moe_gguf_bucket_qmv_act_q6_k_bf16",
+    ];
     let lib = ctx.compile_domain_for(names[0])?;
     for name in names {
         let func = lib.function(name)?;
@@ -131,6 +135,7 @@ fn t1_q6k_act_layouts_split_experts_singleton_and_multi_row_parity() -> rustymet
         for (dt, t, slots, ids, abs_tol, rel_tol, qnan) in [
             (Dtype::F32, 1, 3, [0, 1, e as u32].as_slice(), 2e-2_f32, 1e-2_f32, 0x7fc0_0000),
             (Dtype::F16, 16, 2, bucket_ids.as_slice(), 6e-2, 3e-2, 0x7e00),
+            (Dtype::BF16, 16, 2, bucket_ids.as_slice(), 6e-2, 3e-2, 0x7fc0),
         ] {
             let xb: Vec<f32> = (0..ids.len() * k).map(|_| rng.uniform(-0.5, 0.5)).collect();
             let idx = Array::from_indices(ids, &[t, slots], Device::Gpu)?;
@@ -181,7 +186,7 @@ fn t1_q6k_act_layouts_split_experts_singleton_and_multi_row_parity() -> rustymet
                             );
                         }
                     }
-                    if dt == Dtype::F16 {
+                    if dt != Dtype::F32 {
                         for pos in 0..7 {
                             let mut singleton_ids = [e as u32; 32];
                             for (expert, group) in groups.iter().enumerate() {
@@ -245,7 +250,7 @@ fn t1_q6k_act_centered_codes_mask_large_inputs_and_preserve_infinite_weights() -
     large[32] = -1000.0;
     let gb = Array::from_slice(&vec![1.0; e * n], &[e, n], Device::Gpu)?;
     let ub = Array::from_slice(&vec![-1.0; e * n], &[e, n], Device::Gpu)?;
-    for (dt, rows) in [(Dtype::F32, 1), (Dtype::F16, 16)] {
+    for (dt, rows) in [(Dtype::F32, 1), (Dtype::F16, 16), (Dtype::BF16, 16)] {
         let idx = Array::from_indices(&vec![0; rows], &[rows, 1], Device::Gpu)?;
         let x = |v: &[f32]| Array::from_slice(&v.repeat(rows), &[rows, 1, k], Device::Gpu)?.try_astype(dt);
         // OAI gate factor rounds to exactly 1 and the up bias cancels its +1.
@@ -261,9 +266,16 @@ fn t1_q6k_act_centered_codes_mask_large_inputs_and_preserve_infinite_weights() -
         q6k_constant(33, 1, 0x7c00), q6k_constant(33, 1, 0xfc00),
         q6k_constant(33, -1, 0x7c00), q6k_constant(32, 1, 0x7c00),
         q6k_constant(33, 0, 0xfc00),
+        q6k_constant(33, 1, 0x7e00),
     ].into_iter().cycle().take(e * n).flatten().collect();
     let up = gg(&inf_columns)?;
-    for (dt, rows, valid_rows) in [(Dtype::F32, 1, 1), (Dtype::F16, 16, 1), (Dtype::F16, 16, 2)] {
+    for (dt, rows, valid_rows, qnan) in [
+        (Dtype::F32, 1, 1, 0x7fc0_0000),
+        (Dtype::F16, 16, 1, 0x7e00),
+        (Dtype::F16, 16, 2, 0x7e00),
+        (Dtype::BF16, 16, 1, 0x7fc0),
+        (Dtype::BF16, 16, 2, 0x7fc0),
+    ] {
         let mut ids = vec![e as u32; rows];
         ids[..valid_rows].fill(0);
         let idx = Array::from_indices(&ids, &[rows, 1], Device::Gpu)?;
@@ -274,11 +286,11 @@ fn t1_q6k_act_centered_codes_mask_large_inputs_and_preserve_infinite_weights() -
             for (col, &bits) in output.iter().enumerate() {
                 let label = format!("{dt:?} valid_rows={valid_rows} row={row} col={col}");
                 if row >= valid_rows {
-                    assert_eq!(bits, 0x7e00, "{label} OOB qNaN");
+                    assert_eq!(bits, qnan, "{label} OOB qNaN");
                     continue;
                 }
                 let value = dt.load(bits);
-                match col % 5 {
+                match col % 6 {
                     0 => assert_eq!(value, f32::INFINITY, "{label}"),
                     1 | 2 => assert_eq!(value, f32::NEG_INFINITY, "{label}"),
                     _ => assert!(value.is_nan(), "{label}: {value}"),
@@ -290,7 +302,7 @@ fn t1_q6k_act_centered_codes_mask_large_inputs_and_preserve_infinite_weights() -
 }
 
 #[test]
-fn t1_q6k_act_reads_the_third_super_block_in_both_kernels() -> rustymetal::Result<()> {
+fn t1_q6k_act_reads_the_third_super_block_in_direct_and_bucketed_kernels() -> rustymetal::Result<()> {
     let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _threshold = tail_threshold()?;
     let (e, n, k) = (8, 37, 768);
@@ -310,10 +322,12 @@ fn t1_q6k_act_reads_the_third_super_block_in_both_kernels() -> rustymetal::Resul
         x.try_fast_gather_gguf_swiglu_oai(&idx, &weight, &weight, &gb, &ub, 128.0, 1_000_000.0)?.to_bits()
     };
     assert_eq!(run(Dtype::F32, 1, 1)?, vec![1.0f32.to_bits(); n], "direct F32 K=768");
-    let singleton = run(Dtype::F16, 16, 1)?;
-    let multi = run(Dtype::F16, 16, 2)?;
-    assert_eq!(singleton[..n], vec![0x3c00; n], "F16 K=768 rem==1");
-    assert_eq!(multi[..n], singleton[..n], "F16 K=768 rem>=2 first row");
-    assert_eq!(multi[n..2 * n], singleton[..n], "F16 K=768 rem>=2 second row");
+    for dt in [Dtype::F16, Dtype::BF16] {
+        let singleton = run(dt, 16, 1)?;
+        let multi = run(dt, 16, 2)?;
+        assert_eq!(singleton[..n], vec![dt.store(1.0); n], "{dt:?} K=768 rem==1");
+        assert_eq!(multi[..n], singleton[..n], "{dt:?} K=768 rem>=2 first row");
+        assert_eq!(multi[n..2 * n], singleton[..n], "{dt:?} K=768 rem>=2 second row");
+    }
     Ok(())
 }

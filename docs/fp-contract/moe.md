@@ -192,7 +192,7 @@ on the same GPU, with no cross-tier or cross-device special-value bit guarantee.
 
 ### Fast Q6_K gate/up QMV
 
-Direct F32 and bucketed F16 gate/up QMV read each 210-byte Q6_K super-block as
+Direct F32 and bucketed F16 and BF16 gate/up QMV read each 210-byte Q6_K super-block as
 105 consecutive ushorts. Each SIMD lane visits 16-element segments at indices
 `lane`, `lane + 32`, and so on, in either schedule. Within a segment, four
 2-byte-aligned word pairs supply consecutive activation quartets. Each pair combines
@@ -204,20 +204,22 @@ scales preserve the sign of nonzero products and produce NaN for a zero factor.
 The per-lane FP32 gate and up sums accumulate one FP32 dot per quartet in increasing
 K order and reduce with `simd_sum`.
 
-The F16 bucket works on four routed rows per chunk and two output columns per
+The F16 and BF16 buckets work on four routed rows per chunk and two output columns per
 SIMD group. A one-row remainder computes both columns together. For two or more
 rows, the first column's full K pass, lane reduction and store complete before the
 second column's K pass. Both schedules use the same per-row accumulation and
 existing SwiGLU, GeGLU and biased OAI SwiGLU epilogues. Lane 0 rounds the output
 once. An out-of-range expert produces canonical quiet NaN (F32 `0x7fc00000`,
-F16 `0x7e00`) before weight reads. For valid experts, special-value classification
-also depends on the FP32 dot and selected epilogue.
+F16 `0x7e00`, BF16 `0x7fc0`) before weight reads. For valid experts, special-value
+classification also depends on the FP32 dot and selected epilogue. Both bucketed
+pipelines have zero static threadgroup memory and no barriers. The Apple M3 Ultra
+spill baseline records only thread-invariant register spills (`0x10`) for both.
 
 The Exact CPU and GPU comparison is 0 ULP. Same-GPU Fast repeat, fused split expert
-views versus separate weights, and the F16 bucket's `rem == 1` versus `rem >= 2` use
+views versus separate weights, and the F16 and BF16 buckets' `rem == 1` versus `rem >= 2` use
 `to_bits()` equality. For finite Fast versus Exact results,
 `abs(got - want) <= max(abs_tol, rel_tol * abs(want))`, with `(2e-2, 1e-2)` for
-F32 and `(6e-2, 3e-2)` for F16.
+F32 and `(6e-2, 3e-2)` for F16 and BF16.
 [Direct kernel](../../crates/kernels/src/msl/fast/moe_qmv_t1.metal) ·
 [Bucketed kernel](../../crates/kernels/src/msl/fast/moe_bucket_act_spec_t1.metal) ·
 [Tests](../../crates/rustymetal/tests/fast_t1_profiled/moe_q6k_act.rs)
