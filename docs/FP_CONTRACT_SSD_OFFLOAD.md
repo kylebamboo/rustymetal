@@ -53,6 +53,12 @@ cache, which detects apply-and-restore cycles between the samples (§12.1).
 
 ## 3. PLE & Multi-Head Hashed N-Gram (`Engram`) Addressing (`T0` Host Exact)
 
+GGUF offload requires the baked `engram.vocab_map` for `HashedNgram`. The
+DeepSeek-V4.1 GGUF loader separately requires `deepseek41.engram.token_map`.
+Derivation from `tokenizer.json` is reserved for the DeepSeek-V4.1 Safetensors
+contract, with vocabulary sizes and a live pad ID checked before opening Engram
+tables. See [the DeepSeek-V4.1 token-map contract](FP_CONTRACT_DEEPSEEK41.md#hyper-connections-and-engram).
+
 - **Context Cursor (`EngramContextCursor`):** `36`-byte `Copy` ring/shift state (`[u32; 8]` + `u32`
   length) supporting $O(1)$ snapshot/restore on MTP draft token rejection and 0-ULP equivalence
   between arbitrary chunked prefill and full-sequence evaluation.

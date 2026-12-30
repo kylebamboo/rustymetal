@@ -100,7 +100,7 @@ pub(super) struct SpmBpe {
     id_to_raw_byte: HashMap<u32, u8>,
 }
 
-fn parse_hex_byte_token(s: &str) -> Option<u8> {
+pub(super) fn parse_hex_byte_token(s: &str) -> Option<u8> {
     if s.len() != 6 || !s.starts_with("<0x") || !s.ends_with('>') {
         return None;
     }

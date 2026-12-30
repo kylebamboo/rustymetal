@@ -54,6 +54,23 @@ weights, sum over channels and scale by `1 / sqrt(D)`. Compute the magnitude as
 `sqrt(max(abs(dot), 1e-6))` with sign positive for either zero. Apply sigmoid and add
 the gated value to the per-stream residual.
 
+GGUF DeepSeek-V4.1 requires baked `deepseek41.engram.token_map`. The Safetensors
+token-map contract accepts a validated `engram.token_map` or derives one from
+`tokenizer.json` before opening Engram tables. Both Safetensors paths require the
+configured raw and compressed vocabulary sizes and a live pad ID. The checked
+token-map API implements these checks for the downstream Safetensors loader.
+
+Derivation decodes each defined ID in isolation, then applies Unicode 15.1.0
+NFKC, NFD, removal of `Mn` marks, unconditional lowercase, ASCII space/tab/CR/LF
+run collapse to a space, replacement of a lone space by U+E000, Unicode
+`White_Space` trimming, and replacement of U+E000 by a space, in that order.
+Decoded text containing U+FFFD keys by its raw piece. Empty normalization keys
+by the decoded text. Assign compressed IDs by first occurrence in ascending raw
+ID order. Undefined IDs map to `-1`, while a defined empty piece stays live.
+Validation accepts `-1` or IDs in the configured compressed range and preserves
+the compressed size when entries are masked. These are exact integer and string
+contracts. Full checkpoint parity requires an independent fixture.
+
 ## Experts
 
 Preserve F32 router weights from GGUF and compute router logits with F32 accumulation. Compute scores as

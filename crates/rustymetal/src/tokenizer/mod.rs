@@ -30,6 +30,7 @@
 //! and normalisation (none); see the `gguf` submodule.
 
 mod encode;
+pub mod engram_map;
 mod gguf;
 pub mod jinja;
 mod gguf_ref_case_tables;
