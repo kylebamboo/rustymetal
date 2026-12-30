@@ -42,7 +42,7 @@ const CREATION_FLAGS_LIST: &str = "(--rank, --alpha, --dora, --dora-skip-normed,
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lora_train [--cpu] [--raw] [--no-append-eos] [--resume DIR | --init-adapter DIR] [--steps N] [--max-steps-this-run K] [--save-trainer-state] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [--loop-depth-eval-jsonl FILE] [--loop-depth-eval-every N] [--loop-depth-ref K1,K2,...] [--loop-depth-max-drift F] [--loop-depth-min-final-gain F] [--loop-aux-exit-weight W] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--dora-skip-normed] [--ia3] [--feedforward-modules LIST] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--experts LIST | --expert-mask JSON] [--ple PATH] [--offload auto|engram|none] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
+        "usage: lora_train [--cpu] [--raw] [--no-append-eos] [--resume DIR | --init-adapter DIR] [--steps N] [--max-steps-this-run K] [--save-trainer-state] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [--loop-depth-eval-jsonl FILE] [--loop-depth-eval-every N] [--loop-depth-ref K1,K2,...] [--loop-depth-max-drift F] [--loop-depth-min-final-gain F] [--loop-aux-exit-weight W] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--dora-skip-normed] [--ia3] [--feedforward-modules LIST] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--experts LIST | --expert-mask JSON] [--ple PATH] [--offload auto|engram|none] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] [--telemetry-jsonl PATH] [--trace-kernels PATH] [--trace-kernels-steps SPEC] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -95,10 +95,13 @@ training, resume & optimiser options:
                                    1 = every layer, N = one chunk per N layers; overrides --grad-checkpoint/--low-mem)
   --cpu                            Run on CPU reference stream (bit-identical to GPU; skips Metal wired checks)
 
-preflight (peak-memory check before training):
+preflight & diagnostics:
   --skip-preflight                 Continue even if preflight refuses (prints the override line and guidance)
   --preflight-only                 Print the memory report and exit. Qwen4 also estimates the loaded model
   --trace-peak-mem                 Log live memory by training phase and print peak summaries
+  --telemetry-jsonl PATH           Append structured rmx-train-telemetry-v1 JSONL events (run_start/micro_batch/opt_step/checkpoint_write/run_end)
+  --trace-kernels PATH             Write per-step Metal kernel profile and ordered dispatch trace JSON to a new file (Metal GPU only)
+  --trace-kernels-steps SPEC       Restrict --trace-kernels to global 1-based optimizer step(s) N or N..=M (1 <= N <= M; requires --trace-kernels)
 
 adapter rank, targets & PEFT options:
   --rank R                         LoRA rank >= 1 (default: 8; 16 recommended)
@@ -205,6 +208,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut experts, mut expert_mask) = (None, None);
     let mut yield_cfg = support::yield_ctl::YieldConfig::default();
     let mut periodic_cfg = rustymetal::lora::checkpoint::PeriodicCheckpointConfig::default();
+    let mut telemetry_cfg = rustymetal::lora::telemetry::TelemetryCliConfig::default();
     let mut loop_depth_cfg = support::loop_guard::LoopDepthConfig::default();
     let mut loop_aux_exit_weight = 0.0_f32;
     let mut args = raw_args.into_iter();
@@ -368,7 +372,24 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--accum" => accum_opt = Some(usize::try_from(int(val("a count"))).ok().filter(|&n| n > 0).unwrap_or_else(|| usage())),
             "--data" => data = Some(val("a file")),
             "--out" => out = Some(val("a directory")),
-            s if s.starts_with('-') => usage(),
+            "--telemetry-jsonl" => {
+                let raw = inline_val.take().map(str::to_string).or_else(|| args.next());
+                telemetry_cfg.telemetry_jsonl =
+                    Some(rustymetal::lora::telemetry::TelemetryCliConfig::parse_telemetry_path("lora-train", raw)?);
+            }
+            "--trace-kernels" => {
+                let raw = inline_val.take().map(str::to_string).or_else(|| args.next());
+                telemetry_cfg.trace_kernels =
+                    Some(rustymetal::lora::telemetry::TelemetryCliConfig::parse_trace_path("lora-train", raw)?);
+            }
+            "--trace-kernels-steps" => {
+                let raw = inline_val.take().map(str::to_string).or_else(|| args.next());
+                telemetry_cfg.trace_kernels_steps =
+                    Some(rustymetal::lora::telemetry::TelemetryCliConfig::parse_trace_steps("lora-train", raw)?);
+            }
+            s if s.starts_with('-') => {
+                return Err(Error::InvalidArgument(format!("lora-train: unknown flag {flag_name}")));
+            }
             _ if model_path.is_none() => model_path = Some(a.clone()),
             _ => usage(),
         }
@@ -383,6 +404,31 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         None if preflight_only => String::new(),
         None => usage(),
     };
+    telemetry_cfg.validate_flags("lora-train", preflight_only, cpu)?;
+    if telemetry_cfg.is_any_enabled() {
+        let mut reserved: Vec<&std::path::Path> = vec![std::path::Path::new(&model_path)];
+        if !out.is_empty() {
+            reserved.push(std::path::Path::new(&out));
+        }
+        for s in [&data, &resume, &init_adapter, &save_merged, &wsp_patch, &expert_mask, &loop_depth_cfg.eval_jsonl]
+            .into_iter()
+            .flatten()
+        {
+            reserved.push(std::path::Path::new(s));
+        }
+        if let Some(yp) = yield_cfg.yield_on_file.as_deref() {
+            reserved.push(yp);
+        }
+        reserved.extend(offload.ple_shards());
+        reserved.extend(offload.engram_shards());
+        telemetry_cfg.validate_paths("lora-train", &reserved)?;
+        telemetry_cfg.validate_step_window_preload(
+            "lora-train",
+            resume.as_deref().map(std::path::Path::new),
+            steps_opt,
+            max_steps_this_run,
+        )?;
+    }
     if resume.is_some() && init_adapter.is_some() {
         return Err(Error::InvalidArgument("--resume and --init-adapter are mutually exclusive".into()));
     }
@@ -474,6 +520,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         delta_norm_clamp,
         yield_cfg,
         periodic_cfg,
+        telemetry_cfg,
         loop_depth_cfg,
         loop_aux_exit_weight,
         steps_opt,

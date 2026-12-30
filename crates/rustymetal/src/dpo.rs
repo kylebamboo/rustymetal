@@ -27,7 +27,7 @@ pub use ref_cache::{
     check_cached_dynamic_ntk_schedule, check_dpo_init_adapter_anchor, compute_ref_nlls,
     compute_ref_nlls_with_mode, load_ref_cache, save_ref_cache_atomic,
 };
-pub use trainer::DpoTrainer;
+pub use trainer::{DpoAccumulationEvent, DpoMicroBatchMetrics, DpoTrainer};
 
 /// Preference optimization objective (`docs/FP_CONTRACT_DPO.md` §3).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -212,6 +212,16 @@ impl PreferenceBatch {
     /// Total forward positions computed (`B * chosen.width() + B * rejected.width()`).
     pub fn forward_rows(&self) -> usize {
         self.chosen.len() * self.chosen.width() + self.rejected.len() * self.rejected.width()
+    }
+
+    /// Maximum padded forward sequence width across the chosen and rejected sides.
+    pub fn seq_width(&self) -> usize {
+        self.chosen.width().max(self.rejected.width())
+    }
+
+    /// Total supervised completion target tokens across both chosen and rejected sides.
+    pub fn supervised_tokens(&self) -> usize {
+        self.chosen_counts.iter().sum::<usize>() + self.rejected_counts.iter().sum::<usize>()
     }
 }
 

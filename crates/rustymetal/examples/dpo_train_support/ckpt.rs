@@ -1,0 +1,210 @@
+//! Checkpoint save orchestration and `dpo_ref_meta.json` helpers for `dpo-train`.
+
+use rustymetal::dpo::ref_cache::{NONE_SHA256, PI_REF_BASE, PI_REF_INIT_ADAPTER};
+use rustymetal::dpo::{DpoTrainer, RefPolicyMode};
+use rustymetal::json::{self, Json};
+use rustymetal::lora::checkpoint::{
+    CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, LatestCheckpoint, PeriodicCheckpointConfig,
+    PeriodicSaveResult, SaveReason, TrainerCheckpointMeta, save_peft_atomic,
+    save_periodic_checkpoint, write_atomic_file_checked, write_latest_checkpoint,
+};
+use rustymetal::lora::telemetry::{
+    CheckpointWriteEvent, TrainingTelemetrySession, checkpoint_written_bytes,
+};
+use rustymetal::lora::{CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
+use rustymetal::nn::LlamaModel;
+use rustymetal::optim::LrSchedule;
+use rustymetal::{Error, Result};
+use std::path::Path;
+use std::time::Instant;
+
+pub(super) const DPO_REF_META_FILE: &str = "dpo_ref_meta.json";
+
+pub(super) fn save_dpo_ref_meta_atomic(dir: &Path, pi_ref: &str, init_adapter_sha256: &str) -> Result<()> {
+    let body = format!(
+        "{{\"pi_ref\":{},\"init_adapter_sha256\":{}}}\n",
+        json::json_quote(pi_ref),
+        json::json_quote(init_adapter_sha256),
+    );
+    write_atomic_file_checked(dir, DPO_REF_META_FILE, body.as_bytes())
+}
+
+pub(super) fn load_dpo_ref_meta(dir: &Path) -> Result<Option<(RefPolicyMode, String)>> {
+    let path = dir.join(DPO_REF_META_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::InvalidArgument(format!("dpo-train: failed to read {}: {e}", path.display()))),
+    };
+    let j = json::parse(&text)
+        .map_err(|e| Error::InvalidArgument(format!("dpo-train: malformed {}: {e}", path.display())))?;
+    let pi_ref = j.get("pi_ref").and_then(Json::as_str).ok_or_else(|| {
+        Error::InvalidArgument(format!("dpo-train: malformed {}: missing string \"pi_ref\"", path.display()))
+    })?;
+    let init_sha = j.get("init_adapter_sha256").and_then(Json::as_str).ok_or_else(|| {
+        Error::InvalidArgument(format!(
+            "dpo-train: malformed {}: missing string \"init_adapter_sha256\"",
+            path.display()
+        ))
+    })?;
+    let mode = match pi_ref {
+        PI_REF_INIT_ADAPTER => {
+            if init_sha.is_empty() || init_sha == NONE_SHA256 {
+                return Err(Error::InvalidArgument(format!(
+                    "dpo-train: malformed {}: pi_ref={PI_REF_INIT_ADAPTER:?} requires non-empty init_adapter_sha256",
+                    path.display()
+                )));
+            }
+            RefPolicyMode::AttachedInitAdapter
+        }
+        PI_REF_BASE => RefPolicyMode::BaseDetached,
+        other => {
+            return Err(Error::InvalidArgument(format!(
+                "dpo-train: unknown pi_ref {other:?} in {}",
+                path.display()
+            )));
+        }
+    };
+    Ok(Some((mode, init_sha.to_string())))
+}
+
+pub(super) struct DpoCheckpointCtx<'a> {
+    pub(super) out: &'a Path,
+    pub(super) save_trainer_state: bool,
+    pub(super) periodic_cfg: PeriodicCheckpointConfig,
+    pub(super) digests: Option<&'a (String, String, String)>,
+    pub(super) ref_meta_to_save: Option<&'a (String, String)>,
+    pub(super) uses_external_data: bool,
+    pub(super) raw_mode: bool,
+    pub(super) peft_experts: bool,
+    pub(super) batch: usize,
+    pub(super) accum: usize,
+    pub(super) dataset_len: usize,
+    pub(super) schedule: LrSchedule,
+}
+
+impl DpoCheckpointCtx<'_> {
+    fn save_ckpt_into(
+        &self,
+        trainer: &DpoTrainer,
+        model: &LlamaModel,
+        cur_next: usize,
+        dir: &Path,
+        reason: SaveReason,
+    ) -> Result<()> {
+        let (bm_sha, tok_sha, ds_sha) = self
+            .digests
+            .ok_or_else(|| Error::Internal("missing checkpoint digests".into()))?;
+        let meta = TrainerCheckpointMeta {
+            base_model_sha256: bm_sha.clone(),
+            tokenizer_sha256: tok_sha.clone(),
+            dataset_sha256: ds_sha.clone(),
+            uses_external_data: self.uses_external_data,
+            raw_mode: self.raw_mode,
+            no_append_eos: false,
+            peft_experts: self.peft_experts,
+            batch: self.batch,
+            accum: self.accum,
+            next_example_idx: cur_next,
+            dataset_len: self.dataset_len,
+            schedule: self.schedule,
+        };
+        trainer.save_checkpoint_with_reason(dir, model, &meta, Some(reason))?;
+        if let Some((pi_ref, init_sha)) = self.ref_meta_to_save {
+            save_dpo_ref_meta_atomic(dir, pi_ref, init_sha)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_to_out(
+        &self,
+        trainer: &DpoTrainer,
+        model: &LlamaModel,
+        cur_next: usize,
+        completed: usize,
+        reason: SaveReason,
+        telemetry: &mut TrainingTelemetrySession,
+    ) -> Result<()> {
+        let t_save = Instant::now();
+        let wrote = if self.save_trainer_state {
+            self.save_ckpt_into(trainer, model, cur_next, self.out, reason)?;
+            if self.periodic_cfg.is_enabled() {
+                write_latest_checkpoint(
+                    self.out,
+                    &LatestCheckpoint {
+                        completed_steps: completed as u64,
+                        total_steps: self.schedule.total_steps as u64,
+                        path: ".".to_string(),
+                        save_reason: reason,
+                    },
+                )?;
+            }
+            true
+        } else if let Some(a) = &model.adapter {
+            save_peft_atomic(self.out, a, self.peft_experts)?;
+            true
+        } else {
+            false
+        };
+        let write_ms = t_save.elapsed().as_secs_f64() * 1e3;
+        if wrote {
+            let mut files: Vec<&str> = if self.save_trainer_state {
+                vec![WEIGHTS_FILE, CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE]
+            } else {
+                vec![WEIGHTS_FILE, CONFIG_FILE]
+            };
+            if self.save_trainer_state && self.ref_meta_to_save.is_some() {
+                files.push(DPO_REF_META_FILE);
+            }
+            let latest = (self.save_trainer_state && self.periodic_cfg.is_enabled())
+                .then(|| self.out.join(CHECKPOINTS_DIR).join(LATEST_CHECKPOINT_FILE));
+            let bytes_written = checkpoint_written_bytes(self.out, &files, latest.as_deref());
+            telemetry.record_checkpoint_write(&CheckpointWriteEvent {
+                opt_step: completed as u64,
+                reason,
+                write_ms,
+                bytes_written,
+                path: self.out.display().to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_periodic(
+        &self,
+        trainer: &DpoTrainer,
+        model: &LlamaModel,
+        cur_next: usize,
+        completed: usize,
+        telemetry: &mut TrainingTelemetrySession,
+    ) -> Result<PeriodicSaveResult> {
+        let t_save = Instant::now();
+        let extra: &[&str] = if self.ref_meta_to_save.is_some() { &[DPO_REF_META_FILE] } else { &[] };
+        let res = save_periodic_checkpoint(
+            self.out,
+            completed as u64,
+            self.schedule.total_steps as u64,
+            self.periodic_cfg.keep_last_checkpoints,
+            extra,
+            |staged_dir| self.save_ckpt_into(trainer, model, cur_next, staged_dir, SaveReason::PeriodicStep),
+        )?;
+        let write_ms = t_save.elapsed().as_secs_f64() * 1e3;
+        let mut files = vec![WEIGHTS_FILE, CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE];
+        files.extend_from_slice(extra);
+        let latest = self.out.join(CHECKPOINTS_DIR).join(LATEST_CHECKPOINT_FILE);
+        let bytes_written = checkpoint_written_bytes(&res.step_dir, &files, Some(&latest));
+        telemetry.record_checkpoint_write(&CheckpointWriteEvent {
+            opt_step: completed as u64,
+            reason: SaveReason::PeriodicStep,
+            write_ms,
+            bytes_written,
+            path: res.step_dir.display().to_string(),
+        })?;
+        eprintln!(
+            "periodic checkpoint saved to {} ({completed}/{})",
+            res.step_dir.display(),
+            self.schedule.total_steps
+        );
+        Ok(res)
+    }
+}

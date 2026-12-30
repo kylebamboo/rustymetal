@@ -101,6 +101,29 @@ pub fn set_attention_pv_tile(tile: usize) {
     crate::eval::PV_TILE_FORCE.store(tile, Ordering::Relaxed);
 }
 
+/// Reset the per-step high-water mark ([`step_peak_bytes`]) to current [`super::live_bytes`].
+pub fn reset_step_peak() {
+    let live = u64::try_from(super::LIVE_BYTES.load(Ordering::Relaxed)).unwrap_or(0);
+    super::STEP_PEAK_BYTES.store(live, Ordering::Relaxed);
+}
+
+/// Highest live buffer bytes observed since the last [`reset_step_peak`] (or [`super::reset_peak`]).
+pub fn step_peak_bytes() -> u64 {
+    super::STEP_PEAK_BYTES.load(Ordering::Relaxed)
+}
+
+/// Whether per-dispatch GPU profiling is currently enabled (diagnostics and tests).
+#[doc(hidden)]
+pub fn kernel_profile_active() -> bool {
+    crate::eval::profile::PROFILE.load(Ordering::Relaxed)
+}
+
+/// Whether per-dispatch GPU trace recording is currently enabled (diagnostics and tests).
+#[doc(hidden)]
+pub fn kernel_trace_active() -> bool {
+    crate::eval::profile::TRACE.load(Ordering::Relaxed)
+}
+
 /// `write_slice` evaluations so far that reused their destination's buffer in place.
 pub fn in_place_writes() -> usize {
     crate::eval::IN_PLACE_WRITES.load(Ordering::Relaxed)

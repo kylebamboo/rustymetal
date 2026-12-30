@@ -217,6 +217,7 @@ static LIVE: AtomicIsize = AtomicIsize::new(0);
 static PEAK: AtomicIsize = AtomicIsize::new(0);
 static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
 static PEAK_BYTES: AtomicIsize = AtomicIsize::new(0);
+static STEP_PEAK_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The part of `LIVE_BYTES` that is weight-file mappings ([`Storage::from_mapped_file`]).
 static MAPPED_BYTES: AtomicIsize = AtomicIsize::new(0);
 static PEAK_OWNED_BYTES: AtomicIsize = AtomicIsize::new(0);
@@ -227,6 +228,7 @@ static PEAK_HOST_STAGING_BYTES: AtomicIsize = AtomicIsize::new(0);
 fn count_bytes(delta: isize) {
     let live = LIVE_BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
     PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
+    STEP_PEAK_BYTES.fetch_max(u64::try_from(live).unwrap_or(0), Ordering::Relaxed);
     PEAK_OWNED_BYTES.fetch_max(live - MAPPED_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
@@ -657,6 +659,7 @@ pub fn device_vram_peak_bytes() -> isize {
 pub fn reset_peak() {
     PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
     PEAK_BYTES.store(LIVE_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
+    reset_step_peak();
     PEAK_OWNED_BYTES.store(owned_bytes(), Ordering::Relaxed);
     PEAK_HOST_STAGING_BYTES.store(HOST_STAGING_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
 }

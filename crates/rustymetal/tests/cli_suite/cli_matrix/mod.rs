@@ -748,3 +748,10 @@ fn audio_mmproj_image_tokens_paged_kv_and_daemon_matrix() {
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains(&format!("--mmproj {a_s}")), "{out}");
 }
+
+mod train_s2;
+
+#[test]
+fn train_s2_telemetry_trace_contract() {
+    train_s2::run_contract();
+}

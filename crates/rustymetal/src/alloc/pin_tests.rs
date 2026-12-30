@@ -320,3 +320,32 @@ fn full_pool_evicts_least_recently_requested_sizes() {
     assert!(p.bytes <= cap);
     assert_eq!(pages(&p.put(dev.new_buffer(7 * PAGE_SIZE, ResourceOptions::SHARED).unwrap(), cap)), [7], "larger than the cap");
 }
+
+#[test]
+fn step_peak_bytes_tracks_high_water_independently_of_run_peak() {
+    let _gpu = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    reset_peak();
+    let base = u64::try_from(live_bytes()).unwrap_or(0);
+    assert_eq!(step_peak_bytes(), base);
+
+    let big = Storage::alloc_unpooled(4 * PAGE_SIZE).expect("alloc 4 pages");
+    let big_live = u64::try_from(live_bytes()).unwrap_or(0);
+    assert_eq!(big_live, base + (4 * PAGE_SIZE) as u64);
+    assert_eq!(step_peak_bytes(), big_live);
+    assert_eq!(peak_bytes() as u64, big_live);
+    drop(big);
+    assert_eq!(step_peak_bytes(), big_live, "step peak must hold high-water mark after drop");
+
+    reset_step_peak();
+    assert_eq!(step_peak_bytes(), base, "reset_step_peak must anchor at live_bytes");
+    assert_eq!(peak_bytes() as u64, big_live, "reset_step_peak must not alter run peak_bytes");
+
+    let small = Storage::alloc_unpooled(PAGE_SIZE).expect("alloc 1 page");
+    let small_live = u64::try_from(live_bytes()).unwrap_or(0);
+    assert_eq!(small_live, base + PAGE_SIZE as u64);
+    assert_eq!(step_peak_bytes(), small_live);
+    assert_eq!(peak_bytes() as u64, big_live);
+    drop(small);
+    assert_eq!(step_peak_bytes(), small_live);
+}

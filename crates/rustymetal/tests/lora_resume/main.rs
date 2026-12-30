@@ -30,6 +30,7 @@ mod periodic;
 mod periodic_boundaries;
 mod periodic_forks;
 mod security_and_mutants;
+mod telemetry_trace;
 mod wsp_patch;
 mod wsp_provenance;
 mod yield_and_loop_guards;

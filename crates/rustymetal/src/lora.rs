@@ -56,6 +56,7 @@ mod merge;
 mod draft_train;
 pub use draft_train::train_draft_head;
 mod saved;
+pub mod telemetry;
 mod train;
 pub mod yield_ctl;
 pub(crate) use active::{LoraBankGuard, override_lora_bank};

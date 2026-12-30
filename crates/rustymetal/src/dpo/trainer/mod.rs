@@ -1,6 +1,9 @@
 //! `DpoTrainer`: deterministic AdamW (with optional LoRA+) over LoRA / QLoRA / DoRA / QDoRA / IA³
 //! adapters for DPO, SimPO, and ORPO preference optimization (`docs/FP_CONTRACT_DPO.md`).
 
+#[cfg(test)]
+mod tests;
+
 use super::loss::{pair_nll_sums, preference_loss_terms, ref_pair_nll_sums, side_nll_sums, terms_from_nlls};
 use super::{DpoConfig, DpoStepStats, PreferenceBatch, PreferenceLossKind, PreferencePair};
 use crate::grad::{value_and_grad, vjp};
@@ -9,6 +12,24 @@ use crate::nn::LlamaModel;
 use crate::optim::AdamW;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
 use std::cell::RefCell;
+
+/// Per-micro-batch host-evaluated preference reward summary delivered by
+/// [`DpoTrainer::step_accum_with_observer`] and [`DpoTrainer::step_accum_indexed_with_observer`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct DpoMicroBatchMetrics {
+    pub chosen_logp_delta: f32,
+    pub rejected_logp_delta: f32,
+    pub margin: f32,
+}
+
+/// Boundaries of the evaluated preference micro-batches and optimizer update in an accumulated step.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum DpoAccumulationEvent {
+    MicroBatchStart(usize),
+    MicroBatchEnd(usize, DpoMicroBatchMetrics),
+    OptimizerStart,
+    OptimizerEnd,
+}
 
 struct RewardStats {
     rw_mean: f32,
@@ -340,14 +361,6 @@ impl DpoTrainer {
         let cfg = self.config;
         let step = self.dropout_step;
         if requires_sequential_backward(model) {
-            // Sequential chosen-then-rejected backward (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §4):
-            // (a) forward-only NLL sums (no boundaries saved), (b) scalar-only objective backward
-            // for `(g_w, g_l)` (`F32 [B]` each), (c) chosen `vjp` with `g_w` evaluated deepest-layer
-            // first (drops the chosen boundaries), (d) rejected `vjp` with `g_l`, summing in the
-            // same leaf add order as `grad.rs::backward` (0-ULP vs the joint path). Looped
-            // shared-leaf models (`nanbeige.loops > 1`, `inkling2.loop_cfg.num_passes > 1`) always
-            // take this path so `ck = 0, 1, 2` share the exact same leaf reduction tree
-            // (`(g_{l,1}+g_{l,0})+(g_{w,1}+g_{w,0})`).
             let (nll_w, nll_l) = pair_nll_sums(model, batch, Some((step, mb_idx)))?;
             crate::eval(&[&nll_w, &nll_l])?;
             let (loss_sum, d_nlls) = value_and_grad(
@@ -454,7 +467,7 @@ impl DpoTrainer {
         model: &mut LlamaModel,
         batch: &PreferenceBatch,
         pair_indices: Option<&[usize]>,
-    ) -> Result<()> {
+    ) -> Result<DpoMicroBatchMetrics> {
         let t = trainable(model)?;
         let ids = leaf_ids(&t);
         if let Some(a) = &self.accum
@@ -501,18 +514,28 @@ impl DpoTrainer {
         to_eval.extend([&next.loss_sum, &rw, &rl]);
         crate::eval(&to_eval)?;
         let (rw_v, rl_v) = (rw.to_vec()?, rl.to_vec()?);
+        let rw_sum_mb: f64 = rw_v.iter().map(|&x| f64::from(x)).sum();
+        let rl_sum_mb: f64 = rl_v.iter().map(|&x| f64::from(x)).sum();
         let mut next = next;
-        next.rw_sum += rw_v.iter().map(|&x| f64::from(x)).sum::<f64>();
-        next.rl_sum += rl_v.iter().map(|&x| f64::from(x)).sum::<f64>();
+        next.rw_sum += rw_sum_mb;
+        next.rl_sum += rl_sum_mb;
         next.wins += rw_v.iter().zip(&rl_v).filter(|(w, l)| **w > **l).count();
         self.accum = Some(next);
-        Ok(())
+        let b_f64 = batch.len() as f64;
+        let rw_mean = (rw_sum_mb / b_f64) as f32;
+        let rl_mean = (rl_sum_mb / b_f64) as f32;
+        Ok(DpoMicroBatchMetrics {
+            chosen_logp_delta: rw_mean,
+            rejected_logp_delta: rl_mean,
+            margin: rw_mean - rl_mean,
+        })
     }
 
     /// Accumulate one preference micro-batch (`docs/FP_CONTRACT_DPO.md` §3).
     pub fn accumulate(&mut self, model: &mut LlamaModel, batch: &PreferenceBatch) -> Result<()> {
         self.require_unindexed()?;
-        self.accumulate_inner(model, batch, None)
+        let _ = self.accumulate_inner(model, batch, None)?;
+        Ok(())
     }
 
     /// Accumulate one preference micro-batch, indexing precomputed reference NLLs by `pair_indices`.
@@ -522,7 +545,8 @@ impl DpoTrainer {
         batch: &PreferenceBatch,
         pair_indices: &[usize],
     ) -> Result<()> {
-        self.accumulate_inner(model, batch, Some(pair_indices))
+        let _ = self.accumulate_inner(model, batch, Some(pair_indices))?;
+        Ok(())
     }
 
     /// Apply accumulated preference micro-batches as one AdamW update.
@@ -551,16 +575,32 @@ impl DpoTrainer {
 
     /// Accumulate `batches` in order and apply one AdamW update (discarding partial state on error).
     pub fn step_accum(&mut self, model: &mut LlamaModel, batches: &[PreferenceBatch]) -> Result<DpoStepStats> {
+        self.step_accum_with_observer(model, batches, |_| {})
+    }
+
+    /// Run [`Self::step_accum`] with a per-micro-batch observer (zero extra `eval` calls; End
+    /// events fire strictly after successful evaluation; partial state is discarded on error).
+    pub fn step_accum_with_observer(
+        &mut self,
+        model: &mut LlamaModel,
+        batches: &[PreferenceBatch],
+        mut observe: impl FnMut(DpoAccumulationEvent),
+    ) -> Result<DpoStepStats> {
         self.require_unindexed()?;
         self.no_pending()?;
         if batches.is_empty() {
             return Err(Error::InvalidArgument("step_accum of no preference micro-batches".into()));
         }
         let res = (|| {
-            for b in batches {
-                self.accumulate(model, b)?;
+            for (idx, b) in batches.iter().enumerate() {
+                observe(DpoAccumulationEvent::MicroBatchStart(idx));
+                let metrics = self.accumulate_inner(model, b, None)?;
+                observe(DpoAccumulationEvent::MicroBatchEnd(idx, metrics));
             }
-            self.apply(model)
+            observe(DpoAccumulationEvent::OptimizerStart);
+            let stats = self.apply(model)?;
+            observe(DpoAccumulationEvent::OptimizerEnd);
+            Ok(stats)
         })();
         if res.is_err() {
             self.accum = None;
@@ -575,166 +615,35 @@ impl DpoTrainer {
         model: &mut LlamaModel,
         items: &[(PreferenceBatch, Vec<usize>)],
     ) -> Result<DpoStepStats> {
+        self.step_accum_indexed_with_observer(model, items, |_| {})
+    }
+
+    /// Run [`Self::step_accum_indexed`] with a per-micro-batch observer (zero extra `eval` calls;
+    /// End events fire strictly after successful evaluation; partial state is discarded on error).
+    pub fn step_accum_indexed_with_observer(
+        &mut self,
+        model: &mut LlamaModel,
+        items: &[(PreferenceBatch, Vec<usize>)],
+        mut observe: impl FnMut(DpoAccumulationEvent),
+    ) -> Result<DpoStepStats> {
         self.no_pending()?;
         if items.is_empty() {
             return Err(Error::InvalidArgument("step_accum_indexed of no preference micro-batches".into()));
         }
         let res = (|| {
-            for (b, idxs) in items {
-                self.accumulate_indexed(model, b, idxs)?;
+            for (idx, (b, idxs)) in items.iter().enumerate() {
+                observe(DpoAccumulationEvent::MicroBatchStart(idx));
+                let metrics = self.accumulate_inner(model, b, Some(idxs))?;
+                observe(DpoAccumulationEvent::MicroBatchEnd(idx, metrics));
             }
-            self.apply(model)
+            observe(DpoAccumulationEvent::OptimizerStart);
+            let stats = self.apply(model)?;
+            observe(DpoAccumulationEvent::OptimizerEnd);
+            Ok(stats)
         })();
         if res.is_err() {
             self.accum = None;
         }
         res
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::lora::{LoraAdapter, LoraConfig};
-    use crate::nn::{Config, Weights};
-    use crate::{Device, json};
-    use std::collections::HashMap;
-
-    fn tiny_model(dev: Device) -> Result<LlamaModel> {
-        let (v, d, h, hd, f) = (32, 16, 2, 8, 32);
-        let cfg_str = format!(
-            r#"{{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":{d},
-            "num_hidden_layers":1,"num_attention_heads":{h},"num_key_value_heads":{h},"head_dim":{hd},
-            "intermediate_size":{f},"vocab_size":{v},"rms_norm_eps":1e-6,"tie_word_embeddings":false,
-            "rope_theta":10000.0}}"#
-        );
-        let cfg = Config::from_json(&json::parse(&cfg_str)?)?;
-        let mut s = 12345u64;
-        let mut arrays = HashMap::new();
-        let mut put = |name: &str, shape: &[usize], scale: f32, center: f32| -> Result<()> {
-            let n: usize = shape.iter().product();
-            let vals: Vec<f32> = (0..n)
-                .map(|_| {
-                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    center + (((s >> 40) as i32 - (1 << 23)) as f32 / (1 << 23) as f32) * scale
-                })
-                .collect();
-            arrays.insert(name.into(), Array::from_slice(&vals, shape, dev)?);
-            Ok(())
-        };
-        put("model.embed_tokens.weight", &[v, d], 0.4, 0.0)?;
-        for n in ["q_proj", "k_proj", "v_proj", "o_proj"] {
-            put(&format!("model.layers.0.self_attn.{n}.weight"), &[d, d], 0.2, 0.0)?;
-        }
-        put("model.layers.0.self_attn.q_norm.weight", &[hd], 0.1, 1.0)?;
-        put("model.layers.0.self_attn.k_norm.weight", &[hd], 0.1, 1.0)?;
-        put("model.layers.0.input_layernorm.weight", &[d], 0.1, 1.0)?;
-        put("model.layers.0.post_attention_layernorm.weight", &[d], 0.1, 1.0)?;
-        put("model.layers.0.mlp.gate_proj.weight", &[f, d], 0.2, 0.0)?;
-        put("model.layers.0.mlp.up_proj.weight", &[f, d], 0.2, 0.0)?;
-        put("model.layers.0.mlp.down_proj.weight", &[d, f], 0.2, 0.0)?;
-        put("model.norm.weight", &[d], 0.1, 1.0)?;
-        put("lm_head.weight", &[v, d], 0.3, 0.0)?;
-        LlamaModel::from_weights(cfg, &Weights::from_arrays(arrays), dev)
-    }
-
-    type Snap = (Vec<Vec<u32>>, Vec<u32>, Vec<Vec<u32>>, Vec<Vec<u32>>, u32, u32);
-
-    fn snapshot(m: &LlamaModel, tr: &DpoTrainer) -> Result<Snap> {
-        let ad = m.adapter.as_ref().ok_or_else(|| Error::Internal("missing adapter".into()))?;
-        let ad_bits: Vec<Vec<u32>> = ad.params().iter().map(Array::to_bits).collect::<Result<_>>()?;
-        let saved_bits = m.layers[0].input_norm.weight.to_bits()?;
-        let (ms, vs) = tr.opt.moments();
-        let m_bits: Vec<Vec<u32>> = ms.iter().map(Array::to_bits).collect::<Result<_>>()?;
-        let v_bits: Vec<Vec<u32>> = vs.iter().map(Array::to_bits).collect::<Result<_>>()?;
-        Ok((ad_bits, saved_bits, m_bits, v_bits, tr.opt.steps(), tr.dropout_step))
-    }
-
-    fn assert_dpo_refusal(res: Result<DpoStepStats>, label: &str) {
-        match res {
-            Err(Error::Internal(msg)) => assert!(
-                msg.starts_with("dpo_train: non-finite loss or grad_norm (loss="),
-                "{label}: unexpected message: {msg}"
-            ),
-            other => panic!("{label}: expected Error::Internal, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn dpo_trainer_refuses_nonfinite_proposed_lora_norm_with_rollback() -> Result<()> {
-        let mut model = tiny_model(Device::Cpu)?;
-        model.adapter = Some(LoraAdapter::new(&model, LoraConfig { r: 2, ..Default::default() })?);
-        let mut trainer = DpoTrainer::new(&model, DpoConfig::default(), 1e20, 0.0)?;
-        let before = snapshot(&model, &trainer)?;
-        let t = trainable(&model)?;
-        let loss = Array::scalar(1.5, model.device)?;
-        let grad = Array::scalar(0.1, model.device)?;
-        let grads = t.masters.iter().map(|p| grad.try_broadcast_to(p.shape())).collect::<Result<Vec<_>>>()?;
-        let rewards = RewardStats { rw_mean: 0.0, rl_mean: 0.0, reward_acc: 0.5, pairs: 1 };
-        let err = trainer.update(&mut model, &t, &loss, &grads, rewards).unwrap_err();
-        assert!(matches!(err, Error::Internal(msg) if msg.starts_with("non-finite max_lora_frob")));
-        assert_eq!(snapshot(&model, &trainer)?, before);
-        Ok(())
-    }
-
-    #[test]
-    fn dpo_trainer_refuses_non_finite_loss_or_grad_norm_with_bitwise_rollback() -> Result<()> {
-        let pair = PreferencePair::new(3, vec![1, 2, 3, 4, 5, 6], vec![1, 2, 3, 7, 8, 9])?;
-        let batch = PreferenceBatch::single(pair.clone())?;
-        for dev in [Device::Cpu, Device::Gpu] {
-            let mut m = tiny_model(dev)?;
-            let lcfg = LoraConfig {
-                r: 2,
-                alpha: 4.0,
-                seed: 7,
-                modules_to_save: vec!["input_layernorm".into()],
-                ..LoraConfig::default()
-            };
-            m.adapter = Some(LoraAdapter::new(&m, lcfg)?);
-            let mut tr = DpoTrainer::new(&m, DpoConfig::simpo(2.0, 0.5), 1e-2, 0.01)?;
-            let st0 = tr.step_pair(&mut m, pair.clone())?;
-            assert!(st0.loss.is_finite() && st0.grad_norm.is_finite());
-            assert_eq!((tr.opt.steps(), tr.dropout_step), (1, 1));
-            let before = snapshot(&m, &tr)?;
-
-            // Isolated direct `update()` checks: finite loss + NaN/Inf grad, NaN/Inf loss + finite grad.
-            let t = trainable(&m)?;
-            for (l_val, g_val) in [(1.5_f32, f32::NAN), (1.5, f32::INFINITY), (f32::NAN, 0.1), (f32::INFINITY, 0.1)] {
-                let l_arr = Array::scalar(l_val, dev)?;
-                let grads: Vec<Array> = t
-                    .masters
-                    .iter()
-                    .map(|p| Array::scalar(g_val, dev)?.try_broadcast_to(p.shape())?.try_contiguous())
-                    .collect::<Result<_>>()?;
-                let rs = RewardStats { rw_mean: 0.0, rl_mean: 0.0, reward_acc: 0.5, pairs: 1 };
-                assert_dpo_refusal(tr.update(&mut m, &t, &l_arr, &grads, rs), "direct update");
-                assert_eq!(snapshot(&m, &tr)?, before, "{dev:?}: direct update mutated state");
-            }
-
-            // End-to-end `step_pair`, `step_batch`, `apply` (pending kept), `step_accum` (pending cleared).
-            let n_d = m.norm.weight.size();
-            m.norm.weight = Array::from_slice(&vec![f32::NAN; n_d], &[n_d], dev)?;
-
-            assert_dpo_refusal(tr.step_pair(&mut m, pair.clone()), "step_pair");
-            assert_eq!(snapshot(&m, &tr)?, before);
-            assert!(tr.accum.is_none());
-
-            assert_dpo_refusal(tr.step_batch(&mut m, &batch), "step_batch");
-            assert_eq!(snapshot(&m, &tr)?, before);
-            assert!(tr.accum.is_none());
-
-            tr.accumulate(&mut m, &batch)?;
-            assert_eq!(tr.accum.as_ref().map(|a| (a.micro_batches, a.pairs)), Some((1, 1)));
-            assert_dpo_refusal(tr.apply(&mut m), "apply");
-            assert_eq!(snapshot(&m, &tr)?, before);
-            assert_eq!(tr.accum.as_ref().map(|a| (a.micro_batches, a.pairs)), Some((1, 1)));
-            tr.discard();
-            assert!(tr.accum.is_none());
-
-            assert_dpo_refusal(tr.step_accum(&mut m, &[batch.clone(), batch.clone()]), "step_accum");
-            assert_eq!(snapshot(&m, &tr)?, before);
-            assert!(tr.accum.is_none());
-        }
-        Ok(())
     }
 }

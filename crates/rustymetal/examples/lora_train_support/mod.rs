@@ -3,21 +3,26 @@
 mod ckpt;
 pub(super) mod loop_guard;
 mod memory_trace;
+mod train_loop;
 pub(super) mod yield_ctl;
 
 use super::{phase_b_need, resolve_checkpoint_every, usage};
 use ckpt::LoraCheckpointCtx;
-use memory_trace::{MicroBatch, TrainingMemoryTrace};
+use memory_trace::TrainingMemoryTrace;
 use rustymetal::dpo::chat::{ChatDelimiters, LoraRow, parse_lora_jsonl};
 use rustymetal::dpo::ref_cache::model_and_tokenizer_sha256;
 use rustymetal::lora::checkpoint::{
     PeriodicCheckpointConfig, ResumeExpectations, SaveReason, dataset_sha256, peek_trainer_state,
     peek_trainer_state_metadata,
 };
+use rustymetal::lora::telemetry::{
+    RunStartEvent, TelemetryCliConfig, TrainingTelemetrySession, unix_time_ms,
+};
 use rustymetal::lora::{
-    AccumulationEvent, Batch, DeltaNormClamp, Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, TrainShape, estimate_memory_for,
+    DeltaNormClamp, Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, TrainShape, estimate_memory_for,
     save_merged_checkpoint,
 };
+use train_loop::{TrainLoopCtx, run_train_loop};
 use rustymetal::nn::LlamaModel;
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
 use rustymetal::tokenizer::Tokenizer;
@@ -115,6 +120,7 @@ pub(super) struct Args {
     pub(super) delta_norm_clamp: Option<DeltaNormClamp>,
     pub(super) yield_cfg: yield_ctl::YieldConfig,
     pub(super) periodic_cfg: PeriodicCheckpointConfig,
+    pub(super) telemetry_cfg: TelemetryCliConfig,
     pub(super) loop_depth_cfg: loop_guard::LoopDepthConfig,
     pub(super) loop_aux_exit_weight: f32,
     pub(super) steps_opt: Option<usize>,
@@ -165,6 +171,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         delta_norm_clamp,
         yield_cfg,
         periodic_cfg,
+        telemetry_cfg,
         loop_depth_cfg,
         loop_aux_exit_weight,
         steps_opt,
@@ -255,6 +262,8 @@ pub(super) fn run(args: Args) -> Result<()> {
     } else {
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
     };
+    let model_load_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let metal_post_load_bytes = u64::try_from(rustymetal::alloc::live_bytes()).unwrap_or(0);
     memory.phase("setup");
     if cfg.routed_experts.is_some() {
         let count = model.config.moe.as_ref().map_or(0, |m| m.num_experts);
@@ -313,6 +322,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         || yield_cfg.is_enabled()
         || periodic_cfg.is_enabled();
 
+    let t_adapter = Instant::now();
     let (
         mut trainer,
         sched,
@@ -324,7 +334,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         accum,
         start_step,
         total_steps,
-        mut next,
+        next,
         digests,
     ) = if let Some(resume_dir) = &resume {
         let rdir = Path::new(resume_dir);
@@ -457,6 +467,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         (trainer, sched, examples, raw_mode, no_append_eos, peft_experts, batch, accum, 0usize, steps, 0usize, digests)
     };
 
+    let adapter_init_ms = t_adapter.elapsed().as_secs_f64() * 1e3;
     memory.phase("post_setup");
     trainer.set_delta_norm_clamp(delta_norm_clamp);
     let _aux_passes = loop_guard::configure_aux_exit(&model, &mut trainer, loop_aux_exit_weight)?;
@@ -520,6 +531,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         Some(k) => total_steps.min(start_step.saturating_add(k)),
         None => total_steps,
     };
+    telemetry_cfg.validate_step_window("lora-train", start_step, end_step)?;
     let ckpt = LoraCheckpointCtx {
         out: Path::new(&out),
         save_trainer_state,
@@ -535,6 +547,21 @@ pub(super) fn run(args: Args) -> Result<()> {
         dataset_len: examples.len(),
         schedule: sched,
     };
+    let run_start = RunStartEvent {
+        ts_unix_ms: unix_time_ms(),
+        git_sha: env!("RUSTYMETAL_GIT_SHA").to_string(),
+        trainer: "lora-train",
+        model: model_path.clone(),
+        batch: batch as u64,
+        accum: accum as u64,
+        checkpoint_every: checkpoint_every as u64,
+        save_every: periodic_cfg.save_every,
+        kernel_trace_active: telemetry_cfg.trace_kernels.is_some(),
+        model_load_ms,
+        adapter_init_ms,
+        metal_post_load_bytes,
+    };
+    let mut telemetry = TrainingTelemetrySession::start_file("lora-train", &telemetry_cfg, &run_start)?;
     if let Some(guard) = depth_guard.as_mut() {
         if start_step == 0 {
             memory.training("loop_depth_eval", 0, None);
@@ -544,101 +571,42 @@ pub(super) fn run(args: Args) -> Result<()> {
                 eprintln!("loop-depth guard aborted at step 0: {reason}");
                 return Err(Error::InvalidArgument(format!("loop-depth guard aborted at step 0: {reason}")));
             }
-            ckpt.save_to_out(&trainer, &model, next, 0, SaveReason::PeriodicStep, &memory)?;
+            ckpt.save_to_out(&trainer, &model, next, 0, SaveReason::PeriodicStep, &memory, &mut telemetry)?;
         } else {
             guard.persist_baseline()?;
         }
     }
     let yield_ctl = yield_ctl::YieldController::new(yield_cfg, total_steps);
-    let mut yield_cb = yield_ctl.step_callback(end_step);
-    let mut yielded_at: Option<usize> = None;
-    let mut completed_steps = start_step;
     rustymetal::alloc::reset_peak();
-    let t1 = Instant::now();
-    let mut total_rows = 0usize;
-    for s in start_step..end_step {
-        memory.training("batch_setup", s, None);
-        let mut mbs = vec![];
-        for _ in 0..accum {
-            let seqs: Vec<(Vec<u32>, Vec<bool>)> = (0..batch).map(|i| examples[(next + i) % examples.len()].clone()).collect();
-            next += batch;
-            mbs.push(Batch::new(seqs, pad)?);
-        }
-        let rows: usize = mbs.iter().map(|b| b.len() * b.width()).sum();
-        let step_lr = sched.lr_at(s);
-        trainer.set_lr(step_lr);
-        let ts = Instant::now();
-        let st = if accum == 1 {
-            let batch = Some(MicroBatch { index: 1, total: 1, width: mbs[0].width() });
-            memory.training("fused_step", s, batch);
-            let stats = trainer.step_batch(&mut model, &mbs[0])?;
-            memory.training("fused_step_done", s, batch);
-            stats
-        } else if trace_peak_mem {
-            trainer.step_accum_with_observer(&mut model, &mbs, |event| {
-                let (phase, index) = match event {
-                    AccumulationEvent::MicroBatchStart(i) => ("micro_batch", Some(i)),
-                    AccumulationEvent::MicroBatchEnd(i) => ("micro_batch_done", Some(i)),
-                    AccumulationEvent::OptimizerStart => ("optimizer_step", None),
-                    AccumulationEvent::OptimizerEnd => ("optimizer_done", None),
-                };
-                let batch = index.map(|i| MicroBatch { index: i + 1, total: mbs.len(), width: mbs[i].width() });
-                memory.training(phase, s, batch);
-            })?
-        } else {
-            trainer.step_accum(&mut model, &mbs)?
-        };
-        let dt = ts.elapsed().as_secs_f64();
-        total_rows += rows;
-        completed_steps = s + 1;
-        if let Some(loss_aux) = st.loss_aux {
-            eprintln!(
-                "step {s:4}  toks {rows:5}  targets {:5}  lr {:8.2e}  loss {:8.4}  loss_main {:8.4}  loss_aux {:8.4}  grad_norm {:8.4}  max_frob {:.4e}  rms_frob {:.4e}  clamped {}  {:6.0} ms  {:6.0} tok/s",
-                st.targets, step_lr, st.loss, st.loss_main, loss_aux, st.grad_norm,
-                st.max_lora_frob, st.max_lora_rms_frob, st.clamped_lora_modules, dt * 1e3, rows as f64 / dt
-            );
-        } else {
-            eprintln!(
-                "step {s:4}  toks {rows:5}  targets {:5}  lr {:8.2e}  loss {:8.4}  grad_norm {:8.4}  max_frob {:.4e}  rms_frob {:.4e}  clamped {}  {:6.0} ms  {:6.0} tok/s",
-                st.targets, step_lr, st.loss, st.grad_norm,
-                st.max_lora_frob, st.max_lora_rms_frob, st.clamped_lora_modules, dt * 1e3, rows as f64 / dt
-            );
-        }
-        if s == start_step && let Some(trace) = memory.snapshot() {
-            eprintln!("{}", trace.summary_line());
-        }
-        let mut depth_passed = false;
-        if let Some(guard) = depth_guard.as_mut()
-            && guard.should_eval(completed_steps)
-        {
-            memory.training("loop_depth_eval", completed_steps, None);
-            let rep = guard.evaluate_with(completed_steps, || {
-                loop_guard::eval_inkling2_probe_set(&model, &probe_examples)
-            })?;
-            if !rep.passed {
-                let reason = rep.reasons.join("; ");
-                eprintln!("loop-depth guard aborted at step {completed_steps}: {reason}");
-                return Err(Error::InvalidArgument(format!(
-                    "loop-depth guard aborted at step {completed_steps}: {reason}"
-                )));
-            }
-            depth_passed = true;
-        }
-        if yield_ctl::check_step_boundary(completed_steps, &mut yield_cb) {
-            yielded_at = Some(completed_steps);
-            break;
-        }
-        if depth_passed && completed_steps < end_step {
-            ckpt.save_to_out(&trainer, &model, next, completed_steps, SaveReason::PeriodicStep, &memory)?;
-        } else if !depth_passed && periodic_cfg.should_save(completed_steps, end_step) {
-            let _ = ckpt.save_periodic(&trainer, &model, next, completed_steps, depth_guard.as_ref(), &memory)?;
-        }
-    }
+    let loop_out = run_train_loop(TrainLoopCtx {
+        trainer: &mut trainer,
+        model: &mut model,
+        sched,
+        examples: &examples,
+        probe_examples: &probe_examples,
+        batch,
+        accum,
+        pad,
+        start_step,
+        end_step,
+        next,
+        trace_peak_mem,
+        periodic_cfg,
+        ckpt: &ckpt,
+        depth_guard: &mut depth_guard,
+        yield_ctl: &yield_ctl,
+        memory: &memory,
+        telemetry: &mut telemetry,
+    })?;
+    let completed_steps = loop_out.completed_steps;
+    let next = loop_out.next;
+    let total_rows = loop_out.total_rows;
+    let yielded_at = loop_out.yielded_at;
     let run_steps = completed_steps.saturating_sub(start_step);
     if run_steps > 1 && let Some(trace) = memory.snapshot() {
         eprintln!("{}", trace.summary_line());
     }
-    let total = t1.elapsed().as_secs_f64();
+    let total = loop_out.elapsed_secs;
     eprintln!(
         "{run_steps} steps ({completed_steps}/{total_steps}; {batch} x {accum} sequences each) in {total:.2} s, {:.0} computed tok/s (forward tokens incl. pads); peak live buffers {:.0} MiB",
         total_rows as f64 / total.max(1e-9),
@@ -646,7 +614,8 @@ pub(super) fn run(args: Args) -> Result<()> {
     );
 
     let final_reason = if yielded_at.is_some() { SaveReason::CooperativeYield } else { SaveReason::Completed };
-    ckpt.save_to_out(&trainer, &model, next, completed_steps, final_reason, &memory)?;
+    ckpt.save_to_out(&trainer, &model, next, completed_steps, final_reason, &memory, &mut telemetry)?;
+    telemetry.finish(completed_steps)?;
     if save_trainer_state {
         eprintln!("adapter and trainer state saved to {out} ({completed_steps}/{total_steps} steps)");
     } else if model.adapter.is_some() {

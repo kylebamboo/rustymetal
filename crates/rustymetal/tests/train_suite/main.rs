@@ -12,6 +12,7 @@ mod chunked_loss;
 mod delta_norm;
 mod dpo;
 mod dpo_ref_cache_and_export_boundaries;
+mod dpo_telemetry_trace;
 mod finetune;
 mod finetune_hybrid;
 mod grad;

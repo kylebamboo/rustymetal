@@ -64,10 +64,13 @@ training, resume & optimiser options:
                                    1 = every layer, N = one chunk per N layers; overrides --grad-checkpoint/--low-mem)
   --cpu                            Run on CPU reference stream (bit-identical to GPU; skips Metal wired checks)
 
-preflight (peak-memory check before training):
+preflight & diagnostics:
   --skip-preflight                 Continue even if preflight refuses (prints the override line and guidance)
   --preflight-only                 Run the pre-load check, print the report and exit without loading weights
   --trace-peak-mem                 Sample Metal allocation + vm_stat every 100 ms; print a summary after step 0
+  --telemetry-jsonl PATH           Append structured rmx-train-telemetry-v1 JSONL events (run_start/micro_batch/opt_step/checkpoint_write/run_end)
+  --trace-kernels PATH             Write per-step Metal kernel profile and ordered dispatch trace JSON to a new file (Metal GPU only)
+  --trace-kernels-steps SPEC       Restrict --trace-kernels to global 1-based optimizer step(s) N or N..=M (1 <= N <= M; requires --trace-kernels)
 
 adapter rank, DoRA, IA3, targets & export options:
   --dora                           Enable DoRA / QDoRA (PEFT use_dora = true, lora_magnitude_vector)
@@ -93,7 +96,7 @@ adapter rank, DoRA, IA3, targets & export options:
 
 fn usage() -> ! {
     eprintln!(
-        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--resume DIR | --init-adapter DIR] [--ref-from-init-adapter | --allow-base-ref] [--cache-ref-logprobs FILE | --no-ref-cache] [--rewrite-ref-logprobs] [--max-steps-this-run K] [--save-trainer-state] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [--raw] [--dora] [--dora-skip-normed] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
+        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--resume DIR | --init-adapter DIR] [--ref-from-init-adapter | --allow-base-ref] [--cache-ref-logprobs FILE | --no-ref-cache] [--rewrite-ref-logprobs] [--max-steps-this-run K] [--save-trainer-state] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [--raw] [--dora] [--dora-skip-normed] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] [--telemetry-jsonl PATH] [--trace-kernels PATH] [--trace-kernels-steps SPEC] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -164,6 +167,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut grad_checkpoint, mut checkpoint_every) = (false, None::<usize>);
     let mut yield_cfg = yield_ctl::YieldConfig::default();
     let mut periodic_cfg = rustymetal::lora::checkpoint::PeriodicCheckpointConfig::default();
+    let mut telemetry_cfg = rustymetal::lora::telemetry::TelemetryCliConfig::default();
     let mut seen_flags = Vec::<String>::new();
     let (mut max_lora_frob, mut frob_mode) = (None, None);
 
@@ -298,7 +302,24 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--accum" => accum_opt = Some(usize::try_from(int(val("a count"))).ok().filter(|&n| n > 0).unwrap_or_else(|| usage())),
             "--data" => data = Some(val("a file")),
             "--out" => out = Some(val("a directory")),
-            s if s.starts_with('-') => usage(),
+            "--telemetry-jsonl" => {
+                let raw = inline_val.take().map(str::to_string).or_else(|| args.next());
+                telemetry_cfg.telemetry_jsonl =
+                    Some(rustymetal::lora::telemetry::TelemetryCliConfig::parse_telemetry_path("dpo-train", raw)?);
+            }
+            "--trace-kernels" => {
+                let raw = inline_val.take().map(str::to_string).or_else(|| args.next());
+                telemetry_cfg.trace_kernels =
+                    Some(rustymetal::lora::telemetry::TelemetryCliConfig::parse_trace_path("dpo-train", raw)?);
+            }
+            "--trace-kernels-steps" => {
+                let raw = inline_val.take().map(str::to_string).or_else(|| args.next());
+                telemetry_cfg.trace_kernels_steps =
+                    Some(rustymetal::lora::telemetry::TelemetryCliConfig::parse_trace_steps("dpo-train", raw)?);
+            }
+            s if s.starts_with('-') => {
+                return Err(Error::InvalidArgument(format!("dpo-train: unknown flag {flag_name}")));
+            }
             _ if model_path.is_none() => model_path = Some(a.clone()),
             _ => usage(),
         }
@@ -316,6 +337,26 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         None if preflight_only => String::new(),
         None => usage(),
     };
+    telemetry_cfg.validate_flags("dpo-train", preflight_only, cpu)?;
+    if telemetry_cfg.is_any_enabled() {
+        let mut reserved: Vec<&std::path::Path> = vec![std::path::Path::new(&model_path)];
+        if !out.is_empty() {
+            reserved.push(std::path::Path::new(&out));
+        }
+        for s in [&data, &resume, &init_adapter, &save_merged, &cache_ref_logprobs].into_iter().flatten() {
+            reserved.push(std::path::Path::new(s));
+        }
+        if let Some(yp) = yield_cfg.yield_on_file.as_deref() {
+            reserved.push(yp);
+        }
+        telemetry_cfg.validate_paths("dpo-train", &reserved)?;
+        telemetry_cfg.validate_step_window_preload(
+            "dpo-train",
+            resume.as_deref().map(std::path::Path::new),
+            steps_opt,
+            max_steps_this_run,
+        )?;
+    }
     if resume.is_some() && init_adapter.is_some() {
         return Err(Error::InvalidArgument("--resume and --init-adapter are mutually exclusive".into()));
     }
@@ -432,6 +473,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         delta_norm_clamp,
         yield_cfg,
         periodic_cfg,
+        telemetry_cfg,
         steps_opt,
         lr_opt,
         sched_kind_opt,

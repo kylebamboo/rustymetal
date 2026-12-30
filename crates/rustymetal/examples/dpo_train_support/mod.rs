@@ -1,19 +1,24 @@
 //! Runtime support for `dpo-train`: auto content-addressed `ref_nlls` cache,
 //! 4-file atomic `--resume` checkpoints, and step-boundary cooperative yielding (`exit 75`).
 
+mod ckpt;
+mod train_loop;
+
 use super::{phase_b_need, resolve_checkpoint_every, yield_ctl};
+use ckpt::{DpoCheckpointCtx, load_dpo_ref_meta};
 use rustymetal::dpo::chat::{ChatDelimiters, parse_preference_jsonl};
-use rustymetal::dpo::ref_cache::{NONE_SHA256, PI_REF_BASE, PI_REF_INIT_ADAPTER, model_and_tokenizer_sha256};
+use rustymetal::dpo::ref_cache::{NONE_SHA256, model_and_tokenizer_sha256};
 use rustymetal::dpo::{
     DpoConfig, DpoTrainer, InitAdapterSnapshot, PreferenceBatch, PreferenceLossKind, RefCacheKey,
     RefPolicyMode, auto_ref_cache_path, check_cached_dynamic_ntk_schedule,
     compute_ref_nlls_with_mode, load_ref_cache, preference_batch_loss, save_ref_cache_atomic,
 };
-use rustymetal::json::{self, Json};
 use rustymetal::lora::checkpoint::{
-    CHECKPOINTS_DIR, LatestCheckpoint, PeriodicCheckpointConfig, ResumeExpectations, SaveReason,
-    TrainerCheckpointMeta, parse_canonical_step_dir, peek_trainer_state, save_peft_atomic,
-    save_periodic_checkpoint, write_atomic_file_checked, write_latest_checkpoint,
+    CHECKPOINTS_DIR, PeriodicCheckpointConfig, ResumeExpectations, SaveReason,
+    parse_canonical_step_dir, peek_trainer_state,
+};
+use rustymetal::lora::telemetry::{
+    RunStartEvent, TelemetryCliConfig, TrainingTelemetrySession, unix_time_ms,
 };
 use rustymetal::lora::{
     DeltaNormClamp, Ia3Config, LoraAdapter, LoraConfig, estimate_memory, save_merged_checkpoint,
@@ -24,8 +29,7 @@ use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{Array, Device, Dtype, Error, Result};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-
-const DPO_REF_META_FILE: &str = "dpo_ref_meta.json";
+use train_loop::{DpoLoopCtx, run_dpo_loop};
 
 const BUILTIN_PREFS: [(&str, &str, &str); 3] = [
     (
@@ -51,6 +55,7 @@ pub(super) struct DpoArgs {
     pub(super) delta_norm_clamp: Option<DeltaNormClamp>,
     pub(super) yield_cfg: yield_ctl::YieldConfig,
     pub(super) periodic_cfg: PeriodicCheckpointConfig,
+    pub(super) telemetry_cfg: TelemetryCliConfig,
     pub(super) steps_opt: Option<usize>,
     pub(super) lr_opt: Option<f32>,
     pub(super) sched_kind_opt: Option<LrScheduleKind>,
@@ -90,7 +95,7 @@ pub(super) struct DpoArgs {
     pub(super) checkpoint_every: Option<usize>,
 }
 
-fn check_step0_ref_parity(
+pub(super) fn check_step0_ref_parity(
     model: &LlamaModel,
     batch: &PreferenceBatch,
     indices: &[usize],
@@ -148,54 +153,6 @@ fn parse_layers(spec: &str, num_layers: usize) -> std::result::Result<Vec<usize>
     Ok(out)
 }
 
-fn save_dpo_ref_meta_atomic(dir: &Path, pi_ref: &str, init_adapter_sha256: &str) -> Result<()> {
-    let body = format!(
-        "{{\"pi_ref\":{},\"init_adapter_sha256\":{}}}\n",
-        json::json_quote(pi_ref),
-        json::json_quote(init_adapter_sha256),
-    );
-    write_atomic_file_checked(dir, DPO_REF_META_FILE, body.as_bytes())
-}
-
-fn load_dpo_ref_meta(dir: &Path) -> Result<Option<(RefPolicyMode, String)>> {
-    let path = dir.join(DPO_REF_META_FILE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Error::InvalidArgument(format!("dpo-train: failed to read {}: {e}", path.display()))),
-    };
-    let j = json::parse(&text)
-        .map_err(|e| Error::InvalidArgument(format!("dpo-train: malformed {}: {e}", path.display())))?;
-    let pi_ref = j.get("pi_ref").and_then(Json::as_str).ok_or_else(|| {
-        Error::InvalidArgument(format!("dpo-train: malformed {}: missing string \"pi_ref\"", path.display()))
-    })?;
-    let init_sha = j.get("init_adapter_sha256").and_then(Json::as_str).ok_or_else(|| {
-        Error::InvalidArgument(format!(
-            "dpo-train: malformed {}: missing string \"init_adapter_sha256\"",
-            path.display()
-        ))
-    })?;
-    let mode = match pi_ref {
-        PI_REF_INIT_ADAPTER => {
-            if init_sha.is_empty() || init_sha == NONE_SHA256 {
-                return Err(Error::InvalidArgument(format!(
-                    "dpo-train: malformed {}: pi_ref={PI_REF_INIT_ADAPTER:?} requires non-empty init_adapter_sha256",
-                    path.display()
-                )));
-            }
-            RefPolicyMode::AttachedInitAdapter
-        }
-        PI_REF_BASE => RefPolicyMode::BaseDetached,
-        other => {
-            return Err(Error::InvalidArgument(format!(
-                "dpo-train: unknown pi_ref {other:?} in {}",
-                path.display()
-            )));
-        }
-    };
-    Ok(Some((mode, init_sha.to_string())))
-}
-
 pub(super) fn run(args: DpoArgs) -> Result<()> {
     let DpoArgs {
         mut cfg,
@@ -203,6 +160,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         delta_norm_clamp,
         yield_cfg,
         periodic_cfg,
+        telemetry_cfg,
         steps_opt,
         lr_opt,
         sched_kind_opt,
@@ -290,6 +248,8 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     } else {
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
     };
+    let model_load_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let metal_post_load_bytes = u64::try_from(rustymetal::alloc::live_bytes()).unwrap_or(0);
     if save_merged.is_some() && (!path.is_dir() || !model.is_dense_float()) {
         return Err(Error::Unsupported(
             "--save-merged requires a non-quantised dense safetensors model directory".into(),
@@ -323,6 +283,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         None
     };
 
+    let t_adapter = Instant::now();
     let (
         mut trainer,
         sched,
@@ -334,7 +295,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         accum,
         start_step,
         total_steps,
-        mut next,
+        next,
         digests,
         resumed_ref_meta,
     ) = if let Some(resume_dir) = &resume {
@@ -456,6 +417,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         (trainer, sched, pairs, delim, raw_mode, peft_experts, batch, accum, 0usize, steps, 0usize, digests, None)
     };
 
+    let adapter_init_ms = t_adapter.elapsed().as_secs_f64() * 1e3;
     trainer.set_delta_norm_clamp(delta_norm_clamp);
     let active_cfg = model.adapter.as_ref().ok_or_else(|| Error::Internal("missing adapter".into()))?.config.clone();
     let is_ia3 = model.adapter.as_ref().is_some_and(LoraAdapter::is_ia3);
@@ -589,99 +551,64 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         Some(k) => total_steps.min(start_step.saturating_add(k)),
         None => total_steps,
     };
-    let save_ckpt = |trainer: &DpoTrainer,
-                     model: &LlamaModel,
-                     cur_next: usize,
-                     dir: &Path,
-                     reason: SaveReason|
-     -> Result<()> {
-        let (bm_sha, tok_sha, ds_sha) = digests
-            .as_ref()
-            .ok_or_else(|| Error::Internal("missing checkpoint digests".into()))?;
-        let meta = TrainerCheckpointMeta {
-            base_model_sha256: bm_sha.clone(),
-            tokenizer_sha256: tok_sha.clone(),
-            dataset_sha256: ds_sha.clone(),
-            uses_external_data: data.is_some(),
-            raw_mode: effective_raw,
-            no_append_eos: false,
-            peft_experts: effective_peft_experts,
-            batch,
-            accum,
-            next_example_idx: cur_next,
-            dataset_len: pairs.len(),
-            schedule: sched,
-        };
-        trainer.save_checkpoint_with_reason(dir, model, &meta, Some(reason))?;
-        if let Some((pi_ref, init_sha)) = &ref_meta_to_save {
-            save_dpo_ref_meta_atomic(dir, pi_ref, init_sha)?;
-        }
-        Ok(())
+    telemetry_cfg.validate_step_window("dpo-train", start_step, end_step)?;
+    let ckpt = DpoCheckpointCtx {
+        out: Path::new(&out),
+        save_trainer_state,
+        periodic_cfg,
+        digests: digests.as_ref(),
+        ref_meta_to_save: ref_meta_to_save.as_ref(),
+        uses_external_data: data.is_some(),
+        raw_mode: effective_raw,
+        peft_experts: effective_peft_experts,
+        batch,
+        accum,
+        dataset_len: pairs.len(),
+        schedule: sched,
     };
+    let run_start = RunStartEvent {
+        ts_unix_ms: unix_time_ms(),
+        git_sha: env!("RUSTYMETAL_GIT_SHA").to_string(),
+        trainer: "dpo-train",
+        model: model_path.clone(),
+        batch: batch as u64,
+        accum: accum as u64,
+        checkpoint_every: checkpoint_every as u64,
+        save_every: periodic_cfg.save_every,
+        kernel_trace_active: telemetry_cfg.trace_kernels.is_some(),
+        model_load_ms,
+        adapter_init_ms,
+        metal_post_load_bytes,
+    };
+    let mut telemetry = TrainingTelemetrySession::start_file("dpo-train", &telemetry_cfg, &run_start)?;
     let yield_ctl = yield_ctl::YieldController::new(yield_cfg, total_steps);
-    let mut yield_cb = yield_ctl.step_callback(end_step);
-    let mut yielded_at: Option<usize> = None;
-    let mut completed_steps = start_step;
 
     rustymetal::alloc::reset_peak();
     let tracer = trace_peak_mem.then(rustymetal::preflight::PeakMemTracer::start);
-    let t1 = Instant::now();
-    let mut total_rows = 0usize;
-    for s in start_step..end_step {
-        let mut mbs = Vec::with_capacity(accum);
-        for _ in 0..accum {
-            let idxs: Vec<usize> = (0..batch).map(|i| (next + i) % pairs.len()).collect();
-            let sub = idxs.iter().map(|&i| pairs[i].clone()).collect();
-            next += batch;
-            mbs.push((PreferenceBatch::new(sub, pad)?, idxs));
-        }
-        if let Some(refs) = step0_refs.take() {
-            check_step0_ref_parity(&model, &mbs[0].0, &mbs[0].1, &dpo_cfg, &refs)?;
-        }
-        let rows: usize = mbs.iter().map(|(b, _)| b.forward_rows()).sum();
-        let step_lr = sched.lr_at(s);
-        trainer.set_lr(step_lr);
-        let ts = Instant::now();
-        let st = if use_ref_cache {
-            if accum == 1 {
-                trainer.step_batch_indexed(&mut model, &mbs[0].0, &mbs[0].1)?
-            } else {
-                trainer.step_accum_indexed(&mut model, &mbs)?
-            }
-        } else if accum == 1 {
-            trainer.step_batch(&mut model, &mbs[0].0)?
-        } else {
-            let batches: Vec<_> = mbs.into_iter().map(|(b, _)| b).collect();
-            trainer.step_accum(&mut model, &batches)?
-        };
-        let dt = ts.elapsed().as_secs_f64();
-        total_rows += rows;
-        completed_steps = s + 1;
-        eprintln!(
-            "step {s:4}  pairs {:3}  lr {:8.2e}  loss {:8.4}  margin {:+7.3}  acc {:5.1}%  grad_norm {:8.4}  max_frob {:.4e}  rms_frob {:.4e}  clamped {}  {:6.0} ms",
-            st.pairs, step_lr, st.loss, st.margin, st.reward_acc * 100.0, st.grad_norm,
-            st.max_lora_frob, st.max_lora_rms_frob, st.clamped_lora_modules, dt * 1e3
-        );
-        if s == start_step && let Some(t) = &tracer {
-            eprintln!("{}", t.snapshot().summary_line());
-        }
-        if yield_ctl::check_step_boundary(completed_steps, &mut yield_cb) {
-            yielded_at = Some(completed_steps);
-            break;
-        }
-        if periodic_cfg.should_save(completed_steps, end_step) {
-            let extra: &[&str] = if ref_meta_to_save.is_some() { &[DPO_REF_META_FILE] } else { &[] };
-            let res = save_periodic_checkpoint(
-                Path::new(&out),
-                completed_steps as u64,
-                total_steps as u64,
-                periodic_cfg.keep_last_checkpoints,
-                extra,
-                |staged_dir| save_ckpt(&trainer, &model, next, staged_dir, SaveReason::PeriodicStep),
-            )?;
-            eprintln!("periodic checkpoint saved to {} ({completed_steps}/{total_steps})", res.step_dir.display());
-        }
-    }
+    let loop_out = run_dpo_loop(DpoLoopCtx {
+        trainer: &mut trainer,
+        model: &mut model,
+        dpo_cfg,
+        sched,
+        pairs: &pairs,
+        batch,
+        accum,
+        pad,
+        use_ref_cache,
+        step0_refs: &mut step0_refs,
+        start_step,
+        end_step,
+        next,
+        periodic_cfg,
+        ckpt: &ckpt,
+        yield_ctl: &yield_ctl,
+        tracer: tracer.as_ref(),
+        telemetry: &mut telemetry,
+    })?;
+    let completed_steps = loop_out.completed_steps;
+    let next = loop_out.next;
+    let total_rows = loop_out.total_rows;
+    let yielded_at = loop_out.yielded_at;
     let run_steps = completed_steps.saturating_sub(start_step);
     if let Some(t) = tracer {
         let tr = t.finish();
@@ -689,29 +616,18 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             eprintln!("{}", tr.summary_line());
         }
     }
-    let total = t1.elapsed().as_secs_f64();
+    let total = loop_out.elapsed_secs;
     eprintln!(
         "{run_steps} preference steps ({completed_steps}/{total_steps}) in {total:.2} s ({:.0} forward tok/s); peak live buffers {:.0} MiB",
         total_rows as f64 / total.max(1e-9),
         rustymetal::alloc::peak_bytes() as f64 / (1u64 << 20) as f64
     );
     let final_reason = if yielded_at.is_some() { SaveReason::CooperativeYield } else { SaveReason::Completed };
+    ckpt.save_to_out(&trainer, &model, next, completed_steps, final_reason, &mut telemetry)?;
+    telemetry.finish(completed_steps)?;
     if save_trainer_state {
-        save_ckpt(&trainer, &model, next, Path::new(&out), final_reason)?;
-        if periodic_cfg.is_enabled() {
-            write_latest_checkpoint(
-                Path::new(&out),
-                &LatestCheckpoint {
-                    completed_steps: completed_steps as u64,
-                    total_steps: total_steps as u64,
-                    path: ".".to_string(),
-                    save_reason: final_reason,
-                },
-            )?;
-        }
         eprintln!("adapter and trainer state saved to {out} ({completed_steps}/{total_steps} steps)");
-    } else if let Some(a) = &model.adapter {
-        save_peft_atomic(Path::new(&out), a, effective_peft_experts)?;
+    } else if model.adapter.is_some() {
         eprintln!("adapter saved to {out}");
     }
     if let Some(y_step) = yielded_at {
