@@ -1,5 +1,5 @@
 //! `repack_into_slices`: raw GGUF blocks -> aligned `qs` / `meta` planes (bits moved only);
-//! Q4_0, Q8_0, Q4_K, Q5_K, Q6_K and Q1_0 keep their GGUF bytes in `qs` with no `meta` plane.
+//! Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and Q1_0 keep their GGUF bytes in `qs` with no `meta` plane.
 
 use super::pack;
 use super::{le16, le32, GgufFormat};
@@ -46,55 +46,24 @@ pub fn repack_into_slices(
         }
         mi += 1;
     };
-    use pack::{pack16_q4, pack_s};
+    use pack::pack16_q4;
     for blk in raw.chunks_exact(fmt.block_bytes()) {
         match fmt {
-            GgufFormat::Q4K => {
-                // the file's own bytes: the 4 header words, then the 32 quant words as stored
-                // (byte `32c + l` holds elements `64c + l` low and `64c + 32 + l` high), no meta plane
-                for w in 0..36 {
+            GgufFormat::Q2K | GgufFormat::Q4K | GgufFormat::Q5K => {
+                // These U32 carriers preserve each block's little-endian words.
+                let words = blk.len() / 4;
+                for w in 0..words {
                     qs_out[qi + w] = le32(&blk[4 * w..]);
                 }
-                qi += 36;
+                qi += words;
             }
-            GgufFormat::Q5K => {
-                // the file's own bytes: 4 header words, 8 qh words, then 32 quant words (44 u32), no meta plane
-                for w in 0..44 {
-                    qs_out[qi + w] = le32(&blk[4 * w..]);
-                }
-                qi += 44;
-            }
-            GgufFormat::Q6K | GgufFormat::Q1_0 | GgufFormat::Q4_0 | GgufFormat::Q8_0 => {
+            GgufFormat::Q3K | GgufFormat::Q6K | GgufFormat::Q1_0 | GgufFormat::Q4_0 | GgufFormat::Q8_0 => {
                 // Zero-extend each verbatim little-endian u16 in the F16 carrier.
                 let words = blk.len() / 2;
                 for u in 0..words {
                     qs_out[qi + u] = le16(&blk[2 * u..]);
                 }
                 qi += words;
-            }
-            GgufFormat::Q3K => {
-                push_meta(le16(&blk[108..]));
-                for w in 0..3 {
-                    push_meta(le32(&blk[96 + 4 * w..]));
-                }
-                let mut hb = [0u32; 8];
-                let h = &blk[..32];
-                pack_s(&mut hb, 1, 256, |e| (h[e % 32] >> (e / 32)) & 1);
-                for w in hb {
-                    push_meta(w);
-                }
-                let q = &blk[32..96];
-                pack_s(&mut qs_out[qi..qi + 16], 2, 256, |e| (q[32 * (e / 128) + e % 32] >> (2 * ((e % 128) / 32))) & 3);
-                qi += 16;
-            }
-            GgufFormat::Q2K => {
-                push_meta(le32(&blk[80..]));
-                for w in 0..4 {
-                    push_meta(le32(&blk[4 * w..]));
-                }
-                let q = &blk[16..80];
-                pack_s(&mut qs_out[qi..qi + 16], 2, 256, |e| (q[32 * (e / 128) + e % 32] >> (2 * ((e % 128) / 32))) & 3);
-                qi += 16;
             }
             GgufFormat::IQ4NL => {
                 push_meta(le16(blk));

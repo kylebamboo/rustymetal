@@ -278,7 +278,7 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   decode matrix-vector kernels (`rows <= QMV_MAX_ROWS`) and the tiled prefill kernel are schedules of the same definition. (Before
   v2 it was `matmul(x, dequantize(W, x.dtype).T)`.)
 - **Storage.** Eligible verbatim weights can view the file's bytes directly. When the loader
-  builds owned aligned planes, it moves bits only. Q8_0, Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 are
+  builds owned aligned planes, it moves bits only. Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 are
   **interleaved** (one array per row, bound as both `qs` and `meta`). Q8_0 uses its verbatim 34-byte
   layout (17 LE `u16` words per 32-weight block, with the `d` f16 at word 0 and 32 signed `i8` quants
   in words 1 through 16). The `Dtype::F16` array carries raw bits read via `ushort` / `packed_ushort2/4`
@@ -297,14 +297,20 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   half in their low nibbles and the second half in their high nibbles. Exact Metal reads four
   codes from each packed word with the original ascending FMA order. See
   [Quantised weight row layout](../QUANT_LAYOUT.md) for the consumers and measurements.
+  Q2_K stores each 256-weight block as 21 LE U32 words (84 bytes): four scale/min
+  words, 16 quant words and the trailing `d | dmin << 16`. Its block stride is 4-byte aligned.
+  Q3_K stores the 110 file bytes as 55 LE U16 elements in the raw F16 carrier:
+  `hmask[32]`, `qs[64]`, `scales[12]` and `d`. Its block stride is 2-byte aligned.
+  Both have `PER = 4` in Metal and retain 0-ULP Exact parity with the former planar layout.
+  Q2_K reads scalar or packed U32s and reconstructs each weight before the dot.
+  Q3_K reads scalar or packed U16s and forms the signed code before multiplying by
+  the scaled `d`. Only binding offsets must be 4-byte aligned for the raw U16 carrier.
   The other types keep the same idea: a `qs` plane of low bits in MLX order (4-bit: element k in nibble k mod 8
   of word k/8, `per_word` 8; 2-bit: element k at bits 2(k mod 16) of word k/16, `per_word` 16) and one meta
   plane; single high bits are stored as element k at bit k mod 32 of a u32 word. Per block (32 weights) or
   super-block (256): IQ4_NL: meta F16 `d` (18 bytes, as GGUF). Q4_1: one word `d | m << 16` (20).
   Q5_0: `d` (zero-extended), then `qh` (24 bytes against GGUF's 22: 6.0 against 5.5 bpw). Q5_1: `d | m << 16`,
-  `qh` (24). Q2_K: 2-bit `qs`; meta `d | dmin << 16` and `scales` as four LE words (84). Q3_K: 2-bit `qs`;
-  meta `d` (zero-extended), `scales` as three LE words, 8 `hmask` words (112 against 110: 3.5 against 3.4375
-  bpw). IQ2_XXS: `qs` as 16 words (`PER` 16,
+  `qh` (24). IQ2_XXS: `qs` as 16 words (`PER` 16,
   each packing two 8-bit grid indices in bits `0..15` and two 7-bit `s7` sign groups in bits `16..29`); meta `d`
   (zero-extended) and one LE word packing the eight 4-bit scales (72 against 66: 2.25 against 2.0625 bpw). IQ2_XS:
   `qs` as 16 verbatim LE words (`PER` 16, two `q16` groups per word); meta `d` (zero-extended) and 2 LE `scales`
@@ -386,6 +392,8 @@ Dense and MoE T1 tiled GGUF matmuls stage 16 weight elements per thread in the t
 
 | Format | Staging |
 |---|---|
+| Q2_K | Read quant words with 4-byte-aligned packed loads. Compute `fma(float4(q), d1, -m1)` before narrowing once to half. QMV also reconstructs each weight before multiplying by the activation. |
+| Q3_K | Read quant and high-mask bytes with 2-byte-aligned packed U16 loads. Recover signed codes `q_s = lo - (hb ? 0 : 4)` and evaluate `float4(q_s) * (d * (s - 32))` before narrowing once to half. Keeping the scaled `d` in f32 preserves zero weights when its magnitude exceeds the half range. |
 | Q5_K | Cache the 16-byte header once per 256 weights (44-word verbatim stride). Load `qh` and `qs` via `packed_uint4`, reassemble 5-bit quants with `((q >> sh) & 0x0f0f0f0fu) \| (((qh >> j) & 0x01010101u) << 4u)`, compute `d1 = f32(d) * sc` and `m1 = f32(dmin) * m`, then narrow `fma(f32(q), d1, -m1)` to half once. For finite header scales, both scale products are exact in f32. |
 | Q8_0 | Load the 34-byte (17-`ushort`) verbatim block's `d` (`bp[0]`) and 16 signed byte quants via two `packed_ushort4` reads (`bp + 1` or `bp + 9`), convert signed bytes to half and multiply by `half(d)` (unified `BK = 64` / `32` tile). |
 | Q4_0 | Read the scale and the 16-byte payload with two packed ushort loads. Select low or high nibbles for this segment, subtract 8 in half and multiply by the half scale. Both tile widths zero-fill segments beyond K. |

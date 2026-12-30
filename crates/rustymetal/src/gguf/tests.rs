@@ -230,3 +230,133 @@ fn q8_0_transpose_preserves_width_and_binding_errors() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn q2k_q3k_width_and_single_binding_refusals() -> Result<()> {
+    use crate::GgufFormat;
+    use crate::array::Prim;
+
+    for device in [Device::Cpu, Device::Gpu] {
+        for (fmt, label, bad_width, width) in [
+            (GgufFormat::Q2K, "Q2K", 16, 21),
+            (GgufFormat::Q3K, "Q3K", 54, 55),
+        ] {
+            let carrier = |w| {
+                if fmt == GgufFormat::Q3K {
+                    Array::from_bits16(&vec![0; w], &[1, w], Dtype::F16, device)
+                } else {
+                    Array::from_indices(&vec![0; w], &[1, w], device)
+                }
+            };
+            let g = Array::from_slice(&[1.0], &[1, 1], device)?;
+            let bad = carrier(bad_width)?;
+            let qs = carrier(width)?;
+            let meta = carrier(width)?;
+            let bad_shape = format!("gguf_matmul_t: {label} qs [1, {bad_width}] is not a whole number of blocks per row");
+            let bad_bind = format!("gguf_matmul_t: interleaved {label} binds one array as qs and meta, got qs [1, {width}] and meta [1, {width}]");
+            let bad_internal = format!("{label}: qs row width {bad_width}");
+            assert!(matches!(g.try_gguf_matmul_t(fmt, &bad, &bad), Err(Error::InvalidArgument(m)) if m == bad_shape));
+            assert!(matches!(g.try_gguf_matmul_t(fmt, &qs, &meta), Err(Error::InvalidArgument(m)) if m == bad_bind));
+            let malformed = Array::op(Prim::GgufMatmulT(fmt), Dtype::F32, vec![1, 256], device, vec![g, bad.clone(), bad])?;
+            assert!(matches!(malformed.to_bits(), Err(Error::Internal(m)) if m == bad_internal));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn q2k_q3k_loader_maps_or_copies_verbatim() -> Result<()> {
+    use crate::{GgufFormat, GgufWeight};
+    use crate::gguf_write::{GgufWriter, TensorSpec};
+
+    let tmp = crate::tmp_path::TmpPath::dir("rmx_gguf_q2k_q3k", "test");
+    for (fmt, ty, fmt_name, align) in [
+        (GgufFormat::Q2K, GgmlType::Q2_K, "q2_k", 16),
+        (GgufFormat::Q3K, GgmlType::Q3_K, "q3_k", 4),
+    ] {
+        let path = tmp.join(fmt_name);
+        let names = ["first", "second"];
+        let specs: Vec<_> = names.iter().map(|&name| TensorSpec { name: name.into(), ty, dims: vec![256, 1] }).collect();
+        let mut block: Vec<_> = (0..fmt.block_bytes()).map(|i| (i * 53 + 11) as u8).collect();
+        let scales = if fmt == GgufFormat::Q2K { &[80usize, 82][..] } else { &[108usize][..] };
+        for &offset in scales {
+            block[offset..offset + 2].copy_from_slice(&0x3400u16.to_le_bytes());
+        }
+        // Align the data section but leave the natural 84/110-byte stride between tensors.
+        let write = |pad| -> Result<Vec<u8>> {
+            let md = [("general.alignment".into(), Value::U32(2)), ("general.name".into(), Value::String("x".repeat(pad)))];
+            let mut w = GgufWriter::new(Vec::new(), &md, specs.clone())?;
+            for _ in names {
+                w.write_tensor(&block)?;
+            }
+            w.finish()
+        };
+        let first = write(0)?;
+        let start = parse_header(&first)?.data_start;
+        let bytes = write((align - start % align) % align)?;
+        assert_eq!(parse_header(&bytes)?.data_start % align, 0);
+        std::fs::write(&path, bytes).map_err(|e| Error::Io(e.to_string()))?;
+
+        for dev in [Device::Cpu, Device::Gpu] {
+            let g = Gguf::open(&path, dev)?;
+            let window_miss = Gguf::open_with_buffer_limit(&path, dev, kernels::metal::PAGE_SIZE - 1)?;
+            let want = GgufWeight::from_blocks(&block, fmt, &[1, 256], dev)?;
+            let x = Array::from_slice(&[0.25; 256], &[1, 256], dev)?;
+            for (loader, name, mapped) in [(&g, "first", true), (&g, "second", false), (&window_miss, "first", false)] {
+                let got = loader.gguf_weight(name, fmt, &[1, 256])?;
+                let (qs, meta) = got.planes();
+                assert_eq!(qs.is_mapped_weight(), mapped, "{fmt:?} {dev:?} {name}");
+                assert_eq!(qs.ptr_id(), meta.ptr_id());
+                assert_eq!(qs.to_bits()?, want.planes().0.to_bits()?);
+                assert_eq!(got.try_dequantize(Dtype::F32)?.to_bits()?, want.try_dequantize(Dtype::F32)?.to_bits()?);
+                assert_eq!(x.try_gguf_matmul(&got)?.to_bits()?, x.try_gguf_matmul(&want)?.to_bits()?);
+            }
+            let bad_k = format!("{fmt_name}: K = 255 must be a positive multiple of 256");
+            assert!(matches!(g.gguf_weight("first", fmt, &[1, 255]), Err(Error::Format(m))
+                if m == format!("GGUF tensor \"first\": {bad_k}")));
+            assert!(matches!(GgufWeight::from_blocks(&[], fmt, &[1, 255], dev), Err(Error::InvalidArgument(m)) if m == bad_k));
+            assert!(matches!(GgufWeight::from_blocks(&[], fmt, &[1, 0], dev), Err(Error::InvalidArgument(m))
+                if m == format!("{fmt_name}: K = 0 must be a positive multiple of 256")));
+            assert!(matches!(GgufWeight::from_blocks(&block[1..], fmt, &[1, 256], dev), Err(Error::InvalidArgument(m))
+                if m == format!("{fmt_name}: {} bytes for [1, 256], expected {}", block.len() - 1, block.len())));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn q3k_fused_gate_up_odd_half_uses_owned_verbatim() -> Result<()> {
+    use crate::GgufFormat;
+    use crate::gguf_write::{GgufWriter, TensorSpec};
+
+    let tmp = crate::tmp_path::TmpPath::dir("rmx_gguf_q3k_gate_up", "test");
+    let path = tmp.join("experts.gguf");
+    let dims = [("odd", 1), ("even", 2)];
+    let specs = dims.iter().map(|&(name, half)| TensorSpec {
+        name: name.into(), ty: GgmlType::Q3_K, dims: vec![256, 2 * half, 2],
+    }).collect();
+    let mut writer = GgufWriter::new(Vec::new(), &[], specs)?;
+    for (_, half) in dims {
+        writer.write_tensor(&vec![0xa5; 440 * half])?;
+    }
+    std::fs::write(&path, writer.finish()?).map_err(|e| Error::Io(e.to_string()))?;
+    let g = Gguf::open(&path, Device::Gpu)?;
+    let fmt = GgufFormat::Q3K;
+    for (name, half) in dims {
+        let t = g.info(name).ok_or_else(|| Error::Internal(format!("missing {name} tensor")))?;
+        let shape = [2, 2 * half, 256];
+        let whole = g.gguf_weight(name, fmt, &shape)?;
+        assert!(whole.planes().0.is_mapped_weight());
+        let mapped = g.mapped_gate_up_weight(t, fmt, 2, half, 256)?;
+        assert_eq!(mapped.is_some(), half == 2);
+        let weight = match mapped {
+            Some(w) => w,
+            None => crate::GgufWeight::from_blocks(&g.raw_bytes(name)?, fmt, &shape, Device::Gpu)?,
+        };
+        let parts = weight.try_split_expert_rows(&[half, half])?;
+        for part in parts {
+            assert_eq!(part.try_planes()?.0.to_bits()?, vec![0xa5a5; 2 * half * 55]);
+        }
+    }
+    Ok(())
+}

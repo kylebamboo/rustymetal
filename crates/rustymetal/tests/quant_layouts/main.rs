@@ -7,6 +7,7 @@ mod f32_residual;
 mod matvec;
 mod norms;
 mod q10_layout;
+mod q2k_q3k_layout;
 mod q40_layout;
 mod q4k_expert_views;
 mod q4k_fast_golden;

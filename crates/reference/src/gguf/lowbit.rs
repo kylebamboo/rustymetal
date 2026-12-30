@@ -8,9 +8,11 @@
 //! - PTQ1_0 (28 B / 128): `qs[24]` (five base-3 digits per byte), `qh[2]` (four digits per byte), `d`;
 //!   the digit order is the TQ1_0 one with 16- then 8-byte stages (`ptq1_0_stages`), the digit of a
 //!   byte `b` at power `n` being `((b * 3^n mod 256) * 3) >> 8`.
+//!
+//! Q2_K and Q3_K also keep their GGUF super-blocks verbatim.
 
-use super::{GgufFormat, Planes, le16};
-use crate::{fp::f16_to_f32, ops::mul};
+use super::{GgufFormat, Planes, byte, le16};
+use crate::{fp::f16_to_f32, ops::{mul, sub}};
 
 #[inline]
 pub(super) fn dequant_q1_0(p: &Planes, k: usize, row: usize, col: usize) -> f32 {
@@ -61,6 +63,36 @@ pub(super) fn dequant_q6_k(p: &Planes, k_total: usize, n: usize, kk: usize) -> f
     let sc = (sc_byte as u8 as i8) as f32;
     let d = f16_to_f32(p.qs[b + 104] as u16);
     mul(mul(d, sc), (q as i32 - 32) as f32)
+}
+
+#[inline]
+pub(super) fn dequant_q2_k(p: &Planes, k: usize, row: usize, col: usize) -> f32 {
+    let b = row * GgufFormat::Q2K.qs_per_row(k) + 21 * (col / 256);
+    let block = &p.qs[b..b + 21];
+    let kb = col % 256;
+    let sc = byte(block, kb / 16);
+    let d = f16_to_f32(block[20] as u16);
+    let dmin = f16_to_f32((block[20] >> 16) as u16);
+    let qi = 32 * (kb / 128) + kb % 32;
+    let q = (byte(&block[4..20], qi) >> (2 * ((kb / 32) % 4))) & 3;
+    sub(mul(mul(d, (sc & 15) as f32), q as f32), mul(dmin, (sc >> 4) as f32))
+}
+
+#[inline]
+pub(super) fn dequant_q3_k(p: &Planes, k: usize, row: usize, col: usize) -> f32 {
+    let b = row * GgufFormat::Q3K.qs_per_row(k) + 55 * (col / 256);
+    let block = &p.qs[b..b + 55];
+    let byte16 = |offset: usize| (block[offset / 2] >> (8 * (offset % 2))) & 0xff;
+    let kb = col % 256;
+    let i = kb / 16;
+    let low4 = (byte16(96 + i % 8) >> (4 * (i / 8))) & 15;
+    let high2 = (byte16(104 + i % 4) >> (2 * (i / 4))) & 3;
+    let s = (low4 | (high2 << 4)) as i32 - 32;
+    let hbit = (byte16(kb % 32) >> (kb / 32)) & 1;
+    let qi = 32 * (kb / 128) + kb % 32;
+    let lo = (byte16(32 + qi) >> (2 * ((kb / 32) % 4))) & 3;
+    let q = lo as i32 - if hbit == 0 { 4 } else { 0 };
+    mul(mul(f16_to_f32(block[54] as u16), s as f32), q as f32)
 }
 
 pub(super) fn repack_q2_0(blk: &[u8], out: &mut [u32]) -> u32 {

@@ -202,16 +202,15 @@ impl GgufWeight {
     }
 
     /// The aligned planes `(qs [N, qs_per_row(K)], meta [N, meta_per_row(K)])`. `qs` has dtype
-    /// [`GgufFormat::qs_dtype`] (`Dtype::F16` raw 16-bit carrier for verbatim Q4_0, Q8_0, Q6_K and Q1_0; `Dtype::U32`
+    /// [`GgufFormat::qs_dtype`] (`Dtype::F16` raw 16-bit carrier for verbatim Q3_K, Q4_0, Q8_0, Q6_K and Q1_0; `Dtype::U32`
     /// otherwise). For a planar format `qs` is `[N, K/per_word]` and meta is F16 `d` for
     /// IQ4_NL (plus 16-bit metadata for MXFP4, IQ1_*, TQ*, Q2_0 and PTQ1_0), U32 words otherwise
     /// (layouts: `reference::gguf::repack`).
     ///
-    /// An interleaved format ([`GgufFormat::interleaved`]: Q8_0, Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0) has one array per row:
-    /// `qs` is `[N, qs_per_row(K)]` (Q8_0: 17 `u16` elements in a `Dtype::F16` carrier = the file's 34 bytes
-    /// verbatim; Q4_K: 36 `u32` words = the file's 144 bytes verbatim; Q5_K: 44 `u32`
-    /// words = the file's 176 bytes verbatim; Q6_K: 105 `u16` elements in a `Dtype::F16` carrier = the file's 210
-    /// bytes verbatim; Q1_0: 9 `u16` elements = the file's 18 bytes verbatim; Q4_0: 9 `u16` elements = the file's 18 bytes verbatim) and the returned `meta` is the same array again (no second copy; kernels bind it as both planes).
+    /// An [interleaved format](GgufFormat::interleaved) has one array per row.
+    /// Each block holds the GGUF bytes verbatim. Q2_K, Q4_K and Q5_K use 21, 36 and 44 U32 words.
+    /// Q3_K, Q4_0, Q8_0, Q6_K and Q1_0 use 55, 9, 17, 105 and 9 raw U16 elements.
+    /// `qs` is `[N, qs_per_row(K)]` and `meta` is the same array bound again.
     /// Code that transforms the planes row-wise must transform it once and use [`Self::distinct_planes`] for lists.
     ///
     /// A [`GgufWeight::try_split_expert_rows`] view has no planes of its own: the first call copies its rows into
@@ -337,7 +336,8 @@ impl GgufWeight {
     /// The `parts` consecutive row ranges (`sizes[i]` rows of every expert, in order) of a `[E, sum(sizes), K]`
     /// expert stack of an [`GgufFormat::interleaved`] format as weights `[E, sizes[i], K]` that view the stack's
     /// storage in place: a fused `gate_up` tensor (`sizes = [I, I]`) becomes the gate and the up weight without a
-    /// copy. The gathered matmuls read them with an expert stride; any other use of their planes copies the rows once.
+    /// copy when the binding offset is aligned to four bytes. The gathered matmuls can read such views with
+    /// an expert stride. A split at a two-byte offset uses an aligned raw-bit copy.
     pub fn try_split_expert_rows(&self, sizes: &[usize]) -> Result<Vec<GgufWeight>> {
         let &[e, n, _] = &*self.shape else {
             return Err(invalid(format!("GGUF split_expert_rows: weight {:?} is not [E, N, K]", self.shape)));
@@ -429,8 +429,8 @@ impl GgufWeight {
     pub fn dequantize(&self, dtype: Dtype) -> Array {
         or_panic(self.try_dequantize(dtype))
     }
-    /// Zero-copy row range `[start..end, K]` of a 2-D GGUF weight (realigning `meta` only if a
-    /// 2-byte `F16` scale slice starts at an odd element offset not divisible by 4 bytes).
+    /// Row range `[start..end, K]` of a 2-D GGUF weight. A plane whose byte offset is divisible by
+    /// four stays a view. A plane at a two-byte offset is copied bit for bit into aligned storage.
     pub fn try_slice_rows(&self, start: usize, end: usize) -> Result<GgufWeight> {
         if self.shape.len() != 2 || start >= end || end > self.rows() {
             return Err(invalid(format!("GGUF slice_rows {start}..{end} out of range for {:?}", self.shape)));

@@ -38,7 +38,7 @@ static inline uint t1_q6k_pack4_hi(uint q, uint sh) {
          | (((q >> (24u + sh)) & 3u) << 6);
 }
 
-// Default 4-byte-word reader for QS; shared 2-byte-aligned reader for verbatim Q4_0, Q6_K and Q8_0.
+// Default 4-byte-word reader for QS; shared 2-byte-aligned reader for verbatim Q3_K, Q4_0, Q6_K and Q8_0.
 template <typename F>
 struct T1QRead {
     static inline uint word(device const uint* QS, ulong qbase, uint j) {
@@ -423,101 +423,72 @@ struct T1GgufIQ4NL {
     }
 };
 
-struct T1GgufQ4_1 {
-    static constant constexpr uint PER = 8;
-    typedef T1GgufAB Meta;
-    T1_GG_SEG_SAME
-    static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
-        const uint h0 = M[ulong(col) * (K / 32u) + k / 32u];
-        return Meta{t1_gg_half(h0), t1_gg_half(h0 >> 16)};
-    }
-    T1_GG_SB_DEFAULT
-    static inline float raw(uint w, uint e, Meta) {
-        return float((w >> (4u * e)) & 0xfu);
-    }
-    static inline float apply(float qdot, float xsum, Meta m) {
-        return fma(m.a, qdot, m.b * xsum);
-    }
-    static inline float deq(uint w, uint e, Meta m) {
-        return fma(raw(w, e, m), m.a, m.b);
-    }
-    T1_GG_DEQ_HALF4_DEFAULT
-};
-
-template <bool MIN>
-struct T1GgufQ5L {
-    static constant constexpr uint PER = 8;
-    typedef T1GgufABH Meta;
-    static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
-        const ulong b = ulong(col) * (2u * (K / 32u)) + 2u * (k / 32u);
-        const uint h0 = M[b];
-        return Meta{t1_gg_half(h0), MIN ? t1_gg_half(h0 >> 16) : 0.0f, M[b + 1u] >> (k & 24u)};
-    }
-    T1_GG_SB_DEFAULT
-    static inline Meta word(Meta m, uint j) { return Meta{m.a, m.b, m.h >> (8u * j)}; }
-    static inline float raw(uint w, uint e, Meta m) {
-        return float(((w >> (4u * e)) & 0xfu) | (((m.h >> e) & 1u) << 4));
-    }
-    static inline float apply(float qdot, float xsum, Meta m) {
-        return MIN ? fma(m.a, qdot, m.b * xsum) : (m.a * fma(-16.0f, xsum, qdot));
-    }
-    static inline float deq(uint w, uint e, Meta m) {
-        const float q = raw(w, e, m);
-        return MIN ? fma(q, m.a, m.b) : fma(q, m.a, -16.0f * m.a);
-    }
-    T1_GG_DEQ_HALF4_DEFAULT
-};
-
+// Q2_K: only 4-byte-aligned quant loads. Reconstruct each weight before its dot product.
 struct T1GgufQ2K {
-    static constant constexpr uint PER = 16;
-    typedef T1GgufAB Meta;
+    static constant constexpr uint PER = 4;
+    typedef T1GgufABS Meta;
     T1_GG_SEG_SAME
     static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
-        const ulong b = ulong(col) * (5u * (K / 256u)) + 5u * (k / 256u);
-        const uint i = (k % 256u) / 16u;
-        const uint h0 = M[b];
-        const uint sc = (M[b + 1u + i / 4u] >> (8u * (i % 4u))) & 0xffu;
-        return Meta{t1_gg_half(h0) * float(sc & 0xfu), t1_gg_half(h0 >> 16) * float(sc >> 4)};
+        device const uint* b = M + (col * (K >> 8) + (k >> 8)) * 21ul;
+        const uint kb = k & 255u, i = kb >> 4;
+        const uint d = b[20], sc = (b[i >> 2] >> (8u * (i & 3u))) & 0xffu;
+        return Meta{t1_gg_half(d) * float(sc & 15u), t1_gg_half(d >> 16) * float(sc >> 4), ((kb >> 5) & 3u) << 1};
     }
     T1_GG_SB_DEFAULT
-    static inline float raw(uint w, uint e, Meta) {
-        return float((w >> (2u * e)) & 3u);
-    }
-    static inline float apply(float qdot, float xsum, Meta m) {
-        return fma(m.a, qdot, -m.b * xsum);
-    }
     static inline float deq(uint w, uint e, Meta m) {
-        return fma(m.a, raw(w, e, m), -m.b);
+        return fma(float((w >> (8u * e + m.sh)) & 3u), m.a, -m.b);
     }
-    T1_GG_DEQ_HALF4_DEFAULT
+    static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
+        const float4 q = float4(as_type<uchar4>((w >> m.sh) & 0x03030303u));
+        *(threadgroup half4*)(dst) = half4(fma(q, m.a, -m.b));
+    }
 };
 
-struct T1GgufQ3K {
-    static constant constexpr uint PER = 16;
-    typedef T1GgufAH Meta;
-    T1_GG_SEG_SAME
-    static inline uint sbyte(device const uint* S, uint i) {
-        return (S[i / 4u] >> (8u * (i % 4u))) & 0xffu;
+template <> struct T1QL<T1GgufQ2K> {
+    static inline ulong at(ulong col, uint k, uint K) {
+        const uint kb = k & 255u;
+        return (col * (K >> 8) + (k >> 8)) * 21ul + 4ul + ((kb >> 7) << 3) + ((kb & 31u) >> 2);
     }
+};
+
+// Q3_K: 55 raw ushorts per block, with one hmask byte per lane within a group of 32.
+struct T1GgufQ3K {
+    static constant constexpr uint PER = 4;
+    typedef T1GgufAHS Meta;
     static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
-        const ulong b = ulong(col) * (12u * (K / 256u)) + 12u * (k / 256u);
-        const uint kb = k % 256u, i = kb / 16u;
-        device const uint* S = M + b + 1u;
-        const uint low4 = i < 8u ? (sbyte(S, i) & 0xfu) : (sbyte(S, i - 8u) >> 4);
-        const uint high2 = (sbyte(S, 8u + (i & 3u)) >> (2u * (i / 4u))) & 3u;
-        const float dl = t1_gg_half(M[b]) * float(int(low4 | (high2 << 4)) - 32);
-        return Meta{dl, (M[b + 4u + kb / 32u] >> (kb & 16u)) & 0xffffu};
+        device const ushort* b = (device const ushort*)M + (col * (K >> 8) + (k >> 8)) * 55ul;
+        const uint kb = k & 255u, i = kb >> 4, j = kb >> 5;
+        const uint lo = (b[48u + ((i & 7u) >> 1)] >> (8u * (i & 1u) + 4u * (i >> 3))) & 15u;
+        const uint hi = (b[52u + ((i & 3u) >> 1)] >> (8u * (i & 1u) + 2u * (i >> 2))) & 3u;
+        const float scale = t1_gg_half(b[54]) * float(int(lo | (hi << 4)) - 32);
+        device const ushort* hp = b + ((kb & 16u) >> 1);
+        const uint2 h0 = t1_q6k_u32x2(hp), h1 = t1_q6k_u32x2(hp + 4u);
+        const uint h = t1_q5k_pack4_hi(h0[0], j) | (t1_q5k_pack4_hi(h0[1], j) << 4)
+                     | (t1_q5k_pack4_hi(h1[0], j) << 8) | (t1_q5k_pack4_hi(h1[1], j) << 12);
+        return Meta{scale, h, (j & 3u) << 1};
     }
     T1_GG_SB_DEFAULT
-    static inline float raw(uint w, uint e, Meta m) {
-        return float(int((w >> (2u * e)) & 3u) - (((m.h >> e) & 1u) ? 0 : 4));
-    }
-    static inline float apply(float qdot, float, Meta m) { return m.a * qdot; }
+    static inline Meta word(Meta m, uint j) { return Meta{m.a, m.h >> (4u * j), m.sh}; }
     static inline float deq(uint w, uint e, Meta m) {
-        return m.a * raw(w, e, m);
+        const int q = int((w >> (8u * e + m.sh)) & 3u) - (((m.h >> e) & 1u) ? 0 : 4);
+        return m.a * float(q);
     }
-    T1_GG_DEQ_HALF4_DEFAULT
+    static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
+        const int4 lo = int4(as_type<uchar4>((w >> m.sh) & 0x03030303u));
+        const int4 hb = int4((uint4(m.h) >> uint4(0u, 1u, 2u, 3u)) & 1u);
+        const int4 q = lo - 4 * (int4(1) - hb);
+        // Scale can exceed half range while the reconstructed weight remains zero.
+        *(threadgroup half4*)(dst) = half4(float4(q) * m.a);
+    }
 };
+
+template <> struct T1QL<T1GgufQ3K> {
+    static inline ulong at(ulong col, uint k, uint K) {
+        const uint kb = k & 255u;
+        return (col * (K >> 8) + (k >> 8)) * 55ul + 16ul + ((kb >> 7) << 4) + ((kb & 31u) >> 1);
+    }
+};
+T1_QREAD_U16(T1GgufQ3K)
 
 struct T1GgufQ5K;
 template <>

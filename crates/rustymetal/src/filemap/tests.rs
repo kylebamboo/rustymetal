@@ -151,6 +151,8 @@ fn unmapped_barriers_preserve_slices_and_reject_partial_overlap() {
         })
         .unwrap();
         assert!(!img.is_mapped());
+        assert!(img.words_view(&[1, 21], 0, 84, Device::Cpu).unwrap().is_none());
+        assert!(img.u16_view(&[1, 55], 0, 110, Device::Cpu).unwrap().is_none());
         assert_eq!((img.slice(0, 128).unwrap(), img.slice(384, 512).unwrap()), (pre_b.as_slice(), post_b.as_slice()));
         assert_eq!((img.slice(128, 384).unwrap(), img.slice(160, 224).unwrap()), (ple_b.as_slice(), &ple_b[32..96]));
         assert_eq!(img.bytes(128, 384).unwrap(), ple_b);

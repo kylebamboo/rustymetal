@@ -12,9 +12,9 @@
 // value before R in 256-element K-segment chains folded in order, one rounding to T
 // Planes: QS = u32 quant words [N, K/PER] (8-bit: PER 4; 4-bit: 8; 2-bit: 16, the MLX packing orders);
 // META = an F16 d plane [N, K/32] (IQ4_NL) or u32 words [N, meta_per_block * K/QK] as `reference::gguf::repack`
-// documents. Q8_0, Q4_K, Q5_K, Q6_K, Q1_0 and Q4_0 are interleaved: one array per row bound as both QS and META
+// documents. Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q1_0 and Q4_0 are interleaved: one array per row bound as both QS and META
 // (`RxQL`, GgufFormat::interleaved; docs/QUANT_LAYOUT.md). Q8_0 (17 u16), Q4_K (36 u32), Q5_K (44 u32),
-// Q6_K (105 u16), Q1_0 (9 u16) and Q4_0 (9 u16) store the file's own bytes verbatim (`GgufFormat::verbatim`).
+// Q2_K (21 u32), Q3_K (55 u16), Q6_K (105 u16), Q1_0 (9 u16) and Q4_0 (9 u16) store the file's own bytes verbatim (`GgufFormat::verbatim`).
 //
 // A format is a policy: `meta(...)` gives the per-word parameters (`Meta`) of the word that
 // holds element k (each word lies in one block / scale group), `deq(w, e, m)` the f32 value
@@ -92,7 +92,7 @@ struct RxGgufQ4K {
 
 // Index in the QS array of the word holding element k of row `col` (k % PER == 0). The QS and META
 // planes of a format are separate arrays [N, K / PER] and [N, ..], except the interleaved formats
-// (Q4_0, Q8_0, Q4_K, Q5_K, Q6_K and Q1_0), which specialise `RxQL` to index their single row
+// (Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and Q1_0), which specialise `RxQL` to index their single row
 // array bound as both QS and META: GgufFormat::interleaved, `reference::gguf`.
 template <typename F> struct RxQL {
     static inline ulong at(ulong col, uint k, uint K) { return col * (K / F::PER) + k / F::PER; }
@@ -107,7 +107,7 @@ template <> struct RxQL<RxGgufQ4K> {
     }
 };
 
-// a = d * sc (exact); h = the word's high bits (used by Q3_K / IQ3 / IQ2_S)
+// a = d * sc (exact); h = the word's high bits (used by IQ3 / IQ2_S)
 struct RxGgufQ6KMeta {
     float a;
     uint h;
@@ -178,7 +178,7 @@ template <> struct RxQL<RxGgufQ6K> {
     }
 };
 
-// Default 4-byte-word reader for QS; shared 2-byte-aligned reader for verbatim Q4_0, Q6_K and Q8_0.
+// Default 4-byte-word reader for QS; shared 2-byte-aligned reader for verbatim Q3_K, Q4_0, Q6_K and Q8_0.
 template <typename F> struct RxQRead {
     static inline uint word(device const uint* QS, ulong wi, uint j) { return QS[wi + j]; }
     static inline packed_uint2 word2(device const uint* QS, ulong wi) { return *(device const packed_uint2*)(QS + wi); }
@@ -304,52 +304,82 @@ struct RxGgufQ5L {
     }
 };
 
-// Q2_K (PER 16; meta U32 [N, 5*K/256]: d | dmin << 16, 4 scale words):
-// dl = d * (sc & 15); ml = dmin * (sc >> 4); w = R(dl * q - ml)
+// Q2_K: four scale/min words, 16 quant words, d/dmin. Each 84-byte block is only 4-byte aligned.
 struct RxGgufQ2K {
-    static constant constexpr uint PER = 16;
-    typedef RxGgufAB Meta;
-    static inline Meta none() { return Meta{0.0f, 0.0f}; }
+    static constant constexpr uint PER = 4;
+    typedef RxGgufABS Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f, 0u}; }
     RX_GG_SEG_IS_META
     static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
-        const ulong b = ulong(col) * (5u * (K / 256u)) + 5u * (k / 256u);
-        const uint i = (k % 256u) / 16u;
-        const uint h0 = M[b], sc = (M[b + 1u + i / 4u] >> (8u * (i % 4u))) & 0xffu;
-        return Meta{rx_gg_half(h0) * float(sc & 0xfu), rx_gg_half(h0 >> 16) * float(sc >> 4)}; // exact
+        device const uint* b = M + (ulong(col) * (K >> 8) + (k >> 8)) * 21ul;
+        const uint kb = k & 255u, i = kb >> 4;
+        const uint d = b[20], sc = (b[i >> 2] >> (8u * (i & 3u))) & 0xffu;
+        return Meta{rx_gg_half(d) * float(sc & 15u), rx_gg_half(d >> 16) * float(sc >> 4), ((kb >> 5) & 3u) << 1};
     }
     static inline float deq(uint w, uint e, Meta m) {
-        return m.a * float((w >> (2u * e)) & 3u) - m.b; // product exact: the subtract is the rounding
+        return m.a * float((w >> (8u * e + m.sh)) & 3u) - m.b; // exact product, one rounding at subtraction
     }
 };
 
-// Q3_K (PER 16; meta U32 [N, 12*K/256]: d, 3 scale words, 8 hmask words):
-// dl = d * (s - 32); w = R(dl * (lo - (hbit ? 0 : 4)))
-struct RxGgufQ3K {
-    static constant constexpr uint PER = 16;
-    typedef RxGgufQ6KMeta Meta; // a = dl, h = the word's 16 hmask bits
-    static inline Meta none() { return Meta{0.0f, 0u}; }
-    RX_GG_SEG_IS_META // one word of 16 elements
-    static inline uint sbyte(device const uint* S, uint i) { return (S[i / 4u] >> (8u * (i % 4u))) & 0xffu; }
-    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
-        const ulong b = ulong(col) * (12u * (K / 256u)) + 12u * (k / 256u);
-        const uint kb = k % 256u, i = kb / 16u;
-        device const uint* S = M + b + 1u;
-        const uint low4 = i < 8u ? (sbyte(S, i) & 0xfu) : (sbyte(S, i - 8u) >> 4);
-        const uint high2 = (sbyte(S, 8u + (i & 3u)) >> (2u * (i / 4u))) & 3u;
-        const float dl = rx_gg_half(M[b]) * float(int(low4 | (high2 << 4)) - 32); // exact
-        return Meta{dl, (M[b + 4u + kb / 32u] >> (kb & 16u)) & 0xffffu};
-    }
-    static inline float deq(uint w, uint e, Meta m) {
-        const int q = int((w >> (2u * e)) & 3u) - (((m.h >> e) & 1u) ? 0 : 4);
-        return m.a * float(q); // exact
+template <> struct RxQL<RxGgufQ2K> {
+    static inline ulong at(ulong col, uint k, uint K) {
+        const uint kb = k & 255u;
+        return (col * (K >> 8) + (k >> 8)) * 21ul + 4ul + ((kb >> 7) << 3) + ((kb & 31u) >> 2);
     }
 };
-
-struct RxGgufQ5KSub { float a, b; uint h, sh; };
 
 static inline uint rx_q5k_pack4_hi(uint qhw, uint j) {
     return (((qhw >> j) & 0x01010101u) * 0x01020408u) >> 24u;
 }
+
+// Q3_K: hmask[32], qs[64], scales[12], d. Each 110-byte block is only 2-byte aligned.
+struct RxGgufQ3K {
+    static constant constexpr uint PER = 4;
+    typedef RxGgufQ6KSub Meta;
+    static inline Meta none() { return Meta{0.0f, 0u, 0u}; }
+    static inline device const ushort* block(device const uint* M, uint col, uint k, uint K) {
+        return (device const ushort*)M + (ulong(col) * (K >> 8) + (k >> 8)) * 55ul;
+    }
+    static inline float scale(device const ushort* b, uint kb) {
+        const uint i = kb >> 4;
+        const uint lo = (b[48u + ((i & 7u) >> 1)] >> (8u * (i & 1u) + 4u * (i >> 3))) & 15u;
+        const uint hi = (b[52u + ((i & 3u) >> 1)] >> (8u * (i & 1u) + 2u * (i >> 2))) & 3u;
+        return rx_gg_half(b[54]) * float(int(lo | (hi << 4)) - 32);
+    }
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
+        device const ushort* b = block(M, col, k, K);
+        const uint kb = k & 255u, j = kb >> 5;
+        const uint h = rx_q5k_pack4_hi(rx_q6k_u32(b + ((kb & 28u) >> 1)), j);
+        return Meta{scale(b, kb), h, (j & 3u) << 1};
+    }
+    static inline Meta seg(device const uint* M, uint col, uint k, uint K) {
+        device const ushort* b = block(M, col, k, K);
+        const uint kb = k & 255u, j = kb >> 5;
+        device const ushort* hptr = b + ((kb & 16u) >> 1);
+        const packed_ushort4 a = *(device const packed_ushort4*)hptr;
+        const packed_ushort4 c = *(device const packed_ushort4*)(hptr + 4u);
+        const uint h = rx_q5k_pack4_hi(uint(a[0]) | (uint(a[1]) << 16), j)
+                    | (rx_q5k_pack4_hi(uint(a[2]) | (uint(a[3]) << 16), j) << 4)
+                    | (rx_q5k_pack4_hi(uint(c[0]) | (uint(c[1]) << 16), j) << 8)
+                    | (rx_q5k_pack4_hi(uint(c[2]) | (uint(c[3]) << 16), j) << 12);
+        return Meta{scale(b, kb), h, (j & 3u) << 1};
+    }
+    static inline Meta word(Meta m, uint j) { return Meta{m.a, m.h >> (4u * j), m.sh}; }
+    static inline float deq(uint w, uint e, Meta m) {
+        const int q = int((w >> (8u * e + m.sh)) & 3u) - (((m.h >> e) & 1u) ? 0 : 4);
+        return m.a * float(q);
+    }
+};
+
+template <> struct RxQL<RxGgufQ3K> {
+    static inline ulong at(ulong col, uint k, uint K) {
+        const uint kb = k & 255u;
+        return (col * (K >> 8) + (k >> 8)) * 55ul + 16ul + ((kb >> 7) << 4) + ((kb & 31u) >> 1);
+    }
+};
+RX_QREAD_U16(RxGgufQ3K)
+
+struct RxGgufQ5KSub { float a, b; uint h, sh; };
 
 // Q5_K verbatim (44 u32/SB = 176 B): 4 header words, 8 qh words, 32 qs words (Q4_K nibble order).
 struct RxGgufQ5K {
@@ -421,31 +451,6 @@ template <typename T, typename F>
                                 uint i [[thread_position_in_grid]]) {
     if (i >= n_rows * K) return; // no uint overflow: the host refuses n_rows * K >= 2^32 (eval.rs, Prim::GgufDequantize)
     y[i] = T::store(rx_gguf_at<T, F>(QS, M, i / K, i % K, K));
-}
-
-// Fast 16-element-per-thread f32 dequantiser (`K % 16 == 0`) for transient multi-row prefill
-// scratch before `seg_matmul_f32`: calls `F::seg` once per 16-element sub-segment instead of
-// `F::meta` per element, writing 0-ULP identical `RxF32` bits.
-template <typename F>
-[[kernel]] void gguf_dequantize_seg16_f32(device const uint* QS     [[buffer(0)]],
-                                          device const uint* MT     [[buffer(1)]],
-                                          device uint*       Y      [[buffer(2)]],
-                                          constant uint&     n_rows [[buffer(3)]],
-                                          constant uint&     K      [[buffer(4)]],
-                                          uint s [[thread_position_in_grid]]) {
-    const uint sp_row = K / 16u;
-    if (s >= n_rows * sp_row) return;
-    const uint col = s / sp_row, k0 = (s % sp_row) * 16u;
-    const typename F::Meta m = F::seg(MT, col, k0, K);
-    const ulong wi = RxQL<F>::at(col, k0, K);
-    const ulong yo = ulong(col) * K + k0;
-    _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
-        const uint w = RxQRead<F>::word(QS, wi, jj);
-        const typename F::Meta mw = F::word(m, jj);
-        _Pragma("unroll") for (uint e = 0; e < F::PER; ++e) {
-            Y[yo + jj * F::PER + e] = RxF32::store(F::deq(w, e, mw));
-        }
-    }
 }
 
 // Dequantising B-tile loader for the tiled matmul core (prefill): B[k][n] = w[n, k] for a
@@ -620,19 +625,3 @@ struct RxQmvGguf {
     }
     float deq(uint w, uint j, uint e, Meta m) const thread { return F::deq(w, e, F::word(m, j)); }
 };
-
-#define RX_INST_GGUF_SEG16(FN, F) \
-    RX_INSTANTIATE("gguf_dequantize_seg16_" #FN "_f32", gguf_dequantize_seg16_f32, F)
-
-RX_INST_GGUF_SEG16(q8_0, RxGgufQ8_0)
-RX_INST_GGUF_SEG16(q4_k, RxGgufQ4K)
-RX_INST_GGUF_SEG16(q6_k, RxGgufQ6K)
-RX_INST_GGUF_SEG16(q5_k, RxGgufQ5K)
-RX_INST_GGUF_SEG16(q3_k, RxGgufQ3K)
-RX_INST_GGUF_SEG16(q2_k, RxGgufQ2K)
-RX_INST_GGUF_SEG16(q4_0, RxGgufQ4_0)
-RX_INST_GGUF_SEG16(q4_1, RxGgufQ4_1)
-RX_INST_GGUF_SEG16(q5_0, RxGgufQ5L<false>)
-RX_INST_GGUF_SEG16(q5_1, RxGgufQ5L<true>)
-RX_INST_GGUF_SEG16(iq4_nl, RxGgufIQ4NL)
-RX_INST_GGUF_SEG16(iq4_xs, RxGgufIQ4XS)

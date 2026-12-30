@@ -1,14 +1,6 @@
 //! Inline bit-packing helpers for `reference::gguf::repack_into_slices` (zero `&dyn Fn` vtable calls).
 
 #[inline(always)]
-pub(super) fn pack_s<F: Fn(usize) -> u8>(dst: &mut [u32], bits: usize, count: usize, v: F) {
-    dst.fill(0);
-    for e in 0..count {
-        dst[e * bits / 32] |= (v(e) as u32) << ((e * bits) % 32);
-    }
-}
-
-#[inline(always)]
 pub(super) fn pack8_lo_hi(s: &[u8]) -> (u32, u32) {
     let lo = (s[0] as u32 & 0xf)
         | ((s[1] as u32 & 0xf) << 4)

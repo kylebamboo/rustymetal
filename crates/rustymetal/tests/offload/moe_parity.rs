@@ -2,7 +2,7 @@
 #![deny(unsafe_code)]
 //! Slice 2 (`ssd-offload-moe-pool`) numerical 0-ULP (`to_bits()`) parity & safety tests:
 //! - Rung 2 (`HybridMoePool`) and Rung 3 (`SequentialLayerDoubleBuffer`) vs Rung 0 resident
-//!   `GatherGgufMatmul` / `GatherMatmul` across verbatim (`BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`)
+//!   `GatherGgufMatmul` / `GatherMatmul` across verbatim (`BF16`, `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`)
 //!   and repacked planar (`IQ1_M`, `IQ2_XXS`, `IQ4_NL`, `MXFP4`)
 //!   formats on both GPU and CPU (`ExecMode::Exact`).
 //! - Decode `S=1`, batched/MTP `S=4`, tight-budget power-of-2 chunked `S=16`, prefill `S=32`
@@ -97,7 +97,11 @@ fn synth_weight_bytes(fmt: OffloadWeightFormat, num_experts: usize, rows: usize,
                             out[off..off + 2].copy_from_slice(&d_bits.to_le_bytes());
                             out[off + 2..off + 4].copy_from_slice(&0x2800u16.to_le_bytes());
                         }
-                        GgufFormat::Q6K => {
+                        GgufFormat::Q2K => {
+                            out[off + 80..off + 82].copy_from_slice(&d_bits.to_le_bytes());
+                            out[off + 82..off + 84].copy_from_slice(&0x2800u16.to_le_bytes());
+                        }
+                        GgufFormat::Q3K | GgufFormat::Q6K => {
                             out[off + bs - 2..off + bs].copy_from_slice(&d_bits.to_le_bytes());
                         }
                         GgufFormat::IQ1M => {
@@ -235,6 +239,8 @@ fn parity_0ulp_verbatim_and_repacked_formats_rung2_and_rung3() {
         OffloadWeightFormat::Gguf(GgufFormat::IQ2XXS),
         OffloadWeightFormat::Gguf(GgufFormat::IQ4NL),
         OffloadWeightFormat::Gguf(GgufFormat::MXFP4),
+        OffloadWeightFormat::Gguf(GgufFormat::Q2K),
+        OffloadWeightFormat::Gguf(GgufFormat::Q3K),
     ];
     let mut rng = Rng::new(42);
     let hb_vals = rng.f32s(4 * top_k * d, 0.5);

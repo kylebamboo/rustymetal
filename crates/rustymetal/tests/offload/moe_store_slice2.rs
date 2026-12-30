@@ -395,32 +395,41 @@ fn rx_stats_report_formats_verbatim_plan_line() {
 // ============================================================================
 
 #[test]
-fn q1_0_offload_preads_verbatim_into_the_qs_arena() {
-    let fmt = OffloadWeightFormat::Gguf(GgufFormat::Q1_0);
-    let spec = ComponentSpec::from_format("q1", fmt, 3, 128).unwrap();
-    assert!(fmt.is_verbatim_single_plane());
-    assert_eq!((spec.raw_expert_bytes, spec.arena_qs_expert_bytes, spec.arena_meta_expert_bytes), (54, 54, 0));
-    let raw = fill_pattern(3 * spec.raw_expert_bytes, 0x61);
-    let file = TmpFile::write("verbatim-q1", &raw);
-    let blob = Arc::new(PreadFile::open(&file.0, 0, 0).unwrap());
-    let layer = make_layer_desc(0, MoeTopologyKind::SplitGateUpDown, 3, 1, vec![
-        (ComponentRole::Down, spec, blob, 0, 0),
-    ]);
-    let mut qs = vec![0; spec.arena_qs_expert_bytes];
-    let mut scratch = Vec::new();
-    load_expert_into_slices(0, 1, 0, &layer.components[0], &mut scratch, &mut qs, &mut []).unwrap();
-    assert_eq!(qs, raw[54..108]);
-    assert!(scratch.is_empty());
+fn gguf_offload_preads_verbatim_into_the_qs_arena() {
+    for (gfmt, cols, bytes) in [(GgufFormat::Q1_0, 128, 54), (GgufFormat::Q2K, 256, 252), (GgufFormat::Q3K, 256, 330)] {
+        let fmt = OffloadWeightFormat::Gguf(gfmt);
+        let spec = ComponentSpec::from_format("w", fmt, 3, cols).unwrap();
+        assert!(fmt.is_verbatim_single_plane(), "{gfmt:?}");
+        assert_eq!((spec.raw_expert_bytes, spec.arena_qs_expert_bytes, spec.arena_meta_expert_bytes), (bytes, bytes, 0));
+        let raw = fill_pattern(3 * bytes, 0x61);
+        let file = TmpFile::write(gfmt.name(), &raw);
+        let blob = Arc::new(PreadFile::open(&file.0, 0, 0).unwrap());
+        let layer = make_layer_desc(0, MoeTopologyKind::SplitGateUpDown, 3, 1, vec![
+            (ComponentRole::Down, spec, blob, 0, 0),
+        ]);
+        let mut qs = vec![0; bytes];
+        let mut scratch = Vec::new();
+        load_expert_into_slices(0, 1, 0, &layer.components[0], &mut scratch, &mut qs, &mut []).unwrap();
+        assert_eq!(qs, raw[bytes..2 * bytes], "{gfmt:?}");
+        assert!(scratch.is_empty(), "{gfmt:?} must pread straight into the arena");
+    }
+    for arch in [MoeArchKind::Gemma4, MoeArchKind::DeepSeek2] {
+        assert!(use_fused_gate_up_arena(arch, OffloadWeightFormat::Gguf(GgufFormat::Q2K), 1, 256));
+        assert!(use_fused_gate_up_arena(arch, OffloadWeightFormat::Gguf(GgufFormat::Q3K), 2, 256));
+        assert!(!use_fused_gate_up_arena(arch, OffloadWeightFormat::Gguf(GgufFormat::Q3K), 1, 256));
+    }
 }
 
 #[test]
 fn catch_1_dense_qs_meta_planes_and_repack_into_slices() {
     let (rows, cols) = (8usize, 256usize);
-    // Verbatim single-plane (BF16, Q4_0, Q8_0, Q4K, Q5K, Q6K, Q1_0)
+    // Verbatim single-plane
     for fmt in [
         OffloadWeightFormat::Dense(Dtype::BF16),
         OffloadWeightFormat::Gguf(GgufFormat::Q4_0),
         OffloadWeightFormat::Gguf(GgufFormat::Q8_0),
+        OffloadWeightFormat::Gguf(GgufFormat::Q2K),
+        OffloadWeightFormat::Gguf(GgufFormat::Q3K),
         OffloadWeightFormat::Gguf(GgufFormat::Q4K),
         OffloadWeightFormat::Gguf(GgufFormat::Q5K),
         OffloadWeightFormat::Gguf(GgufFormat::Q6K),

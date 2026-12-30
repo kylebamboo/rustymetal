@@ -100,6 +100,10 @@ fn q6_k_known_block() {
 
 #[test]
 fn k_of_qs_row_rejects_malformed_widths() {
+    assert_eq!(GgufFormat::Q2K.k_of_qs_row(16), None);
+    assert_eq!(GgufFormat::Q2K.k_of_qs_row(42), Some(512));
+    assert_eq!(GgufFormat::Q3K.k_of_qs_row(54), None);
+    assert_eq!(GgufFormat::Q3K.k_of_qs_row(110), Some(512));
     assert_eq!(GgufFormat::Q4K.k_of_qs_row(0), None);
     assert_eq!(GgufFormat::Q4K.k_of_qs_row(35), None, "not a whole super-block");
     assert_eq!(GgufFormat::Q4K.k_of_qs_row(32), None, "a planar K / 8 plane of one block");
@@ -144,7 +148,6 @@ fn plane_sizes_and_ids() {
             GgufFormat::NVFP4 => 4,
             GgufFormat::PTQ1_0 => 6,
             GgufFormat::Q5_0
-            | GgufFormat::Q3K
             | GgufFormat::IQ3XXS
             | GgufFormat::IQ3S
             | GgufFormat::IQ2XS
@@ -198,7 +201,7 @@ fn mxfp4_small_scales_keep_normal_results() {
 /// Verbatim formats keep the file's own bytes and can use mapped weights.
 #[test]
 fn verbatim_qs_is_the_files_bytes() {
-    for (fmt, block_words) in [(GgufFormat::Q4K, 36), (GgufFormat::Q5K, 44)] {
+    for (fmt, block_words) in [(GgufFormat::Q2K, 21), (GgufFormat::Q4K, 36), (GgufFormat::Q5K, 44)] {
         let k = fmt.block_elems() * 2;
         let raw: Vec<u8> = (0..6 * fmt.block_bytes()).map(|i| (i * 37 + 11) as u8).collect();
         let p = repack(fmt, &raw, 3, k).unwrap();
@@ -212,7 +215,7 @@ fn verbatim_qs_is_the_files_bytes() {
         }
     }
 
-    for (fmt, block_words) in [(GgufFormat::Q6K, 105), (GgufFormat::Q1_0, 9), (GgufFormat::Q4_0, 9), (GgufFormat::Q8_0, 17)] {
+    for (fmt, block_words) in [(GgufFormat::Q3K, 55), (GgufFormat::Q6K, 105), (GgufFormat::Q1_0, 9), (GgufFormat::Q4_0, 9), (GgufFormat::Q8_0, 17)] {
         let k = fmt.block_elems() * 2;
         let raw: Vec<u8> = (0..6 * fmt.block_bytes()).map(|i| (i * 53 + 7) as u8).collect();
         let p = repack(fmt, &raw, 3, k).unwrap();

@@ -413,3 +413,44 @@ RX_INST_GGUF(iq4_nl, RxGgufIQ4NL, bf16, RxBF16)
 RX_INST_GGUF(iq4_xs, RxGgufIQ4XS, f32, RxF32)
 RX_INST_GGUF(iq4_xs, RxGgufIQ4XS, f16, RxF16)
 RX_INST_GGUF(iq4_xs, RxGgufIQ4XS, bf16, RxBF16)
+
+// Fast 16-element-per-thread f32 dequantiser (`K % 16 == 0`) for transient multi-row prefill
+// scratch before `seg_matmul_f32`: calls `F::seg` once per 16-element sub-segment instead of
+// `F::meta` per element, writing 0-ULP identical `RxF32` bits.
+template <typename F>
+[[kernel]] void gguf_dequantize_seg16_f32(device const uint* QS     [[buffer(0)]],
+                                          device const uint* MT     [[buffer(1)]],
+                                          device uint*       Y      [[buffer(2)]],
+                                          constant uint&     n_rows [[buffer(3)]],
+                                          constant uint&     K      [[buffer(4)]],
+                                          uint s [[thread_position_in_grid]]) {
+    const uint sp_row = K / 16u;
+    if (s >= n_rows * sp_row) return;
+    const uint col = s / sp_row, k0 = (s % sp_row) * 16u;
+    const typename F::Meta m = F::seg(MT, col, k0, K);
+    const ulong wi = RxQL<F>::at(col, k0, K);
+    const ulong yo = ulong(col) * K + k0;
+    _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
+        const uint w = RxQRead<F>::word(QS, wi, jj);
+        const typename F::Meta mw = F::word(m, jj);
+        _Pragma("unroll") for (uint e = 0; e < F::PER; ++e) {
+            Y[yo + jj * F::PER + e] = RxF32::store(F::deq(w, e, mw));
+        }
+    }
+}
+
+#define RX_INST_GGUF_SEG16(FN, F) \
+    RX_INSTANTIATE("gguf_dequantize_seg16_" #FN "_f32", gguf_dequantize_seg16_f32, F)
+
+RX_INST_GGUF_SEG16(q8_0, RxGgufQ8_0)
+RX_INST_GGUF_SEG16(q4_k, RxGgufQ4K)
+RX_INST_GGUF_SEG16(q6_k, RxGgufQ6K)
+RX_INST_GGUF_SEG16(q5_k, RxGgufQ5K)
+RX_INST_GGUF_SEG16(q3_k, RxGgufQ3K)
+RX_INST_GGUF_SEG16(q2_k, RxGgufQ2K)
+RX_INST_GGUF_SEG16(q4_0, RxGgufQ4_0)
+RX_INST_GGUF_SEG16(q4_1, RxGgufQ4_1)
+RX_INST_GGUF_SEG16(q5_0, RxGgufQ5L<false>)
+RX_INST_GGUF_SEG16(q5_1, RxGgufQ5L<true>)
+RX_INST_GGUF_SEG16(iq4_nl, RxGgufIQ4NL)
+RX_INST_GGUF_SEG16(iq4_xs, RxGgufIQ4XS)

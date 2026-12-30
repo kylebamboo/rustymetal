@@ -10,16 +10,16 @@ evictable under pressure, not part of the process footprint).
 
 | Tensor | In place? |
 |---|---|
-| Q4_0, Q8_0, Q4_K, Q5_K, Q6_K and Q1_0 matrices and expert stacks (`[E, N, K]`, one tensor of the file) | yes, unless the loader stacks them (below) |
+| Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and Q1_0 matrices and expert stacks (`[E, N, K]`, one tensor of the file) | yes, unless the loader stacks them (below) |
 | F32 / F16 / BF16 tensors | yes (as before), when aligned |
 | IQ4_NL and other non-verbatim formats | no: repacked into planes and the original file pages are released |
-| Q4_0 / Q8_0 / Q4_K / Q5_K / Q6_K / Q1_0 rows that must be permuted at load (Llama `attn_q` / `attn_k` un-permute, Qwen3.5 tiled value heads) | no: copied |
+| Q4_0 / Q8_0 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / Q1_0 rows that must be permuted at load (Llama `attn_q` / `attn_k` un-permute, Qwen3.5 tiled value heads) | no: copied |
 | `Linear::fuse` stacks (fused QKV, gate/up of a dense layer) and legacy per-expert tensors stacked into one | no: a stack of tensors that sit apart in the file is a copy by construction (Qwen3-8B Q4_K_M: 2.5 of its 4.7 GiB) |
 | Fused `ffn_gate_up_exps` (`[E, 2I, D]`, gate rows then up rows per expert; Mistral Small 4, Gemma 4 MoE) | yes, for aligned verbatim formats. The gathered kernels read gate and up as strided row views. If either half would begin at `2 mod 4` bytes (odd prefix rows and odd blocks per row for a 16-bit carrier), the loader copies both halves to preserve equal expert strides |
 
 A weight is `GgufWeight` over `Array`s; for a mapped tensor the array is a view of one file window at a buffer-local
-element offset (`FileImage::words_view` for 4-byte `Dtype::U32` Q4_K and Q5_K, `FileImage::u16_view` for 2-byte `Dtype::F16`
-raw-bit-carrier Q4_0, Q8_0, Q6_K and Q1_0), exactly as the float tensors have always been. The file is mapped in
+element offset (`FileImage::words_view` for 4-byte `Dtype::U32` Q2_K, Q4_K and Q5_K, `FileImage::u16_view` for 2-byte `Dtype::F16`
+raw-bit-carrier Q3_K, Q4_0, Q8_0, Q6_K and Q1_0), exactly as the float tensors have always been. The file is mapped in
 page-aligned windows (`HostMem::map_file_range`, `newBufferWithBytesNoCopy` on each). Each window is at most
 `min(maxBufferLength, 8 GiB)` — the cap is 2·(2^32 − 1) bytes (just under 8 GiB), the largest page multiple that
 keeps every buffer-local element index in a `u32` for 1-, 2- and 4-byte elements: BF16/F16 (`esize = 2`) index
@@ -35,7 +35,12 @@ stay 32-bit because the index is local to the window, not to the file. Requireme
   16-byte vector. GGUF default alignment is 32 and the block strides for `Q4_K` (144 B) and `Q5_K` (176 B)
   are multiples of 16), and 4 bytes for `Q8_0`, `Q6_K` and `Q1_0` (`u16_view`, satisfying Metal `set_buffer`
   4-byte alignment while the kernels load 2-byte-aligned 34-byte `Q8_0`, 210-byte `Q6_K`, or
-  18-byte `Q1_0` blocks via `ushort` / `packed_ushort2/4`; GGUF default alignment is 32);
+  18-byte `Q1_0` blocks via `ushort` / `packed_ushort2/4`; GGUF default alignment is 32).
+  Q2_K also uses the 16-byte `words_view` guard at its base with 4-byte-aligned internal
+  84-byte blocks. Q3_K uses the 4-byte `u16_view` guard with 2-byte-aligned internal
+  110-byte blocks. Their original bytes can also be read straight into the Class 1 SSD
+  offload arena. A Q3_K expert half with a +2-byte binding offset takes the owned verbatim
+  path. An aligned arena can hold the same expert half at a +2-byte internal offset.
 - rows were not permuted (no `owned_raw`).
 
 Everything else that consumes a weight sees the same arrays as before: slicing and row gathers are views or copies as

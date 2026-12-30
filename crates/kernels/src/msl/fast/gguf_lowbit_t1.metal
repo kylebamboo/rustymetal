@@ -80,4 +80,50 @@ struct T1GgufLowBit {
 typedef T1GgufLowBit<64, 2> T1GgufQ2_0;
 typedef T1GgufLowBit<128, 3> T1GgufPTQ1_0;
 
+// Affine 32-weight formats with a separate metadata plane.
+struct T1GgufQ4_1 {
+    static constant constexpr uint PER = 8;
+    typedef T1GgufAB Meta;
+    T1_GG_SEG_SAME
+    static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
+        const uint h0 = M[ulong(col) * (K / 32u) + k / 32u];
+        return Meta{t1_gg_half(h0), t1_gg_half(h0 >> 16)};
+    }
+    T1_GG_SB_DEFAULT
+    static inline float raw(uint w, uint e, Meta) {
+        return float((w >> (4u * e)) & 0xfu);
+    }
+    static inline float apply(float qdot, float xsum, Meta m) {
+        return fma(m.a, qdot, m.b * xsum);
+    }
+    static inline float deq(uint w, uint e, Meta m) {
+        return fma(raw(w, e, m), m.a, m.b);
+    }
+    T1_GG_DEQ_HALF4_DEFAULT
+};
+
+template <bool MIN>
+struct T1GgufQ5L {
+    static constant constexpr uint PER = 8;
+    typedef T1GgufABH Meta;
+    static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
+        const ulong b = ulong(col) * (2u * (K / 32u)) + 2u * (k / 32u);
+        const uint h0 = M[b];
+        return Meta{t1_gg_half(h0), MIN ? t1_gg_half(h0 >> 16) : 0.0f, M[b + 1u] >> (k & 24u)};
+    }
+    T1_GG_SB_DEFAULT
+    static inline Meta word(Meta m, uint j) { return Meta{m.a, m.b, m.h >> (8u * j)}; }
+    static inline float raw(uint w, uint e, Meta m) {
+        return float(((w >> (4u * e)) & 0xfu) | (((m.h >> e) & 1u) << 4));
+    }
+    static inline float apply(float qdot, float xsum, Meta m) {
+        return MIN ? fma(m.a, qdot, m.b * xsum) : (m.a * fma(-16.0f, xsum, qdot));
+    }
+    static inline float deq(uint w, uint e, Meta m) {
+        const float q = raw(w, e, m);
+        return MIN ? fma(q, m.a, m.b) : fma(q, m.a, -16.0f * m.a);
+    }
+    T1_GG_DEQ_HALF4_DEFAULT
+};
+
 #endif // RX_T1_GGUF_LOWBIT_H

@@ -14,6 +14,7 @@ mod iq1;
 mod iq1_blocks;
 mod mm_6kib;
 mod norm;
+mod q2k_q3k_verbatim;
 mod tq;
 #[path = "../support/tq.rs"]
 mod tq_blocks;

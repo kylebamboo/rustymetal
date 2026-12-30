@@ -1,11 +1,13 @@
-# Quantised weight row layout (Q8_0, Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 interleaved)
+# Quantised weight row layout
 
-Q8_0, Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 weights are stored as **one array per row** in file byte order. Q4_K and Q5_K use `u32`. Q4_0, Q8_0, Q6_K and Q1_0 use `Dtype::F16` as a raw 16-bit carrier.
+Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 weights are stored as **one array per row** in file byte order. Q2_K, Q4_K and Q5_K use `u32`. Q3_K, Q4_0, Q8_0, Q6_K and Q1_0 use `Dtype::F16` as a raw 16-bit carrier.
 
 | type | layout per block / super-block | elements / block | bytes | planar layout it replaces |
 |---|---|---|---|---|
 | Q4_0 | verbatim: `d` (`f16`), then `qs[16]` as 9 LE `u16`s | 9 `u16` | 18 (the file's) | Pair-interleaved `u32` words |
 | Q8_0 | verbatim: `d` (`f16`), then `qs[32]` (`i8`) as 17 LE `u16`s (`Dtype::F16` raw bit-carrier) | 17 `u16` | 34 (the file's) | QS plane + 2-byte F16 `d` META per 32-weight block |
+| Q2_K | verbatim `scales[16]`, `qs[64]`, `d`, `dmin` | 21 `u32` | 84 | QS plane + 20-byte META per block |
+| Q3_K | verbatim `hmask[32]`, `qs[64]`, `scales[12]`, `d` | 55 `u16` | 110 | QS plane + 48-byte META per block (was 112 B repacked) |
 | Q4_K | verbatim: 4 header words (`d \| dmin << 16`, 12 scale/min bytes), then 32 quant words (`u32`) | 36 `u32` | 144 (the file's) | QS plane + 16-byte META per block |
 | Q5_K | verbatim: 4 header words (`d \| dmin << 16`, 12 scale/min bytes), 8 `qh` words (`qh[32]`), then 32 quant words (`u32`, Q4_K nibble order) | 44 `u32` | 176 (the file's) | QS plane + 48-byte META per block |
 | Q6_K | verbatim: `ql[128]`, `qh[64]`, `scales[16]`, `d` (`f16`) as 105 LE `u16`s (`Dtype::F16` raw bit-carrier) | 105 `u16` | 210 (the file's) | QS plane + 84-byte META per block (was 212 B repacked) |
@@ -221,12 +223,19 @@ per-super-block pairwise form (`|Δ_row| <= 8 * 2^-23 * ΣM_g`), Q5_K applies `f
 
 The 4-byte-word formats' blocks are only 4-byte aligned, so `t1_load_seg_words`, `t1_load_seg_words_shared` and
 `t1_moe_load_seg_words` read `packed_uint2/4` for every `u32` format, while verbatim Q4_0 (9 words), Q8_0 (17 words), Q6_K (105 words), and
-Q1_0 (9 words) are 2-byte aligned and use `packed_ushort2/4` / `ushort` (`T1QRead`).
+Q1_0 (9 words) and Q3_K (55 words) are 2-byte aligned and use `packed_ushort2/4` / `ushort` (`T1QRead`).
 The earlier packed-load measurements used synthetic weights (cold ring, min
 of 100 reps, two alternating rounds, dense Qwen3-8B shapes and 64 experts x 1536 x 2048 with 8 slots at 8 and 32
 rows through `t1_moe_gguf_qmv` and the bucketed kernels): Q4_0, Q5_0, Q8_0, IQ4_NL, IQ4_XS, Q2_K, Q3_K and MXFP4
 are within +-2% on every shape (single outliers of +30 to +60% in one of two rounds were load from other processes,
 absent in the repeat); no format is gated.
+
+Q2_K and Q3_K use the generic verbatim readers over 256-weight super-blocks. Q2_K blocks are 84
+bytes apart, so even a 16-byte aligned tensor has blocks that support only 4-byte loads. Q3_K
+blocks are 110 bytes apart. Metal binds the tensor at a 4-byte aligned offset, then reads
+individual blocks at either 2-byte alignment using the raw U16 reader. A Q3_K row or expert
+split whose binding would start at +2 bytes uses a raw-bit copy. T2 outputs retain the planar
+output bits. T1 stages the reconstructed f32 values into half once.
 
 ## Other Fast matvec layouts
 
