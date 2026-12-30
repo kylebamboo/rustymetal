@@ -192,6 +192,42 @@ pub fn clear_adapter_override() -> AdapterOverrideGuard {
     AdapterOverrideGuard { prev, prev_mtp, _not_send: PhantomData }
 }
 
+thread_local! {
+    static ACTIVE_BANK: RefCell<Option<ActiveLoraBank>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone)]
+struct ActiveLoraBank {
+    model: *const LlamaModel,
+    step: Rc<super::LoraBankStep>,
+}
+
+/// Restores the nested bank scope on the thread that built the decode graph.
+pub(crate) struct LoraBankGuard<'model> {
+    previous: Option<ActiveLoraBank>,
+    _model: PhantomData<&'model LlamaModel>,
+}
+
+impl Drop for LoraBankGuard<'_> {
+    fn drop(&mut self) {
+        ACTIVE_BANK.with(|active| active.replace(self.previous.take()));
+    }
+}
+
+pub(crate) fn override_lora_bank(model: &LlamaModel, step: super::LoraBankStep) -> LoraBankGuard<'_> {
+    let current = ActiveLoraBank { model, step: Rc::new(step) };
+    let previous = ACTIVE_BANK.with(|active| active.replace(Some(current)));
+    LoraBankGuard { previous, _model: PhantomData }
+}
+
+pub(super) fn active_lora_bank(model: &LlamaModel) -> Option<Rc<super::LoraBankStep>> {
+    ACTIVE_BANK.with(|active| {
+        let active = active.borrow();
+        let bank = active.as_ref().filter(|bank| std::ptr::eq(bank.model, model))?;
+        Some(Rc::clone(&bank.step))
+    })
+}
+
 /// The adapter a forward runs with: the thread's override (plus optional MTP overlay),
 /// `model.adapter`, or none.
 pub enum ActiveAdapter<'a> {

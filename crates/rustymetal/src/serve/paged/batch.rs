@@ -275,15 +275,32 @@ fn run_paged_decode_chunk(
             .record_piggyback(pb_tokens as u64, pb_tile_capped);
     }
 
-    // Partition plans by SlotLora so mixed-LoRA batches never leak across adapters.
+    let step_slots: Vec<_> = plans.iter().map(|plan| &slots[plan.idx]).collect();
+    let step_tokens: Vec<_> = plans.iter().map(|plan| plan.tokens.as_slice()).collect();
+    let use_bank = match ctx.sched.lora.can_pack_decode(ctx.model, &step_slots, &step_tokens) {
+        Ok(eligible) => eligible && plans.iter().all(|plan| plan.prefill.is_none()),
+        Err(error) => {
+            for plan in &plans {
+                let slot = &mut slots[plan.idx];
+                if let Some(act) = slot.active.take() {
+                    fail_paged_slot_error(ctx.sched, paged, slot, act.job.req_id, &act.job.tx, &error);
+                }
+            }
+            return;
+        }
+    };
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    for (pi, p) in plans.iter().enumerate() {
-        match groups
-            .iter_mut()
-            .find(|g| same_slot_lora(&slots[plans[g[0]].idx].lora, &slots[p.idx].lora))
-        {
-            Some(g) => g.push(pi),
-            None => groups.push(vec![pi]),
+    if use_bank {
+        groups.push((0..plans.len()).collect());
+    } else {
+        for (pi, p) in plans.iter().enumerate() {
+            match groups
+                .iter_mut()
+                .find(|g| same_slot_lora(&slots[plans[g[0]].idx].lora, &slots[p.idx].lora))
+            {
+                Some(g) => g.push(pi),
+                None => groups.push(vec![pi]),
+            }
         }
     }
 
@@ -351,21 +368,26 @@ fn run_paged_decode_chunk(
                 continue;
             }
         };
-        let adapter = slots[indices[0]].lora.clone();
-        let fwd_res = {
-            let _lora = adapter.override_guard();
-            match collect_mut_paged_seqs(slots, &indices) {
-                Ok(mut seqs) => ctx.model.forward_batch_tokens_paged_with_opts(
-                    &mut paged.pool,
-                    &mut seqs,
-                    &tok_slices,
-                    &all_rows,
-                    Some(&bypass_sparse),
-                    spill_routes.as_deref(),
-                ),
-                Err(e) => Err(e),
-            }
-        };
+        let fwd_res = (|| {
+            let step_slots: Vec<_> = indices.iter().map(|&idx| &slots[idx]).collect();
+            let bank = if use_bank && indices.len() > 1 {
+                Some(ctx.sched.lora.packed_decode_guard(
+                    ctx.model, &step_slots, &tok_slices, Some(paged.pool.block_size()),
+                )?)
+            } else {
+                None
+            };
+            let _legacy = bank.is_none().then(|| step_slots[0].lora.override_guard());
+            let mut seqs = collect_mut_paged_seqs(slots, &indices)?;
+            ctx.model.forward_batch_tokens_paged_with_opts(
+                &mut paged.pool,
+                &mut seqs,
+                &tok_slices,
+                &all_rows,
+                Some(&bypass_sparse),
+                spill_routes.as_deref(),
+            )
+        })();
         let per_slot_logits = match fwd_res {
             Ok(v) => v,
             Err(e) => {

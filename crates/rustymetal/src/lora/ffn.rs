@@ -23,6 +23,35 @@ pub(crate) fn linear_adapted(
     l.apply(&x_in.try_astype(Dtype::F32)?, &y)
 }
 
+/// Projection adapters shared by the contiguous and paged native batch bridges.
+pub(crate) fn adapt_batch_projections<const N: usize>(
+    model: &LlamaModel, layer: usize, base: Vec<Array>, x: &Array, modules: &[Module; N],
+) -> Result<Vec<Array>> {
+    if let Some(bank) = super::active::active_lora_bank(model) {
+        if base.len() != modules.len() {
+            return Err(Error::Internal("LoRA bank: mismatched projection outputs".into()));
+        }
+        return base.into_iter().zip(modules).map(|(y, &m)| bank.adapt(layer, m, x, y)).collect();
+    }
+    let active = model.active_adapter();
+    let layers = modules.map(|m| active.get(layer, m));
+    adapt_all(base, x, &layers)
+}
+
+pub(crate) fn linear_adapted_batch(
+    model: &LlamaModel, layer: usize, module: Module, lin: &Linear, x: &Array, mm: MatmulImpl,
+) -> Result<Array> {
+    if let Some(bank) = super::active::active_lora_bank(model) {
+        return bank.adapt(layer, module, x, lin.forward_with(x, mm)?);
+    }
+    linear_adapted(lin, x, model.active_adapter().get(layer, module), mm)
+}
+
+pub(crate) fn has_batch_adapter(model: &LlamaModel, layer: usize, module: Module) -> bool {
+    model.active_adapter().get(layer, module).is_some()
+        || super::active::active_lora_bank(model).is_some_and(|bank| bank.has(layer, module))
+}
+
 /// `residual + linear_adapted(lin, x, lora, mm)`: fuses `M == 1` T1 GGUF QMV + residual when
 /// `lora.is_none()` and eligible, or falls back silently to unfused add.
 pub(crate) fn linear_adapted_add(
@@ -68,6 +97,27 @@ pub(crate) fn feed_forward_direct(
         }
         FeedForward::Moe(moe) => moe_forward_adapted(moe, h, dense, shared, mm),
     }
+}
+
+/// Dense FFN in the native decode bank, or the normal adapter path for all other forwards.
+pub(crate) fn feed_forward_batch(model: &LlamaModel, i: usize, layer: &Block, h: &Array) -> Result<Array> {
+    use Module as M;
+    let (Some(bank), FeedForward::Dense(mlp)) = (super::active::active_lora_bank(model), &layer.mlp) else {
+        return feed_forward(model, i, layer, h);
+    };
+    let _reap_blk = crate::prune::reap_collect::enter_block(i);
+    let mm = model.effective_matmul();
+    let activation = if !bank.has(i, M::Gate) && !bank.has(i, M::Up)
+        && let Some(fused) = mlp.gate_up.try_fast_gguf_act(h, false, mm)?
+    {
+        fused
+    } else {
+        let gu = mlp.gate_up.forward_with(h, mm)?;
+        let [gate, up]: [Array; 2] = gu.try_into()
+            .map_err(|_| Error::Internal("gate_up yields two outputs".into()))?;
+        Array::try_swiglu(&bank.adapt(i, M::Gate, h, gate)?, &bank.adapt(i, M::Up, h, up)?)?
+    };
+    bank.adapt(i, M::Down, &activation, mlp.down.forward_with(&activation, mm)?)
 }
 
 /// Block `i`'s feed-forward layer on its normed input `h`, with its LoRA / DoRA / IA³ adapters.

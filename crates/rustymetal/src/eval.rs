@@ -53,6 +53,7 @@ pub(crate) mod fast_matmul;
 pub(crate) mod fast_quant;
 pub(crate) mod fast_quant_t;
 mod gpu;
+mod lora_moe;
 pub(crate) mod head_topk;
 pub(crate) mod matmul;
 mod order;
@@ -70,6 +71,7 @@ mod schedule;
 pub(crate) mod t1_thresholds;
 pub(crate) mod timeline;
 
+pub(crate) use kernels::step_control;
 pub(crate) use attention::{
     ATTN_CHUNK_ROWS, PV_TILE_FORCE, decode_cap as attention_decode_cap,
     decode_pass_rows as attention_decode_pass_rows, scratch_bound as attention_scratch_bound,

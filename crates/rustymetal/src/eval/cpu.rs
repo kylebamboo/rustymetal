@@ -33,6 +33,7 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         Ok(())
     };
     let y: Vec<u32> = match prim {
+        Prim::LoraMoeBankAdd => super::lora_moe::reference(node, inputs, ins)?,
         Prim::Binary(op) => {
             let (a, b) = (&inputs[0], &inputs[1]);
             let (xa, xb) = (bits_of(&ins[0], a)?, bits_of(&ins[1], b)?);

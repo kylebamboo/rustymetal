@@ -11,6 +11,10 @@ pub(super) fn kernel_names(caps: GpuCaps, include_gemm: bool, paged_only: bool) 
             return Err(Error::Internal(format!("generated decode kernel `{name}` is outside the memo §4 filter")));
         }
     }
+    names.extend([
+        "t1_lora_moe_shrink_f32", "t1_lora_moe_shrink_bf16",
+        "t1_lora_moe_expand_add_f32", "t1_lora_moe_expand_add_bf16",
+    ].map(str::to_owned));
     names.extend(d72_prefill_kernel_names());
     names.extend(paged_sealed_kernel_names());
     names.extend(contiguous_dyadic_kernel_names());

@@ -256,12 +256,24 @@ fn run_decode_chunk(
         .map(|p| if p.draft_len > 0 { p.tokens.len() } else { 0 })
         .collect();
     let all_logits = {
-        let adapters: Vec<_> = plan_indices.iter().map(|&i| slots[i].lora.clone()).collect();
+        let step_slots: Vec<_> = plan_indices.iter().map(|&i| &slots[i]).collect();
+        let bank = if plans.iter().all(|plan| plan.prefill.is_none())
+            && sched.lora.can_pack_decode(model, &step_slots, &token_slices)?
+        {
+            Some(sched.lora.packed_decode_guard(model, &step_slots, &token_slices, None)?)
+        } else {
+            None
+        };
+        let adapters: Vec<_> = step_slots.into_iter().map(|slot| slot.lora.clone()).collect();
         let mut chunk_caches = collect_mut_caches(slots, &plan_indices)?;
         KvCache::try_with_sealed_verify_batch(&mut chunk_caches, &verify_rows, |caches| {
-            super::lora_set::forward_batch_by_adapter(
-                model, &adapters, &token_slices, caches, any_spec, &all_rows_per_slot,
-            )
+            if bank.is_some() {
+                model.forward_batch_tokens_selected(&token_slices, caches, any_spec, &all_rows_per_slot)
+            } else {
+                super::lora_set::forward_batch_by_adapter(
+                    model, &adapters, &token_slices, caches, any_spec, &all_rows_per_slot,
+                )
+            }
         })?
     };
     let mut batch_hcs: Vec<Option<Array>> = Vec::with_capacity(plans.len());

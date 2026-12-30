@@ -31,6 +31,8 @@ pub(crate) enum Prim {
     ScatterAlongLast { v: usize },
     /// Fused SwiGLU; inputs [gate, up], same shape and dtype, row-major.
     SwiGlu,
+    /// Fast decode adapter bank: immutable base, input, packed A/B, step and projection metadata.
+    LoraMoeBankAdd,
     /// `dest` with `src` written at `at` along `axis`; inputs [dest, src]. May reuse dest's
     /// buffer in place when nothing else can observe it (see `Array::write_slice`).
     WriteSlice { axis: usize, at: usize },

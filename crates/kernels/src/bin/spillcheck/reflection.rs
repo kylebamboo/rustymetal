@@ -80,6 +80,8 @@ pub(super) fn domain_group(name: &str) -> &'static str {
         "t1_m5_tensor"
     } else if name.starts_with("t1_dense_") {
         "t1_dense"
+    } else if name.starts_with("t1_lora_moe_") {
+        "t1_lora_moe"
     } else if name.starts_with("t1_gguf_") {
         "t1_gguf"
     } else if name.starts_with("t1_tq4_sealed_") || is_paged_sealed_kernel(name) || is_contiguous_dyadic_kernel(name) {

@@ -33,6 +33,7 @@ pub(super) fn encode_gpu(
     }
     let mut dispatches = 1;
     match prim {
+        Prim::LoraMoeBankAdd => return super::lora_moe::encode(ctx, enc, node, inputs, ins, out, scratch),
         Prim::Binary(op) => {
             let (a, b) = (&inputs[0], &inputs[1]);
             let layout = Layout2 {

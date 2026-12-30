@@ -42,6 +42,7 @@ pub(crate) const PEFT_PREFIX: &str = "base_model.model.";
 
 mod active;
 mod adapter;
+mod bank;
 mod batch;
 pub mod checkpoint;
 mod config;
@@ -57,11 +58,14 @@ pub use draft_train::train_draft_head;
 mod saved;
 mod train;
 pub mod yield_ctl;
+pub(crate) use active::{LoraBankGuard, override_lora_bank};
 pub use active::{
     ActiveAdapter, AdapterOverrideGuard, LowRankOverlay, MtpLoraOverlay, MtpModule,
     clear_adapter_override, override_adapter, override_lowrank_overlay,
 };
 pub use adapter::*;
+pub use bank::{LoraModality, LoraMoeBank};
+pub(crate) use bank::{LoraBankStep, TOO_MANY_HEADS};
 pub(crate) use batch::target_nlls;
 pub use batch::{
     Batch, LOSS_CHUNK_ROWS, LOSS_CHUNK_ROWS_FORCE, LossChunkRowsForce, batch_loss,
@@ -76,8 +80,8 @@ pub use dora::{
     dora_rmsnorm_followed_targets, is_rmsnorm_followed,
 };
 pub(crate) use ffn::{
-    pullback_block_output,
-    feed_forward, feed_forward_add, feed_forward_direct, feed_forward_probed,
+    adapt_batch_projections, has_batch_adapter, linear_adapted_batch, pullback_block_output,
+    feed_forward, feed_forward_add, feed_forward_batch, feed_forward_direct, feed_forward_probed,
     feed_forward_probed_direct, feed_forward_with, linear_adapted, linear_adapted_add,
 };
 pub use ia3::{Ia3Config, check_ia3_cli_flags};

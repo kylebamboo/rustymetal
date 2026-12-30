@@ -229,11 +229,9 @@ impl LlamaModel {
             let Mixer::Attention(a) = &layer.mixer else {
                 return Err(Error::Internal("batch_decode expected Attention mixer".into()));
             };
-            let lora_ad = self.active_adapter();
-            let lora = |m: crate::lora::Module| lora_ad.get(i, m);
             use crate::lora::Module as M;
             let h = layer.input_norm.forward(&x)?;
-            let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, mm)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+            let qkv = crate::lora::adapt_batch_projections(self, i, a.qkv.forward_with(&h, mm)?, &h, &[M::Q, M::K, M::V])?;
             let [yq, yk, yv] = qkv.as_slice() else {
                 return Err(Error::Internal("qkv yields three outputs".into()));
             };
@@ -279,9 +277,9 @@ impl LlamaModel {
                 )?,
                 None => o,
             };
-            let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
+            let yo = crate::lora::linear_adapted_batch(self, i, M::O, &a.o, &o, mm)?;
             x = add(&x, &yo)?;
-            let yd = crate::lora::feed_forward(self, i, layer, &layer.post_attn_norm.forward(&x)?)?;
+            let yd = crate::lora::feed_forward_batch(self, i, layer, &layer.post_attn_norm.forward(&x)?)?;
             x = add(&x, &yd)?;
         }
 
@@ -488,6 +486,10 @@ impl LlamaModel {
         self.forward_batch_tokens_inner(slot_tokens, caches, capture_spec_steps, Some(all_rows_per_slot))
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "batch_decode/lora_bank_tests.rs"]
+mod lora_bank_tests;
 
 #[cfg(test)]
 mod subspace_tests;

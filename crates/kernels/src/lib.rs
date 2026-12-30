@@ -15,6 +15,7 @@ mod params;
 mod params_paged;
 pub use params_paged::{FlashPagedParams, T1PagedAttnParams};
 pub mod probe;
+pub mod step_control;
 use archive::{ArchiveMode, open_pipeline_archive, schedule_background_archive_flush};
 pub use domains::{PRELUDE, SOURCES};
 pub use generated::{CacheEntry, ENV_RETRY_EVALS, Environment, GeneratedStats, GeneratedStatus};
@@ -654,6 +655,7 @@ mod tests {
             (Domain::SealedTq4Fast, "t1_tq4_sealed_prefill_d64_f16"),
             (Domain::FastM5Tensor, "t1_m5_dense_mm64_nn_f16"),
             (Domain::FlashPaged, "flash_paged_decode_r1_d1_f32"),
+            (Domain::LoraMoe, "t1_lora_moe_shrink_f32"),
         ];
         assert_eq!(probes.len(), domains::NUM_DOMAINS);
         let additional_probes = [

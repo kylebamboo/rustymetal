@@ -158,8 +158,6 @@ pub(crate) fn forward_batch_tokens_selected(
         let Mixer::Attention(a) = &layer.mixer else {
             return Err(Error::Internal("Gemma 4 layer has non-attention mixer".into()));
         };
-        let lora_ad = model.active_adapter();
-        let lora = |m: crate::lora::Module| lora_ad.get(i, m);
         use crate::lora::Module as M;
         let (hd, hkv) = (gl.head_dim, gl.num_kv_heads);
         let h_in = match next_h.take() {
@@ -168,13 +166,13 @@ pub(crate) fn forward_batch_tokens_selected(
         };
 
         let (yq, yk, yv) = if gl.has_v_proj {
-            let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+            let qkv = crate::lora::adapt_batch_projections(model, i, a.qkv.forward_with(&h_in, mm)?, &h_in, &[M::Q, M::K, M::V])?;
             let [yq, yk, yv] = qkv.as_slice() else {
                 return Err(Error::Internal("SWA qkv yields three outputs".into()));
             };
             (yq.clone(), yk.clone(), yv.clone())
         } else {
-            let qk = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K)])?;
+            let qk = crate::lora::adapt_batch_projections(model, i, a.qkv.forward_with(&h_in, mm)?, &h_in, &[M::Q, M::K])?;
             let [yq, yk] = qk.as_slice() else {
                 return Err(Error::Internal("k_eq_v qk yields two outputs".into()));
             };
@@ -253,7 +251,7 @@ pub(crate) fn forward_batch_tokens_selected(
             let o_refs: Vec<&Array> = slot_outs.iter().collect();
             Array::try_concatenate(&o_refs, 1)?
         };
-        let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
+        let yo = crate::lora::linear_adapted_batch(model, i, M::O, &a.o, &o, mm)?;
         let (u, h_mlp, moe_norms) = post_attn_norms(
             model,
             gl,
@@ -269,19 +267,19 @@ pub(crate) fn forward_batch_tokens_selected(
         let FeedForward::Dense(mlp) = &layer.mlp else {
             return Err(Error::Internal("Gemma 4 Block.mlp must be Dense".into()));
         };
-        let act_mlp = if lora(M::Gate).is_none()
-            && lora(M::Up).is_none()
+        let act_mlp = if !crate::lora::has_batch_adapter(model, i, M::Gate)
+            && !crate::lora::has_batch_adapter(model, i, M::Up)
             && let Some(fused) = mlp.gate_up.try_fast_gguf_act(&h_mlp, true, mm)?
         {
             fused
         } else {
-            let gu = crate::lora::adapt_all(mlp.gate_up.forward_with(&h_mlp, mm)?, &h_mlp, &[lora(M::Gate), lora(M::Up)])?;
+            let gu = crate::lora::adapt_batch_projections(model, i, mlp.gate_up.forward_with(&h_mlp, mm)?, &h_mlp, &[M::Gate, M::Up])?;
             let [yg, yu] = gu.as_slice() else {
                 return Err(Error::Internal("gate_up yields two outputs".into()));
             };
             geglu(yg, yu)?
         };
-        let yd_mlp = crate::lora::linear_adapted(&mlp.down, &act_mlp, lora(M::Down), mm)?;
+        let yd_mlp = crate::lora::linear_adapted_batch(model, i, M::Down, &mlp.down, &act_mlp, mm)?;
 
         // Batched parallel MoE branch (reads router + expert weights once across all M_tot tokens)
         x = match &gl.moe {

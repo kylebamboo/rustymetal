@@ -52,7 +52,7 @@ pub(in crate::serve) fn admit_jobs(ctx: &EngineCtx<'_>, st: &mut EngineState, ad
         if job.cancelled.load(Ordering::Acquire) {
             continue;
         }
-        job.lora = job.lora.with_loop_depth(job.cache.loop_depth);
+        job.lora = job.lora.with_loop_depth(job.cache.loop_depth).with_turn_modality(!job.media.is_empty(), !job.audio.is_empty());
         if let Some(turn) = job.cache.reasoning.as_mut() {
             turn.set_scope(&job.lora);
         }
@@ -167,7 +167,7 @@ fn admit_onto_slot(
     ctx: &EngineCtx<'_>, st: &mut EngineState, mut job: GenerationJob, enqueued_at: Instant, slot_idx: usize, max_reuse: usize,
     admit_i: usize, admit_prompts: &[Option<(Vec<u32>, PrefixNamespace)>],
 ) {
-    job.lora = job.lora.with_loop_depth(job.cache.loop_depth);
+    job.lora = job.lora.with_loop_depth(job.cache.loop_depth).with_turn_modality(!job.media.is_empty(), !job.audio.is_empty());
     if let Some(turn) = job.cache.reasoning.as_mut() {
         turn.set_scope(&job.lora);
     }

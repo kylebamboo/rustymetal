@@ -1,0 +1,390 @@
+//! Packed dense LoRA projections and sparse per-slot decode routing.
+
+use super::{LoraAdapter, LoraLayer, Module};
+use crate::array::Prim;
+use crate::{Array, Device, Dtype, Error, Result};
+use crate::eval::step_control::{
+    MAX_GRAPH_SLOTS, MAX_LORA_BANK_HEADS, MAX_SLOT_LORA_HEADS, MODALITY_ALL, MODALITY_AUDIO,
+    MODALITY_IMAGE, MODALITY_TEXT, StepControlBlock,
+};
+use std::sync::Arc;
+
+/// Which kind of turn can use a LoRA head.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LoraModality {
+    #[default]
+    All,
+    TextOnly,
+    VisionOnly,
+    AudioOnly,
+}
+
+impl LoraModality {
+    pub const fn mask(self) -> u32 {
+        match self {
+            Self::All => MODALITY_ALL,
+            Self::TextOnly => MODALITY_TEXT,
+            Self::VisionOnly => MODALITY_IMAGE,
+            Self::AudioOnly => MODALITY_AUDIO,
+        }
+    }
+}
+
+pub(crate) const NON_ADDITIVE: &str = "LoRA bank: DoRA, IA3 and modules_to_save are unsupported";
+pub(crate) const TOO_MANY_HEADS: &str = "LoRA bank: at most 16 heads";
+pub(crate) const NON_FINITE_SCALE: &str = "LoRA bank: effective scales must be finite";
+
+/// Dense additive adapters packed by head and layer for reuse across decode steps.
+pub struct LoraMoeBank {
+    layers: Vec<[Option<PackedProjection>; Module::COUNT]>,
+    max_rank: usize,
+    max_scales: [f32; MAX_LORA_BANK_HEADS],
+}
+
+struct PackedProjection {
+    a: Array,
+    b: Array,
+    params: Array,
+    scales: [f32; MAX_LORA_BANK_HEADS],
+}
+
+impl LoraMoeBank {
+    /// Pack `A[heads, max_rank, input]` and `B[heads, output, max_rank]` once.
+    /// Each module pads ranks independently. A zero rank marks an absent target.
+    pub fn pack(heads: &[&LoraAdapter], dtype: Dtype, device: Device) -> Result<Self> {
+        Self::pack_slots(&heads.iter().copied().map(Some).collect::<Vec<_>>(), dtype, device)
+    }
+
+    pub(crate) fn pack_slots(heads: &[Option<&LoraAdapter>], dtype: Dtype, device: Device) -> Result<Self> {
+        if heads.len() > MAX_LORA_BANK_HEADS {
+            return Err(Error::InvalidArgument(TOO_MANY_HEADS.into()));
+        }
+        if heads.iter().flatten().any(|head| !head.is_additive()) {
+            return Err(Error::Unsupported(NON_ADDITIVE.into()));
+        }
+        if !matches!(dtype, Dtype::F32 | Dtype::BF16) {
+            return Err(Error::InvalidArgument("LoRA bank: weights must be f32 or bf16".into()));
+        }
+        let count = heads.iter().flatten().next().map_or(0, |head| head.layers.len());
+        if heads.iter().flatten().any(|head| head.layers.len() != count) {
+            return Err(Error::InvalidArgument("LoRA bank: adapters cover different layer counts".into()));
+        }
+        let mut max_rank = 0;
+        let mut max_scales = [0.0f32; MAX_LORA_BANK_HEADS];
+        let mut layers = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut projections: [Option<PackedProjection>; Module::COUNT] = Default::default();
+            for module in Module::ALL {
+                let targets: Vec<_> = heads.iter().map(|head| head.and_then(|head| head.get(index, module))).collect();
+                if let Some(projection) = PackedProjection::pack(&targets, dtype, device)? {
+                    max_rank = max_rank.max(projection.a.shape()[1]);
+                    for (max, scale) in max_scales.iter_mut().zip(projection.scales) {
+                        *max = max.max(scale.abs());
+                    }
+                    projections[module.index()] = Some(projection);
+                }
+            }
+            layers.push(projections);
+        }
+        Ok(Self { layers, max_rank, max_scales })
+    }
+
+    /// Bytes for shrink values and route records for the largest projection in a static arena.
+    pub fn scratch_bytes(&self, bucket_slots: usize) -> Result<usize> {
+        if !(1..=MAX_GRAPH_SLOTS).contains(&bucket_slots) || !bucket_slots.is_power_of_two() {
+            return Err(Error::InvalidArgument("LoRA bank: expected a power-of-two slot bucket in 1..=16".into()));
+        }
+        Ok(bucket_slots * MAX_SLOT_LORA_HEADS * (self.max_rank + 4) * size_of::<f32>())
+    }
+
+    fn projection(&self, layer: usize, module: Module) -> Option<&PackedProjection> {
+        self.layers.get(layer)?[module.index()].as_ref()
+    }
+}
+
+impl LoraAdapter {
+    pub(crate) fn supports_dense_decode_bank(&self) -> bool {
+        self.is_additive() && self.layers.iter().all(|layer| Module::ALL.iter().all(|&module| {
+            layer[module.index()].as_ref().is_none_or(|projection| {
+                projection.a.ndim() == 2 && matches!(
+                    module, Module::Q | Module::K | Module::V | Module::O | Module::Gate | Module::Up | Module::Down
+                )
+            })
+        }))
+    }
+}
+
+fn pad(array: Array, axis: usize, extra: usize) -> Result<Array> {
+    if extra == 0 {
+        return Ok(array);
+    }
+    let mut shape = array.shape().to_vec();
+    shape[axis] = extra;
+    let zeros = Array::scalar(0.0, array.device())?
+        .try_astype(array.dtype())?
+        .try_broadcast_to(&shape)?;
+    Array::try_concatenate(&[&array, &zeros], axis as isize)
+}
+
+impl PackedProjection {
+    fn pack(targets: &[Option<&LoraLayer>], dtype: Dtype, device: Device) -> Result<Option<Self>> {
+        let Some(first) = targets.iter().flatten().next() else { return Ok(None) };
+        let [_, input] = *first.a.shape() else {
+            return Err(Error::Unsupported("LoRA bank: packed expert projections require partitioning".into()));
+        };
+        let [output, _] = *first.b.shape() else {
+            return Err(Error::InvalidArgument("LoRA bank: expected dense B weights".into()));
+        };
+        let mut ranks = [0u32; MAX_LORA_BANK_HEADS];
+        let mut scales = [0.0f32; MAX_LORA_BANK_HEADS];
+        let mut max_rank = 0;
+        for (head, layer) in targets.iter().enumerate().filter_map(|(i, layer)| layer.map(|l| (i, l))) {
+            let [rank, k] = *layer.a.shape() else {
+                return Err(Error::Unsupported("LoRA bank: packed expert projections require partitioning".into()));
+            };
+            if rank == 0 || input == 0 || output == 0 || k != input || layer.b.shape() != [output, rank] {
+                return Err(Error::InvalidArgument("LoRA bank: incompatible projection dimensions or zero rank".into()));
+            }
+            if layer.a.device() != device || layer.b.device() != device {
+                return Err(Error::InvalidArgument("LoRA bank: adapter device differs from bank device".into()));
+            }
+            if !layer.scale.is_finite() {
+                return Err(Error::InvalidArgument(NON_FINITE_SCALE.into()));
+            }
+            ranks[head] = u32::try_from(rank).map_err(|_| Error::InvalidArgument("LoRA bank: rank exceeds u32".into()))?;
+            scales[head] = layer.scale;
+            max_rank = max_rank.max(rank);
+        }
+
+        let zero = Array::scalar(0.0, device)?.try_astype(dtype)?;
+        let mut a_heads = Vec::with_capacity(targets.len());
+        let mut b_heads = Vec::with_capacity(targets.len());
+        for (target, rank) in targets.iter().zip(ranks) {
+            let (a, b) = match target {
+                Some(layer) => (
+                    pad(layer.a.try_astype(dtype)?, 0, max_rank - rank as usize)?,
+                    pad(layer.b.try_astype(dtype)?, 1, max_rank - rank as usize)?,
+                ),
+                None => (zero.try_broadcast_to(&[max_rank, input])?, zero.try_broadcast_to(&[output, max_rank])?),
+            };
+            a_heads.push(a.try_reshape(&[1, max_rank, input])?);
+            b_heads.push(b.try_reshape(&[1, output, max_rank])?);
+        }
+        let a_refs: Vec<_> = a_heads.iter().collect();
+        let b_refs: Vec<_> = b_heads.iter().collect();
+        let a = Array::try_concatenate(&a_refs, 0)?.try_contiguous()?;
+        let b = Array::try_concatenate(&b_refs, 0)?.try_contiguous()?;
+        crate::eval(&[&a, &b])?;
+
+        // Each head has an absolute offset in A and B, its actual rank and its scale bits.
+        // The shader indexes the tensors with u32 element offsets.
+        let stride = |width: usize| {
+            max_rank.checked_mul(width)
+                .filter(|&n| n.checked_mul(targets.len()).is_some_and(|total| u32::try_from(total).is_ok()))
+                .map(|n| n as u32)
+                .ok_or_else(|| Error::InvalidArgument("LoRA bank: projection offsets exceed u32".into()))
+        };
+        let (a_stride, b_stride) = (stride(input)?, stride(output)?);
+        let mut meta = [0; 4 * MAX_LORA_BANK_HEADS];
+        for (i, entry) in meta.as_chunks_mut::<4>().0.iter_mut().enumerate().take(targets.len()) {
+            let h = i as u32;
+            entry.copy_from_slice(&[h * a_stride, h * b_stride, ranks[i], scales[i].to_bits()]);
+        }
+        let params = Array::from_indices(&meta, &[meta.len()], device)?;
+        Ok(Some(Self { a, b, params, scales }))
+    }
+}
+
+/// One immutable routing snapshot shared by every projection in the step.
+pub(crate) struct LoraBankStep {
+    bank: Arc<LoraMoeBank>,
+    block: StepControlBlock,
+    control: Array,
+}
+
+impl LoraBankStep {
+    pub(crate) fn new(bank: Arc<LoraMoeBank>, block: StepControlBlock, device: Device) -> Result<Self> {
+        if block.wsp_scales.iter().any(|gain| !gain.is_finite()) {
+            return Err(Error::InvalidArgument(NON_FINITE_SCALE.into()));
+        }
+        for slot in &block.slots {
+            for (&head, &scale) in slot.lora_head_idx.iter().zip(&slot.lora_head_scale) {
+                if !scale.is_finite() {
+                    return Err(Error::InvalidArgument(NON_FINITE_SCALE.into()));
+                }
+                if let Some(&alpha) = bank.max_scales.get(usize::from(head)) {
+                    let mut effective = reference::ops::mul(alpha, scale);
+                    if head == block.wsp_head_idx {
+                        effective = reference::ops::mul(effective, block.wsp_scales[0]);
+                    }
+                    if !effective.is_finite() {
+                        return Err(Error::InvalidArgument(NON_FINITE_SCALE.into()));
+                    }
+                }
+            }
+        }
+        let bytes = block.to_bytes();
+        let mut storage = crate::alloc::Storage::alloc(bytes.len())?;
+        storage.write(0, &bytes)?;
+        let control = Array::from_storage(Arc::new(storage), Dtype::U32, &[bytes.len() / 4], 0, device)?;
+        Ok(Self { bank, block, control })
+    }
+
+    pub(crate) fn has(&self, layer: usize, module: Module) -> bool {
+        self.bank.projection(layer, module).is_some()
+    }
+
+    pub(crate) fn adapt(&self, layer: usize, module: Module, x: &Array, base: Array) -> Result<Array> {
+        let Some(p) = self.bank.projection(layer, module) else { return Ok(base) };
+        if x.size() != self.block.active_slots as usize * p.a.shape()[2]
+            || base.size() != self.block.active_slots as usize * p.b.shape()[1]
+        {
+            return Err(Error::Internal("LoRA bank: projection rows do not match the step".into()));
+        }
+        let shape = base.shape().to_vec();
+        let device = base.device();
+        let dtype = base.dtype();
+        Array::op(
+            Prim::LoraMoeBankAdd,
+            dtype,
+            shape,
+            device,
+            vec![
+                base.try_contiguous()?, x.try_astype(Dtype::F32)?.try_contiguous()?,
+                p.a.clone(), p.b.clone(), self.control.clone(), p.params.clone(),
+            ],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(target_os = "macos")]
+    use crate::eval::step_control::{MODALITY_IMAGE, NO_LORA_HEAD, SLOT_ACTIVE, SLOT_MODALITY_SHIFT, WSP_FLAG_ENABLE, WSP_FLAG_LOOP_ON};
+
+    #[cfg(target_os = "macos")]
+    fn packed(device: Device, dtype: Dtype) -> Result<Arc<LoraMoeBank>> {
+        let a = LoraLayer::new(
+            Array::from_slice(&[0.125, -0.25, 0.1873, 0.0625], &[2, 2], device)?,
+            Array::from_slice(&[0.25, 0.1873, 0.5, -0.25, 0.125, 0.375], &[3, 2], device)?,
+            0.5,
+        );
+        let b = LoraLayer::new(
+            Array::from_slice(&[0.25, 0.5], &[1, 2], device)?,
+            Array::from_slice(&[0.1873, 0.375, -0.125], &[3, 1], device)?,
+            0.75,
+        );
+        let mut layer = core::array::from_fn(|_| None);
+        layer[Module::Q.index()] = PackedProjection::pack(&[Some(&a), Some(&b), None], dtype, device)?;
+        Ok(Arc::new(LoraMoeBank { layers: vec![layer], max_rank: 2, max_scales: core::array::from_fn(|i| [0.5, 0.75].get(i).copied().unwrap_or(0.0)) }))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn control() -> Result<StepControlBlock> {
+        let mut step = StepControlBlock::new(7, 0)?;
+        step.head_modality_mask[..3].copy_from_slice(&[MODALITY_TEXT, MODALITY_ALL, MODALITY_ALL]);
+        step.wsp_head_idx = 1;
+        step.slots[1].set_lora_heads(&[(0, -0.0)])?;
+        step.slots[2].set_lora_heads(&[(1, 1.0)])?;
+        step.slots[3].slot_flags = SLOT_ACTIVE | (MODALITY_IMAGE << SLOT_MODALITY_SHIFT);
+        step.slots[3].set_lora_heads(&[(0, 1.0)])?;
+        step.slots[4].set_lora_heads(&[(0, 0.8)])?;
+        step.slots[5].set_lora_heads(&[(2, 1.0)])?;
+        step.slots[6].slot_flags = 0;
+        step.slots[6].set_lora_heads(&[(0, 1.0)])?;
+        Ok(step)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply(step: StepControlBlock, device: Device, dtype: Dtype, values: &[f32]) -> Result<Array> {
+        let rows = step.active_slots as usize;
+        let step = LoraBankStep::new(packed(device, dtype)?, step, device)?;
+        let x = Array::from_slice(&vec![0.625; rows * 2], &[1, rows, 2], device)?;
+        let y = Array::from_slice(values, &[1, rows, 3], device)?;
+        step.adapt(0, Module::Q, &x, y)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bank_preserves_base_bits_for_each_bypass_on_metal() -> Result<()> {
+        let lane = [f32::from_bits(0x8000_0000), f32::from_bits(3), f32::from_bits(0x7fc0_000d)];
+        let mut values = lane.repeat(7);
+        values[12..15].copy_from_slice(&[0.5, 0.75, 1.0]);
+        let mut step = control()?;
+        let narrow_lane = [0x8000u16, 3, 0x7e0d];
+        let mut narrow_values = narrow_lane.repeat(7);
+        narrow_values[12..15].fill(0x3c00);
+        let x = Array::from_slice(&[0.625; 14], &[1, 7, 2], Device::Gpu)?;
+        let bank = packed(Device::Gpu, Dtype::BF16)?;
+        assert_eq!(bank.scratch_bytes(8)?, 768);
+
+        for (flags, gain) in [(0, 1.0), (WSP_FLAG_ENABLE | WSP_FLAG_LOOP_ON, -0.0)] {
+            step.wsp_flags = flags;
+            step.wsp_scales[0] = gain;
+            for dtype in [Dtype::F32, Dtype::BF16] {
+                let bits = apply(step, Device::Gpu, dtype, &values)?.to_bits()?;
+                for slot in [0, 1, 2, 3, 5, 6] {
+                    assert_eq!(bits[slot * 3..slot * 3 + 3], lane.map(f32::to_bits), "slot {slot}");
+                }
+                assert_ne!(bits[12..15], [0.5f32, 0.75, 1.0].map(f32::to_bits));
+            }
+            let routed = LoraBankStep::new(Arc::clone(&bank), step, Device::Gpu)?;
+            for dtype in [Dtype::F16, Dtype::BF16] {
+                let base = Array::from_bits16(&narrow_values, &[1, 7, 3], dtype, Device::Gpu)?;
+                let bits = routed.adapt(0, Module::Q, &x, base)?.to_bits()?;
+                for slot in [0, 1, 2, 3, 5, 6] {
+                    assert_eq!(bits[slot * 3..slot * 3 + 3], narrow_lane.map(u32::from), "{dtype:?} slot {slot}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bank_f32_metal_matches_cpu_with_two_heads_and_wsp_gain() -> Result<()> {
+        let mut step = control()?;
+        step.wsp_flags = WSP_FLAG_ENABLE | WSP_FLAG_LOOP_ON;
+        step.wsp_scales[0] = 0.5;
+        step.slots[4].set_lora_heads(&[(0, 0.8), (1, -0.375)])?;
+        let values = [0.5, 0.75, 1.0].repeat(7);
+        for dtype in [Dtype::F32, Dtype::BF16] {
+            let cpu = apply(step, Device::Cpu, dtype, &values)?.to_bits()?;
+            let gpu = apply(step, Device::Gpu, dtype, &values)?.to_bits()?;
+            assert_eq!(gpu, cpu, "{dtype:?}");
+            assert_ne!(gpu[6..9], [0.5f32, 0.75, 1.0].map(f32::to_bits));
+            let mut base_only = step;
+            base_only.slots[4].lora_head_idx = [NO_LORA_HEAD; MAX_SLOT_LORA_HEADS];
+            assert_ne!(apply(base_only, Device::Gpu, dtype, &values)?.to_bits()?[12..15], gpu[12..15]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bank_refuses_overfull_heads_rank_zero_and_non_finite_scale() -> Result<()> {
+        assert!(matches!(
+            LoraMoeBank::pack_slots(&[None; 17], Dtype::F32, Device::Cpu),
+            Err(Error::InvalidArgument(msg)) if msg == TOO_MANY_HEADS
+        ));
+        let make = |rank: usize, scale| {
+            Ok::<_, Error>(LoraLayer::new(
+                Array::from_slice(&vec![1.0; rank * 2], &[rank, 2], Device::Cpu)?,
+                Array::from_slice(&vec![1.0; rank * 2], &[2, rank], Device::Cpu)?,
+                scale,
+            ))
+        };
+        let empty = make(0, 1.0)?;
+        assert!(matches!(
+            PackedProjection::pack(&[Some(&empty)], Dtype::F32, Device::Cpu),
+            Err(Error::InvalidArgument(msg)) if msg == "LoRA bank: incompatible projection dimensions or zero rank"
+        ));
+        let invalid = make(1, f32::INFINITY)?;
+        assert!(matches!(
+            PackedProjection::pack(&[Some(&invalid)], Dtype::F32, Device::Cpu),
+            Err(Error::InvalidArgument(msg)) if msg == NON_FINITE_SCALE
+        ));
+        Ok(())
+    }
+}

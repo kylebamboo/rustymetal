@@ -463,6 +463,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastQkvRmsNormRope { .. }
         | Prim::FastMhcPreMix
         | Prim::FastMhcSinkhornPost { .. }
+        | Prim::LoraMoeBankAdd
         | Prim::FastKda => {
             return Err(Error::Unsupported("autodiff requires ExecMode::Exact (T2)".into()));
         }

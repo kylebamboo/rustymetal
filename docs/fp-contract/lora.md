@@ -236,3 +236,23 @@ also use the separate MTP output and shared-expert down slots for
 - **Activation checkpointing:** Llama 4, Qwen4, and gpt-oss replay layer groups with their architecture's
   own layer helper. MiniCPM5 uses the generic decoder path. Nanbeige clamps groups to each
   physical pass. [Replay contract](../FP_CONTRACT_GRAD_CHECKPOINT.md#1-activation-checkpointing).
+
+## Fast mixed-adapter decode bank
+
+For a supported native Fast decode batch with one token per slot, the base projection runs
+once across the batch. Each slot routes up to four ordered LoRA heads. A missing head,
+a zero scale (including negative zero), a missing projection target, a modality mask
+mismatch, or a disabled/zero-gain WSP region excludes the corresponding head before
+any adapter arithmetic. With no effective heads, the output preserves the base storage
+bits, including signed zero, subnormals and NaN payloads.
+
+For each effective head, start the shrink sum at positive zero and use f32 FMA in input
+column order. Expand from positive zero with f32 FMA in rank order, visiting only the
+head's actual rank. Accumulate the scaled head results in routing order using f32 FMA,
+then add to the widened base and round once to the base dtype. F32 bank weights match
+the CPU definition at zero ULP, and active results match legacy partitioned serving
+within 1e-5 maximum absolute and relative error. BF16 bank weights round once to
+nearest even at packing and use the same f32 accumulation, with relative error at
+most 1e-2 against partitioned serving. The relative logit check divides the maximum
+absolute difference by the maximum absolute reference logit on the same KV bridge.
+Exact mode continues to use the existing partitioned LoRA op order.

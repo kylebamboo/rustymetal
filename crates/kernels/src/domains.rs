@@ -154,9 +154,10 @@ pub(crate) enum Domain {
     SealedTq4Fast = 20,
     FastM5Tensor = 21,
     FlashPaged = 22,
+    LoraMoe = 23,
 }
 
-pub(crate) const NUM_DOMAINS: usize = 23;
+pub(crate) const NUM_DOMAINS: usize = 24;
 
 impl Domain {
     pub(crate) const fn is_fast(self) -> bool {
@@ -203,11 +204,14 @@ impl Domain {
             Domain::SealedTq4Fast => "t1_sealed_tq4",
             Domain::FastM5Tensor => "t1_m5_tensor",
             Domain::FlashPaged => "flash_paged",
+            Domain::LoraMoe => "t1_lora_moe",
         }
     }
 
     pub(crate) fn for_kernel(name: &str) -> Self {
-        if name.starts_with("t1_m5_") {
+        if name.starts_with("t1_lora_moe_") {
+            return Domain::LoraMoe;
+        } else if name.starts_with("t1_m5_") {
             return Domain::FastM5Tensor;
         } else if name.starts_with("t1_dense_") {
             return Domain::FastDense;
@@ -394,6 +398,7 @@ impl Domain {
                 &["gguf_policies_t1.metal", "gguf_fp4_t1.metal", "gguf_lowbit_t1.metal", "gguf_tq_t1.metal", "gguf_deq_tile_t1.metal"],
                 &["m5_dense_matmul_t1.metal", "m5_gguf_mm_t1.metal", "m5_fp4_mm_t1.metal"],
             ),
+            Domain::LoraMoe => (&[], &[]),
             Domain::FlashPaged => (
                 &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "attention.metal", "flash_attention.metal"],
                 &["flash_attention_paged.metal"],
@@ -407,6 +412,14 @@ impl Domain {
     /// for Metal 4.0 tensor-ops domains) and `FAST_SOURCES` exclusively so T1 and T2 shader sets
     /// never mix.
     pub(crate) fn source(self, simdgroup_bf16: bool) -> String {
+        if self == Self::LoraMoe {
+            return concat!(
+                include_str!("msl/prelude.metal"), "\n",
+                include_str!("msl/dtype.metal"), "\n",
+                include_str!("msl/fast/step_control.h"), "\n",
+                include_str!("msl/fast/lora_moe_t1.metal"),
+            ).into();
+        }
         let (prereqs, active) = self.files();
         if self.is_metal4() {
             let mut s = String::from(FAST_M5_PRELUDE);

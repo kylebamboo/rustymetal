@@ -8,10 +8,8 @@
 //!   get scale 0); without the field it uses the global scales. The set is canonicalised into an
 //!   [`AdapterSetKey`] (non-zero `(id, scale)` pairs), which also namespaces the prefix caches:
 //!   KV computed under one set is never reused under another.
-//! - The engine runs every forward of a slot under its set (`crate::lora::override_adapter`);
-//!   a batched decode step whose slots use different sets runs one batched forward per distinct
-//!   set ([`forward_batch_by_adapter`]) and reassembles the logits rows in slot order, so each
-//!   slot gets exactly the bits of its single-slot forward.
+//! - Fast native one-token batches route additive dense heads through a packed bank.
+//!   The partitioned bridge runs the other forwards under each slot's resolved adapter.
 //! - DoRA / IA³ adapters are not additive: they may only be active alone, at scale 1.
 
 use super::engine::SharedScheduler;
@@ -20,13 +18,19 @@ use crate::json::{self, Json};
 use crate::kvcache::KvCache;
 use crate::lora::{
     AdapterOverrideGuard, LoraAdapter, LowRankOverlay, MtpLoraOverlay, override_adapter,
-    override_lowrank_overlay,
+    override_lowrank_overlay, LoraMoeBank, TOO_MANY_HEADS,
 };
 use crate::nn::LlamaModel;
 use crate::wsp::WSP_LOWRANK_LORA_MUTEX_ERR;
 use crate::{Array, Error, Result};
+use crate::eval::step_control::{
+    MAX_LORA_BANK_HEADS, MAX_SLOT_LORA_HEADS, MODALITY_AUDIO, MODALITY_IMAGE, MODALITY_TEXT,
+};
+pub use crate::lora::LoraModality;
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex, OnceLock};
+
+mod decode;
 
 /// Resolved adapter sets kept alive (combined `A`/`B` arrays) for reuse across requests.
 const MAX_RESOLVED_SETS: usize = 8;
@@ -53,35 +57,47 @@ pub const LOWRANK_PER_REQUEST_LORA_HTTP_ERR: &str =
 /// plus an optional request-local Nanbeige `loop_depth`. Empty: the unadapted base model.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct AdapterSetKey {
-    lora: Vec<(u32, u32)>,
+    lora: Vec<(u32, u32, LoraModality)>,
     lowrank: Option<([u8; 32], [u32; 3])>,
     loop_depth: Option<u16>,
+    turn_modality: Option<u32>,
 }
 
 impl AdapterSetKey {
-    /// Key of per-adapter `scales` (index = id).
-    fn from_scales(scales: &[f32]) -> Self {
-        AdapterSetKey {
-            lora: scales
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| **s != 0.0)
-                .map(|(i, s)| (i as u32, s.to_bits()))
+    /// Key of the selected adapters (index = id).
+    fn from_selections(selected: &[HeadSelection]) -> Self {
+        Self {
+            lora: selected.iter().enumerate().filter(|(_, head)| head.scale != 0.0)
+                .map(|(i, head)| (i as u32, head.scale.to_bits(), head.modality))
                 .collect(),
             lowrank: None,
             loop_depth: None,
+            turn_modality: None,
         }
     }
 
     /// Key for a static server-wide `wsp-lowrank-edit-v1` overlay.
     pub fn from_lowrank(file_sha256: [u8; 32], scale_bits: [u32; 3]) -> Self {
-        AdapterSetKey { lora: Vec::new(), lowrank: Some((file_sha256, scale_bits)), loop_depth: None }
+        AdapterSetKey { lowrank: Some((file_sha256, scale_bits)), ..Self::default() }
     }
 
     /// Salt this key with a request-local `loop_depth` (saturating to `u16::MAX`, never collapsing
     /// `Some(d)` to `None`).
     pub fn with_loop_depth(mut self, d: Option<usize>) -> Self {
         self.loop_depth = d.map(|v| u16::try_from(v).unwrap_or(u16::MAX));
+        self
+    }
+
+    /// Scope the adapter decision before any KV prefix lookup for this turn.
+    pub(in crate::serve) fn with_turn_modality(mut self, has_image: bool, has_audio: bool) -> Self {
+        if self.lora.iter().any(|&(_, _, scope)| scope != LoraModality::All) {
+            self.turn_modality = Some(match (has_image, has_audio) {
+                (false, false) => MODALITY_TEXT,
+                (true, false) => MODALITY_IMAGE,
+                (false, true) => MODALITY_AUDIO,
+                (true, true) => MODALITY_IMAGE | MODALITY_AUDIO,
+            });
+        }
         self
     }
 
@@ -106,7 +122,7 @@ impl AdapterSetKey {
         let mut buf = Vec::with_capacity(32 + self.lora.len() * 8 + 48);
         buf.extend_from_slice(b"rustymetal-adapter-scope-v1\0");
         buf.extend_from_slice(&(self.lora.len() as u64).to_le_bytes());
-        for &(id, scale_bits) in &self.lora {
+        for &(id, scale_bits, _) in &self.lora {
             buf.extend_from_slice(&id.to_le_bytes());
             buf.extend_from_slice(&scale_bits.to_le_bytes());
         }
@@ -127,12 +143,29 @@ impl AdapterSetKey {
                 buf.extend_from_slice(&d.to_le_bytes());
             }
         }
+        for &(id, _, modality) in &self.lora {
+            if modality != LoraModality::All {
+                buf.extend_from_slice(b"modality\0");
+                buf.extend_from_slice(&id.to_le_bytes());
+                buf.push(modality as u8);
+            }
+        }
+        if let Some(modality) = self.turn_modality {
+            buf.extend_from_slice(b"turn-modality\0");
+            buf.extend_from_slice(&modality.to_le_bytes());
+        }
         crate::sha256::sha256(&buf)
     }
 
     fn entries(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
-        self.lora.iter().map(|&(i, b)| (i as usize, f32::from_bits(b)))
+        self.lora.iter().map(|&(i, b, _)| (i as usize, f32::from_bits(b)))
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct HeadSelection {
+    scale: f32,
+    modality: LoraModality,
 }
 
 /// A loaded adapter of the bank.
@@ -147,7 +180,8 @@ pub(crate) struct LoadedLora {
 pub(crate) struct LoraBank {
     entries: OnceLock<Vec<LoadedLora>>,
     lowrank_overlay: OnceLock<(AdapterSetKey, LowRankOverlay)>,
-    scales: Mutex<Vec<f32>>,
+    selections: Mutex<Vec<HeadSelection>>,
+    packed: OnceLock<Arc<LoraMoeBank>>,
     resolved: Mutex<Vec<(AdapterSetKey, Arc<LoraAdapter>)>>,
 }
 
@@ -160,17 +194,30 @@ fn bad(m: String) -> HttpErr {
 impl LoraBank {
     /// Install the startup adapters and their global scales (once).
     pub fn install(&self, entries: Vec<LoadedLora>, scales: Vec<f32>) -> Result<()> {
+        let modalities = vec![LoraModality::All; entries.len()];
+        self.install_with_modalities(entries, scales, modalities)
+    }
+
+    pub(crate) fn install_with_modalities(
+        &self, entries: Vec<LoadedLora>, scales: Vec<f32>, modalities: Vec<LoraModality>,
+    ) -> Result<()> {
         if self.lowrank_overlay.get().is_some() {
             return Err(Error::InvalidArgument(WSP_LOWRANK_LORA_MUTEX_ERR.into()));
         }
-        if entries.len() != scales.len() {
-            return Err(Error::Internal("LoRA bank: one scale per adapter".into()));
+        if entries.len() != scales.len() || entries.len() != modalities.len() {
+            return Err(Error::Internal("LoRA bank: one scale and modality per adapter".into()));
         }
-        let key = AdapterSetKey::from_scales(&scales);
+        if entries.len() > MAX_LORA_BANK_HEADS {
+            return Err(Error::InvalidArgument(TOO_MANY_HEADS.into()));
+        }
+        let selected: Vec<_> = scales.into_iter().zip(modalities)
+            .map(|(scale, modality)| HeadSelection { scale, modality }).collect();
+        let key = AdapterSetKey::from_selections(&selected);
         let ads: Vec<&LoraAdapter> = entries.iter().map(|e| &*e.adapter).collect();
         validate_set(&ads, &key).map_err(Error::InvalidArgument)?;
+        let mut global = self.selections.lock().map_err(|_| Error::Internal("LoRA scales poisoned".into()))?;
         self.entries.set(entries).map_err(|_| Error::Internal("LoRA bank installed twice".into()))?;
-        *self.scales.lock().map_err(|_| Error::Internal("LoRA scales poisoned".into()))? = scales;
+        *global = selected;
         Ok(())
     }
 
@@ -213,15 +260,16 @@ impl LoraBank {
         self.entries.get().map(Vec::as_slice).unwrap_or(&[])
     }
 
-    fn global_scales(&self) -> Vec<f32> {
-        self.scales.lock().map_or_else(|p| p.into_inner().clone(), |g| g.clone())
+    fn global_selections(&self) -> Vec<HeadSelection> {
+        self.selections.lock().map_or_else(|p| p.into_inner().clone(), |g| g.clone())
     }
 
     /// Per-adapter scales from a llama.cpp-shaped `[{"id": i, "scale": s}, ...]` (unlisted: 0).
-    fn parse_scales(&self, v: &Json, what: &str) -> std::result::Result<Vec<f32>, String> {
+    fn parse_scales(&self, v: &Json, what: &str) -> std::result::Result<Vec<HeadSelection>, String> {
         let items = v.as_array().ok_or_else(|| format!("{what:?} must be an array of {{\"id\", \"scale\"}} objects"))?;
         let n = self.entries().len();
-        let mut scales = vec![0.0f32; n];
+        let mut scales = self.global_selections();
+        for head in &mut scales { head.scale = 0.0; }
         for it in items {
             let id = it.get("id").and_then(Json::as_u64).ok_or_else(|| format!("{what}: every entry needs an integer \"id\""))?;
             let id = usize::try_from(id).ok().filter(|&i| i < n).ok_or_else(|| format!("{what}: unknown LoRA adapter id {id} ({n} loaded)"))?;
@@ -232,16 +280,30 @@ impl LoraBank {
             if !scale.is_finite() {
                 return Err(format!("{what}: \"scale\" must be a finite number"));
             }
-            scales[id] = scale;
+            scales[id].scale = scale;
+            if let Some(modality) = it.get("modality") {
+                Self::set_head_modality(&mut scales[id], modality, what)?;
+            }
         }
         Ok(scales)
     }
 
-    fn key_for(&self, scales: &[f32]) -> std::result::Result<AdapterSetKey, String> {
-        let key = AdapterSetKey::from_scales(scales);
+    fn key_for(&self, scales: &[HeadSelection]) -> std::result::Result<AdapterSetKey, String> {
+        let key = AdapterSetKey::from_selections(scales);
         let ads: Vec<&LoraAdapter> = self.entries().iter().map(|e| &*e.adapter).collect();
         validate_set(&ads, &key)?;
         Ok(key)
+    }
+
+    fn set_head_modality(head: &mut HeadSelection, modality: &Json, what: &str) -> std::result::Result<(), String> {
+        head.modality = match modality.as_str() {
+            Some("all") => LoraModality::All,
+            Some("text") => LoraModality::TextOnly,
+            Some("vision") => LoraModality::VisionOnly,
+            Some("audio") => LoraModality::AudioOnly,
+            _ => return Err(format!("{what}: \"modality\" must be one of all, text, vision, audio")),
+        };
+        Ok(())
     }
 
     /// The adapter set of a request body: its `lora` field, else the global scales (or the
@@ -256,7 +318,7 @@ impl LoraBank {
         }
         let mut key = match root.get("lora").filter(|v| !v.is_null()) {
             Some(v) => self.key_for(&self.parse_scales(v, "lora").map_err(bad)?),
-            None => self.key_for(&self.global_scales()),
+            None => self.key_for(&self.global_selections()),
         }.map_err(bad)?;
         key.lowrank = lowrank.and_then(AdapterSetKey::lowrank);
         Ok(key)
@@ -264,13 +326,13 @@ impl LoraBank {
 
     /// `GET /lora-adapters` body.
     pub fn list_json(&self) -> String {
-        let scales = self.global_scales();
+        let scales = self.global_selections();
         let items: Vec<String> = self
             .entries()
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                let s = scales.get(i).copied().unwrap_or(0.0);
+                let s = scales.get(i).map_or(0.0, |head| head.scale);
                 format!("{{\"id\":{i},\"path\":{},\"scale\":{}}}", super::chat::json_quote(&e.path), json_f32(s))
             })
             .collect();
@@ -284,7 +346,7 @@ impl LoraBank {
         }
         let scales = self.parse_scales(body, "lora-adapters")?;
         self.key_for(&scales)?;
-        let mut g = self.scales.lock().map_err(|_| "LoRA scales poisoned".to_string())?;
+        let mut g = self.selections.lock().map_err(|_| "LoRA scales poisoned".to_string())?;
         *g = scales;
         Ok(())
     }
@@ -303,6 +365,10 @@ impl LoraBank {
     pub(crate) fn resolve(&self, key: &AdapterSetKey) -> Result<Option<Arc<LoraAdapter>>> {
         let mut normalized = key.clone();
         normalized.loop_depth = None;
+        if let Some(modality) = normalized.turn_modality.take() {
+            normalized.lora.retain(|&(_, _, scope)| modality & scope.mask() != 0);
+        }
+        for (_, _, modality) in &mut normalized.lora { *modality = LoraModality::All; }
         let key = &normalized;
         let patch = match (self.lowrank_overlay.get(), key.lowrank) {
             (Some((lr_key, ov)), Some(_)) if key == lr_key => return Ok(Some(Arc::clone(&ov.adapter))),
@@ -343,6 +409,12 @@ fn json_f32(s: f32) -> String {
 /// DoRA / IA³ (non-additive) adapters may only be active alone at scale 1.
 fn validate_set(ads: &[&LoraAdapter], key: &AdapterSetKey) -> std::result::Result<(), String> {
     let active: Vec<(usize, f32)> = key.entries().collect();
+    if active.len() > MAX_SLOT_LORA_HEADS {
+        return Err("step control: at most 4 LoRA heads per slot".into());
+    }
+    if active.iter().any(|&(_, scale)| !scale.is_finite()) {
+        return Err("step control: LoRA scales must be finite".into());
+    }
     for &(i, s) in &active {
         let Some(ad) = ads.get(i) else { return Err(format!("unknown LoRA adapter id {i}")) };
         if !ad.is_additive() && (s != 1.0 || active.len() > 1) {
@@ -356,6 +428,9 @@ fn validate_set(ads: &[&LoraAdapter], key: &AdapterSetKey) -> std::result::Resul
 
 /// Load the startup adapters of `specs` for `model` (`init_without_apply`: all global scales 0).
 pub(crate) fn load_bank_entries(model: &LlamaModel, specs: &[LoraSpec], init_without_apply: bool) -> Result<(Vec<LoadedLora>, Vec<f32>)> {
+    if specs.len() > MAX_LORA_BANK_HEADS {
+        return Err(Error::InvalidArgument(TOO_MANY_HEADS.into()));
+    }
     let mut entries = Vec::with_capacity(specs.len());
     let mut scales = Vec::with_capacity(specs.len());
     for spec in specs {
@@ -528,6 +603,42 @@ impl GroupBatch<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Device;
+
+    #[test]
+    fn request_modality_scopes_prefixes_and_filters_partitioned_adapters() -> Result<()> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/nanbeige_tiny/model.gguf");
+        let model = crate::gguf::Gguf::open(&path, Device::Cpu)?.load_model()?;
+        let layers = (0..model.adapter_config().num_layers).map(|_| Default::default()).collect();
+        let adapter = Arc::new(LoraAdapter::from_lowrank_layers(&model, layers));
+        let bank = LoraBank::default();
+        bank.install_with_modalities(
+            vec![LoadedLora { path: "head".into(), adapter }],
+            vec![1.0], vec![LoraModality::TextOnly],
+        )?;
+        let default = bank.request_key(&json::parse("{}")?).unwrap();
+        let text = default.clone().with_turn_modality(false, false);
+        let vision = default.clone().with_turn_modality(true, false);
+        let audio = default.clone().with_turn_modality(false, true);
+        assert_ne!(text.scope_hash(), vision.scope_hash());
+        assert_ne!(vision.scope_hash(), audio.scope_hash());
+        assert!(bank.resolve(&text)?.is_some());
+        assert!(bank.resolve(&vision)?.is_none());
+        assert!(bank.resolve(&audio)?.is_none());
+
+        let req = json::parse(r#"{"lora":[{"id":0,"modality":"vision"}]}"#)?;
+        let vision_only = bank.request_key(&req).unwrap();
+        assert_ne!(default.scope_hash(), vision_only.scope_hash());
+        assert!(bank.resolve(&vision_only.clone().with_turn_modality(true, true))?.is_some());
+        assert!(bank.resolve(&vision_only.with_turn_modality(false, false))?.is_none());
+        let invalid = json::parse(r#"{"lora":[{"id":0,"modality":"video"}]}"#)?;
+        assert_eq!(
+            bank.request_key(&invalid).unwrap_err(),
+            (400, "invalid_request_error", "lora: \"modality\" must be one of all, text, vision, audio".into()),
+        );
+        Ok(())
+    }
 
     #[test]
     fn lowrank_overlay_blocks_http_lora_adapters_and_per_request_lora() {
@@ -601,7 +712,7 @@ mod tests {
             vec![0.5],
         )
         .unwrap();
-        let base = AdapterSetKey::from_scales(&[0.5]);
+        let base = AdapterSetKey::from_selections(&[HeadSelection { scale: 0.5, modality: LoraModality::All }]);
         let d1 = base.clone().with_loop_depth(Some(1));
         let d2 = base.clone().with_loop_depth(Some(2));
         let r0 = bank.resolve(&base).unwrap().unwrap();
