@@ -74,7 +74,7 @@ fn mixed_lora_bank_contiguous_and_paged_match_partitioned() -> Result<()> {
                 error / magnitude <= relative_tolerance,
                 "{bridge} {dtype:?}: relative logit error {}, per-slot max absolute errors {:?}",
                 error / magnitude,
-                values.chunks_exact(96).zip(reference.chunks_exact(96))
+                values.as_chunks::<96>().0.iter().zip(reference.as_chunks::<96>().0)
                     .map(|(got, want)| reference::check::max_abs_diff(got, want)).collect::<Vec<_>>()
             );
             if dtype == Dtype::F32 {
