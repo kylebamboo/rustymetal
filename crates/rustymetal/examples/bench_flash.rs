@@ -9,13 +9,35 @@ use reference::rng::Rng;
 use rustymetal::kvcache::KvQuant;
 use rustymetal::{Array, AttnMask, Device, Dtype, alloc::gpu_seconds};
 
-const USAGE: &str = "usage: bench_flash [heads=32] [kv-heads=8] [reps=50] [--depth=8192,32768] [--d=128] [--tq=N] [--dtype=f32|bf16|f16] [--kv-dtype=f32|bf16|f16|all] [--flash-only] [--fast] [--q8] [--f32] [-h|--help]";
+const USAGE: &str = "usage: bench_flash [heads=32] [kv-heads=8] [reps=50] [--depth=8192,32768] [--d=128] [--tq=N] [--dtype=f32|bf16|f16] [--kv-dtype=f32|bf16|f16|all] [--flash-only] [--fast] [--q8] [--f32] [-h|--help]
+--q8 requires --fast --flash-only, matching Q and KV input dtypes, D of 64, 128, 256, or 512, and --tq=1..15.
+Example: bench_flash --q8 --fast --flash-only --d=512 --dtype=bf16 --tq=1 --depth=31";
 
-fn main() {
-    let all: Vec<String> = std::env::args().skip(1).collect();
+#[derive(Debug, PartialEq, Eq)]
+enum CliExit {
+    Help(&'static str),
+    UsageError(&'static str),
+}
+
+struct Options {
+    h: usize,
+    hkv: usize,
+    reps: usize,
+    fast: bool,
+    q8: bool,
+    flash_only: bool,
+    dt: Dtype,
+    kv_dtypes: Vec<Dtype>,
+    shapes: Vec<(usize, usize)>,
+    d: usize,
+}
+
+fn parse_args(all: &[String]) -> Result<Options, CliExit> {
+    if all.iter().any(|a| a.starts_with("--q8=")) {
+        return Err(CliExit::UsageError("--q8 does not take a value"));
+    }
     if all.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{USAGE}");
-        return;
+        return Err(CliExit::Help(USAGE));
     }
     let mut tq_opt: Option<usize> = None;
     let mut args: Vec<usize> = Vec::new();
@@ -39,7 +61,6 @@ fn main() {
     let (h, hkv, reps) = (args.first().copied().unwrap_or(32), args.get(1).copied().unwrap_or(8), args.get(2).copied().unwrap_or(50));
     let fast = all.iter().any(|a| a == "--fast"); // the Fast-tier T1 kernels (Prim::FastFlashAttention)
     let q8 = all.iter().any(|a| a == "--q8");
-    let flash_label = if q8 { "fast_flash_q8" } else if fast { "fast_flash" } else { "flash" };
     let flash_only = all.iter().any(|a| a == "--flash-only");
     let dt = match all.iter().find_map(|a| a.strip_prefix("--dtype=")) {
         Some("f32") => Dtype::F32,
@@ -70,11 +91,38 @@ fn main() {
     };
     let d: usize = all.iter().find_map(|a| a.strip_prefix("--d=")).map_or(128, |x| x.parse().unwrap_or_else(|_| panic!("--d= takes the head dim, got {x:?}")));
     if q8 {
-        assert!(fast && flash_only, "--q8 requires --fast --flash-only");
-        assert!(kv_dtypes == [dt], "--q8 requires matching Q and KV input dtypes");
-        assert!(matches!(d, 64 | 128 | 256 | 512), "--q8 requires --d=64, 128, 256, or 512");
-        assert!(shapes.iter().all(|&(tq, _)| tq <= 15), "--q8 requires Tq <= 15 (set --tq)");
+        if !(fast && flash_only) {
+            return Err(CliExit::UsageError("--q8 requires --fast --flash-only"));
+        }
+        if kv_dtypes != [dt] {
+            return Err(CliExit::UsageError("--q8 requires matching Q and KV input dtypes"));
+        }
+        if !matches!(d, 64 | 128 | 256 | 512) {
+            return Err(CliExit::UsageError("--q8 requires --d=64, 128, 256, or 512"));
+        }
+        if shapes.iter().any(|&(tq, _)| tq > 15) {
+            return Err(CliExit::UsageError("--q8 requires Tq <= 15 (set --tq)"));
+        }
     }
+    Ok(Options { h, hkv, reps, fast, q8, flash_only, dt, kv_dtypes, shapes, d })
+}
+
+fn usage_error(message: &str) -> ! {
+    eprintln!("{message}");
+    std::process::exit(2);
+}
+
+fn main() {
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    let Options { h, hkv, reps, fast, q8, flash_only, dt, kv_dtypes, shapes, d } = match parse_args(&all) {
+        Ok(options) => options,
+        Err(CliExit::Help(usage)) => {
+            println!("{usage}");
+            return;
+        }
+        Err(CliExit::UsageError(message)) => usage_error(message),
+    };
+    let flash_label = if q8 { "fast_flash_q8" } else if fast { "fast_flash" } else { "flash" };
     for kv_dt in kv_dtypes {
         let mut r = Rng::new(1);
         println!("H {h}, Hkv {hkv}, D {d}, Q {dt:?}, KV {kv_dt:?}; GPU microseconds (min / median over {reps})");
@@ -136,6 +184,51 @@ fn main() {
             if q8 && !t[1].is_empty() {
                 println!("Tq {tq:5} Tk {tk:6}: {flash_label} p95 {:.1} us", t[1][(95 * t[1].len()).div_ceil(100) - 1]);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CliExit, Options, parse_args};
+
+    fn parse(args: &str) -> Result<Options, CliExit> {
+        parse_args(&args.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn bench_flash_q8_help_lists_requirements() {
+        let Err(CliExit::Help(help)) = parse("--help") else {
+            panic!("expected help");
+        };
+        assert!(help.contains("--q8 requires --fast --flash-only, matching Q and KV input dtypes"));
+        assert!(help.contains("D of 64, 128, 256, or 512, and --tq=1..15"));
+        let (_, example) = help.split_once("Example: bench_flash ").unwrap();
+        let options = parse(example).unwrap();
+        assert!(options.q8 && options.fast && options.flash_only);
+        assert_eq!(options.d, 512);
+        assert_eq!(options.shapes, vec![(1, 32)]);
+    }
+
+    #[test]
+    fn bench_flash_q8_refuses_invalid_combinations() {
+        for (args, error) in [
+            ("--q8 --fast", "--q8 requires --fast --flash-only"),
+            (
+                "--q8 --fast --flash-only --dtype=f32 --kv-dtype=bf16",
+                "--q8 requires matching Q and KV input dtypes",
+            ),
+            ("--q8 --fast --flash-only --d=32", "--q8 requires --d=64, 128, 256, or 512"),
+            ("--q8 --fast --flash-only --tq=16", "--q8 requires Tq <= 15 (set --tq)"),
+        ] {
+            assert_eq!(parse(args).err(), Some(CliExit::UsageError(error)), "{args}");
+        }
+    }
+
+    #[test]
+    fn bench_flash_q8_rejects_attached_value() {
+        for args in ["--q8=true", "--q8=", "--q8 --q8=false"] {
+            assert_eq!(parse(args).err(), Some(CliExit::UsageError("--q8 does not take a value")));
         }
     }
 }

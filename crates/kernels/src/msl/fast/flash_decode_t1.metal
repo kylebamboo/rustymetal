@@ -184,22 +184,23 @@ template <typename QT, typename KVT, uint D, bool IS_Q8>
         _Pragma("unroll") for (uint i = 0; i < V4; ++i) os4[lane + i * 32u] = o4[i];
     } else if (IS_Q8 && D == 512u) {
         // The host encodes Q8 with groups of 64. Each lane owns two dimensions
-        // per group and borrows its merge slots for Q until it drains o_sg.
+        // per group and reuses the affine metadata for both.
+        float qv[EPT];
         float o_sg[EPT];
         _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
-            O_s[sg_id][lane + i * 32u] = t1_to_f32(Q[q_base + lane + i * 32u]);
+            qv[i] = t1_to_f32(Q[q_base + lane + i * 32u]);
             o_sg[i] = 0.0f;
         }
         for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
             device const uint* krow = reinterpret_cast<device const uint*>(K + k_base + ulong(kp) * row_stride);
             float dot_v = 0.0f;
-            _Pragma("clang loop unroll(disable)") for (uint g = 0; g < 8u; ++g) {
+            _Pragma("clang loop unroll_count(4)") for (uint g = 0; g < 8u; ++g) {
                 const uint d0 = lane + 64u * g;
                 const uint d1 = d0 + 32u;
                 float s, b;
                 t1_q8_sb<QT>(krow, 128u, g, s, b);
-                dot_v = fma(O_s[sg_id][d0], fma(s, t1_q8_code(krow, d0), b), dot_v);
-                dot_v = fma(O_s[sg_id][d1], fma(s, t1_q8_code(krow, d1), b), dot_v);
+                dot_v = fma(qv[2u * g], fma(s, t1_q8_code(krow, d0), b), dot_v);
+                dot_v = fma(qv[2u * g + 1u], fma(s, t1_q8_code(krow, d1), b), dot_v);
             }
             const float score = simd_sum(dot_v) * P.scale;
             const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;

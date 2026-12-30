@@ -1,4 +1,5 @@
 use super::*;
+use rustymetal::{Error, kvcache::KvQuant};
 
 #[test]
 fn t1_flash_decode_q8_d512_reflection() {
@@ -29,7 +30,6 @@ fn flash_q8_padded(
     shape: [usize; 3], dtype: Dtype, start: usize, seed: usize, poison_last: bool,
 ) -> rustymetal::Result<Array> {
     use reference::fp::{f32_to_bf16, f32_to_f16};
-    use rustymetal::kvcache::KvQuant;
 
     let [b, hkv, tk] = shape;
     let cap = tk + 4;
@@ -58,11 +58,24 @@ fn flash_q8_padded(
 
 #[test]
 fn t1_flash_decode_q8_d512_boundary_matrix() -> rustymetal::Result<()> {
-    use rustymetal::kvcache::KvQuant;
+    // The dispatch counter includes every GPU evaluation in the process.
+    const CHILD: &str = "RUSTYMETAL_TEST_FLASH_Q8_D512_BOUNDARY_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return check_flash_q8_d512_boundaries();
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "kernels::t1_flash_decode_q8_d512_boundary_matrix"])
+        .env(CHILD, "1").output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    Ok(())
+}
+
+fn check_flash_q8_d512_boundaries() -> rustymetal::Result<()> {
     use rustymetal::{T1Thresholds, T1ThresholdsGuard};
 
     assert_eq!(KvQuant::Q8.affine_params(), Some((8, 64)));
-    let _thresholds = T1ThresholdsGuard::new(T1Thresholds::DEFAULT).unwrap();
+    let _thresholds = T1ThresholdsGuard::new(T1Thresholds::DEFAULT)?;
     for (dt, tol, nan) in [
         (Dtype::F32, 3e-3, 0x7fc0_0000),
         (Dtype::F16, 6e-3, 0x7e00),
@@ -70,43 +83,48 @@ fn t1_flash_decode_q8_d512_boundary_matrix() -> rustymetal::Result<()> {
     ] {
         // 16 query rows split at Tk=32 and 17 rows split at Tk=128. Tk=33
         // and Tk=127 also exercise split tails that do not fill a simdgroup wave.
-        for (b, h, hkv, tq, tk) in [
-            (1, 4, 1, 4, 31), (1, 4, 1, 4, 32), (1, 4, 1, 4, 33), (1, 4, 1, 4, 127),
-            (2, 2, 2, 1, 33), (2, 4, 1, 15, 128), (1, 17, 1, 1, 127), (1, 17, 1, 1, 128),
+        for (b, h, hkv, tq, tk, full_dispatches) in [
+            (1, 4, 1, 4, 31, Some(1)), (1, 4, 1, 4, 32, Some(2)), (1, 4, 1, 4, 33, Some(2)), (1, 4, 1, 4, 127, Some(2)),
+            (2, 2, 2, 1, 33, None), (2, 4, 1, 15, 128, None), (1, 17, 1, 1, 127, Some(1)), (1, 17, 1, 1, 128, Some(2)),
         ] {
             let n = b * h * tq * 512;
             let qv: Vec<f32> = (0..=n).map(|i| ((i * 131 % 251) as f32 - 125.0) / 256.0).collect();
-            let q = Array::from_slice(&qv, &[n + 1], Device::Gpu).unwrap().try_astype(dt).unwrap()
-                .try_slice(0, 1, n + 1).unwrap().try_reshape(&[b, h, tq, 512]).unwrap();
+            let q = Array::from_slice(&qv, &[n + 1], Device::Gpu)?.try_astype(dt)?
+                .try_slice(0, 1, n + 1)?.try_reshape(&[b, h, tq, 512])?;
             let k = flash_q8_padded([b, hkv, tk], dt, 1, 7, false)?;
             let v = flash_q8_padded([b, hkv, tk], dt, 3, 19, false)?;
             assert_eq!((q.offset(), k.offset(), v.offset()), (1, k.shape()[3], 3 * k.shape()[3]));
             assert_eq!(k.strides()[1] as usize, (tk + 4) * k.shape()[3]);
-            let kd = Array::try_kv_dequantize(&k, 512, KvQuant::Q8, dt).unwrap();
-            let vd = Array::try_kv_dequantize(&v, 512, KvQuant::Q8, dt).unwrap();
+            rustymetal::eval(&[&q, &k, &v])?;
+            let kd = Array::try_kv_dequantize(&k, 512, KvQuant::Q8, dt)?;
+            let vd = Array::try_kv_dequantize(&v, 512, KvQuant::Q8, dt)?;
             let causal = |window| AttnMask::Causal { offset: (tk - tq) as u32, window };
             for mask in [AttnMask::None, causal(0), causal(1), causal(35), AttnMask::Causal { offset: tk as u32 + 1, window: 1 }] {
-                let run = || Array::try_fast_flash_attention_q8(&q, &k, &v, 0.0625, mask).unwrap();
-                let got = run();
-                let bits = got.to_bits().unwrap();
+                let run = || Array::try_fast_flash_attention_q8(&q, &k, &v, 0.0625, mask);
+                let got = run()?;
+                let before = rustymetal::alloc::dispatches();
+                let bits = got.to_bits()?;
                 let label = format!("D512 {dt:?} B={b} H={h} Hkv={hkv} Tq={tq} Tk={tk} {mask:?}");
-                assert_eq!(bits, run().to_bits().unwrap(), "{label}: repeated decode differs");
+                if let (AttnMask::None, Some(expected)) = (mask, full_dispatches) {
+                    assert_eq!(rustymetal::alloc::dispatches() - before, expected, "{label}: dispatch count");
+                }
+                assert_eq!(bits, run()?.to_bits()?, "{label}: repeated decode differs");
                 if matches!(mask, AttnMask::Causal { offset, .. } if offset > tk as u32) {
                     assert!(bits.iter().all(|&x| x == nan), "{label}: expected canonical NaNs");
                 } else {
-                    let exact = Array::try_attention(&q, &kd, &vd, 0.0625, mask).unwrap();
-                    check_close(&got.to_vec().unwrap(), &exact.to_vec().unwrap(), tol, tol, &label);
+                    let exact = Array::try_attention(&q, &kd, &vd, 0.0625, mask)?;
+                    check_close(&got.to_vec()?, &exact.to_vec()?, tol, tol, &label);
                 }
             }
             // The final key is visible only to the last query. Lower query rows
             // must retain every clean output bit with NaN metadata in K or V.
-            let clean = Array::try_fast_flash_attention_q8(&q, &k, &v, 0.0625, causal(0)).unwrap().to_bits().unwrap();
+            let clean = Array::try_fast_flash_attention_q8(&q, &k, &v, 0.0625, causal(0))?.to_bits()?;
             let bad_k = flash_q8_padded([b, hkv, tk], dt, 1, 7, true)?;
             let bad_v = flash_q8_padded([b, hkv, tk], dt, 3, 19, true)?;
             for (keys, values) in [(&bad_k, &v), (&k, &bad_v)] {
-                let full = Array::try_fast_flash_attention_q8(&q, keys, values, 0.0625, causal(0)).unwrap();
-                let bits = full.to_bits().unwrap();
-                let floats = full.to_vec().unwrap();
+                let full = Array::try_fast_flash_attention_q8(&q, keys, values, 0.0625, causal(0))?;
+                let bits = full.to_bits()?;
+                let floats = full.to_vec()?;
                 for (i, row) in bits.as_chunks::<512>().0.iter().enumerate() {
                     let start = i * 512;
                     if i % tq == tq - 1 {
@@ -118,6 +136,22 @@ fn t1_flash_decode_q8_d512_boundary_matrix() -> rustymetal::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn t1_flash_decode_q8_d512_fuses_affine_value() -> rustymetal::Result<()> {
+    let q = Array::from_slice(&[0.0; 512], &[1, 1, 1, 512], Device::Gpu)?;
+    let words = KvQuant::Q8.row_words(512, Dtype::F32);
+    let k = Array::from_indices(&vec![0; words], &[1, 1, 1, words], Device::Gpu)?;
+    let mut packed = vec![0x0303_0303; words];
+    for metadata in packed[128..].as_chunks_mut::<2>().0 {
+        *metadata = [0x3f80_0001, (-3.0f32).to_bits()];
+    }
+    let v = Array::from_indices(&packed, &[1, 1, 1, words], Device::Gpu)?;
+    let out = Array::try_fast_flash_attention_q8(&q, &k, &v, 1.0, AttnMask::None)?;
+    // A single visible key returns its dequantized value (0x35000000 with separate rounding).
+    assert_eq!(out.to_bits()?, vec![0x34c0_0000; 512]);
     Ok(())
 }
 
@@ -250,8 +284,6 @@ fn t1_gguf_qmv_and_moe_qmv_act_match_t2_exact() {
 
 #[test]
 fn t1_flash_decode_dense_and_q8_kv_match_exact() {
-    use rustymetal::kvcache::KvQuant;
-
     let (b, h, hkv, tk) = (1usize, 8usize, 2usize, 512usize);
     for d in [64usize, 128usize, 256usize, 512usize] {
         let scale = (d as f32).recip().sqrt();
@@ -320,9 +352,6 @@ fn t1_flash_decode_dense_and_q8_kv_match_exact() {
 
 #[test]
 fn t1_flash_decode_q8_rejects_non_float_q_and_causal_u32_overflow() {
-    use rustymetal::Error;
-    use rustymetal::kvcache::KvQuant;
-
     let (b, h, hkv, tk, d) = (1usize, 4usize, 1usize, 16usize, 64usize);
     let scale = (d as f32).recip().sqrt();
     let k_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.053 + 0.1).cos() * 0.5).collect();
