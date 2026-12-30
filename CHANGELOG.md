@@ -211,6 +211,33 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Fixed
 
+- Metal buffer/filemap hygiene, multimodal `Skip` barriers, and serving `loop_depth` / reasoning
+  cache scope isolation (`crates/metal/src/{block,buffer,device,lib,linux_stub,sys,sys_linux}.rs`,
+  `crates/rustymetal/src/{alloc,array,eval,filemap,safetensors,nn/weights,finetune/export}.rs`,
+  `crates/rustymetal/src/wsp/{detach,encoder,encoder_ops,mutate}.rs`,
+  `crates/rustymetal/src/serve/{lora_set,engine/admit,batch_prefill,radix,chat/reasoning_*}.rs`):
+  - Added `HostMem::protect_read_only()` (`mprotect(PROT_READ)`) and zero-copy shared read-only
+    buffers (`Device::new_buffer_no_copy_shared`, `StorageKind::SharedHostReadOnly`) so
+    `filemap::finish_read` shares one `Arc<HostMem>` between host reads and Metal without cloning
+    file bytes; enforced read-only write refusal on `Buffer`/`Storage` and guarded in-place
+    donation, projection fusion, and WSP detachment/exclusivity on `is_immutable_backing()` /
+    `is_immutable_weight()`.
+  - Added `filemap::OpenBarrier` (`BarrierKind::{HostPle, Skip}`): `Weights::open_dir` skips
+    100%-multimodal indexed shards and excludes skipped multimodal spans (`audio_tower.`,
+    `embed_audio.`, `vision_tower.`, `embed_vision.`, `multi_modal_projector.`) from Metal windows
+    and `--no-mmap` reads with fail-closed `locate`/`slice`/`ple_bytes` checks, while
+    `Weights::open_dir_all` preserves full multimodal passthrough in `finetune::export`.
+  - Scoped `ReasoningCache` entries by `(scope_hash, prefix_hash, visible_hash)` using
+    `AdapterSetKey::scope_hash()` (`rustymetal-adapter-scope-v1\0` over active `--lora` scales,
+    static `wsp-lowrank-edit-v1` overlay, and request-local `loop_depth`), salted `AdapterSetKey`
+    with `loop_depth` (normalizing `loop_depth` in `LoraBank::resolve`), and bypassed slot/radix
+    prefix reuse, prefix/anchor publication, reasoning rewind/replay, response anchors, and
+    prefix-break diagnostics for `loop_depth` requests.
+  [Mapped weights](docs/MAPPED_WEIGHTS.md) ·
+  [Serving reference](docs/SERVE_REFERENCE.md#prompt-cache-isolation-reasoning-policy--diagnostics) ·
+  [WSP contract](docs/FP_CONTRACT_WSP.md#91-ownership-detach--exclusivity-wspdetach-wspmutate) ·
+  [Encoder contract](docs/FP_CONTRACT_ENCODERS.md#8-encoder-weight-space-patching-wspencodereditsession)
+
 - `daemon start` (`up`) and `daemon restart` now refuse `--video-frames` / `--video-frames=...`
   after `--` with exit `2` (`unknown flag --video-frames`) before loading `config.json` or
   creating the daemon state directory, and `daemon start --help` points to

@@ -127,12 +127,13 @@ require a two-dimensional dense float target with an absent or all-zero bias.
   (valid range `(0, 1]`), and the applied ratio is capped at `2.0`. When the
   rescale condition fails, the edit stores the unrescaled projected column.
 - Apply and rollback check ownership of each weight they write. The target
-  must be row-major, materialized, and unmapped, with `ref_count() == 1`.
+  must be row-major, materialized, and mutable (`!Storage::is_immutable_backing()`,
+  refusing both `Mapped` and `SharedHostReadOnly` weight backing), with `ref_count() == 1`.
   The target storage's `Arc::strong_count` must equal `internal_refs + 1`.
   The count includes each distinct ready model node that shares that storage,
   reached by walking the model arrays and their pending inputs.
-  `detach_mapped_float_encoder_targets` copies and evaluates mapped, pending,
-  or non-row-major float targets. Call it before creating the session.
+  `detach_mapped_float_encoder_targets` copies and evaluates immutable (`is_immutable_weight()`),
+  pending, or non-row-major float targets. Call it before creating the session.
   Apply, rollback, and export verify the session fingerprint, which records the
   architecture, layer count, hidden width, dense target `NodeId`s, and Gemma
   post-norm `NodeId`s.

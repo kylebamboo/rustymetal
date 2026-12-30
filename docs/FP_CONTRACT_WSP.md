@@ -829,11 +829,13 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   physical layers and attention output or FFN families. FFN candidates include dense and
   shared down projections, dense routed expert stacks, and Gemma 4 expert scales. Inkling 2
   candidates are float attention output and dense expert down projections. The helper
-  stages copies of mapped, offset, unmaterialized, or storage-shared eligible arrays, evaluates
-  them together, then replaces the targets. Call it before creating a session so
+  stages copies of immutable (`StorageKind::Mapped` or `StorageKind::SharedHostReadOnly`, via
+  `Array::is_immutable_weight()`), offset, unmaterialized, or storage-shared eligible arrays,
+  evaluates them together, then replaces the targets. Call it before creating a session so
   `ModelFingerprint` captures the new node IDs.
 - **Mutation guard:** `check_exclusivity` requires float, row-major, materialized weights with
-  a single array reference. It refuses file-mapped storage for every model and checks the
+  a single array reference. It refuses immutable weight backing (`Storage::is_immutable_backing()`,
+  covering both `Mapped` and `SharedHostReadOnly`) for every model and checks the
   storage reference count against the distinct nodes inside the model. Read-only locators
   can read slices of mapped weights.
 - **Replay and layout:** JSON replay collects touched layers and whether attention or FFN

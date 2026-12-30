@@ -129,6 +129,16 @@ agree with their declared byte lengths, all spans fit inside the data section, a
 spans do not overlap. For known dtypes without a rustymetal array dtype, such as `U64`,
 `SafeTensors::raw_bytes` returns the payload and `SafeTensors::get` returns `Error::Unsupported`.
 
+When loading a model directory, `Weights::open_dir` (`nn/weights.rs`) skips indexed safetensors
+shards whose tensors all match `is_skipped_multimodal_safetensor` (`audio_tower.`, `embed_audio.`,
+`vision_tower.`, `embed_vision.`, `multi_modal_projector.`, with or without a `model.` prefix) and
+opens remaining shards via `SafeTensors::open_excluding`, placing skipped multimodal spans in
+`OpenBarrier::skip` barriers (`filemap::BarrierKind::Skip`). Interior pages of `Skip` barriers are
+excluded from Metal weight windows and left as unread holes under `--no-mmap`; accessing a skipped
+range fails closed (`FileImage::locate` returns `None`, and `FileImage::slice` / `ple_bytes` return
+`Error::Unsupported`). Public `SafeTensors::open` and `Weights::open_dir_all` (used by
+`finetune::export` checkpoint passthrough) keep every shard and tensor readable.
+
 ## The PLE table (`per_layer_token_embd.weight`)
 
 The Qwen4 PLE table is a `Q8_0` `[rows, head_dim]` table of ~160M rows (~20.3 GiB) that `PleTable` opens
@@ -189,6 +199,13 @@ edit session captures them. [WSP CLI](CLI_WSP.md#7-cli-rustymetal-wsp-cache-prel
 - The mapping is `MAP_PRIVATE`: a write by the process would land in an anonymous copy-on-write page and never reach
   the file. The loaders and kernels never write to a weight (verified by `tests/gguf_mapped/mapped_q4k.rs`, which hashes the file
   before and after a load and two forward passes). The read-only view the loaders parse from is `PROT_READ`.
+- When `mmap` is unavailable (VM page size other than 16 KiB) and a file fits within `max_buffer_length`, `filemap::finish_read`
+  hardware write-protects the anonymous `HostMem` with `mprotect(PROT_READ)` (`HostMem::protect_read_only`) and shares one
+  `Arc<HostMem>` zero-copy between host reads (`ReadOnlyBytes::AlignedHost`) and Metal (`Device::new_buffer_no_copy_shared` /
+  `StorageKind::SharedHostReadOnly`, counted in `owned_bytes()`) instead of cloning the file bytes. `Buffer::write`,
+  `Buffer::read_exact_from_file_at`, `Storage::write`, `Storage::read_exact_from_file_at`, in-place donation/projection-fusion
+  guards, and WSP exclusivity/detachment checks enforce immutability across both `Mapped` and `SharedHostReadOnly`
+  (`Storage::is_immutable_backing()`, `Array::is_immutable_weight()`).
 - **A file that is truncated, deleted from a volume that goes away, or overwritten in place while a model is loaded
   breaks the model.** Truncation or an unplugged volume raises `SIGBUS` in the first thread that touches a missing page
   (a GPU read of an unavailable page of a no-copy buffer is a device fault: a failed command buffer or a killed
