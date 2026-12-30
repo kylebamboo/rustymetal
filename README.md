@@ -93,6 +93,8 @@ The difference comes from purpose-built pure-Rust components, runtime Metal shad
 
 **128K Gemma 4 26B-A4B `Q4_0` sparse sealed KV (`12f6cd40`).** Single-pass GPU summary sync cut 128K summary sync from **24.97 s to 0.237 s** (`105×`), and the default GPU `sub16` router (`delta = off`) with cached per-block moments cut `k=32` decode-tail mean KL from **0.9445 to 0.3742** (`-60%`, max KL `7.959 -> 1.952`, `> 1 nat` `18/63 -> 6/63`) at **71.8 tok/s** (within `0.46 ms/tok` of legacy SimHash); `k=64` reached mean KL **0.3524**, max KL **1.746**, and **90.5%** argmax agreement (matching Dense TQ4) at **63.4 tok/s**. [Slice 3 notes](docs/PERFORMANCE_NOTES.md#dyadic-sparse-sealed-kv-slice-3-128k-gemma-4-december-2026) · [KV contract](docs/fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t1-metal-decode)
 
+**v0.5.4 14-model M3 Ultra benchmark matrix (`3a2544c4`).** Across all 14 local decoder GGUFs vs. `llama-bench b13368` on a 96 GB M3 Ultra: **6/14 models >= 1.00× `tg64`** (`11/14 >= 0.90×`) and **8/14 >= 1.00× `pp4096`** (`13/14 >= 0.90×`), with zero regressions `> 2.7%` vs. v0.5.3 (`0c73d989`). Highlights: `gemma-4-26B-A4B-it-Q4_0` gained **+6.5% `pp4096`** (`1,920.3 tok/s`, `1.05×` llama.cpp, `4.0 GB` footprint, `4.69 s` load), `Qwen3-8B` gained `+2.1%..+2.7%` `tg64` across `Q4_K_M` / `Q5_K_M` (`1.12×`) / `NVFP4` (`1.15×`), `GLM-4.7-Flash-UD-Q4_K_XL` held `1.18×` `pp4096` and `1.17×` `tg8192` (`5.4 GB` footprint), and `AitherBits-4B-v2-Qwen35-PTQ1_0` reached `119.9 tok/s` (`16.14×`, `+3.3%`).
+
 ## Training, quantise, and deploy
 
 The install and the first chat are in [Try it in 5 minutes](#try-it-in-5-minutes). FP-contract hardware records for M3 and M4 are in [`docs/fp-baselines/`](docs/fp-baselines).

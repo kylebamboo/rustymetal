@@ -838,6 +838,14 @@ GEMMA_128K_SPARSE_KV_BENCHMARK = (
     "",
 )
 
+V054_FULL_BENCHMARK = (
+    "## v0.5.4 M3 Ultra 14-model benchmark matrix",
+    "- RustyMetal v0.5.4 (`3a2544c4`) vs `llama-bench b13368` across all 14 local decoder GGUFs on Apple M3 Ultra (96 GB).",
+    "- 6/14 models >=1.00x `tg64` (11/14 >=0.90x) and 8/14 >=1.00x `pp4096` (13/14 >=0.90x), with zero regressions >2.7% vs v0.5.3 (`0c73d989`).",
+    "- Highlights: `gemma-4-26B-A4B-it-Q4_0` +6.5% `pp4096` (1920.3 tok/s, 1.05x llama.cpp, 4.0 GB footprint, 4.69 s load); `Qwen3-8B-NVFP4` 97.3 tok/s (1.15x, +2.1%); `Qwen3-8B-Q5_K_M` 84.2 tok/s (1.12x, +2.2%); `Qwen3-8B-Q4_K_M` 91.1 tok/s (+2.7%); `GLM-4.7-Flash-UD-Q4_K_XL` 1.18x `pp4096` and 1.17x `tg8192` (5.4 GB footprint); `AitherBits-4B-v2-Qwen35-PTQ1_0` 119.9 tok/s (16.14x, +3.3%).",
+    "",
+)
+
 
 def render_llms_txt(db: LeaderboardDB) -> bytes:
     kpi, rows = db.export_best_rows()
@@ -852,6 +860,7 @@ def render_llms_txt(db: LeaderboardDB) -> bytes:
         "- Extended telemetry & schema reference: /llms-full.txt",
         "- Leaderboard REST API: /api/v1/leaderboard",
         "",
+        *V054_FULL_BENCHMARK,
         *GEMMA_Q4_0_BENCHMARK,
         *GEMMA_128K_SPARSE_KV_BENCHMARK,
         "## Fleet Summary",
@@ -886,6 +895,7 @@ def render_llms_full_txt(db: LeaderboardDB) -> bytes:
         "- Zero-PII: bare model slugs only; paths, usernames, hostnames, and IP literals are rejected.",
         "- Physics bounds: Apple Silicon RAM tiers, `decode_tps <= 1500`, `decode_tps * active_bytes <= 1.2 TB/s`.",
         "",
+        *V054_FULL_BENCHMARK,
         *GEMMA_Q4_0_BENCHMARK,
         *GEMMA_128K_SPARSE_KV_BENCHMARK,
         f"## Best-Per-Chip/Model Matrix ({len(rows)} entries, {kpi.get('total_submissions', 0)} total runs)",
