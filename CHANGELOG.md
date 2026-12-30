@@ -7,6 +7,32 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Fast mixed-adapter LoRA decode bank with Metal step controls (`crates/kernels/src/step_control.rs`,
+  `crates/kernels/src/msl/fast/{step_control.h,lora_moe_t1.metal}`, `crates/kernels/src/domains.rs`,
+  `crates/kernels/src/bin/spillcheck/{inventory,reflection}.rs`,
+  `crates/rustymetal/src/eval/lora_moe.rs`, `crates/rustymetal/src/lora/{bank,active,ffn}.rs`,
+  `crates/rustymetal/src/{nn,gemma4}/{batch_decode,paged_forward}.rs`,
+  `crates/rustymetal/src/serve/{lora_set,lora_set/decode,batch_step,paged/batch,engine/admit}.rs`):
+  - Adds the 64-byte aligned `StepControlBlock` (`1152 B`, magic `0x52585343`) / `SlotControl`
+    (`64 B`) wire ABI (`1..=16` active slots, up to `16` bank heads, up to `4` ordered routes per
+    slot), `Domain::LoraMoe` (`CompileOptions::bit_exact()` over `msl/prelude.metal` +
+    `msl/dtype.metal`, 4 zero-spill `t1_lora_moe_{shrink,expand_add}_{f32,bf16}` pipelines audited
+    by `spillcheck`), and `Prim::LoraMoeBankAdd` (0-ULP GPU == CPU twin, raw-bit bypass
+    preservation, refused by autodiff).
+  - Packs eligible dense additive LoRA heads into `LoraMoeBank` (`Dtype::BF16` only when every
+    eligible head has native `BF16` `A` and `B` weights, otherwise `Dtype::F32`; refuses DoRA/IA³/
+    `modules_to_save`, packed 3-D experts, rank `0`, non-finite scales, `u32` offset/extent
+    overflow, and BF16 packing overflow) and executes eligible Fast GPU mixed-adapter single-token
+    decode batches (`2..=16` slots, generic GQA `Standard` and non-PLE/non-KV-sharing `Gemma4`,
+    contiguous and `--paged-kv`) through one shared base forward.
+  - Enforces the 16-head bank cap and 4-head-per-slot cap in `serve::lora_set`, adds optional
+    `"modality"` (`"all"|"text"|"vision"|"audio"`) on per-request `"lora"` and
+    `POST /lora-adapters` with turn-modality admission scoping into `AdapterSetKey` /
+    `scope_hash()`, and partitions mixed batches whenever packing would change dense GGUF
+    activation schedules (including re-checking surviving slots after `--paged-kv` overcommit
+    isolation removes an active slot with HTTP 503).
+    [LoRA bank contract](docs/fp-contract/lora.md#fast-mixed-adapter-decode-bank) ·
+    [Serving reference](docs/SERVE_REFERENCE.md#lora-adapters--control-vectors)
 - Zero-dependency CUDA Driver API + NVRTC HAL scaffold and PTX/CUBIN disk cache (`crates/metal/src/cuda/`,
   feature `cuda` forwarded across `crates/metal`, `crates/kernels`, `crates/rustymetal`, and `crates/capi`;
   `crates/metal/src/lib.rs`, `crates/rustymetal/src/eval.rs`):

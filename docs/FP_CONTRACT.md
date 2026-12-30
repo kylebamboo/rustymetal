@@ -162,9 +162,9 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_deq_t_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm_t_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
   `gguf_q80_t1.metal`, `gguf_nvfp4_t1.metal`, `gguf_fp4_t1.metal`,
   `moe_mm_t1.metal`, `moe_mm_t_t1.metal`, `moe_mm16_t1.metal`, `moe_perm_t1.metal`, `moe_q4k_t1.metal`, `moe_route_partition_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
-  `flash_decode_q8_affine_t1.metal`, `flash_decode_t1.metal`, `flash_decode_batch_t1.metal`, `flash_decode_paged_t1.metal`, `flash_attn_paged_t1.metal`, `flash_attn_paged_wide_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `flash_decode_sealed_tq4_t1.metal`, `flash_decode_dyadic_tq4_t1.metal`, `paged_dyadic_route_t1.metal`, `flash_decode_paged_sealed_tq4_t1.metal`, `flash_prefill_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, `qkv_norm_rope_t1.metal`, `mla_dyadic_route_t1.metal`, `mla_dyadic_attn_t1.metal`, and the other attention shaders),
+  `flash_decode_q8_affine_t1.metal`, `flash_decode_t1.metal`, `flash_decode_batch_t1.metal`, `flash_decode_paged_t1.metal`, `flash_attn_paged_t1.metal`, `flash_attn_paged_wide_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `flash_decode_sealed_tq4_t1.metal`, `flash_decode_dyadic_tq4_t1.metal`, `paged_dyadic_route_t1.metal`, `flash_decode_paged_sealed_tq4_t1.metal`, `flash_prefill_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, `qkv_norm_rope_t1.metal`, `mla_dyadic_route_t1.metal`, `mla_dyadic_attn_t1.metal`, `lora_moe_t1.metal` (+ `step_control.h`), and the other attention shaders),
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
-  `|v3.2-fast-t1-s8|` (or `CompileOptions::metal4_t1()` / `|v4.0-m5-tensor-t1-s8|` for `Domain::FastM5Tensor`),
+  `|v3.2-fast-t1-s8|` (or `CompileOptions::metal4_t1()` / `|v4.0-m5-tensor-t1-s8|` for `Domain::FastM5Tensor`; `Domain::LoraMoe` compiles `lora_moe_t1.metal` + `step_control.h` with `msl/prelude.metal` + `msl/dtype.metal` under `CompileOptions::bit_exact()` for safe-math DAZ/FTZ and canonical NaN parity),
   and are mechanically barred from T2 sources by
   `crates/policy/tests/t1_isolation.rs` (`t1_t2_msl_isolation`).
 - **Apple M5 Metal 4.0 T1 tensor-ops backend (`Domain::FastM5Tensor`, `m5_dense_matmul_t1.metal`, `m5_gguf_mm_t1.metal`, `m5_fp4_mm_t1.metal`):**
@@ -498,6 +498,8 @@ covers finite, nonnegative raw norm validation and the zero-row denominator. The
 covers input-vector orientation, zero-scale merge, and validation when per-expert tensors replace packed weights.
 [Architecture-specific adapter behavior](fp-contract/lora.md#architecture-specific-adapter-behavior)
 covers GLM-5 inference projections, the MiniCPM5 query gate, Nanbeige physical block reuse, and gpt-oss expert bias and Fast fusion guards.
+[Fast mixed-adapter decode bank](fp-contract/lora.md#fast-mixed-adapter-decode-bank)
+covers `Prim::LoraMoeBankAdd` (`Domain::LoraMoe`, `StepControlBlock` / `SlotControl`, `LoraMoeBank`), 0-ULP GPU == CPU parity, raw-bit bypass preservation, F32/BF16 packing rules, and GGUF activation-schedule and paged overcommit-isolation partitioning guards.
 The [checkpoint export preflight](FP_CONTRACT_LORA_MERGE.md#checkpoint-export-preflight) covers
 source aliases, truncated shard payloads, and destination validation before an adapter merge.
 The [merge preconditions](FP_CONTRACT_LORA_MERGE.md) cover quantised bases, target dtypes,

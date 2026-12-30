@@ -239,12 +239,28 @@ also use the separate MTP output and shared-expert down slots for
 
 ## Fast mixed-adapter decode bank
 
-For a supported native Fast decode batch with one token per slot, the base projection runs
-once across the batch. Each slot routes up to four ordered LoRA heads. A missing head,
-a zero scale (including negative zero), a missing projection target, a modality mask
-mismatch, or a disabled/zero-gain WSP region excludes the corresponding head before
-any adapter arithmetic. With no effective heads, the output preserves the base storage
-bits, including signed zero, subnormals and NaN payloads.
+For a supported native Fast GPU decode batch (`2..=16` slots, one non-media token per slot,
+no piggyback prefill, no steering, no global `model.adapter`, no `lowrank` or `loop_depth`,
+and no sealed or zero-chunk contiguous cache) on generic GQA `Standard` or non-PLE,
+non-KV-sharing `Gemma4` models with dense additive `Q`/`K`/`V`/`O`/`Gate`/`Up`/`Down`
+heads, the base projection runs once across the batch on both the contiguous and `--paged-kv`
+bridges (`Prim::LoraMoeBankAdd`). `StepControlBlock` (`1152 B`, `align(64)`, magic
+`0x52585343`) and `SlotControl` (`64 B`, `align(64)`) support `1..=16` active slots, at
+most `16` bank heads (`MAX_LORA_BANK_HEADS`), and up to `4` ordered LoRA heads per slot
+(`MAX_SLOT_LORA_HEADS`). `Domain::LoraMoe` compiles `lora_moe_t1.metal` and
+`step_control.h` with `msl/prelude.metal` and `msl/dtype.metal` under
+`CompileOptions::bit_exact()` (safe math, `fp contract(off)`), audits all four pipelines
+(`t1_lora_moe_{shrink,expand_add}_{f32,bf16}`) for `0` register spills in `spillcheck`, and
+is refused by autodiff.
+
+For a candidate route, the effective scale is computed in safe-math `f32` as
+`alpha * slot_scale`, followed by a separately rounded `* wsp_scales[0]` when the route
+targets `wsp_head_idx` with both `WSP_FLAG_ENABLE` and `WSP_FLAG_LOOP_ON` set. A bad magic
+word, an inactive slot, a missing head, a modality mask mismatch, a disabled WSP loop
+region, a missing projection target (`rank == 0`), or a zero effective scale after those
+`f32` multiplications (including negative zero or FTZ underflow) excludes the route and
+skips both shrink and expand. With no effective routes, the output preserves the base
+storage bits, including signed zero, subnormals and NaN payloads.
 
 For each effective head and rank, the 32 shrink lanes start at positive zero and
 accumulate with f32 FMA in strided input column order (lane, lane + 32, …). The lanes
@@ -254,17 +270,23 @@ rank. Accumulate the scaled head results in routing order using f32 FMA, then ad
 to the widened base and round once to the base dtype. Active arithmetic uses the
 safe-math DAZ/FTZ and canonical NaN rules. Bypassed outputs copy the raw bits.
 
-F32 bank weights match the CPU definition at zero ULP, and active results match
-legacy partitioned serving within 1e-5 maximum absolute and relative error.
-Serving uses BF16 packing only for native BF16 weights. Explicit BF16 packing
-rounds to nearest even and refuses a non-finite result. BF16 uses the same f32
-accumulation, with relative error at most 1e-2 against partitioned serving. The
-relative logit check divides the maximum absolute difference by the maximum
-absolute reference logit on the same KV bridge.
+Both F32 and BF16 bank weights match the CPU `reference` definition at zero ULP. Active F32
+results match legacy partitioned serving within 1e-5 maximum absolute and relative error.
+Serving uses BF16 packing only when every dense-bank-eligible head has native BF16 `A` and
+`B` weights. Explicit BF16 packing rounds to nearest even and refuses a non-finite result
+(Inf/NaN). BF16 uses the same f32 accumulation, with relative error at most 1e-2 against
+partitioned serving. The relative logit check divides the maximum absolute difference by the
+maximum absolute reference logit on the same KV bridge. Packing and step validation refuse
+DoRA, IA³, `modules_to_save`, packed 3-D expert projections, more than 16 bank heads or 4
+routes per slot, rank 0, non-finite scales, and `u32` bank-offset or shader-extent overflow.
 
 Batches with one effective adapter group use the existing adapter partition.
 The bank partitions mixed batches whenever a dense layer would change GGUF
 activation schedules relative to any legacy adapter group. The schedule accounts
-for Gate/Up adapters and the row thresholds for fused QMV, Mm16 and Mm64. Exact
-mode continues to use the existing partitioned LoRA op order. Coda/MTP and live
+for Gate/Up adapters and the row thresholds for fused QMV, Mm16 and Mm64. Under
+`--paged-kv`, if two-tier LRU reclamation (radix entries and idle slots) leaves too few
+blocks and overcommit isolation removes an active slot from a packed group with HTTP 503,
+surviving slots re-check eligibility and fall back to legacy per-adapter partitions if only
+one adapter group survives or if the surviving packed group's dense GGUF activation schedule
+differs from that of any surviving legacy group at its surviving row count. Exact mode continues to use the existing partitioned LoRA op order. Coda/MTP and live
 WSP overlay routing are deferred to Slice C5.

@@ -380,7 +380,7 @@ Multi-turn chat serving includes four prompt-cache controls and diagnostics (`se
 
 - **Reasoning cache policy (`--reasoning-cache-policy off|rehydrate|excise|auto`, default `auto`):**
   - `auto` probes the active chat template (separately for default and tool templates under Jinja, or once for the built-in formatter) to check whether historical assistant reasoning is rendered into subsequent turns. Templates that retain historical reasoning select `rehydrate`; templates that drop it select `excise` (falling back to `rehydrate` if the probe fails).
-  - `rehydrate` caches up to 64 reasoning traces (`1 MiB` LRU budget, keyed by `(scope_hash, prefix_hash, visible_hash)`, where `scope_hash` is the domain-separated SHA-256 `rustymetal-adapter-scope-v1\0` digest of the request's canonical `AdapterSetKey` — active runtime `--lora` scales, static `wsp-lowrank-edit-v1` overlay, and request-local `loop_depth`) and re-injects matching `reasoning_content` / `thinking` into prior assistant history turns that omit it so the rendered prompt stays prefix-compatible with cached KV while isolating traces across adapter sets, low-rank overlays, and `loop_depth` scopes.
+  - `rehydrate` caches up to 64 reasoning traces (`1 MiB` LRU budget, keyed by `(scope_hash, prefix_hash, visible_hash)`, where `scope_hash` is the domain-separated SHA-256 `rustymetal-adapter-scope-v1\0` digest of the request's canonical `AdapterSetKey` — active runtime `--lora` scales, non-`all` head modality scopes and `turn_modality`, static `wsp-lowrank-edit-v1` overlay, and request-local `loop_depth`) and re-injects matching `reasoning_content` / `thinking` into prior assistant history turns that omit it so the rendered prompt stays prefix-compatible with cached KV while isolating traces across adapter sets, modality scopes, low-rank overlays, and `loop_depth` scopes.
   - `excise` captures a pre-turn rewind anchor (`ReplayAnchor`, charged against `--rewind-budget-mib` alongside persistent rewind rings and snapshotting sealed KV planes when sealed quantisation is active; skipped on `--paged-kv` slots and when request-local `loop_depth` is set). On completion (when `cache_prompt` and prefix reuse are enabled, not cancelled, not context-shifted, without `--kv-window`, without media, and without request-local `loop_depth`), the engine rewinds the slot to the anchor and replays only the clean visible assistant turn (content + parsed tool calls) into the slot and RAM Radix cache. If rendering the historical turn rewrites earlier turns (for example Qwen's `last_query_index` inside an active tool loop) or tool-continuation probes alter the prefix, rewind is skipped and the turn falls back to `rehydrate` instead of rewinding past the current turn.
     When `excise` replays a turn into a contiguous Classic MLA cache with sparse decode
     enabled, each replay chunk evaluates any newly sealed page metadata alongside the
@@ -427,15 +427,49 @@ rustymetal serve --wsp-patch discovery.safetensors --wsp-loop-scale 0.5 model.gg
 
 ## LoRA adapters & control vectors
 
-`--lora PATH[,PATH]` (repeatable; `--adapter` alias; PEFT dir or llama.cpp GGUF LoRA: attention, dense MLP and MoE shared-expert `ffn_*_shexp` tensors; packed routed experts refused), `--lora-scaled PATH:S`, `--lora-init-without-apply` load adapters with ids `0,1,..`. Requests choose a set with `"lora": [{"id":0,"scale":0.5}]` (chat/completions/Anthropic/Ollama `options`; unlisted ids = 0; omitted = global scales); `GET /lora-adapters` lists `{id,path,scale}`, `POST /lora-adapters [{id,scale}]` sets global scales. Slots with different sets share a decode tick: one native batched forward per distinct set (weights read once per set, the adapter applied to every row; dense GQA, Qwen4 hybrid incl. the fused Gated DeltaNet batch kernels, and Gemma 4), bit-identical to each slot's single-slot forward; prefix/radix KV is keyed by the set. DoRA/IA³ adapters are not additive: only alone at scale 1; `modules_to_save` adapters attach globally (single `--lora`). GLM-5 can draft with an additive overlay. `--lora` supports GLM-5 inference, gpt-oss, MiniCPM5 and looped Nanbeige, subject to the [adapter geometry and expert limits](fp-contract/lora.md#architecture-specific-adapter-behavior). It is refused at startup on DeepSeek2 / GLM-4.7, DeepSeek-V4.1, Nemotron-H, LFM2, and NemoChonk. A single adapter with `modules_to_save` (scale 1, without `--lora-init-without-apply`) is attached globally, so per-request `"lora"` is unavailable. `--control-vector F`, `--control-vector-scaled F:S`, `--control-vector-layer-range A B` add llama.cpp GGUF `direction.N` vectors to block `N`'s output (global; disables native batched decode). `N` must name a decoder block the forward runs (`1..L`; never a trailing MTP block), checked at load; Qwen4, Inkling 2 and GLM-5 refuse control vectors at load. Several files are summed with their scales; `--control-vector-layer-range` is inclusive and is refused without a control vector. Refused with `-m ALIAS=PATH` or several `-m` models.
+`--lora PATH[,PATH]` (repeatable; `--adapter` alias; PEFT dir or llama.cpp GGUF LoRA: attention,
+dense MLP and MoE shared-expert `ffn_*_shexp` tensors; packed routed experts refused),
+`--lora-scaled PATH:S`, `--lora-init-without-apply` load up to `16` adapters with ids `0..15`.
+Requests choose up to `4` active (non-zero scale) heads with
+`"lora": [{"id":0,"scale":0.5,"modality":"all"}]` (chat/completions/Anthropic/Ollama `options`;
+unlisted ids = `0`; omitted = global scales; optional `"modality"` in
+`"all"|"text"|"vision"|"audio"` scopes a head to matching turn modalities and defaults to that
+head's global modality); `GET /lora-adapters` lists `{id,path,scale}`,
+`POST /lora-adapters [{id,scale,modality?}]` sets global scales and optional head modalities.
+Prefix/radix KV and `ReasoningCache` are keyed by the canonical set (including non-`all` head
+modalities and turn modality at admission). In `ExecMode::Fast` on Metal GPU, eligible
+mixed-adapter single-token decode batches (`2..=16` slots, non-media, no piggyback prefill,
+generic GQA `Standard` or non-PLE/non-KV-sharing `Gemma4`, contiguous or `--paged-kv`, dense
+additive heads, preserving dense GGUF activation schedules — re-checked after paged overcommit
+isolation removes an active slot with HTTP 503) run one shared base forward through a packed `LoraMoeBank` (`Prim::LoraMoeBankAdd`;
+native `BF16` only when every eligible head has native `BF16` `A` and `B` weights, otherwise
+`F32`; tolerances and raw-bit bypass rules in
+[Fast mixed-adapter decode bank](fp-contract/lora.md#fast-mixed-adapter-decode-bank)).
+Single-group batches, `--exact`/`--t2`/`--cpu`, prefill/multi-token/speculative steps,
+DoRA/IA³, non-dense/expert adapters, and other architectures or GGUF schedules partition by
+distinct adapter set (one batched forward per set; bit-identical to single-slot in Exact mode).
+DoRA/IA³ adapters are not additive: only alone at scale 1; `modules_to_save` adapters attach
+globally (single `--lora`). GLM-5 can draft with an additive overlay. `--lora` supports GLM-5
+inference, gpt-oss, MiniCPM5 and looped Nanbeige, subject to the
+[adapter geometry and expert limits](fp-contract/lora.md#architecture-specific-adapter-behavior).
+It is refused at startup on DeepSeek2 / GLM-4.7, DeepSeek-V4.1, Nemotron-H, LFM2, and NemoChonk.
+A single adapter with `modules_to_save` (scale 1, without `--lora-init-without-apply`) is
+attached globally, so per-request `"lora"` is unavailable. `--control-vector F`,
+`--control-vector-scaled F:S`, `--control-vector-layer-range A B` add llama.cpp GGUF
+`direction.N` vectors to block `N`'s output (global; disables native batched decode). `N` must
+name a decoder block the forward runs (`1..L`; never a trailing MTP block), checked at load;
+Qwen4, Inkling 2 and GLM-5 refuse control vectors at load. Several files are summed with their
+scales; `--control-vector-layer-range` is inclusive and is refused without a control vector.
+Refused with `-m ALIAS=PATH` or several `-m` models.
 
 `GET` and `POST` also accept `/v1/lora-adapters`. A `POST` replaces the entire global scale set.
-Send an array of objects with loaded non-negative integer `id` values. An absent or `null` `scale`
-for a listed adapter means `1`. An unlisted adapter gets scale `0`, so `[]` disables all adapters in
-the bank. Numeric scales must be finite after conversion to `f32`. Additive adapters accept negative
-scales. The server validates the full set before applying it and returns `{"success":true}` on
-success. Invalid UTF-8, JSON, or scale sets return HTTP 400 `invalid_request_error` and preserve the
-previous global scales.
+Send an array of objects with loaded non-negative integer `id` values (at most `4` active heads
+with non-zero scale). An absent or `null` `scale` for a listed adapter means `1`. An optional
+`"modality"` field accepts `"all"`, `"text"`, `"vision"`, or `"audio"`. An unlisted adapter gets
+scale `0`, so `[]` disables all adapters in the bank. Numeric scales must be finite after
+conversion to `f32`. Additive adapters accept negative scales. The server validates the full set
+before applying it and returns `{"success":true}` on success. Invalid UTF-8, JSON, modality values,
+or scale sets return HTTP 400 `invalid_request_error` and preserve the previous global scales.
 
 ## Tool calling
 
