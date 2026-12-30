@@ -41,6 +41,7 @@ compile_error!("the Linux CPU stub requires glibc on x86_64 or aarch64");
 mod block;
 #[cfg(target_os = "macos")]
 mod clonefile;
+pub mod cuda;
 mod dir_ops;
 mod file_lock;
 #[cfg(target_os = "macos")]

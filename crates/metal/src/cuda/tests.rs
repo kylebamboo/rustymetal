@@ -1,0 +1,539 @@
+//! Unit tests for the zero-dependency CUDA Driver / NVRTC FFI scaffold and PTX/CUBIN cache.
+//!
+//! Runs on both macOS and Linux with zero CUDA SDK or NVIDIA GPU requirement.
+
+use super::cache::{
+    CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_VERSION, PtxCache, PtxCacheKey, decode_entry,
+    encode_entry, sha256,
+};
+use super::ffi::{
+    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+    CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+    CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+    CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+    CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_EVENT_BLOCKING_SYNC, CU_EVENT_DEFAULT,
+    CU_EVENT_DISABLE_TIMING, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
+    CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, CU_FUNC_ATTRIBUTE_NUM_REGS,
+    CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, CU_JIT_ERROR_LOG_BUFFER,
+    CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES, CU_MEMHOSTREGISTER_DEVICEMAP,
+    CU_MEMHOSTREGISTER_PORTABLE, CU_MEMHOSTREGISTER_READ_ONLY, CU_STREAM_CAPTURE_MODE_GLOBAL,
+    CU_STREAM_CAPTURE_MODE_RELAXED, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+    CU_STREAM_CAPTURE_STATUS_ACTIVE, CU_STREAM_CAPTURE_STATUS_INVALIDATED,
+    CU_STREAM_CAPTURE_STATUS_NONE, CU_STREAM_DEFAULT, CU_STREAM_NON_BLOCKING,
+    CUDA_ERROR_DEINITIALIZED, CUDA_ERROR_FILE_NOT_FOUND, CUDA_ERROR_ILLEGAL_ADDRESS,
+    CUDA_ERROR_INVALID_CONTEXT, CUDA_ERROR_INVALID_DEVICE, CUDA_ERROR_INVALID_IMAGE,
+    CUDA_ERROR_INVALID_PTX, CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_LAUNCH_FAILED,
+    CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES, CUDA_ERROR_LAUNCH_TIMEOUT, CUDA_ERROR_NO_BINARY_FOR_GPU,
+    CUDA_ERROR_NO_DEVICE, CUDA_ERROR_NOT_FOUND, CUDA_ERROR_NOT_INITIALIZED, CUDA_ERROR_NOT_READY,
+    CUDA_ERROR_NOT_SUPPORTED, CUDA_ERROR_OUT_OF_MEMORY, CUDA_ERROR_STREAM_CAPTURE_INVALIDATED,
+    CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, CUDA_ERROR_UNKNOWN,
+    CUDA_ERROR_UNSUPPORTED_PTX_VERSION, CUDA_SUCCESS, CUcontext, CUdevice, CUdeviceptr, CUevent,
+    CUfunction, CUgraph, CUgraphExec, CUmodule, CUresult, CUstream, CUuuid, Dim3, cast_fn_ptr,
+    check_cuda, cuda_error_name,
+};
+use super::nvrtc::{
+    CompiledArtifact, CompiledArtifactKind, NVRTC_ERROR_BUILTIN_OPERATION_FAILURE,
+    NVRTC_ERROR_COMPILATION, NVRTC_ERROR_INTERNAL_ERROR, NVRTC_ERROR_INVALID_INPUT,
+    NVRTC_ERROR_INVALID_OPTION, NVRTC_ERROR_INVALID_PROGRAM,
+    NVRTC_ERROR_NAME_EXPRESSION_NOT_VALID, NVRTC_ERROR_OUT_OF_MEMORY,
+    NVRTC_ERROR_PROGRAM_CREATION_FAILURE, NVRTC_SUCCESS, NvrtcCompileOptions, NvrtcCompiler,
+    NvrtcProgram, NvrtcResult, check_nvrtc, nvrtc_error_name,
+};
+use super::{CudaDevice, KernelArgs, check_range, checked_elem_range};
+use crate::tmp_path::TmpPath;
+use crate::{CommandBufferStatus, Error};
+use core::ffi::{c_int, c_void};
+use core::mem::offset_of;
+use std::fs;
+use std::os::unix::fs::symlink;
+
+// ---------------------------------------------------------------------------------------
+// 1. ABI struct layouts, handle sizes, constants, and zero-transmute function-pointer cast
+
+#[test]
+fn abi_struct_layouts_and_handle_sizes_match_cuda_headers() {
+    assert_eq!(size_of::<CUdevice>(), 4);
+    assert_eq!(align_of::<CUdevice>(), 4);
+    assert_eq!(size_of::<CUdeviceptr>(), 8);
+    assert_eq!(align_of::<CUdeviceptr>(), 8);
+    assert_eq!(size_of::<CUresult>(), 4);
+    assert_eq!(size_of::<NvrtcResult>(), 4);
+
+    let ptr_sz = size_of::<*mut c_void>();
+    assert_eq!(size_of::<CUcontext>(), ptr_sz);
+    assert_eq!(size_of::<CUstream>(), ptr_sz);
+    assert_eq!(size_of::<CUevent>(), ptr_sz);
+    assert_eq!(size_of::<CUmodule>(), ptr_sz);
+    assert_eq!(size_of::<CUfunction>(), ptr_sz);
+    assert_eq!(size_of::<CUgraph>(), ptr_sz);
+    assert_eq!(size_of::<CUgraphExec>(), ptr_sz);
+    assert_eq!(size_of::<NvrtcProgram>(), ptr_sz);
+
+    assert_eq!(size_of::<Dim3>(), 12);
+    assert_eq!(align_of::<Dim3>(), 4);
+    assert_eq!(offset_of!(Dim3, x), 0);
+    assert_eq!(offset_of!(Dim3, y), 4);
+    assert_eq!(offset_of!(Dim3, z), 8);
+    assert_eq!(Dim3::x(64), Dim3 { x: 64, y: 1, z: 1 });
+
+    assert_eq!(size_of::<CUuuid>(), 16);
+    assert_eq!(align_of::<CUuuid>(), 1);
+}
+
+#[test]
+fn cuda_and_nvrtc_abi_constants_match_sdk_headers() {
+    assert_eq!(CUDA_SUCCESS, 0);
+    assert_eq!(CUDA_ERROR_INVALID_VALUE, 1);
+    assert_eq!(CUDA_ERROR_OUT_OF_MEMORY, 2);
+    assert_eq!(CUDA_ERROR_NOT_INITIALIZED, 3);
+    assert_eq!(CUDA_ERROR_DEINITIALIZED, 4);
+    assert_eq!(CUDA_ERROR_NO_DEVICE, 100);
+    assert_eq!(CUDA_ERROR_INVALID_DEVICE, 101);
+    assert_eq!(CUDA_ERROR_INVALID_IMAGE, 200);
+    assert_eq!(CUDA_ERROR_INVALID_CONTEXT, 201);
+    assert_eq!(CUDA_ERROR_NO_BINARY_FOR_GPU, 209);
+    assert_eq!(CUDA_ERROR_INVALID_PTX, 218);
+    assert_eq!(CUDA_ERROR_UNSUPPORTED_PTX_VERSION, 222);
+    assert_eq!(CUDA_ERROR_FILE_NOT_FOUND, 301);
+    assert_eq!(CUDA_ERROR_NOT_FOUND, 500);
+    assert_eq!(CUDA_ERROR_NOT_READY, 600);
+    assert_eq!(CUDA_ERROR_ILLEGAL_ADDRESS, 700);
+    assert_eq!(CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES, 701);
+    assert_eq!(CUDA_ERROR_LAUNCH_TIMEOUT, 702);
+    assert_eq!(CUDA_ERROR_LAUNCH_FAILED, 719);
+    assert_eq!(CUDA_ERROR_NOT_SUPPORTED, 801);
+    assert_eq!(CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, 900);
+    assert_eq!(CUDA_ERROR_STREAM_CAPTURE_INVALIDATED, 901);
+    assert_eq!(CUDA_ERROR_UNKNOWN, 999);
+
+    assert_eq!(CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, 1);
+    assert_eq!(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, 8);
+    assert_eq!(CU_DEVICE_ATTRIBUTE_WARP_SIZE, 10);
+    assert_eq!(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 16);
+    assert_eq!(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, 75);
+    assert_eq!(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, 76);
+    assert_eq!(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, 97);
+
+    assert_eq!(CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, 0);
+    assert_eq!(CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, 1);
+    assert_eq!(CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, 3);
+    assert_eq!(CU_FUNC_ATTRIBUTE_NUM_REGS, 4);
+
+    assert_eq!(CU_STREAM_DEFAULT, 0);
+    assert_eq!(CU_STREAM_NON_BLOCKING, 1);
+    assert_eq!(CU_EVENT_DEFAULT, 0);
+    assert_eq!(CU_EVENT_BLOCKING_SYNC, 1);
+    assert_eq!(CU_EVENT_DISABLE_TIMING, 2);
+    assert_eq!(CU_STREAM_CAPTURE_MODE_GLOBAL, 0);
+    assert_eq!(CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, 1);
+    assert_eq!(CU_STREAM_CAPTURE_MODE_RELAXED, 2);
+    assert_eq!(CU_STREAM_CAPTURE_STATUS_NONE, 0);
+    assert_eq!(CU_STREAM_CAPTURE_STATUS_ACTIVE, 1);
+    assert_eq!(CU_STREAM_CAPTURE_STATUS_INVALIDATED, 2);
+    assert_eq!(CU_MEMHOSTREGISTER_PORTABLE, 0x01);
+    assert_eq!(CU_MEMHOSTREGISTER_DEVICEMAP, 0x02);
+    assert_eq!(CU_MEMHOSTREGISTER_READ_ONLY, 0x08);
+    assert_eq!(CU_JIT_ERROR_LOG_BUFFER, 5);
+    assert_eq!(CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES, 6);
+
+    assert_eq!(NVRTC_SUCCESS, 0);
+    assert_eq!(NVRTC_ERROR_OUT_OF_MEMORY, 1);
+    assert_eq!(NVRTC_ERROR_PROGRAM_CREATION_FAILURE, 2);
+    assert_eq!(NVRTC_ERROR_INVALID_INPUT, 3);
+    assert_eq!(NVRTC_ERROR_INVALID_PROGRAM, 4);
+    assert_eq!(NVRTC_ERROR_INVALID_OPTION, 5);
+    assert_eq!(NVRTC_ERROR_COMPILATION, 6);
+    assert_eq!(NVRTC_ERROR_INTERNAL_ERROR, 11);
+}
+
+extern "C" fn sample_c_abi_add(a: c_int, b: c_int) -> c_int {
+    a.wrapping_add(b)
+}
+
+#[test]
+fn cast_fn_ptr_roundtrips_c_abi_function_pointer() {
+    let raw = sample_c_abi_add as extern "C" fn(c_int, c_int) -> c_int as *mut c_void;
+    // SAFETY: `raw` is the address of `sample_c_abi_add` whose signature matches `F`.
+    let recovered: extern "C" fn(c_int, c_int) -> c_int = unsafe { cast_fn_ptr(raw) };
+    assert_eq!(recovered(17, 25), 42);
+}
+
+// ---------------------------------------------------------------------------------------
+// 2. CUDA Driver & NVRTC error mapping
+
+#[test]
+fn check_cuda_maps_every_error_class_deterministically() {
+    assert_eq!(check_cuda(CUDA_SUCCESS, "cuInit"), Ok(()));
+    assert_eq!(cuda_error_name(CUDA_SUCCESS), "CUDA_SUCCESS");
+    assert_eq!(cuda_error_name(12345), "CUDA_ERROR_OTHER");
+
+    for code in [
+        CUDA_ERROR_NO_DEVICE,
+        CUDA_ERROR_INVALID_DEVICE,
+        CUDA_ERROR_NOT_INITIALIZED,
+        CUDA_ERROR_DEINITIALIZED,
+    ] {
+        assert_eq!(check_cuda(code, "probe"), Err(Error::NoDevice));
+    }
+
+    assert_eq!(check_cuda(CUDA_ERROR_OUT_OF_MEMORY, "alloc"), Err(Error::Allocation { bytes: 0 }));
+
+    assert!(matches!(
+        check_cuda(CUDA_ERROR_INVALID_VALUE, "launch"),
+        Err(Error::InvalidArgument(ref m)) if m.contains("CUDA_ERROR_INVALID_VALUE") && m.contains("(1)")
+    ));
+    assert!(matches!(
+        check_cuda(CUDA_ERROR_NOT_FOUND, "sym"),
+        Err(Error::FunctionNotFound(ref m)) if m.contains("CUDA_ERROR_NOT_FOUND")
+    ));
+    for code in [CUDA_ERROR_NOT_SUPPORTED, CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED] {
+        assert!(matches!(check_cuda(code, "cap"), Err(Error::Unsupported(_))));
+    }
+    for code in [
+        CUDA_ERROR_INVALID_IMAGE,
+        CUDA_ERROR_NO_BINARY_FOR_GPU,
+        CUDA_ERROR_INVALID_PTX,
+        CUDA_ERROR_UNSUPPORTED_PTX_VERSION,
+    ] {
+        assert!(matches!(check_cuda(code, "mod"), Err(Error::ShaderCompile { .. })));
+    }
+    for code in [
+        CUDA_ERROR_ILLEGAL_ADDRESS,
+        CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES,
+        CUDA_ERROR_LAUNCH_TIMEOUT,
+        CUDA_ERROR_LAUNCH_FAILED,
+    ] {
+        assert!(matches!(
+            check_cuda(code, "run"),
+            Err(Error::CommandBuffer { status: CommandBufferStatus::Error, .. })
+        ));
+    }
+    for code in [
+        CUDA_ERROR_INVALID_CONTEXT,
+        CUDA_ERROR_FILE_NOT_FOUND,
+        CUDA_ERROR_NOT_READY,
+        CUDA_ERROR_STREAM_CAPTURE_INVALIDATED,
+        CUDA_ERROR_UNKNOWN,
+        7777,
+    ] {
+        assert!(matches!(check_cuda(code, "misc"), Err(Error::Internal(_))));
+    }
+}
+
+#[test]
+fn check_nvrtc_maps_errors_and_propagates_compiler_log() {
+    assert_eq!(check_nvrtc(NVRTC_SUCCESS, "compile", None), Ok(()));
+    assert_eq!(nvrtc_error_name(NVRTC_SUCCESS), "NVRTC_SUCCESS");
+    assert_eq!(nvrtc_error_name(999), "NVRTC_ERROR_OTHER");
+
+    assert_eq!(
+        check_nvrtc(NVRTC_ERROR_COMPILATION, "compile", Some("line 4: syntax error".into())),
+        Err(Error::ShaderCompile { log: "line 4: syntax error".into() })
+    );
+    assert!(matches!(
+        check_nvrtc(NVRTC_ERROR_COMPILATION, "compile", Some("   ".into())),
+        Err(Error::ShaderCompile { ref log }) if log.contains("NVRTC_ERROR_COMPILATION")
+    ));
+    assert_eq!(
+        check_nvrtc(NVRTC_ERROR_OUT_OF_MEMORY, "create", None),
+        Err(Error::Allocation { bytes: 0 })
+    );
+    for code in [
+        NVRTC_ERROR_INVALID_INPUT,
+        NVRTC_ERROR_INVALID_PROGRAM,
+        NVRTC_ERROR_INVALID_OPTION,
+        NVRTC_ERROR_NAME_EXPRESSION_NOT_VALID,
+    ] {
+        assert!(matches!(check_nvrtc(code, "opt", None), Err(Error::InvalidArgument(_))));
+    }
+    for code in [
+        NVRTC_ERROR_PROGRAM_CREATION_FAILURE,
+        NVRTC_ERROR_BUILTIN_OPERATION_FAILURE,
+        NVRTC_ERROR_INTERNAL_ERROR,
+    ] {
+        assert!(matches!(check_nvrtc(code, "int", None), Err(Error::Internal(_))));
+    }
+}
+
+#[test]
+fn nvrtc_compile_options_enforce_t2_exact_and_t1_fast_flags() {
+    let mut exact = NvrtcCompileOptions::bit_exact(8, 9);
+    assert_eq!(exact.arch_target(), "compute_89");
+    let args = exact.to_args();
+    assert_eq!(
+        args,
+        vec![
+            "--gpu-architecture=compute_89",
+            "--fmad=false",
+            "--ftz=false",
+            "--prec-div=true",
+            "--prec-sqrt=true",
+        ]
+    );
+    // Even if fast_math is flipped while bit_exact is true, T2 exact flags strictly win.
+    exact.fast_math = true;
+    assert!(!exact.to_args().iter().any(|a| a.contains("fast_math") || a == "--fmad=true"));
+
+    let mut fast = NvrtcCompileOptions::fast_t1(9, 0);
+    fast.emit_cubin = true;
+    fast.extra_flags.push("-DRX_TILE=64".into());
+    assert_eq!(fast.arch_target(), "sm_90");
+    assert_eq!(
+        fast.to_args(),
+        vec!["--gpu-architecture=sm_90", "--fmad=true", "--use_fast_math", "-DRX_TILE=64"]
+    );
+
+    let neutral = NvrtcCompileOptions {
+        sm_major: 8,
+        sm_minor: 0,
+        bit_exact: false,
+        fast_math: false,
+        emit_cubin: false,
+        extra_flags: vec![],
+    };
+    assert_eq!(neutral.to_args(), vec!["--gpu-architecture=compute_80", "--fmad=false"]);
+}
+
+// ---------------------------------------------------------------------------------------
+// 3. Fail-closed behavior on macOS + safe helper checks
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_fails_closed_with_no_device() {
+    assert!(!CudaDevice::is_available());
+    assert_eq!(CudaDevice::count(), Err(Error::NoDevice));
+    assert_eq!(CudaDevice::default_device().err(), Some(Error::NoDevice));
+    assert_eq!(CudaDevice::new(0).err(), Some(Error::NoDevice));
+    assert_eq!(CudaDevice::new(-1).err(), Some(Error::NoDevice));
+    assert_eq!(NvrtcCompiler::load().err(), Some(Error::NoDevice));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_probes_fail_closed_cleanly_without_gpu() {
+    let available = CudaDevice::is_available();
+    match CudaDevice::count() {
+        Ok(n) => assert_eq!(available, n > 0),
+        Err(e) => {
+            assert!(!available);
+            assert_eq!(e, Error::NoDevice);
+            assert_eq!(CudaDevice::default_device().err(), Some(Error::NoDevice));
+        }
+    }
+    assert!(matches!(
+        CudaDevice::new(-1),
+        Err(Error::NoDevice) | Err(Error::InvalidArgument(_))
+    ));
+    let _ = NvrtcCompiler::load();
+}
+
+#[test]
+fn bounds_and_kernel_args_helpers_validate_and_pack_safely() {
+    assert_eq!(check_range(0, 16, 16), Ok(()));
+    assert_eq!(check_range(16, 0, 16), Ok(()));
+    assert!(matches!(check_range(12, 8, 16), Err(Error::OutOfBounds { offset: 12, len: 8, capacity: 16 })));
+    assert!(matches!(check_range(usize::MAX, 1, 16), Err(Error::OutOfBounds { .. })));
+
+    assert_eq!(checked_elem_range::<f32>(2, 4, 32), Ok((8, 16)));
+    assert!(matches!(checked_elem_range::<f32>(usize::MAX, 1, 32), Err(Error::OutOfBounds { .. })));
+    assert!(matches!(checked_elem_range::<u64>(0, usize::MAX, 32), Err(Error::OutOfBounds { .. })));
+
+    let mut args = KernelArgs::new();
+    assert!(args.is_empty());
+    args.push_value(0x1122_3344_5566_7788u64)
+        .push_value(42u32)
+        .push_value(-1.5f32);
+    assert_eq!(args.len(), 3);
+    assert_eq!(args.slot_bytes(0), Some(&0x1122_3344_5566_7788u64.to_ne_bytes()[..]));
+    let slot1 = args.slot_bytes(1);
+    assert!(slot1.is_some_and(|b| b[..4] == 42u32.to_ne_bytes() && b[4..] == [0; 4]));
+    let slot2 = args.slot_bytes(2);
+    assert!(slot2.is_some_and(|b| b[..4] == (-1.5f32).to_ne_bytes() && b[4..] == [0; 4]));
+    assert!(args.slot_bytes(3).is_none());
+    args.clear();
+    assert!(args.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// 4. SHA-256 & PTX/CUBIN content-addressed disk cache tests
+
+fn hex32(d: [u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in d {
+        use core::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+#[test]
+fn sha256_matches_nist_fips_180_4_vectors() {
+    assert_eq!(
+        hex32(sha256(b"")),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        hex32(sha256(b"abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        hex32(sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+}
+
+#[test]
+fn cache_key_distinguishes_every_input_and_framing_boundary() {
+    let opts = vec!["--fmad=false".to_string(), "--ftz=false".to_string()];
+    let base = PtxCacheKey::compute("kernel_a", &opts, "compute_89", (12, 4), CompiledArtifactKind::Ptx);
+    assert_eq!(base.digest_hex().len(), 64);
+    assert!(base.file_name().ends_with(".ptx.rxcu"));
+
+    let diff_src = PtxCacheKey::compute("kernel_b", &opts, "compute_89", (12, 4), CompiledArtifactKind::Ptx);
+    let diff_arch = PtxCacheKey::compute("kernel_a", &opts, "compute_90", (12, 4), CompiledArtifactKind::Ptx);
+    let diff_ver = PtxCacheKey::compute("kernel_a", &opts, "compute_89", (12, 6), CompiledArtifactKind::Ptx);
+    let diff_kind = PtxCacheKey::compute("kernel_a", &opts, "compute_89", (12, 4), CompiledArtifactKind::Cubin);
+    assert!(diff_kind.file_name().ends_with(".cubin.rxcu"));
+
+    for other in [&diff_src, &diff_arch, &diff_ver, &diff_kind] {
+        assert_ne!(&base, other);
+    }
+
+    // Length-prefixed framing prevents option-boundary collisions (`["a", "bc"]` != `["ab", "c"]`).
+    let k1 = PtxCacheKey::compute("s", &["a".into(), "bc".into()], "sm_80", (12, 0), CompiledArtifactKind::Cubin);
+    let k2 = PtxCacheKey::compute("s", &["ab".into(), "c".into()], "sm_80", (12, 0), CompiledArtifactKind::Cubin);
+    assert_ne!(k1, k2);
+}
+
+#[test]
+fn cache_record_codec_rejects_every_corruption_mode() {
+    let payload = b".version 8.4\n.target sm_89\n\0";
+    let encoded = encode_entry(CompiledArtifactKind::Ptx, payload);
+    assert_eq!(encoded.len(), CACHE_HEADER_BYTES + payload.len());
+    assert_eq!(&encoded[..4], &CACHE_MAGIC);
+    assert_eq!(u32::from_le_bytes([encoded[4], encoded[5], encoded[6], encoded[7]]), CACHE_VERSION);
+
+    assert_eq!(decode_entry(&encoded), Ok((CompiledArtifactKind::Ptx, payload.to_vec())));
+
+    // Truncated header
+    assert!(matches!(decode_entry(&encoded[..CACHE_HEADER_BYTES - 1]), Err(Error::Format(_))));
+
+    // Bad magic
+    let mut bad_magic = encoded.clone();
+    bad_magic[0] ^= 0xff;
+    assert!(matches!(decode_entry(&bad_magic), Err(Error::Format(_))));
+
+    // Unsupported version
+    let mut bad_ver = encoded.clone();
+    bad_ver[4..8].copy_from_slice(&(CACHE_VERSION + 1).to_le_bytes());
+    assert!(matches!(decode_entry(&bad_ver), Err(Error::Format(_))));
+
+    // Invalid kind tag
+    let mut bad_kind = encoded.clone();
+    bad_kind[8] = 9;
+    assert!(matches!(decode_entry(&bad_kind), Err(Error::Format(_))));
+
+    // Non-zero reserved bytes
+    let mut bad_rsv = encoded.clone();
+    bad_rsv[9] = 1;
+    assert!(matches!(decode_entry(&bad_rsv), Err(Error::Format(_))));
+
+    // Truncated payload
+    assert!(matches!(decode_entry(&encoded[..encoded.len() - 1]), Err(Error::Format(_))));
+
+    // Trailing bytes
+    let mut extra = encoded.clone();
+    extra.push(0xaa);
+    assert!(matches!(decode_entry(&extra), Err(Error::Format(_))));
+
+    // Flipped payload bit (SHA-256 mismatch)
+    let mut flipped = encoded;
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0x01;
+    assert!(matches!(decode_entry(&flipped), Err(Error::Format(_))));
+}
+
+#[test]
+fn ptx_cache_roundtrip_self_heal_and_symlink_hygiene() -> crate::Result<()> {
+    let root = TmpPath::dir("rustymetal-cuda-cache", "roundtrip");
+    let cache_dir = root.join("cache");
+    let cache = PtxCache::open(&cache_dir)?;
+
+    let key = PtxCacheKey::compute(
+        "extern \"C\" __global__ void noop() {}",
+        &["--fmad=false".into()],
+        "compute_89",
+        (12, 4),
+        CompiledArtifactKind::Ptx,
+    );
+    assert_eq!(cache.get(&key)?, None);
+
+    // Mismatched kind rejected on put.
+    assert!(matches!(
+        cache.put(&key, CompiledArtifactKind::Cubin, b"elf"),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    let ptx_bytes = b".version 8.4\n.entry noop() { ret; }\0".to_vec();
+    cache.put(&key, CompiledArtifactKind::Ptx, &ptx_bytes)?;
+    // Idempotent duplicate put succeeds without leaving temp files behind.
+    cache.put(&key, CompiledArtifactKind::Ptx, &ptx_bytes)?;
+
+    let hit = cache.get(&key)?;
+    assert_eq!(
+        hit,
+        Some(CompiledArtifact {
+            kind: CompiledArtifactKind::Ptx,
+            bytes: ptx_bytes.clone(),
+            log: String::new(),
+        })
+    );
+
+    // Verify no leftover `.tmp-*` files exist.
+    let entries: Vec<_> = fs::read_dir(&cache_dir)
+        .map_err(|e| Error::Io(e.to_string()))?
+        .filter_map(core::result::Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec![key.file_name()]);
+
+    // `load_or_compile`: hit avoids compiler; corrupted entry triggers self-healing recompile.
+    let mut compiles = 0usize;
+    let from_hit = cache.load_or_compile(&key, || {
+        compiles += 1;
+        Ok(CompiledArtifact { kind: CompiledArtifactKind::Ptx, bytes: b"fresh".to_vec(), log: String::new() })
+    })?;
+    assert_eq!(compiles, 0);
+    assert_eq!(from_hit.bytes, ptx_bytes);
+
+    // Corrupt on-disk entry; direct `get` reports Error::Format, `load_or_compile` heals it.
+    fs::write(cache_dir.join(key.file_name()), b"corrupt")
+        .map_err(|e| Error::Io(e.to_string()))?;
+    assert!(matches!(cache.get(&key), Err(Error::Format(_))));
+    let healed = cache.load_or_compile(&key, || {
+        compiles += 1;
+        Ok(CompiledArtifact { kind: CompiledArtifactKind::Ptx, bytes: b"healed\0".to_vec(), log: String::new() })
+    })?;
+    assert_eq!(compiles, 1);
+    assert_eq!(healed.bytes, b"healed\0");
+    assert_eq!(cache.get(&key)?.map(|a| a.bytes), Some(b"healed\0".to_vec()));
+
+    // Symlink cache directory is refused.
+    let sym_dir = root.join("sym-cache");
+    symlink(&cache_dir, &sym_dir).map_err(|e| Error::Io(e.to_string()))?;
+    assert!(matches!(PtxCache::open(&sym_dir), Err(Error::Io(_))));
+
+    // Empty path is refused.
+    assert!(matches!(PtxCache::open(""), Err(Error::InvalidArgument(_))));
+
+    // Symlink cache entry file is refused via O_NOFOLLOW.
+    let key2 = PtxCacheKey::compute("other", &[], "sm_90", (12, 4), CompiledArtifactKind::Cubin);
+    let target_file = root.join("outside.bin");
+    fs::write(&target_file, encode_entry(CompiledArtifactKind::Cubin, b"x"))
+        .map_err(|e| Error::Io(e.to_string()))?;
+    symlink(&target_file, cache_dir.join(key2.file_name()))
+        .map_err(|e| Error::Io(e.to_string()))?;
+    assert!(matches!(cache.get(&key2), Err(Error::Io(_))));
+
+    Ok(())
+}
