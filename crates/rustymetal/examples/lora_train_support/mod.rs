@@ -631,7 +631,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         if depth_passed && completed_steps < end_step {
             ckpt.save_to_out(&trainer, &model, next, completed_steps, SaveReason::PeriodicStep, &memory)?;
         } else if !depth_passed && periodic_cfg.should_save(completed_steps, end_step) {
-            let _ = ckpt.save_periodic(&trainer, &model, next, completed_steps, &memory)?;
+            let _ = ckpt.save_periodic(&trainer, &model, next, completed_steps, depth_guard.as_ref(), &memory)?;
         }
     }
     let run_steps = completed_steps.saturating_sub(start_step);

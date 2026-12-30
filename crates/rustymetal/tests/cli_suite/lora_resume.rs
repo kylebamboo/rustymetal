@@ -453,17 +453,25 @@ fn cli_matrix_periodic_checkpoint_preload_refusals() {
     let latest_dir_out = work.join("latest_dir_out");
     std::fs::create_dir_all(latest_dir_out.join("checkpoints").join("latest.json")).unwrap();
 
-    let dest_cases: &[(&std::path::Path, &str)] = &[
-        (&out_sym, "unsafe directory or symlink"),
-        (&out_file, "unsafe directory or symlink"),
-        (&ckpt_sym_out, "unsafe directory or symlink"),
-        (&ckpt_file_out, "unsafe directory or symlink"),
-        (&latest_sym_out, "unsafe file or symlink"),
-        (&latest_dir_out, "unsafe file or symlink"),
+    let out_sym_slash = format!("{}/", out_sym.display());
+    let out_sym_dot = format!("{}/.", out_sym.display());
+    let out_sym_multi = format!("{}///", out_sym.display());
+    let out_sym_dotdot = format!("{}/./.", out_sym.display());
+
+    let dest_cases: &[(&str, &str)] = &[
+        (out_sym.to_str().unwrap(), "unsafe directory or symlink"),
+        (&out_sym_slash, "unsafe directory or symlink"),
+        (&out_sym_dot, "unsafe directory or symlink"),
+        (&out_sym_multi, "unsafe directory or symlink"),
+        (&out_sym_dotdot, "unsafe directory or symlink"),
+        (out_file.to_str().unwrap(), "unsafe directory or symlink"),
+        (ckpt_sym_out.to_str().unwrap(), "unsafe directory or symlink"),
+        (ckpt_file_out.to_str().unwrap(), "unsafe directory or symlink"),
+        (latest_sym_out.to_str().unwrap(), "unsafe file or symlink"),
+        (latest_dir_out.to_str().unwrap(), "unsafe file or symlink"),
     ];
     for cmd in ["lora-train", "dpo-train"] {
-        for &(bad_out, needle) in dest_cases {
-            let bs = bad_out.to_str().unwrap();
+        for &(bs, needle) in dest_cases {
             let bs_eq = format!("--out={bs}");
             for args in [
                 vec![cmd, "--save-every", "2", "--out", bs, MISSING],
@@ -479,5 +487,48 @@ fn cli_matrix_periodic_checkpoint_preload_refusals() {
         let (code, _, _) = run_code(&[cmd, "--save-every=2", "--out", untouched.to_str().unwrap(), MISSING]);
         assert_ne!(code, Some(0));
         assert!(!untouched.exists(), "{cmd} pre-load check must not create nonexistent --out");
+    }
+
+    // 3. Save-time symlink refusal on `<symlink>/` and `<symlink>/.` (victim untouched),
+    //    AND acceptance of a real directory with trailing `/` and `/.` (pre-load + save-time).
+    for sym_spelling in [&out_sym_slash, &out_sym_dot] {
+        let err = rustymetal::lora::checkpoint::write_atomic_file_checked(
+            std::path::Path::new(sym_spelling),
+            "probe.json",
+            b"{}\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unsafe directory or symlink"),
+            "save-time write_atomic_file_checked({sym_spelling}): {err}"
+        );
+        assert!(!victim.join("probe.json").exists(), "save-time check followed symlink {sym_spelling}");
+    }
+
+    let real_dir = work.join("real_out_dir");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    for suffix in ["/", "/."] {
+        let real_str = format!("{}{suffix}", real_dir.display());
+        let real_eq = format!("--out={real_str}");
+        for cmd in ["lora-train", "dpo-train"] {
+            for args in [
+                vec![cmd, "--save-every", "2", "--out", &real_str, MISSING],
+                vec![cmd, "--save-every=2", &real_eq, MISSING],
+            ] {
+                let (code, _, err) = run_code(&args);
+                assert_ne!(code, Some(2), "{args:?}: real dir should pass preload check, got exit 2: {err}");
+                assert!(
+                    !err.contains("unsafe directory or symlink"),
+                    "{args:?}: real dir triggered unsafe-dir refusal: {err}"
+                );
+            }
+        }
+        rustymetal::lora::checkpoint::write_atomic_file_checked(
+            std::path::Path::new(&real_str),
+            "real_ok.json",
+            b"{}\n",
+        )
+        .unwrap();
+        assert!(real_dir.join("real_ok.json").is_file());
     }
 }

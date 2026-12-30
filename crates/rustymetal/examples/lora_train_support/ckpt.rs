@@ -1,6 +1,7 @@
 //! Checkpoint save orchestration for `lora-train` (final/yield `<out>/` saves and crash-safe
 //! periodic `<out>/checkpoints/step-DDDDDD/` snapshots).
 
+use super::loop_guard::{LOOP_DEPTH_REF_FILE, LoopDepthGuard};
 use super::memory_trace::TrainingMemoryTrace;
 use rustymetal::lora::LoraTrainer;
 use rustymetal::lora::checkpoint::{
@@ -90,17 +91,25 @@ impl LoraCheckpointCtx<'_> {
         model: &LlamaModel,
         cur_next: usize,
         completed: usize,
+        depth_guard: Option<&LoopDepthGuard>,
         memory: &TrainingMemoryTrace,
     ) -> Result<PeriodicSaveResult> {
         memory.training("checkpoint_save", completed, None);
         let meta = self.build_meta(cur_next)?;
+        let extra: &[&str] = if depth_guard.is_some() { &[LOOP_DEPTH_REF_FILE] } else { &[] };
         let res = save_periodic_checkpoint(
             self.out,
             completed as u64,
             self.schedule.total_steps as u64,
             self.periodic_cfg.keep_last_checkpoints,
-            &[],
-            |staged_dir| trainer.save_checkpoint_with_reason(staged_dir, model, &meta, Some(SaveReason::PeriodicStep)),
+            extra,
+            |staged_dir| {
+                trainer.save_checkpoint_with_reason(staged_dir, model, &meta, Some(SaveReason::PeriodicStep))?;
+                if let Some(guard) = depth_guard {
+                    guard.persist_baseline_to(staged_dir)?;
+                }
+                Ok(())
+            },
         )?;
         memory.training("checkpoint_saved", completed, None);
         eprintln!(

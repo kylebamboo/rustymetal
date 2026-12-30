@@ -132,24 +132,32 @@ impl LoopDepthGuard {
         let ref_nlls = if let Some(r) = &cfg.ref_nlls {
             Some(r.clone())
         } else if let Some(rdir) = resume_dir {
-            let mut search_dirs: Vec<&Path> = vec![out_dir];
-            if rdir != out_dir {
-                search_dirs.push(rdir);
-            }
-            if let Some(root) = periodic_parent_root(rdir)
-                && !search_dirs.contains(&root)
-            {
-                search_dirs.push(root);
-            }
-            let mut found = None;
-            for &dir in &search_dirs {
-                if let Some(b) = load_baseline_from_ref_file(dir, num_passes)? {
-                    found = Some(b);
-                    break;
+            let mut found = load_baseline_from_ref_file(rdir, num_passes)?;
+            let mut search_dirs: Vec<&Path> = vec![rdir];
+            if found.is_none() {
+                let mut fallbacks: Vec<&Path> = vec![out_dir];
+                if rdir != out_dir {
+                    fallbacks.push(rdir);
                 }
-                if let Some(b) = load_baseline_from_history(dir, num_passes)? {
-                    found = Some(b);
-                    break;
+                if let Some(root) = periodic_parent_root(rdir)
+                    && !fallbacks.contains(&root)
+                {
+                    fallbacks.push(root);
+                }
+                for &dir in &fallbacks {
+                    if !search_dirs.contains(&dir) {
+                        search_dirs.push(dir);
+                    }
+                    if dir != rdir
+                        && let Some(b) = load_baseline_from_ref_file(dir, num_passes)?
+                    {
+                        found = Some(b);
+                        break;
+                    }
+                    if let Some(b) = load_baseline_from_history(dir, num_passes)? {
+                        found = Some(b);
+                        break;
+                    }
                 }
             }
             if found.is_none() && start_step > 0 {
@@ -170,9 +178,9 @@ impl LoopDepthGuard {
     }
 
     /// Atomically persist the active baseline (`ref_nlls` + exact `ref_nlls_bits`) to
-    /// `<out_dir>/loop_depth_ref.json` so multi-hop forks remain self-contained without adding
-    /// synthetic lines to `loop_depth_history.jsonl`.
-    pub fn persist_baseline(&self) -> Result<()> {
+    /// `<dir>/loop_depth_ref.json` so periodic snapshots and multi-hop forks remain self-contained
+    /// without adding synthetic lines to `loop_depth_history.jsonl`.
+    pub fn persist_baseline_to(&self, dir: &Path) -> Result<()> {
         let Some(ref_nlls) = &self.ref_nlls else {
             return Ok(());
         };
@@ -184,7 +192,12 @@ impl LoopDepthGuard {
             fmt_f32_array(ref_nlls),
             fmt_u32_array(ref_nlls),
         );
-        write_atomic_file_checked(&self.out_dir, LOOP_DEPTH_REF_FILE, body.as_bytes())
+        write_atomic_file_checked(dir, LOOP_DEPTH_REF_FILE, body.as_bytes())
+    }
+
+    /// Atomically persist the active baseline to `<out_dir>/loop_depth_ref.json`.
+    pub fn persist_baseline(&self) -> Result<()> {
+        self.persist_baseline_to(&self.out_dir)
     }
 
     pub fn should_eval(&self, completed_steps: usize) -> bool {
@@ -209,9 +222,6 @@ impl LoopDepthGuard {
             Some(r) => r.clone(),
             None => { self.ref_nlls = Some(cur.clone()); cur.clone() }
         };
-        if newly_established || step == 0 {
-            self.persist_baseline()?;
-        }
         let mut reasons = Vec::new();
         if let Some((i, &v)) = cur.iter().enumerate().find(|(_, v)| !v.is_finite()) {
             reasons.push(format!("non-finite NLL at pass {}: {v}", i + 1));
@@ -238,6 +248,9 @@ impl LoopDepthGuard {
         let passed = reasons.is_empty();
         let rep = LoopDepthReport { step, nlls: cur, ref_nlls, max_early_drift, final_gain, new_inversions, passed, reasons };
         self.append_history(&rep)?;
+        if rep.passed && (newly_established || step == 0) {
+            self.persist_baseline()?;
+        }
         if !rep.passed { self.write_abort_atomic(&rep)?; }
         Ok(rep)
     }

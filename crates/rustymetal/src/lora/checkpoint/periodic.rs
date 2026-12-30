@@ -3,7 +3,7 @@
 
 use super::fs::{
     MAX_JSON_BYTES, ensure_safe_existing_dir, ensure_safe_output_dir, io_err,
-    read_capped_regular_file, same_file, sync_dir, unsafe_dir, unsafe_file,
+    normalize_lexical_path, read_capped_regular_file, same_file, sync_dir, unsafe_dir, unsafe_file,
     validate_single_filename, write_atomic_file_checked,
 };
 use super::schema::SaveReason;
@@ -58,7 +58,8 @@ impl PeriodicCheckpointConfig {
     /// verifies non-symlink and expected directory/file type, failing closed with
     /// [`Error::InvalidArgument`].
     pub fn validate_destination_preload(out_dir: &Path) -> Result<()> {
-        match std::fs::symlink_metadata(out_dir) {
+        let out_dir = normalize_lexical_path(out_dir);
+        match std::fs::symlink_metadata(&out_dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => {
                 return Err(Error::InvalidArgument(format!(
@@ -68,7 +69,7 @@ impl PeriodicCheckpointConfig {
             }
             Ok(md) => {
                 if md.file_type().is_symlink() || !md.is_dir() {
-                    return Err(unsafe_dir(out_dir));
+                    return Err(unsafe_dir(&out_dir));
                 }
             }
         }
@@ -229,19 +230,21 @@ impl LatestCheckpoint {
 
 /// Atomically write `<out_dir>/checkpoints/latest.json` via `crate::json` + `O_NOFOLLOW` staging.
 pub fn write_latest_checkpoint(out_dir: &Path, latest: &LatestCheckpoint) -> Result<()> {
-    ensure_safe_output_dir(out_dir)?;
+    let out_dir = normalize_lexical_path(out_dir);
+    ensure_safe_output_dir(&out_dir)?;
     let checkpoints_dir = out_dir.join(CHECKPOINTS_DIR);
     let existed = std::fs::symlink_metadata(&checkpoints_dir).is_ok();
     ensure_safe_output_dir(&checkpoints_dir)?;
     if !existed {
-        sync_dir(out_dir)?;
+        sync_dir(&out_dir)?;
     }
     write_atomic_file_checked(&checkpoints_dir, LATEST_CHECKPOINT_FILE, latest.to_json().as_bytes())
 }
 
 /// Safely read and validate `<out_dir>/checkpoints/latest.json`.
 pub fn read_latest_checkpoint(out_dir: &Path) -> Result<LatestCheckpoint> {
-    ensure_safe_existing_dir(out_dir)?;
+    let out_dir = normalize_lexical_path(out_dir);
+    ensure_safe_existing_dir(&out_dir)?;
     let checkpoints_dir = out_dir.join(CHECKPOINTS_DIR);
     ensure_safe_existing_dir(&checkpoints_dir)?;
     let path = checkpoints_dir.join(LATEST_CHECKPOINT_FILE);
@@ -400,12 +403,13 @@ where
     for &extra in extra_required_files {
         validate_single_filename(extra)?;
     }
-    ensure_safe_output_dir(out_dir)?;
+    let out_dir = normalize_lexical_path(out_dir);
+    ensure_safe_output_dir(&out_dir)?;
     let checkpoints_dir = out_dir.join(CHECKPOINTS_DIR);
     let checkpoints_existed = std::fs::symlink_metadata(&checkpoints_dir).is_ok();
     ensure_safe_output_dir(&checkpoints_dir)?;
     if !checkpoints_existed {
-        sync_dir(out_dir)?;
+        sync_dir(&out_dir)?;
     }
 
     let mut staged = StagedDirGuard::create(&checkpoints_dir, completed_steps)?;
@@ -499,7 +503,7 @@ where
         path: format!("{CHECKPOINTS_DIR}/{step_name}"),
         save_reason: SaveReason::PeriodicStep,
     };
-    write_latest_checkpoint(out_dir, &latest)?;
+    write_latest_checkpoint(&out_dir, &latest)?;
 
     let pruned_steps = if let Some(keep) = keep_last {
         prune_old_checkpoints(&checkpoints_dir, keep, completed_steps)?
@@ -516,10 +520,11 @@ pub fn prune_old_checkpoints(checkpoints_dir: &Path, keep_last: usize, protected
     if keep_last == 0 {
         return Err(Error::InvalidArgument("--keep-last-checkpoints must be >= 1".into()));
     }
-    ensure_safe_existing_dir(checkpoints_dir)?;
+    let checkpoints_dir = normalize_lexical_path(checkpoints_dir);
+    ensure_safe_existing_dir(&checkpoints_dir)?;
     let mut canonical: Vec<(u64, PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(checkpoints_dir).map_err(|e| io_err(checkpoints_dir, e))? {
-        let entry = entry.map_err(|e| io_err(checkpoints_dir, e))?;
+    for entry in std::fs::read_dir(&checkpoints_dir).map_err(|e| io_err(&checkpoints_dir, e))? {
+        let entry = entry.map_err(|e| io_err(&checkpoints_dir, e))?;
         let fname = entry.file_name();
         let Some(name) = fname.to_str() else {
             continue;
@@ -556,7 +561,7 @@ pub fn prune_old_checkpoints(checkpoints_dir: &Path, keep_last: usize, protected
         to_remove -= 1;
     }
     if !pruned.is_empty() {
-        sync_dir(checkpoints_dir)?;
+        sync_dir(&checkpoints_dir)?;
     }
     Ok(pruned)
 }

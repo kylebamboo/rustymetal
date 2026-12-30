@@ -34,24 +34,33 @@ pub(super) fn io_err(path: &Path, e: std::io::Error) -> Error {
     Error::Io(format!("{}: {e}", path.display()))
 }
 
+/// Lexically normalize a directory path by stripping redundant trailing `/` and non-leading `.`
+/// segments while preserving `..`, leading `.`, and `/`, so POSIX `lstat` / `O_NOFOLLOW` inspect
+/// the final component itself instead of traversing a symlinked directory via trailing `/` or `/.`.
+pub(super) fn normalize_lexical_path(path: &Path) -> PathBuf {
+    PathBuf::from_iter(path.components())
+}
+
 /// Open an existing real directory (`O_NOFOLLOW`, verified `is_dir()`) and call `sync_all()`.
 pub(super) fn sync_dir(dir: &Path) -> Result<()> {
-    ensure_safe_existing_dir(dir)?;
-    let dir_fd = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(dir).map_err(|e| {
-        if e.raw_os_error() == Some(ERRNO_ELOOP) { unsafe_dir(dir) } else { io_err(dir, e) }
+    let dir = normalize_lexical_path(dir);
+    ensure_safe_existing_dir(&dir)?;
+    let dir_fd = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(&dir).map_err(|e| {
+        if e.raw_os_error() == Some(ERRNO_ELOOP) { unsafe_dir(&dir) } else { io_err(&dir, e) }
     })?;
-    let fmd = dir_fd.metadata().map_err(|e| io_err(dir, e))?;
+    let fmd = dir_fd.metadata().map_err(|e| io_err(&dir, e))?;
     if !fmd.is_dir() {
-        return Err(unsafe_dir(dir));
+        return Err(unsafe_dir(&dir));
     }
-    dir_fd.sync_all().map_err(|e| io_err(dir, e))
+    dir_fd.sync_all().map_err(|e| io_err(&dir, e))
 }
 
 /// Verify an existing directory is a real directory (not a symlink or non-directory).
 pub(super) fn ensure_safe_existing_dir(dir: &Path) -> Result<()> {
-    let md = std::fs::symlink_metadata(dir).map_err(|e| io_err(dir, e))?;
+    let dir = normalize_lexical_path(dir);
+    let md = std::fs::symlink_metadata(&dir).map_err(|e| io_err(&dir, e))?;
     if md.file_type().is_symlink() || !md.is_dir() {
-        return Err(unsafe_dir(dir));
+        return Err(unsafe_dir(&dir));
     }
     Ok(())
 }
@@ -81,18 +90,19 @@ pub(super) fn check_required_files(dir: &Path) -> Result<()> {
 
 /// Ensure an output directory exists and is a real directory (never following a symlinked target).
 pub(super) fn ensure_safe_output_dir(dir: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(dir) {
+    let dir = normalize_lexical_path(dir);
+    match std::fs::symlink_metadata(&dir) {
         Ok(md) => {
             if md.file_type().is_symlink() || !md.is_dir() {
-                return Err(unsafe_dir(dir));
+                return Err(unsafe_dir(&dir));
             }
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(dir).map_err(|ce| io_err(dir, ce))?;
-            ensure_safe_existing_dir(dir)
+            std::fs::create_dir_all(&dir).map_err(|ce| io_err(&dir, ce))?;
+            ensure_safe_existing_dir(&dir)
         }
-        Err(e) => Err(io_err(dir, e)),
+        Err(e) => Err(io_err(&dir, e)),
     }
 }
 
@@ -378,23 +388,25 @@ pub(super) fn validate_single_filename(name: &str) -> Result<()> {
 /// ownership verification, `sync_all()`, atomic rename, and parent directory `sync_all()`.
 pub fn write_atomic_file_checked(dir: &Path, filename: &str, bytes: &[u8]) -> Result<()> {
     validate_single_filename(filename)?;
-    ensure_safe_output_dir(dir)?;
-    let mut staged = StagedGuard::create(dir, filename)?;
+    let dir = normalize_lexical_path(dir);
+    ensure_safe_output_dir(&dir)?;
+    let mut staged = StagedGuard::create(&dir, filename)?;
     let _ = staged.write_bytes_and_sync(bytes)?;
-    commit_staged_files(dir, vec![staged])
+    commit_staged_files(&dir, vec![staged])
 }
 
 /// Streaming, zero-`unsafe`, `O_NOFOLLOW` atomic 2-file PEFT save (`adapter_model.safetensors`
 /// -> `adapter_config.json` -> `dir.sync_all()`), safe for `--init-adapter DIR --out DIR`.
 pub fn save_peft_atomic(dir: &Path, adapter: &LoraAdapter, peft_experts: bool) -> Result<()> {
-    ensure_safe_output_dir(dir)?;
+    let dir = normalize_lexical_path(dir);
+    ensure_safe_output_dir(&dir)?;
     let (peft_tensors, cfg_text) = adapter.peft_tensors_and_config(peft_experts)?;
-    let mut staged_model = StagedGuard::create(dir, WEIGHTS_FILE)?;
+    let mut staged_model = StagedGuard::create(&dir, WEIGHTS_FILE)?;
     let peft_refs: Vec<(&str, &Array)> = peft_tensors.iter().map(|(n, a)| (n.as_str(), a)).collect();
     let _ = staged_model.write_safetensors_and_sync(&peft_refs, &[("format", "pt")])?;
-    let mut staged_cfg = StagedGuard::create(dir, CONFIG_FILE)?;
+    let mut staged_cfg = StagedGuard::create(&dir, CONFIG_FILE)?;
     let _ = staged_cfg.write_bytes_and_sync(cfg_text.as_bytes())?;
-    commit_staged_files(dir, vec![staged_model, staged_cfg])
+    commit_staged_files(&dir, vec![staged_model, staged_cfg])
 }
 
 struct HashingBufWriter {

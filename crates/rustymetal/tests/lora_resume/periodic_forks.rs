@@ -222,6 +222,8 @@ fn t8_loop_depth_guard_periodic_multihop_exact_bits_and_fail_closed() {
 
     let dir_b = tmp.join("run_b");
     let step2_a = dir_a.join(CHECKPOINTS_DIR).join("step-000002");
+    assert!(step2_a.join("loop_depth_ref.json").is_file(), "periodic snapshot must stage loop_depth_ref.json");
+    assert_eq!(read_ref_bits(&step2_a.join("loop_depth_ref.json")), ref_bits_a);
     let (cb, _, lb) = run_cmd(&[
         "lora-train", "--cpu", "--raw", "--skip-preflight", "--resume", step2_a.to_str().unwrap(),
         "--save-every=2", "--loop-depth-eval-jsonl", ds, "--loop-depth-eval-every=3",
@@ -323,12 +325,75 @@ fn t8_loop_depth_guard_periodic_multihop_exact_bits_and_fail_closed() {
     assert_eq!(read_ref_bits(&dir_ab_b.join("loop_depth_ref.json")), ab_ref_bits);
     assert_eq!(find_history_entry(&dir_ab_b.join("loop_depth_history.jsonl"), 3), ab_a_step3);
 
-    // 4. Fail-closed `exit 2` when resuming step > 0 with no `loop_depth_ref.json` or
+    // 4. Reused `--out` rejected step-0 rerun AND passing shortened rerun must NOT corrupt a
+    //    retained periodic snapshot's baseline:
+    //    (a) A rerun into `dir_a` with a different explicit `--loop-depth-ref` that aborts at
+    //        step 0 must NOT overwrite `dir_a/loop_depth_ref.json`; forking `step2_a` into fresh
+    //        `B` without `--loop-depth-ref` recovers `A`'s original `ref_nlls_bits` and guard decision.
+    //    (b) Even after a passing shortened rerun into `dir_a` updates `dir_a/loop_depth_ref.json`,
+    //        forking retained `step2_a` still prefers snapshot-local `step2_a/loop_depth_ref.json`.
+    let alt_ref_vals: Vec<f32> = (0..ref_bits_a.len()).map(|i| ((i + 1) as f32) * 100.0).collect();
+    let alt_ref_str = alt_ref_vals.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(",");
+    let alt_ref_bits: Vec<u32> = alt_ref_vals.iter().map(|v| v.to_bits()).collect();
+    assert_ne!(alt_ref_bits, ref_bits_a);
+    let (crej, _, lrej) = run_cmd(&[
+        "lora-train", "--cpu", "--raw", "--skip-preflight", "--steps=6",
+        "--rank=2", "--alpha=4", "--lr=1e-4", "--seed=9",
+        "--loop-depth-eval-jsonl", ds, "--loop-depth-eval-every=3",
+        "--loop-depth-ref", &alt_ref_str,
+        "--loop-depth-max-drift=0.0001", "--loop-depth-min-final-gain=-100.0",
+        "--data", ds, "--out", dir_a.to_str().unwrap(), gs,
+    ]);
+    assert_ne!(crej, Some(0), "expected step-0 abort on mismatched --loop-depth-ref: {lrej}");
+    assert!(lrej.contains("loop-depth guard aborted at step 0"), "{lrej}");
+    assert_eq!(
+        read_ref_bits(&dir_a.join("loop_depth_ref.json")),
+        ref_bits_a,
+        "rejected step-0 rerun must not overwrite <out>/loop_depth_ref.json"
+    );
+    let dir_b_after_rej = tmp.join("run_b_after_rejected_rerun");
+    let (cbr, _, lbr) = run_cmd(&[
+        "lora-train", "--cpu", "--raw", "--skip-preflight", "--resume", step2_a.to_str().unwrap(),
+        "--loop-depth-eval-jsonl", ds, "--loop-depth-eval-every=3",
+        "--loop-depth-max-drift=10.0", "--loop-depth-min-final-gain=-100.0",
+        "--data", ds, "--out", dir_b_after_rej.to_str().unwrap(), gs,
+    ]);
+    assert_eq!(cbr, Some(0), "fork after rejected rerun failed: {lbr}");
+    assert_eq!(read_ref_bits(&dir_b_after_rej.join("loop_depth_ref.json")), ref_bits_a);
+    assert_eq!(find_history_entry(&dir_b_after_rej.join("loop_depth_history.jsonl"), 3), a_step3);
+    assert_eq!(find_history_entry(&dir_b_after_rej.join("loop_depth_history.jsonl"), 6), a_step6);
+
+    let (cshort, _, lshort) = run_cmd(&[
+        "lora-train", "--cpu", "--raw", "--skip-preflight", "--steps=1",
+        "--rank=2", "--alpha=4", "--lr=1e-4", "--seed=9",
+        "--loop-depth-eval-jsonl", ds, "--loop-depth-eval-every=3",
+        "--loop-depth-ref", &alt_ref_str,
+        "--loop-depth-max-drift=1000.0", "--loop-depth-min-final-gain=-100.0",
+        "--data", ds, "--out", dir_a.to_str().unwrap(), gs,
+    ]);
+    assert_eq!(cshort, Some(0), "shortened passing rerun in dir_a failed: {lshort}");
+    assert_eq!(read_ref_bits(&dir_a.join("loop_depth_ref.json")), alt_ref_bits);
+    let dir_b_snap = tmp.join("run_b_snapshot_local");
+    let (cbs, _, lbs) = run_cmd(&[
+        "lora-train", "--cpu", "--raw", "--skip-preflight", "--resume", step2_a.to_str().unwrap(),
+        "--loop-depth-eval-jsonl", ds, "--loop-depth-eval-every=3",
+        "--loop-depth-max-drift=10.0", "--loop-depth-min-final-gain=-100.0",
+        "--data", ds, "--out", dir_b_snap.to_str().unwrap(), gs,
+    ]);
+    assert_eq!(cbs, Some(0), "fork preferring snapshot-local loop_depth_ref.json failed: {lbs}");
+    assert_eq!(read_ref_bits(&dir_b_snap.join("loop_depth_ref.json")), ref_bits_a);
+    assert_eq!(find_history_entry(&dir_b_snap.join("loop_depth_history.jsonl"), 3), a_step3);
+    assert_eq!(find_history_entry(&dir_b_snap.join("loop_depth_history.jsonl"), 6), a_step6);
+
+    // 5. Fail-closed `exit 2` when resuming step > 0 with no `loop_depth_ref.json` or
     //    `loop_depth_history.jsonl` anywhere in search path and no `--loop-depth-ref`.
     let isolated = tmp.join("isolated_step2");
     std::fs::create_dir_all(&isolated).unwrap();
     for entry in std::fs::read_dir(&step2_a).unwrap() {
         let p = entry.unwrap().path();
+        if p.file_name().and_then(|n| n.to_str()) == Some("loop_depth_ref.json") {
+            continue;
+        }
         std::fs::copy(&p, isolated.join(p.file_name().unwrap())).unwrap();
     }
     let dir_missing = tmp.join("missing_baseline_out");

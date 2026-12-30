@@ -181,22 +181,25 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     (`exit 2`, never recomputing `AttachedInitAdapter` from mid-training step-`k` weights).
   - For `lora-train --resume` with `--loop-depth-eval-jsonl`, `LoopDepthGuard` persists exact
     `f32::to_bits()` baseline NLLs (`"ref_nlls_bits"` alongside `"ref_nlls"`) atomically in
-    `<out>/loop_depth_ref.json` (and additively in `loop_depth_history.jsonl`) before publishing
-    any checkpoint. On `--resume` without `--loop-depth-ref`, it searches `loop_depth_ref.json`
-    then `loop_depth_history.jsonl` (preferring `"ref_nlls_bits"` with legacy `"ref_nlls"`
-    fallback) across (1) `--out`, (2) `--resume`, and (3) `<root>` when `--resume` is
-    `<root>/checkpoints/step-DDDDDD`. If `start_step > 0` and no baseline is found, it fails
-    closed (`exit 2`, instructing the caller to pass `--loop-depth-ref <k1,k2,...>`) rather than
-    silently rebasing at the first post-resume probe.
+    `<out>/loop_depth_ref.json` (only after step-0 passes, never overwriting on a rejected step-0
+    rerun) and stages a snapshot-local `loop_depth_ref.json` inside each guarded periodic snapshot
+    (as well as additively in `loop_depth_history.jsonl`). On `--resume` without `--loop-depth-ref`,
+    it prefers snapshot-local `<resume>/loop_depth_ref.json` FIRST before legacy fallbacks across
+    `--out`, `<resume>/loop_depth_history.jsonl`, and `<root>` when `--resume` is
+    `<root>/checkpoints/step-DDDDDD` (preferring `"ref_nlls_bits"` with legacy `"ref_nlls"` fallback).
+    If `start_step > 0` and no baseline is found, it fails closed (`exit 2`, instructing the caller
+    to pass `--loop-depth-ref <k1,k2,...>`) rather than silently rebasing at the first post-resume probe.
 - **In-process periodic checkpointing (`--save-every N`, `--keep-last-checkpoints K`):**
   - Pre-load fail-closed `exit 2` validation in both `lora-train` and `dpo-train`:
     `--save-every 0` (`invalid argument: --save-every must be >= 1`), `--keep-last-checkpoints 0`
     (`invalid argument: --keep-last-checkpoints must be >= 1`), `--keep-last-checkpoints K`
     without `--save-every` (`invalid argument: --keep-last-checkpoints requires --save-every`),
     and read-only `PeriodicCheckpointConfig::validate_destination_preload(&out)` (when periodic
-    is enabled and not `--preflight-only`, verifying non-symlink & expected dir/file type for any
-    already-existing `<out>`, `<out>/checkpoints`, and `<out>/checkpoints/latest.json` before
-    loading weights). Auto-implies `--save-trainer-state` (`save_trainer_state |= save_every.is_some()`).
+    is enabled and not `--preflight-only`, lexically normalizing trailing `/` and `/.` before
+    verifying non-symlink & expected dir/file type for any already-existing `<out>`,
+    `<out>/checkpoints`, and `<out>/checkpoints/latest.json` before loading weights; save-time
+    directory checks apply the same lexical normalization). Auto-implies `--save-trainer-state`
+    (`save_trainer_state |= save_every.is_some()`).
   - Periodic snapshots fire strictly at completed optimizer step boundaries when
     `completed_steps % N == 0 && completed_steps < end_step` and neither `LoopDepthGuard` nor
     `YieldController` already saved/yielded at `completed_steps` (zero double-saves, zero base

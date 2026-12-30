@@ -548,15 +548,15 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
                 && cache_path != out_auto_cache
                 && out_auto_cache.symlink_metadata().is_err()
             {
-                let out_path = Path::new(&out);
-                if let Ok(md) = std::fs::symlink_metadata(out_path)
+                let out_path = PathBuf::from_iter(Path::new(&out).components());
+                if let Ok(md) = std::fs::symlink_metadata(&out_path)
                     && (md.file_type().is_symlink() || !md.is_dir())
                 {
                     return Err(Error::InvalidArgument(format!(
                         "dpo-train: REFUSED: unsafe directory or symlink at '{out}'"
                     )));
                 }
-                std::fs::create_dir_all(out_path).map_err(|e| Error::Io(format!("{out}: {e}")))?;
+                std::fs::create_dir_all(&out_path).map_err(|e| Error::Io(format!("{out}: {e}")))?;
                 save_ref_cache_atomic(&out_auto_cache, &rw, &rl, &key, device)?;
             }
             (rw, rl)
