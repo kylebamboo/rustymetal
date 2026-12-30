@@ -381,17 +381,40 @@ pub fn validate_paged_kv_startup_cli(
     }
 }
 
+pub(super) fn load_router_config_cli(path: &std::path::Path) -> rustymetal::Result<rustymetal::serve::LoadedRouterFile> {
+    match rustymetal::serve::load_router_config_file(path) {
+        Ok(loaded) => Ok(loaded),
+        Err(
+            rustymetal::Error::InvalidArgument(m)
+            | rustymetal::Error::Unsupported(m)
+            | rustymetal::Error::Format(m),
+        ) => {
+            eprintln!("{m}");
+            std::process::exit(2);
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn precheck_paged_admission(
     path: &std::path::Path,
     device: rustymetal::Device,
     cfg: &rustymetal::serve::ServeConfig,
+    exact_t2: bool,
+    explicit_attn: Option<rustymetal::AttnImpl>,
     f32_residual: bool,
     offload: &rustymetal::offload::OffloadOptions,
     slots_auto: bool,
 ) -> rustymetal::Result<()> {
+    let exec_mode = if device == rustymetal::Device::Cpu || exact_t2 {
+        rustymetal::ExecMode::Exact
+    } else {
+        rustymetal::ExecMode::Fast
+    };
     rustymetal::serve::admission::precheck_nemotron_paged(path, device, cfg, offload, slots_auto)?;
     if let Err(err) = rustymetal::serve::admission::precheck_muse_paged(
-        path, device, cfg, f32_residual, offload, slots_auto,
+        path, device, cfg, exec_mode, explicit_attn, f32_residual, offload, slots_auto,
     ) {
         match err {
             rustymetal::Error::InvalidArgument(msg)

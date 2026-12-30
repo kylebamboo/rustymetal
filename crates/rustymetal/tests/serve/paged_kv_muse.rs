@@ -578,4 +578,50 @@ fn muse_paged_startup_refuses_before_weights_cli_and_router_config() {
             assert_eq!(stderr, want, "--models-config {name}: stderr mismatch");
         }
     }
+
+    // 2-entry cumulative Muse preload case in `--models-config`: each entry fits individually
+    // under `memory_budget`, while their sum exceeds it and exits `2` before binding.
+    let single_total: u64 = {
+        let cfg_p = dir.join("low_budget.json");
+        let (_, stderr) = run(&["serve", "--models-config", cfg_p.to_str().unwrap()]);
+        stderr
+            .strip_prefix("--paged-kv: working set requires ")
+            .and_then(|s| s.split(" bytes, ").next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("expected single working-set byte count in stderr={stderr:?}"))
+    };
+    let cum_budget = single_total + single_total / 2;
+    assert!(cum_budget > single_total && cum_budget < single_total * 2);
+    let path_json = json::Json::String(ok_hdr.clone()).to_json();
+    let one_fit_cfg = dir.join("cum_one_fits.json");
+    std::fs::write(
+        &one_fit_cfg,
+        format!(
+            r#"{{"memory_budget":"{cum_budget}","models":[{{"alias":"mu1","path":{path_json},"paged_kv":true,"preload":true,"ctx_size":65536,"slots":4}}]}}"#
+        ),
+    )
+    .unwrap();
+    let loaded_one = rustymetal::serve::load_router_config_file(&one_fit_cfg).unwrap();
+    rustymetal::serve::admission::precheck_router_muse_paged_preload(&loaded_one.router, &loaded_one.models)
+        .expect("single Muse entry must fit individually under cumulative budget");
+
+    let two_over_cfg = dir.join("cum_two_exceed.json");
+    std::fs::write(
+        &two_over_cfg,
+        format!(
+            r#"{{"memory_budget":"{cum_budget}","models":[{{"alias":"mu1","path":{path_json},"paged_kv":true,"preload":true,"ctx_size":65536,"slots":4}},{{"alias":"mu2","path":{path_json},"paged_kv":true,"preload":true,"ctx_size":65536,"slots":4}}]}}"#
+        ),
+    )
+    .unwrap();
+    let (code, stderr) = run(&["serve", "--models-config", two_over_cfg.to_str().unwrap()]);
+    assert_eq!(code, Some(2), "2-entry cumulative Muse preload must exit 2: {stderr}");
+    assert_eq!(
+        stderr,
+        format!(
+            "--paged-kv: working set requires {} bytes, exceeding admission budget {cum_budget} bytes",
+            single_total * 2
+        ),
+        "2-entry cumulative Muse preload stderr mismatch"
+    );
+    assert!(!stderr.contains("listening on"));
 }

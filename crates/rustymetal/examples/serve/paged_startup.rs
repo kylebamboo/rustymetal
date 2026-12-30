@@ -27,7 +27,7 @@ pub(super) fn check_paged_startup(
     let kv_cfg = cfg.kv_config;
     let budget_at_slots = |slots: usize, limit: Option<u64>| {
         let blocks = slots.max(1).saturating_mul(blk_per_slot);
-        let raw = paged::paged_raw_bytes(model, &kv_cfg, slots, radix_cap) as u64;
+        let raw = paged::paged_raw_bytes_for_ctx(model, &kv_cfg, cfg.ctx_size, slots, radix_cap) as u64;
         let bytes = paged::check_paged_pool_budget(
             model, &kv_cfg, blocks, resident_bytes.saturating_add(raw), limit,
         )?;
@@ -35,8 +35,8 @@ pub(super) fn check_paged_startup(
     };
     if slots_auto {
         let kv_per_slot = (PagedKvPool::estimate_bucketed_bytes_for_model(model, blk_per_slot, block_size, &cfg.kv_config) as u64)
-            .saturating_add(paged::paged_raw_bytes(model, &cfg.kv_config, 1, Some(0)) as u64);
-        let radix = paged::paged_raw_bytes(model, &cfg.kv_config, 0, Some(radix_cap.unwrap_or(16))) as u64;
+            .saturating_add(paged::paged_raw_bytes_for_ctx(model, &cfg.kv_config, cfg.ctx_size, 1, Some(0)) as u64);
+        let radix = paged::paged_raw_bytes_for_ctx(model, &cfg.kv_config, cfg.ctx_size, 0, Some(radix_cap.unwrap_or(16))) as u64;
         let mut auto = rustymetal::serve::auto_slots(model, resident_bytes.saturating_add(radix), kv_per_slot, Some(0));
         if user_limit.is_some() {
             let host_slots = auto.slots;

@@ -516,8 +516,9 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
         return Ok(Some(estimate_pool_bytes(n_glo, hkv_glo, hd_glo, dt, swa_per_slot, ctx_size, slots, &g4_kv, fast_gpu, radix_cap)));
     }
     if arch == Some("muse-glimmer") {
+        let exec_mode = if fast_gpu { ExecMode::Fast } else { ExecMode::Exact };
         return super::muse::estimate_muse_header_paged_bytes(
-            &h, path, ctx_size, slots, kv_cfg, false, serve_prefill_chunk, radix_cap,
+            &h, path, ctx_size, slots, kv_cfg, false, exec_mode, None, serve_prefill_chunk, radix_cap,
         );
     }
     if let Some(arch @ ("nemotron_h" | "nemotron_h_moe")) = arch {

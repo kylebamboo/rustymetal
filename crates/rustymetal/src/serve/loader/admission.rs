@@ -65,13 +65,22 @@ pub(crate) fn estimate_model_bytes(
         let mut kv_est = cfg.serve.kv_config;
         kv_est.prefill_chunk = kv_est.prefill_chunk.or(Some(cfg.serve.prefill_chunk.max(1)));
         let radix_cap = crate::serve::profile::effective_radix_cap(cfg.serve.profile);
-        let muse_est = if cfg.f32_residual {
-            crate::serve::paged::estimate_path_paged_kv_bytes_muse_checked(
-                path, cfg.serve.ctx_size, cfg.serve.slots, &kv_est, true, cfg.serve.prefill_chunk, radix_cap,
-            )?
-        } else {
-            None
-        };
+        let explicit_attn = cfg
+            .serve
+            .explicit_tune_overrides
+            .contains(crate::serve::config::ExplicitServeOverrides::ATTN)
+            .then_some(cfg.attn_impl);
+        let muse_est = crate::serve::paged::estimate_path_paged_kv_bytes_muse_checked(
+            path,
+            cfg.serve.ctx_size,
+            cfg.serve.slots,
+            &kv_est,
+            cfg.f32_residual,
+            cfg.exec_mode,
+            explicit_attn,
+            cfg.serve.prefill_chunk,
+            radix_cap,
+        )?;
         match match muse_est {
             Some(bytes) => Some(bytes),
             None => crate::serve::paged::estimate_path_paged_kv_bytes_checked(

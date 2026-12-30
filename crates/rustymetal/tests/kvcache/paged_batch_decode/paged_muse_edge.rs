@@ -9,12 +9,15 @@ use super::{ALLOC_GATE, TmpPath, det_vec};
 use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 use rustymetal::kvcache::{KvCacheConfig, PagedKvPool, paged_swa_ring_rows};
-use rustymetal::{Array, AttnImpl, Device, Dtype, Error, Result};
+use rustymetal::lora::{LoraAdapter, LoraConfig, Targets};
+use rustymetal::nn::Mixer;
+use rustymetal::{Array, AttnImpl, BinaryOp, Device, Dtype, Error, Result};
 use std::path::Path;
 
 /// Write an all-global 1-layer Muse fixture whose `token 0` produces finite `Q/K/V` and `token 1`
-/// produces finite `Q/K` with `V[1] = +Inf` (`make_nan = false`) or `V[1] = NaN` (`make_nan = true`).
-fn write_all_global_nonfinite_v_muse(path: &Path, make_nan: bool) -> Result<()> {
+/// produces finite `Q/K` with `V_base[1] = +Inf` (so combining with a `-Inf` `v_proj` LoRA yields
+/// genuine `NaN` in `V[1]` while keeping `Q`, `K`, and `V[0]` finite despite FMA exact products).
+fn write_all_global_nonfinite_v_muse(path: &Path) -> Result<()> {
     let (d, im, h, hkv, hd, vocab) = (32usize, 64, 4, 2, 16, 16);
     let k = |s: &str| format!("muse-glimmer.{s}");
     let md = vec![
@@ -52,12 +55,12 @@ fn write_all_global_nonfinite_v_muse(path: &Path, make_nan: bool) -> Result<()> 
     add_vals("output.weight".into(), vec![d, vocab], det_vec(101, d * vocab, 0.25));
 
     // attn_v layout is [d, hkv * hd] in GGUF (hkv*hd rows of length d).
-    // Col 0 finite -> V[tok 0] finite; cols 1 & 2 = +3e38/+3e38 (+Inf) or +3e38/-3e38 (NaN) -> V[tok 1] non-finite!
+    // Col 0 finite -> V[tok 0] finite; cols 1 & 2 = +3e38 -> V_base[tok 1] = +Inf.
     let mut wv = vec![0.0f32; hkv * hd * d];
     for r in 0..(hkv * hd) {
         wv[r * d] = 0.5;
         wv[r * d + 1] = 3.0e38;
-        wv[r * d + 2] = if make_nan { -3.0e38 } else { 3.0e38 };
+        wv[r * d + 2] = 3.0e38;
     }
     add_vals("blk.0.attn_norm.weight".into(), vec![d], vec![1.0; d]);
     add_vals("blk.0.attn_q.weight".into(), vec![d, h * hd], det_vec(102, h * hd * d, 0.2));
@@ -89,16 +92,36 @@ fn write_all_global_nonfinite_v_muse(path: &Path, make_nan: bool) -> Result<()> 
 fn muse_paged_exact_global_masked_future_nonfinite_0ulp() -> Result<()> {
     let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = ALLOC_GATE.read().unwrap_or_else(|e| e.into_inner());
-    let cfg = KvCacheConfig { prefill_chunk: Some(64), ..Default::default() };
+    let cfg = KvCacheConfig { store_dtype: Some(Dtype::F32), prefill_chunk: Some(64), ..Default::default() };
 
+    let path = TmpPath::new("rmx-paged-muse-nonfin", "inf.gguf");
+    write_all_global_nonfinite_v_muse(&path)?;
     for (tag, make_nan) in [("inf", false), ("nan", true)] {
-        let path = TmpPath::new("rmx-paged-muse-nonfin", &format!("{tag}.gguf"));
-        write_all_global_nonfinite_v_muse(&path, make_nan)?;
         for attn in [AttnImpl::Exact, AttnImpl::Flash] {
             let mut dev_bits = Vec::new();
             for dev in [Device::Gpu, Device::Cpu] {
                 let mut model = Gguf::open(&path, dev)?.load_model()?;
                 model.attn_impl = attn;
+                if make_nan {
+                    // Add a rank-1 `v_proj` LoRA emitting `-Inf` on token 1 (0 on token 0/2) so
+                    // `V_base (+Inf) + V_lora (-Inf) = NaN` in `V[1]` while `Q/K/V[0]` stay finite.
+                    let lcfg = LoraConfig {
+                        r: 1,
+                        alpha: 1.0,
+                        target_modules: Targets::Modules(vec!["v_proj".into()]),
+                        ..LoraConfig::default()
+                    };
+                    let mut ad = LoraAdapter::new(&model, lcfg)?;
+                    let mut a_vals = vec![0.0f32; model.config.hidden_size];
+                    a_vals[1] = 1.0;
+                    let b_vals = vec![-3.0e38f32; model.config.num_kv_heads * model.config.head_dim];
+                    let params = vec![
+                        Array::from_slice(&a_vals, ad.params()[0].shape(), dev)?,
+                        Array::from_slice(&b_vals, ad.params()[1].shape(), dev)?,
+                    ];
+                    ad.set_params(params)?;
+                    model.adapter = Some(ad);
+                }
                 let mut pool = PagedKvPool::for_model(&model, 16, 4, &cfg)?;
 
                 // 1. Offset 0, 2-row prefill `[0, 1]` where V[1] is +Inf/NaN and masked for query row 0.
@@ -107,6 +130,19 @@ fn muse_paged_exact_global_masked_future_nonfinite_0ulp() -> Result<()> {
                 let q0 = model.forward(&[0, 1], &mut c0, false)?;
                 let p0_bits = p0[0].to_bits()?;
                 assert_eq!(p0_bits, q0.to_bits()?, "{tag} offset=0 ({attn:?}, {dev:?})");
+                // Pin stored V bit classification: pos 0 finite, future pos 1 is actual +Inf / NaN.
+                let (_, gv) = pool.gather_layer(0, &s0)?;
+                let v_pos0 = gv.try_slice(2, 0, 1)?.to_bits()?;
+                let v_pos1 = gv.try_slice(2, 1, 2)?.to_bits()?;
+                assert!(v_pos0.iter().all(|&b| f32::from_bits(b).is_finite()), "{tag}: stored V[0] must be finite");
+                if make_nan {
+                    assert!(v_pos1.iter().all(|&b| f32::from_bits(b).is_nan()), "{tag}: stored V[1] must be NaN");
+                } else {
+                    assert!(
+                        v_pos1.iter().all(|&b| b == f32::INFINITY.to_bits()),
+                        "{tag}: stored V[1] must be +Inf"
+                    );
+                }
                 let row0 = p0[0].try_slice(0, 0, 1)?.to_vec()?;
                 if attn == AttnImpl::Exact {
                     assert!(row0.iter().any(|v| v.is_nan()), "{tag} Exact row 0 must propagate masked future V non-finite");
@@ -210,14 +246,19 @@ fn muse_paged_special_values_and_bf16_sigmoid_cast_0ulp() -> Result<()> {
         };
         let mut emb = det_vec(seed, d * vocab, 0.3);
         let specials = [-0.0f32, f32::from_bits(1), -f32::from_bits(1), 1.0e-40, -1.0e-40, 0.0];
+        // Token 0: col 0 = +1.0, rest 0.0 -> drives exact signs into K before `k_norm`.
+        emb[0..d].fill(0.0);
+        emb[0] = 1.0;
         for (i, &v) in specials.iter().enumerate() {
-            emb[i] = v; // token 0 carries -0.0 and subnormals
             emb[d + i] = -v; // token 1 carries negated specials
         }
-        // Token 2 is purely -0.0 and subnormals so RMSNorm/attention see subnormal inputs directly.
+        // Token 2 carries -0.0 across all columns except cols 1/2 (+/- min subnormal) so RMSNorm
+        // and targeted `attn_v` rows preserve +/- subnormals in stored V.
         for j in 0..d {
-            emb[2 * d + j] = specials[j % specials.len()];
+            emb[2 * d + j] = -0.0f32;
         }
+        emb[2 * d + 1] = f32::from_bits(1);
+        emb[2 * d + 2] = -f32::from_bits(1);
         add("token_embd.weight".into(), vec![d, vocab], emb);
         add("output_norm.weight".into(), vec![d], vec![1.0; d]);
         add("output.weight".into(), vec![d, vocab], det_vec(seed + 1, d * vocab, 0.4));
@@ -226,13 +267,26 @@ fn muse_paged_special_values_and_bf16_sigmoid_cast_0ulp() -> Result<()> {
             let p = |s: &str| format!("blk.{i}.{s}");
             add(p("attn_norm.weight"), vec![d], vec![1.0; d]);
             add(p("attn_q.weight"), vec![d, h * hd], det_vec(seed + 1, h * hd * d, 0.25));
-            add(p("attn_k.weight"), vec![d, hkv * hd], det_vec(seed + 2, hkv * hd * d, 0.25));
+            let mut wk = det_vec(seed + 2, hkv * hd * d, 0.25);
+            // Force head-0 dims 0, 1, 2 to (-1, +1, +1) on token 0 so `k_norm` emits exact
+            // -0.0 (0x8000_0000), +subnormal, and -subnormal into stored K on both CPU and GPU.
+            wk[0] = -1.0;
+            wk[d] = 1.0;
+            wk[2 * d] = 1.0;
+            add(p("attn_k.weight"), vec![d, hkv * hd], wk);
             let mut wv = det_vec(seed + 3, hkv * hd * d, 0.25);
-            wv[..6].copy_from_slice(&specials);
+            // Rows 1..3 isolate +subnormal and -subnormal from token 2 into stored V.
+            wv[d..3 * d].fill(0.0);
+            wv[d + 1] = 1.0;
+            wv[2 * d + 2] = 1.0;
             add(p("attn_v.weight"), vec![d, hkv * hd], wv);
             add(p("attn_output.weight"), vec![h * hd, d], det_vec(seed + 4, d * h * hd, 0.25));
             add(p("attn_q_norm.weight"), vec![hd], vec![1.0; hd]);
-            add(p("attn_k_norm.weight"), vec![hd], vec![1.0; hd]);
+            let mut knw = vec![1.0f32; hd];
+            knw[0] = 0.0; // (-negative) * 0.0 = -0.0 (0x8000_0000 in F32, 0x8000 in F16)
+            knw[1] = 1.0e-5; // normal in F32 (survives DAZ/FTZ) -> +subnormal in F16 (2^-24..2^-14)
+            knw[2] = -1.0e-5; // normal in F32 -> -subnormal in F16
+            add(p("attn_k_norm.weight"), vec![hd], knw);
             add(p("attn_gate.weight"), vec![d, h * hd], det_vec(seed + 5, h * hd * d, 0.3));
             add(p("post_attention_norm.weight"), vec![d], vec![1.0; d]);
             add(p("ffn_norm.weight"), vec![d], vec![1.0; d]);
@@ -246,27 +300,52 @@ fn muse_paged_special_values_and_bf16_sigmoid_cast_0ulp() -> Result<()> {
         w.finish()?;
     }
 
-    let cfg = KvCacheConfig { prefill_chunk: Some(64), ..Default::default() };
-    for attn in [AttnImpl::Exact, AttnImpl::Flash] {
-        let mut dev_bits = Vec::new();
-        for dev in [Device::Gpu, Device::Cpu] {
-            let mut model = Gguf::open(&p_sp, dev)?.load_model()?;
-            model.attn_impl = attn;
-            let mut pool = PagedKvPool::for_model(&model, 16, 4, &cfg)?;
-            let (mut seq, mut cache) = (pool.new_seq(), model.new_cache_with(cfg)?);
-            let p1 = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[0, 1, 2, 3, 4]], &[true])?;
-            let c1 = model.forward(&[0, 1, 2, 3, 4], &mut cache, false)?;
-            assert_eq!(p1[0].to_bits()?, c1.to_bits()?, "special values prefill ({attn:?}, {dev:?})");
-            assert_muse_planes_0ulp(&pool, &seq, &cache, 3, &format!("special values ({attn:?}, {dev:?})"))?;
-            let p2 = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[2, 0]], &[true])?;
-            let c2 = model.forward(&[2, 0], &mut cache, false)?;
-            assert_eq!(p2[0].to_bits()?, c2.to_bits()?, "special values cont ({attn:?}, {dev:?})");
-            dev_bits.push((p1[0].to_bits()?, p2[0].to_bits()?));
+    for (dt_tag, store_dt) in [("f32", Dtype::F32), ("f16", Dtype::F16)] {
+        let cfg_sp = KvCacheConfig { store_dtype: Some(store_dt), prefill_chunk: Some(64), ..Default::default() };
+        for attn in [AttnImpl::Exact, AttnImpl::Flash] {
+            let mut dev_bits = Vec::new();
+            for dev in [Device::Gpu, Device::Cpu] {
+                let mut model = Gguf::open(&p_sp, dev)?.load_model()?;
+                model.attn_impl = attn;
+                let mut pool = PagedKvPool::for_model(&model, 16, 4, &cfg_sp)?;
+                let (mut seq, mut cache) = (pool.new_seq(), model.new_cache_with(cfg_sp)?);
+                let p1 = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[0, 1, 2, 3, 4]], &[true])?;
+                let c1 = model.forward(&[0, 1, 2, 3, 4], &mut cache, false)?;
+                assert_eq!(p1[0].to_bits()?, c1.to_bits()?, "special values {dt_tag} prefill ({attn:?}, {dev:?})");
+                assert_muse_planes_0ulp(&pool, &seq, &cache, 3, &format!("special values {dt_tag} ({attn:?}, {dev:?})"))?;
+                // Pin stored K special bit patterns at pos 0 (SWA L0 & Global L3):
+                // - F32: `-0.0` (`0x8000_0000`) survives into stored K (F32 subnormal inputs follow DAZ/FTZ).
+                // - F16: `-0.0` (`0x8000`) AND genuine +/- F16 subnormals survive into stored K.
+                let check_k_specials = |bits: &[u32], where_tag: &str| {
+                    if store_dt == Dtype::F32 {
+                        assert!(bits.contains(&0x8000_0000), "{where_tag} F32 ({attn:?}, {dev:?}): missing -0.0 in stored K");
+                    } else {
+                        assert!(bits.contains(&0x8000), "{where_tag} F16 ({attn:?}, {dev:?}): missing -0.0 in stored K");
+                        assert!(
+                            bits.iter().any(|&b| b > 0 && b < 0x0400),
+                            "{where_tag} F16 ({attn:?}, {dev:?}): missing +subnormal in stored K"
+                        );
+                        assert!(
+                            bits.iter().any(|&b| b > 0x8000 && b < 0x8400),
+                            "{where_tag} F16 ({attn:?}, {dev:?}): missing -subnormal in stored K"
+                        );
+                    }
+                };
+                let (swa_k0, _) = seq.swa_rings()[0].stores().expect("populated SWA ring");
+                check_k_specials(&swa_k0.try_slice(2, 0, 1)?.to_bits()?, "SWA L0");
+                let (glo_k, _) = pool.gather_layer(0, &seq)?;
+                check_k_specials(&glo_k.try_slice(2, 0, 1)?.to_bits()?, "Global L3");
+                let p2 = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[2, 0]], &[true])?;
+                let c2 = model.forward(&[2, 0], &mut cache, false)?;
+                assert_eq!(p2[0].to_bits()?, c2.to_bits()?, "special values {dt_tag} cont ({attn:?}, {dev:?})");
+                dev_bits.push((p1[0].to_bits()?, p2[0].to_bits()?));
+            }
+            assert_eq!(dev_bits[0], dev_bits[1], "special values {dt_tag} GPU != CPU ({attn:?})");
         }
-        assert_eq!(dev_bits[0], dev_bits[1], "special values GPU != CPU ({attn:?})");
     }
 
     // 2. BF16 fixture that catches dropping the separate F32 -> BF16 sigmoid cast before multiplying `o`.
+    let cfg = KvCacheConfig { prefill_chunk: Some(64), ..Default::default() };
     let p_bf16 = TmpPath::new("rmx-paged-muse-bf16gate", "bf16.gguf");
     write_muse_fixture(&p_bf16, &MuseFixtureOpts { weight_ty: GgmlType::BF16, ..Default::default() })?;
     for attn in [AttnImpl::Exact, AttnImpl::Flash] {
@@ -284,24 +363,65 @@ fn muse_paged_special_values_and_bf16_sigmoid_cast_0ulp() -> Result<()> {
         }
         assert_eq!(dev_bits[0], dev_bits[1], "BF16 sigmoid gate GPU != CPU ({attn:?})");
     }
-    // Discriminator: verify BF16 separate sigmoid cast (`bf16(o * bf16(sigmoid_f32(g)))`)
-    // differs from fused-F32 multiply (`bf16(f32(o) * sigmoid_f32(g))`) on BF16 tensors.
-    let o_vals: Vec<f32> = det_vec(9001, 64, 1.5);
-    let g_vals: Vec<f32> = det_vec(9002, 64, 2.5);
-    let o_bf16 = Array::from_slice(&o_vals, &[1, 1, 64], Device::Cpu)?.try_astype(Dtype::BF16)?;
-    let g_bf16 = Array::from_slice(&g_vals, &[1, 1, 64], Device::Cpu)?.try_astype(Dtype::BF16)?;
-    let g_f32 = g_bf16.try_astype(Dtype::F32)?;
-    let sig_f32: Vec<f32> = g_f32.to_vec()?.into_iter().map(|v| 1.0f32 / (1.0f32 + (-v).exp())).collect();
-    let sig_arr = Array::from_slice(&sig_f32, &[1, 1, 64], Device::Cpu)?;
-    let with_separate_cast = o_bf16.try_binary(&sig_arr.try_astype(Dtype::BF16)?, rustymetal::BinaryOp::Mul)?.to_bits()?;
-    let without_separate_cast = o_bf16
-        .try_astype(Dtype::F32)?
-        .try_binary(&sig_arr, rustymetal::BinaryOp::Mul)?
-        .try_astype(Dtype::BF16)?
-        .to_bits()?;
+    // Live 1-layer BF16 fixture discriminator: using the fixture's ACTUAL pre-`o_proj` `o` and `g`
+    // operands through the contracted forward + logits tail, verify that the separate-cast arm
+    // (`bf16(o * bf16(sigmoid_f32(g)))`) matches live paged & contiguous logits at 0-ULP while
+    // dropping ONLY the intermediate BF16 cast (`bf16(f32(o) * sigmoid_f32(g))`) alters logits bits.
+    let p_bf16_1l = TmpPath::new("rmx-paged-muse-bf16gate1l", "bf16_1l.gguf");
+    write_muse_fixture(
+        &p_bf16_1l,
+        &MuseFixtureOpts { weight_ty: GgmlType::BF16, is_swa: vec![false], window: 0, ..Default::default() },
+    )?;
+    let m1 = Gguf::open(&p_bf16_1l, Device::Cpu)?.load_model()?;
+    let mut p1 = PagedKvPool::for_model(&m1, 8, 4, &cfg)?;
+    let (mut s1, mut c1) = (p1.new_seq(), m1.new_cache_with(cfg)?);
+    let span = [1u32, 3, 7, 11, 15];
+    let live_paged = m1.forward_batch_tokens_paged(&mut p1, &mut [&mut s1], &[&span], &[true])?[0].to_bits()?;
+    let live_contig = m1.forward(&span, &mut c1, false)?.to_bits()?;
+    assert_eq!(live_paged, live_contig, "1-layer BF16 live paged != contiguous");
+    let mu1 = m1.muse.as_ref().unwrap();
+    let (c, layer, ml) = (&m1.config, &m1.layers[0], &mu1.layers[0]);
+    let Mixer::Attention(a) = &layer.mixer else { unreachable!() };
+    let mm = m1.effective_matmul();
+    let emb = m1.embed.forward(&span, Device::Cpu)?.try_reshape(&[1, span.len(), c.hidden_size])?;
+    let dt = emb.dtype();
+    assert_eq!(dt, Dtype::BF16);
+    let unit = Array::scalar(1.0, Device::Cpu)?.try_astype(dt)?.try_broadcast_to(&[c.hidden_size])?;
+    let x = emb.try_rms_norm(&unit, c.rms_norm_eps)?;
+    let h = layer.input_norm.forward(&x)?;
+    let qkv = a.qkv.forward_with(&h, mm)?;
+    let q = a.q_norm.as_ref().unwrap().forward(&qkv[0].try_reshape(&[1, span.len(), c.num_heads, c.head_dim])?)?.try_transpose(&[0, 2, 1, 3])?;
+    let k = a.k_norm.as_ref().unwrap().forward(&qkv[1].try_reshape(&[1, span.len(), c.num_kv_heads, c.head_dim])?)?.try_transpose(&[0, 2, 1, 3])?;
+    let v = qkv[2].try_reshape(&[1, span.len(), c.num_kv_heads, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
+    let o = AttnImpl::Exact.attend(&q, &k, &v, 1.0 / (c.head_dim as f32).sqrt(), rustymetal::AttnMask::Causal { offset: 0, window: 0 })?
+        .try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, span.len(), c.num_heads * c.head_dim])?;
+    let sig_f32 = rustymetal::linear::sigmoid_f32(&qkv[3].try_astype(Dtype::F32)?)?;
+    let finish_tail = |o_gated: &Array| -> Result<Vec<u32>> {
+        let yo = a.o.forward_with(o_gated, mm)?;
+        let x1 = x.try_binary(&ml.post_attn_norm.forward(&yo)?, BinaryOp::Add)?;
+        let h_ffn = layer.post_attn_norm.forward(&x1)?;
+        let yf = layer.mlp.forward_with(&h_ffn, mm)?;
+        let x2 = x1.try_binary(&ml.post_ffn_norm.forward(&yf)?, BinaryOp::Add)?;
+        let normed = m1.norm.forward(&x2.try_reshape(&[span.len(), c.hidden_size])?)?;
+        let raw = m1.lm_head.as_ref().unwrap().forward_with(&normed, mm)?;
+        let mut z = raw.try_astype(Dtype::F32)?;
+        if let Some(sc) = mu1.config.logit_scale {
+            z = z.try_binary(&Array::scalar(sc, Device::Cpu)?, BinaryOp::Mul)?;
+        }
+        if mu1.config.final_logit_softcapping > 0.0 {
+            z = rustymetal::inkling2::softcap_f32(&z, mu1.config.final_logit_softcapping)?;
+        }
+        z.try_astype(raw.dtype())?.to_bits()
+    };
+    let with_separate_cast = finish_tail(&o.try_binary(&sig_f32.try_astype(dt)?, BinaryOp::Mul)?)?;
+    assert_eq!(with_separate_cast, live_paged, "BF16 separate-cast arm must match live paged logits at 0-ULP");
+    assert_eq!(with_separate_cast, live_contig, "BF16 separate-cast arm must match live contiguous logits at 0-ULP");
+    let without_separate_cast = finish_tail(
+        &o.try_astype(Dtype::F32)?.try_binary(&sig_f32, BinaryOp::Mul)?.try_astype(dt)?,
+    )?;
     assert_ne!(
-        with_separate_cast, without_separate_cast,
-        "BF16 discriminator must separate rounded BF16 sigmoid gate from unrounded F32 multiply"
+        without_separate_cast, live_paged,
+        "BF16 live fixture discriminator: dropping intermediate BF16 sigmoid cast must alter logits"
     );
     Ok(())
 }

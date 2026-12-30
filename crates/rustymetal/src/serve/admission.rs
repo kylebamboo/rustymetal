@@ -139,10 +139,13 @@ pub fn precheck_nemotron_paged(
 
 /// Check the standalone Muse-Glimmer paged working set before opening model weight mappings.
 #[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
 pub fn precheck_muse_paged(
     path: &Path,
     device: Device,
     cfg: &super::ServeConfig,
+    exec_mode: crate::ExecMode,
+    explicit_attn: Option<crate::AttnImpl>,
     f32_residual: bool,
     offload: &crate::offload::OffloadOptions,
     slots_auto: bool,
@@ -164,7 +167,15 @@ pub fn precheck_muse_paged(
     let slots = if slots_auto { 1 } else { cfg.slots };
     let radix_cap = super::profile::effective_radix_cap(cfg.profile);
     let cache = super::paged::estimate_path_paged_kv_bytes_muse_checked(
-        path, cfg.ctx_size, slots, &cfg.kv_config, f32_residual, cfg.prefill_chunk, radix_cap,
+        path,
+        cfg.ctx_size,
+        slots,
+        &cfg.kv_config,
+        f32_residual,
+        exec_mode,
+        explicit_attn,
+        cfg.prefill_chunk,
+        radix_cap,
     )?
     .ok_or_else(|| Error::Format("Muse-Glimmer paged KV geometry: missing geometry".into()))?;
     let weights = crate::preflight::estimate_weight_bytes_with(path, crate::filemap::map_weight_files())?;

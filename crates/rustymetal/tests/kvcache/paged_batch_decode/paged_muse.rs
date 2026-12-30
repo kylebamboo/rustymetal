@@ -649,7 +649,9 @@ fn muse_paged_mutations_fault_rollback_leaks_and_refusals() -> Result<()> {
         assert_ne!(ng_bits, ref_bits, "mutation guard: dropping attn_gate must alter logits");
 
         // Actual swapped norm/add order (`post_attn_norm(x + yo)` vs `x + post_attn_norm(yo)`)
-        // on a 1-layer all-global Muse fixture: paged matches real order at 0-ULP and differs from swapped order.
+        // on a 1-layer all-global Muse fixture: both manual arms share the exact contracted
+        // `sigmoid_f32` + full logits tail (`logit_scale` -> `softcap_f32` -> cast); unswapped
+        // matches live paged at 0-ULP while swapped diverges strictly from the norm/add swap.
         let p_1l = TmpPath::new("rmx-paged-muse-swap", "1l.gguf");
         write_muse_fixture(&p_1l, &MuseFixtureOpts { is_swa: vec![false], window: 0, ..Default::default() })?;
         let m1 = Gguf::open(&p_1l, Device::Cpu)?.load_model()?;
@@ -660,29 +662,40 @@ fn muse_paged_mutations_fault_rollback_leaks_and_refusals() -> Result<()> {
         let real_paged = m1.forward_batch_tokens_paged(&mut p1, &mut [&mut s1], &[&span], &[true])?[0].to_bits()?;
         let real_contig = m1.forward(&span, &mut c1, false)?.to_bits()?;
         assert_eq!(real_paged, real_contig);
-        // Recompute the single layer manually with SWAPPED `post_attn_norm(x + yo)` instead of `x + post_attn_norm(yo)`.
         let mu1 = m1.muse.as_ref().unwrap();
         let (c, layer, ml) = (&m1.config, &m1.layers[0], &mu1.layers[0]);
         let Mixer::Attention(a) = &layer.mixer else { unreachable!() };
         let emb = m1.embed.forward(&span, Device::Cpu)?.try_reshape(&[1, span.len(), c.hidden_size])?;
-        let unit = Array::scalar(1.0, Device::Cpu)?.try_broadcast_to(&[c.hidden_size])?;
+        let dt = emb.dtype();
+        let unit = Array::scalar(1.0, Device::Cpu)?.try_astype(dt)?.try_broadcast_to(&[c.hidden_size])?;
         let x = emb.try_rms_norm(&unit, c.rms_norm_eps)?;
         let h = layer.input_norm.forward(&x)?;
         let qkv = a.qkv.forward_with(&h, m1.effective_matmul())?;
         let q = a.q_norm.as_ref().unwrap().forward(&qkv[0].try_reshape(&[1, span.len(), c.num_heads, c.head_dim])?)?.try_transpose(&[0, 2, 1, 3])?;
-        let k = a.k_norm.as_ref().unwrap().forward(&qkv[1].try_reshape(&[1, span.len(), c.num_kv_heads, c.head_dim])?)?.try_transpose(&[0, 2, 1, 3])?;
-        let v = qkv[2].try_reshape(&[1, span.len(), c.num_kv_heads, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
+        let k = a.k_norm.as_ref().unwrap().forward(&qkv[1].try_reshape(&[1, span.len(), c.num_kv_heads, c.head_dim])?)?.try_transpose(&[0, 2, 1, 3])?.try_astype(p1.dtype())?.try_astype(dt)?;
+        let v = qkv[2].try_reshape(&[1, span.len(), c.num_kv_heads, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?.try_astype(p1.dtype())?.try_astype(dt)?;
         let o = AttnImpl::Exact.attend(&q, &k, &v, 1.0 / (c.head_dim as f32).sqrt(), rustymetal::AttnMask::Causal { offset: 0, window: 0 })?
             .try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, span.len(), c.num_heads * c.head_dim])?;
-        let gate_f32: Vec<f32> = qkv[3].to_vec()?.into_iter().map(|g| 1.0 / (1.0 + (-g).exp())).collect();
-        let gate = Array::from_slice(&gate_f32, qkv[3].shape(), Device::Cpu)?;
-        let yo = a.o.forward(&o.try_binary(&gate, rustymetal::BinaryOp::Mul)?)?;
-        let x1_swapped = ml.post_attn_norm.forward(&x.try_binary(&yo, rustymetal::BinaryOp::Add)?)?;
-        let h_ffn_sw = layer.post_attn_norm.forward(&x1_swapped)?;
-        let yf_sw = layer.mlp.forward(&h_ffn_sw)?;
-        let x2_sw = x1_swapped.try_binary(&ml.post_ffn_norm.forward(&yf_sw)?, rustymetal::BinaryOp::Add)?;
-        let normed_sw = m1.norm.forward(&x2_sw)?;
-        let swapped_bits = m1.lm_head.as_ref().unwrap().forward(&normed_sw)?.to_bits()?;
+        let gate = rustymetal::linear::sigmoid_f32(&qkv[3].try_astype(Dtype::F32)?)?.try_astype(dt)?;
+        let yo = a.o.forward_with(&o.try_binary(&gate, rustymetal::BinaryOp::Mul)?, m1.effective_matmul())?;
+        let run_tail = |x1: &Array| -> Result<Vec<u32>> {
+            let h_ffn = layer.post_attn_norm.forward(x1)?;
+            let yf = layer.mlp.forward_with(&h_ffn, m1.effective_matmul())?;
+            let x2 = x1.try_binary(&ml.post_ffn_norm.forward(&yf)?, rustymetal::BinaryOp::Add)?;
+            let normed = m1.norm.forward(&x2.try_reshape(&[span.len(), c.hidden_size])?)?;
+            let raw = m1.lm_head.as_ref().unwrap().forward_with(&normed, m1.effective_matmul())?;
+            let mut z = raw.try_astype(Dtype::F32)?;
+            if let Some(sc) = mu1.config.logit_scale {
+                z = z.try_binary(&Array::scalar(sc, Device::Cpu)?, rustymetal::BinaryOp::Mul)?;
+            }
+            if mu1.config.final_logit_softcapping > 0.0 {
+                z = rustymetal::inkling2::softcap_f32(&z, mu1.config.final_logit_softcapping)?;
+            }
+            z.try_astype(raw.dtype())?.to_bits()
+        };
+        let unswapped_bits = run_tail(&x.try_binary(&ml.post_attn_norm.forward(&yo)?, rustymetal::BinaryOp::Add)?)?;
+        assert_eq!(unswapped_bits, real_paged, "manual unswapped Muse forward must match live paged at 0-ULP");
+        let swapped_bits = run_tail(&ml.post_attn_norm.forward(&x.try_binary(&yo, rustymetal::BinaryOp::Add)?)?)?;
         assert_ne!(swapped_bits, real_paged, "mutation guard: swapping post_attn_norm/add order must alter logits");
     }
 

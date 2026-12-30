@@ -493,3 +493,51 @@ pub(crate) fn muse_paged_local_bytes_checked(
         .and_then(|v| v.checked_add(attn_scratch))
         .ok_or_else(ov)
 }
+
+/// Checked transient workspace for Muse-Glimmer global NoPE multi-row Exact full-causal prefill
+/// (`attend_dense_exact_causal_slot`), shared verbatim by header-only and loaded-model admission
+/// whenever `ExecMode::Exact && AttnImpl::Exact` is active (`Ok(0)` if `n_glo == 0 || slots == 0`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn muse_paged_exact_global_workspace_bytes_checked(
+    n_glo: usize,
+    heads: usize,
+    hkv: usize,
+    head_dim: usize,
+    ctx_size: usize,
+    prefill_chunk: Option<usize>,
+    store_dt: Dtype,
+    act_dt: Dtype,
+    slots: usize,
+) -> Result<usize> {
+    if n_glo == 0 || slots == 0 {
+        return Ok(0);
+    }
+    let ov = || Error::InvalidArgument(ERR_LOCAL_KV_BUDGET_OVERFLOW.into());
+    let eff_chunk = prefill_chunk.filter(|&c| c > 0).unwrap_or(1024);
+    let tk_blocks = ctx_size
+        .div_ceil(super::KV_BLOCK_SIZE)
+        .max(1)
+        .checked_mul(super::KV_BLOCK_SIZE)
+        .ok_or_else(ov)?;
+    let tk_logical = ctx_size.max(1);
+    let tq = eff_chunk.max(1).min(tk_logical);
+    let store_staging = swa_ring_layer_bytes_checked(1, hkv, tk_blocks, head_dim, store_dt)?
+        .checked_mul(2)
+        .ok_or_else(ov)?;
+    let cast_staging = if store_dt != act_dt {
+        swa_ring_layer_bytes_checked(1, hkv, tk_logical, head_dim, act_dt)?
+    } else {
+        0
+    };
+    let _row_check = heads
+        .checked_mul(tk_logical)
+        .and_then(|v| v.checked_mul(act_dt.size()))
+        .ok_or_else(ov)?;
+    let attn_scratch = crate::eval::attention_scratch_bound(
+        heads, tq, tk_logical, act_dt.size(), usize::MAX,
+    );
+    store_staging
+        .checked_add(cast_staging)
+        .and_then(|v| v.checked_add(attn_scratch))
+        .ok_or_else(ov)
+}

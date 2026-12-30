@@ -16,7 +16,7 @@ use rustymetal::preflight::autotune::parse_byte_size;
 use rustymetal::serve::config::ExplicitServeOverrides;
 use rustymetal::serve::profile::{ExplicitServeFlags, unified::apply_serve_profile};
 use rustymetal::serve::{
-    LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile, load_router_config_file,
+    LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile,
 };
 use rustymetal::{AttnImpl, Device, Error, MatmulImpl, Result};
 use std::net::TcpListener;
@@ -390,11 +390,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             return Err(Error::InvalidArgument("with --models-config, list the models in the file's \"models\" array".into()));
         }
         rustymetal::serve::check_models_config_cli_flags(seen_flags.iter().map(String::as_str))?;
-        let mut loaded = match load_router_config_file(Path::new(&cfg_path)) {
-            Ok(loaded) => loaded,
-            Err(Error::InvalidArgument(m) | Error::Unsupported(m) | Error::Format(m)) => { eprintln!("{m}"); std::process::exit(2); }
-            Err(e) => return Err(e),
-        };
+        let mut loaded = args::load_router_config_cli(Path::new(&cfg_path))?;
         if host_set {
             loaded.router.host = cfg.host;
         }
@@ -547,7 +543,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
     let device = if cpu { Device::Cpu } else { Device::Gpu };
-    args::precheck_paged_admission(path, device, &cfg, f32_residual, &offload, explicit.slots_auto)?;
+    args::precheck_paged_admission(path, device, &cfg, exact_t2, attn, f32_residual, &offload, explicit.slots_auto)?;
 
     // Bind immediately and serve `503 Loading model` through weight load and warmup.
     // This matches reference-server readiness probing and avoids ECONNREFUSED.

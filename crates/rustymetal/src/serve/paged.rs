@@ -166,7 +166,7 @@ impl PagedEngineState {
         kv_cfg.validate(PagedKvPool::validation_dim(geom.head_dim, kv_cfg.quant))?;
         kv_cfg.check_activation(model.activation_dtype())?;
         kv_spill.validate(true, sealed && model.exec_mode == ExecMode::Fast && model.device == Device::Gpu)?;
-        let raw = muse::muse_paged_raw_bytes_checked(model, &kv_cfg, num_slots, radix_cap_override)?
+        let raw = muse::muse_paged_raw_bytes_checked(model, &kv_cfg, ctx_size, num_slots, radix_cap_override)?
             .unwrap_or_else(|| paged_raw_bytes(model, &kv_cfg, num_slots, radix_cap_override));
         let resident = paged_resident_weight_bytes(model, model.weight_bytes() as u64);
         check_paged_pool_budget(model, &kv_cfg, num_blocks, resident.saturating_add(raw as u64), None)?;
@@ -226,28 +226,24 @@ pub fn paged_resident_weight_bytes(model: &LlamaModel, weight_bytes: u64) -> u64
     }
 }
 
-/// Raw sinks, active tails, sparse forests, per-slot/radix recurrent states, and bounded SWA
-/// rings reserved outside the paged KV block pool.
+/// Raw sinks, active tails, sparse forests, per-slot/radix recurrent states, and bounded SWA rings.
 pub fn paged_raw_bytes(model: &LlamaModel, kv: &KvCacheConfig, slots: usize, radix_cap: Option<usize>) -> usize {
+    paged_raw_bytes_for_ctx(model, kv, model.max_position_embeddings.unwrap_or(0), slots, radix_cap)
+}
+
+/// Like [`paged_raw_bytes`], sizing exact full-context global scratch for the configured `ctx_size`.
+pub fn paged_raw_bytes_for_ctx(model: &LlamaModel, kv: &KvCacheConfig, ctx_size: usize, slots: usize, radix_cap: Option<usize>) -> usize {
     let radix = radix_cap.unwrap_or_else(|| slots.saturating_mul(6).clamp(6, 16));
     let (layers, hkv, head_dim) = PagedPoolGeometry::estimate_dims(model);
     let sealed_raw = if kv.quant.is_some_and(KvQuant::is_sealed) {
-        let raw = slots.saturating_mul(2).saturating_add(radix);
-        paged_sealed::seal_tx::raw_estimate(layers, hkv, head_dim, kv.dyadic_sparse.is_some(), raw)
-    } else {
-        0
-    };
-    if let Some(nh) = &model.nemotron_h
-        && nh.is_mamba_stack()
-    {
-        return nh.paged_mamba_bytes(kv.prefill_chunk.unwrap_or_default().max(1))
-            .and_then(|mamba| mamba.budget(slots, radix)).unwrap_or(usize::MAX);
+        paged_sealed::seal_tx::raw_estimate(layers, hkv, head_dim, kv.dyadic_sparse.is_some(), slots.saturating_mul(2).saturating_add(radix))
+    } else { 0 };
+    if let Some(nh) = &model.nemotron_h && nh.is_mamba_stack() {
+        return nh.paged_mamba_bytes(kv.prefill_chunk.unwrap_or_default().max(1)).and_then(|m| m.budget(slots, radix)).unwrap_or(usize::MAX);
     }
-    if model.muse.is_some() { return muse::muse_paged_raw_bytes_checked(model, kv, slots, radix_cap).ok().flatten().unwrap_or(usize::MAX); }
-    let per_slot_extra = PagedPoolGeometry::recurrent_slot_bytes(model)
-        .saturating_add(PagedPoolGeometry::swa_slot_bytes(model, kv));
-    let extra = per_slot_extra.saturating_mul(slots.saturating_add(radix));
-    sealed_raw.saturating_add(extra)
+    if model.muse.is_some() { return muse::muse_paged_raw_bytes_checked(model, kv, ctx_size, slots, radix_cap).ok().flatten().unwrap_or(usize::MAX); }
+    let per_slot_extra = PagedPoolGeometry::recurrent_slot_bytes(model).saturating_add(PagedPoolGeometry::swa_slot_bytes(model, kv));
+    sealed_raw.saturating_add(per_slot_extra.saturating_mul(slots.saturating_add(radix)))
 }
 
 /// Validate `--paged-kv` CLI / `models.json` flag interactions (pre-load, exit `2` in CLI).

@@ -576,7 +576,7 @@ fn build_loaded_bundle_with_wsp(
         let nb = cfg.serve.paged_kv_test_blocks.unwrap_or_else(|| effective_slots.max(1).saturating_mul(per_slot));
         let radix_cap = super::profile::effective_radix_cap(cfg.serve.profile);
         (crate::kvcache::PagedKvPool::estimate_bucketed_bytes_for_model(&model, nb, block_size, &resolved_kv) as u64)
-            .saturating_add(super::paged::paged_raw_bytes(&model, &resolved_kv, effective_slots, radix_cap) as u64)
+            .saturating_add(super::paged::paged_raw_bytes_for_ctx(&model, &resolved_kv, cfg.serve.ctx_size, effective_slots, radix_cap) as u64)
     } else {
         let kv_per_slot = model
             .kv_estimate(
