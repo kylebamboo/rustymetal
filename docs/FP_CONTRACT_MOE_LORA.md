@@ -103,7 +103,7 @@ On a sparse MoE layer `i` (`config.moe.is_sparse(i)`), `Module::Gate`, `Module::
 - **Routed-experts-only mode (`LoraConfig::routed_experts`, `--targets routed-experts`):**
   Restricts adaptation exclusively to packed routed expert projections (`switch_mlp.{gate,up,down}_proj`
   or `mlp.experts.{e}.{gate,up,down}_proj`), forbidding other targets, trunk modules, `modules_to_save`,
-  DoRA, IA³, Gemma 4, and DPO training (`lora/routed.rs`, `dpo/trainer.rs`). On Qwen4, training requires
+  DoRA, IA³, Gemma 4, and DPO training (`lora/routed.rs`, `dpo/trainer/mod.rs`). On Qwen4, training requires
   `ExecMode::Exact` (`routed::check_training_mode`). An optional subset of expert indices
   (`--experts LIST` with zero-based indices / half-open `a..b` ranges, or `--expert-mask JSON`
   with one binary `0`/`1` entry per expert and at least one `1`) builds a static binary `[E, 1, 1]`

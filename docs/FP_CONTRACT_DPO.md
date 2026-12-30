@@ -23,7 +23,7 @@ with `loop_cfg.num_passes > 1` (`requires_sequential_backward`),
 rejected cotangent to the chosen cotangent in that order (`rejected + chosen`). See the
 [sequential reduction schedule](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward).
 `dpo-train` and `DpoTrainer::new` refuse `--targets routed-experts` and any adapter with
-`LoraConfig::routed_experts.is_some()` (`examples/dpo_train.rs`, `dpo/trainer.rs`).
+`LoraConfig::routed_experts.is_some()` (`examples/dpo_train.rs`, `dpo/trainer/mod.rs`).
 
 ## 1. Single-Model Zero-Extra-RAM Reference Pass (`DetachedRefGuard`)
 
@@ -158,7 +158,12 @@ Given a batch of $B \ge 1$ preference pairs $(x_b, y_{w,b}, y_{l,b})$ (`b = 0..B
      their gradients are accumulated in `F32` in micro-batch order `0..M` and multiplied once at
      `apply` by `reference::ops::div(1.0, total_pairs as f32)`, so `batch = B, accum = 1` (at `B = 1`
      per micro-batch) and accumulated multi-step updates follow the exact same single-division rule as
-     `LoraTrainer`.
+     `LoraTrainer`. `DpoTrainer::{step_accum_with_observer, step_accum_indexed_with_observer}`
+     emit `DpoAccumulationEvent::MicroBatchStart` before evaluation,
+     `DpoAccumulationEvent::MicroBatchEnd` (`DpoMicroBatchMetrics`) strictly after each successful
+     micro-batch evaluation, and `OptimizerStart` / `OptimizerEnd` bracketing `apply`
+     (`dpo/trainer/mod.rs:594-607,633-646`), adding zero extra `eval` calls (`0-ULP` identical to
+     `step_accum` / `step_accum_indexed`, discarding partial accumulation on error).
 
 ---
 
@@ -251,7 +256,7 @@ init adapter and its saved modules. Both modes include any edits already applied
    in `crates/rustymetal/src/dpo/checkpoint.rs`, reusing the 4-file `lora::checkpoint` layout)
    persist adapter and trainer state; when ref-caching is active, `dpo-train` also atomically
    writes `dpo_ref_meta.json` (`{"pi_ref": ..., "init_adapter_sha256": ...}`) via
-   `save_dpo_ref_meta_atomic` (`examples/dpo_train_support/mod.rs`) alongside root and periodic
+   `save_dpo_ref_meta_atomic` (`examples/dpo_train_support/ckpt.rs`) alongside root and periodic
    (`<out>/checkpoints/step-DDDDDD/`) checkpoints. On `--resume` with `--loss dpo`, `load_dpo_ref_meta`
    fails closed (`exit 2`) on unreadable or malformed JSON, missing fields, empty/`none` digest for
    `init_adapter`, or unknown `pi_ref` (returning `None` only on `NotFound`). When the checkpoint is
@@ -271,7 +276,8 @@ init adapter and its saved modules. Both modes include any edits already applied
    `--cache-ref-logprobs`.
 
    With a positive step count and both dropout and label smoothing set to zero, the CLI
-   evaluates the policy loss before the first optimizer update on the first micro-batch with the corresponding
+   evaluates the policy loss before the first optimizer update (and outside `KernelTraceGuard` so
+   `--trace-kernels` is never polluted) on the first micro-batch with the corresponding
    cached reference rows. The loss must be finite and satisfy
    `abs(loss0 - f32::consts::LN_2) <= 5e-3`. A mismatch returns `Error::Internal` before
    training or adapter export. The CPU fixture asserts `< 1e-4` for the attached reference
@@ -289,10 +295,11 @@ init adapter and its saved modules. Both modes include any edits already applied
 
 Tests (`crates/rustymetal/tests/train_suite/dpo.rs`, `crates/rustymetal/src/dpo/ref_cache/tests.rs`,
 `crates/rustymetal/tests/train_suite/dpo_ref_cache_and_export_boundaries.rs`,
+`crates/rustymetal/tests/train_suite/dpo_telemetry_trace.rs`,
 `crates/rustymetal/tests/lora_resume/{yield_and_loop_guards,periodic,periodic_forks}.rs`, and
-`crates/rustymetal/tests/cli_suite/refusals.rs`) cover the 0-ULP round trip and CPU/GPU load,
-training parity, auto ref-cache, SFT->DPO anchor guards, 4-file DPO resume/yield, cache validation,
-and CLI create/hit/rewrite/corrupt cases.
+`crates/rustymetal/tests/cli_suite/{refusals.rs,cli_matrix/train_s2.rs}`) cover the 0-ULP round trip and CPU/GPU load,
+training parity, auto ref-cache, SFT->DPO anchor guards, 4-file DPO resume/yield, telemetry/kernel-trace
+0-ULP invariance, cache validation, and CLI create/hit/rewrite/corrupt cases.
 
 ---
 

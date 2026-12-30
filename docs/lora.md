@@ -111,6 +111,9 @@ step-boundary GPU yield flushing the checkpoint and exiting `75`; auto-implies
 `loop_depth_history.jsonl`, and `loop_depth_abort.json`), `--loop-aux-exit-weight W` (`0.0..=0.5`, stochastic early-pass auxiliary
 CE loss on single-span `P >= 2` Inkling-2 / Nanbeige models), `--low-mem` (caps the idle Metal buffer pool at 256 MiB),
 `--skip-preflight`, `--preflight-only`, `--trace-peak-mem` (training memory preflight, [below](#training-memory-preflight)),
+`--telemetry-jsonl PATH` / `--trace-kernels PATH` / `--trace-kernels-steps SPEC` (zero-extra-`eval`
+`rmx-train-telemetry-v1` JSONL metrics and scoped Metal `rmx-train-kernel-trace-v1` per-step kernel
+tracing on `lora-train` and `dpo-train`, [below](#training-telemetry-and-kernel-tracing)),
 `--cpu` (legacy `--mlp` / `--linear-attn` flags select `q/k/v/o`
 plus those projections and are mutually exclusive with `--targets`). Pairs
 are taken in file order, cycling; nothing is sorted or bucketed, so a run is reproducible from the
@@ -404,6 +407,37 @@ save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtyp
   refused with `EPERM` a pinned note (`preflight::EPERM_NOTE`) says to check other GPU processes
   manually. Non-Pass reports name a wired-limit fix of `floor(physical_gib × 7/8)` GiB
   (`sudo sysctl iogpu.wired_limit_mb=86016` on a 96 GiB Mac).
+
+## Training telemetry and kernel tracing
+
+`lora-train` and `dpo-train` support structured JSONL telemetry (`--telemetry-jsonl PATH`) and
+scoped Metal kernel tracing (`--trace-kernels PATH`, `--trace-kernels-steps N|N..=M`) via
+`rustymetal::lora::telemetry` with **zero extra trainer `eval` calls** (`0-ULP` training-math
+invariance; `--telemetry-jsonl` leaves dispatch and command-buffer counts unchanged, while scoped
+`--trace-kernels` splits and waits on per-node/region Metal command buffers within those existing
+`eval` calls):
+
+- **`--telemetry-jsonl PATH`** appends strict RFC 8259 `rmx-train-telemetry-v1` (`schema: 1`)
+  lines (`run_start`, per-micro-batch `micro_batch` with `metal_step_peak_bytes` via
+  `alloc::step_peak_bytes()`, `null` per-micro-batch timings on fused `accum == 1`, and DPO reward
+  fields on `dpo-train`, `opt_step`, `checkpoint_write`, and `run_end`), flushing on `run_start`,
+  `opt_step`, `checkpoint_write`, and `run_end` (including before cooperative yield `exit 75`).
+- **`--trace-kernels PATH`** (Metal GPU on macOS only; `create_new(true)` + `O_NOFOLLOW`) streams
+  `rmx-train-kernel-trace-v1` (`schema: 1`) per-step `kernel_profile` and ordered `kernel_trace`
+  entries in `O(1 step)` RAM strictly around selected real optimizer updates (`--trace-kernels-steps`
+  `N` or `N..=M`, `1 <= N <= M`, inside the invocation's 1-based global optimizer step window;
+  excluding step-0 DPO parity checks, loop-depth probes, disk I/O, telemetry writes, and post-step
+  logging), restoring global profiler flags via RAII `KernelTraceGuard` (draining on normal
+  `finish()`, discarding partial traces on error/unwind `Drop`) and unlinking unfinalized partial
+  files iff `(dev, ino)` still matches.
+- **Pre-load fail-closed validation (`exit 2`):** rejects missing/empty values (including
+  space-form tokens starting with `-`), `--preflight-only` combinations, `--trace-kernels` on
+  `--cpu` or non-macOS hosts, out-of-window `--trace-kernels-steps`, identical/aliased telemetry
+  and trace paths, trailing directory separators, symlink/non-regular targets, and any overlap with
+  training inputs/outputs/yield sentinels (bounded pre-load discovery of HF shards, periodic
+  `checkpoints/step-*` dirs, canonical-step resume parent fallbacks, and split GGUF siblings,
+  failing closed if a budget or read error prevents proving an existing destination disjoint).
+  Full flag contract: [CLI_REFERENCE.md §2.2](CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags).
 
 ## Full dense fine-tuning (`rustymetal::finetune`)
 

@@ -6,7 +6,7 @@ four-file checkpoint persistence and interrupted-write detection for `rustymetal
 `rustymetal lora-train` / `dpo-train` `--resume` / `--init-adapter` / `--max-steps-this-run` /
 `--save-trainer-state` / `--save-every` / `--keep-last-checkpoints` / `--yield-on-file`
 (`crates/rustymetal/src/lora/checkpoint/`, `src/dpo/checkpoint.rs`, `src/lora/yield_ctl.rs`,
-`src/optim.rs`, `examples/lora_train.rs`, `examples/dpo_train.rs`).
+`src/lora/telemetry/`, `src/optim.rs`, `examples/lora_train.rs`, `examples/dpo_train.rs`).
 
 ## 1. Exact Continuation Invariant (0 ULP, No Tolerance Band)
 
@@ -238,6 +238,42 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
   - Resuming independently from any periodic snapshot `step-DDDDDD` to `total_steps` is `0-ULP`
     bit-identical (`to_bits()`) to an uninterrupted run on final loss, `adapter_model.safetensors`,
     `optimizer_state.safetensors`, `lr`, and `next_example_idx`.
+- **Zero-extra-`eval` telemetry & scoped streaming kernel tracing (`--telemetry-jsonl`,
+  `--trace-kernels`, `--trace-kernels-steps`, `src/lora/telemetry/`):**
+  - Enabling `--telemetry-jsonl PATH` (`rmx-train-telemetry-v1`, `schema: 1`, `O_NOFOLLOW` +
+    `fstat().is_file()` append) and/or `--trace-kernels PATH` (`rmx-train-kernel-trace-v1`,
+    `schema: 1`, Metal GPU on macOS only, `create_new(true)` + `O_NOFOLLOW` + `sync_all()` on
+    `finish()` + immediate `(dev, ino)` `still_ours()` cleanup on unfinalized `Drop`) adds
+    **zero extra trainer `eval` calls** and preserves **0-ULP** training-math invariance (`loss`,
+    `grad_norm`, adapter parameters, and AdamW moments) across fused `accum == 1` (`null`
+    per-micro-batch timings) and accumulated `accum > 1` steps. `--telemetry-jsonl` alone preserves
+    exact dispatch and command-buffer counts; scoped Metal profiling (`--trace-kernels`) arms
+    `alloc::set_kernel_profile(true)` (`src/lora/telemetry/trace.rs:90-95`), which flushes after
+    each GPU node and fused region (`src/eval.rs:381-391,606-611`), submitting and waiting on
+    separate Metal command buffers within those existing `eval` calls (`src/eval/profile.rs:25-26`,
+    `src/eval.rs:692-700`).
+  - `KernelTraceGuard` arms `alloc::set_kernel_profile(true)` and `alloc::set_kernel_trace(true)`
+    strictly around selected real 1-based global optimizer updates (`N` or `N..=M` in
+    `(start_step + 1)..=end_step`, excluding DPO step-0 parity checks, loop-depth probes, disk
+    I/O, telemetry writes, and post-step logging; optional LoRA `--trace-peak-mem` phase logging
+    may still run while the guard is armed). On normal completion, `KernelTraceGuard::finish()`
+    disables `kernel_profile` and drains `kernel_profile()` + `kernel_trace()` **before**
+    `set_kernel_trace(false)` (because `set_kernel_trace` clears `PROFILE_TRACE`,
+    `src/lora/telemetry/trace.rs:100-105`, `src/alloc/diag.rs:50-53`). On error, early exit, or
+    panic unwind before `finish()`, `Drop` disables both flags and drains/clears both tables,
+    discarding any partial trace (`src/lora/telemetry/trace.rs:122-131`).
+  - On cooperative yield (`--yield-on-file`, `exit 75`), both `lora-train` and `dpo-train` run
+    `TrainingTelemetrySession::finish` (closing+`sync_all()`ing any kernel trace and emitting+flushing
+    `run_end`) strictly after the yield checkpoint save and strictly before `exit 75`.
+  - Pre-load `exit 2` validation rejects `--preflight-only` combinations, non-macOS/`--cpu`
+    `--trace-kernels`, space-form values starting with `-`, trailing directory separators (`/` or
+    `/.`), out-of-window `--trace-kernels-steps` (via bounded `peek_trainer_state_metadata`
+    `<= 16 MiB` on `--resume`), identical/aliased diagnostic paths, and overlaps with reserved
+    training inputs/outputs/yield sentinels using bounded loader-compatible discovery (`64 MiB` HF
+    index / GGUF header, `4096` dir entries, `256` periodic checkpoint dirs, `1024` split GGUF
+    shards, plus canonical-step `periodic_parent_root` fallbacks), failing closed whenever any
+    budget or GGUF header/`read_dir` read fails and an existing destination cannot be proven
+    disjoint.
 
 ## 4. Test Obligations
 
@@ -276,6 +312,15 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     no-double-save with `yield_ctl` / `depth_guard`, live `checkpoint_id` invariance across
     `SaveReason`s + legacy full resume-validator load, `latest.json`/filename hardening, and CLI
     pre-load `exit 2` validation (`cli_suite::lora_resume::cli_matrix_periodic_checkpoint_preload_refusals`).
+  - T9 (`telemetry_trace.rs`, plus `tests/alloc_counters/train_telemetry_trace.rs` and
+    `tests/cli_suite/cli_matrix/train_s2.rs`): JSONL-only zero-extra-`eval` dispatch and
+    command-buffer count parity alongside `0-ULP` bit-parity
+    (`tests/alloc_counters/train_telemetry_trace.rs:143-153,270-276`), separate traced
+    `KernelTraceGuard` `0-ULP` bit-parity and flag-restoration checks
+    (`tests/alloc_counters/train_telemetry_trace.rs:155-170,278-291`), RAII `KernelTraceGuard`
+    normal-`finish` vs `Drop`-discard and `(dev, ino)` `KernelTraceFile` cleanup, pre-yield
+    `run_end` + trace finalization before `exit 75`, and pre-load fail-closed CLI / bounded
+    discovery overlap matrix.
 - `crates/rustymetal/tests/cli_suite/` (`lora_resume.rs`): pre-load CLI flag refusals +
   end-to-end `lora-train` `2x2` vs `1x4` CLI parity, `--wsp-patch` split/resume/refusal/warm-start
   lifecycle, and sidecar lifecycle.

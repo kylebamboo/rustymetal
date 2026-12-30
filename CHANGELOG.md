@@ -7,6 +7,51 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Structured training JSONL telemetry (`--telemetry-jsonl`) and scoped streaming Metal kernel
+  tracing (`--trace-kernels`, `--trace-kernels-steps`) for `rustymetal lora-train` and
+  `rustymetal dpo-train` (`crates/rustymetal/src/lora/telemetry/{mod,jsonl,paths,trace}.rs`,
+  `crates/rustymetal/src/alloc.rs`, `crates/rustymetal/src/alloc/diag.rs`,
+  `crates/rustymetal/src/dpo.rs`, `crates/rustymetal/src/dpo/trainer/mod.rs`,
+  `crates/rustymetal/src/gguf.rs`, `crates/rustymetal/src/gguf/split.rs`,
+  `crates/rustymetal/src/nn/weights.rs`, `crates/rustymetal/src/lora/checkpoint/periodic.rs`,
+  `crates/rustymetal/examples/{lora_train,dpo_train}.rs`,
+  `crates/rustymetal/examples/lora_train_support/{ckpt,loop_guard,mod,train_loop}.rs`,
+  `crates/rustymetal/examples/dpo_train_support/{ckpt,mod,train_loop}.rs`):
+  - Adds lock-free per-step peak tracking (`alloc::{reset_step_peak, step_peak_bytes}`) plus
+    `#[doc(hidden)]` `alloc::{kernel_profile_active, kernel_trace_active}`,
+    `PreferenceBatch::{seq_width, supervised_tokens}`, `DpoMicroBatchMetrics`,
+    `DpoAccumulationEvent`, and `DpoTrainer::{step_accum_with_observer,
+    step_accum_indexed_with_observer}` across all four DPO execution paths with zero extra trainer
+    `eval` calls (`0-ULP` training-math invariance; `--telemetry-jsonl` preserves dispatch and
+    command-buffer counts while scoped `--trace-kernels` splits and waits on per-node/region Metal
+    command buffers within existing `eval` calls).
+  - Appends strict RFC 8259 `rmx-train-telemetry-v1` (`schema: 1`, `crate::json`-only) JSONL
+    events (`run_start`, `micro_batch` with `null` per-micro-batch timings on fused `accum == 1`
+    and DPO reward fields on `dpo-train`, `opt_step`, `checkpoint_write`, `run_end`) via
+    `O_NOFOLLOW` + `fstat().is_file()` append, flushing on `run_start`, `opt_step`,
+    `checkpoint_write`, and `run_end` (including before cooperative yield `exit 75`).
+  - Streams `rmx-train-kernel-trace-v1` (`schema: 1`) per-step Metal `kernel_profile` + ordered
+    `kernel_trace` JSON in `O(1 step)` RAM (`KernelTraceFile` with `create_new(true)`,
+    `O_NOFOLLOW`, `sync_all()` on `finish()`, and immediate `(dev, ino)`-checked `Drop` cleanup)
+    guarded by RAII `KernelTraceGuard` strictly around selected 1-based global optimizer updates
+    (`N` or `N..=M`, `1 <= N <= M`; outside step-0 DPO parity checks, probes, disk I/O, telemetry
+    writes, and post-step logging; draining on `finish()` and discarding partial traces on
+    error/unwind `Drop`).
+  - Hardens pre-load fail-closed `exit 2` CLI & path validation: accepts space and `=` forms while
+    rejecting space-form values starting with `-`, refuses `--preflight-only` combinations,
+    non-macOS / `--cpu` `--trace-kernels`, out-of-window `--trace-kernels-steps` (via bounded
+    `trainer_state.json <= 16 MiB` peek on `--resume`), trailing directory separators (`/` or
+    `/.`), symlink/non-regular targets, and overlaps against reserved inputs/outputs/yield
+    sentinels using bounded loader-compatible discovery (`64 MiB` HF index / GGUF header, `4096`
+    dir entries, `256` periodic checkpoint dirs, `1024` split GGUF siblings, plus shared
+    `periodic_parent_root` fallback inputs), failing closed on any budget, GGUF header, or
+    `read_dir` error whenever an existing destination cannot be proven disjoint. Unknown flags
+    (including deferred `--verify-recompute-norms`) return `<command>: unknown flag <flag>`
+    (`exit 2`).
+    [CLI reference](docs/CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags) ·
+    [Training guide](docs/lora.md#training-telemetry-and-kernel-tracing) ·
+    [LoRA resume contract](docs/FP_CONTRACT_LORA_RESUME.md) ·
+    [DPO contract](docs/FP_CONTRACT_DPO.md)
 - End-to-end `rustymetal serve`, router, and `daemon` wiring for `LoopGuard` and `<think>` effort
   elasticity (`crates/rustymetal/examples/serve/{args,cli,main,tokens}.rs`,
   `crates/rustymetal/src/bin/cli/daemon.rs`, `crates/rustymetal/src/bin/cli/daemon/loop_guard.rs`,
