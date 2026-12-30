@@ -317,6 +317,8 @@ pub(crate) fn validate_alpha(alpha: f64) -> Result<()> {
 }
 
 fn read_snapshot(path: &Path) -> Result<Vec<u8>> {
+    const MAX_BANK_BYTES: u64 = 256 * 1024 * 1024;
+
     let io_error = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let file = crate::filemap::open_file_nonblocking(path).map_err(io_error)?;
     let metadata = file.metadata().map_err(io_error)?;
@@ -325,6 +327,9 @@ fn read_snapshot(path: &Path) -> Result<Vec<u8>> {
             "{}: expected a regular subspace bank file",
             path.display()
         )));
+    }
+    if metadata.len() > MAX_BANK_BYTES {
+        return Err(bank_format_error("file exceeds 256 MiB"));
     }
     let mut bytes = Vec::new();
     bytes
@@ -507,6 +512,33 @@ pub(crate) fn gather_readout_rows(
     rows.as_deref().map(override_readout_rows).transpose()
 }
 
+/// Restrict a caller's row scope to a contiguous slot or chunk without expanding spans.
+pub(crate) fn slice_readout_rows(
+    range: std::ops::Range<usize>,
+) -> Result<Option<SubspaceOverlayGuard>> {
+    let rows = READOUT.with(|current| {
+        let current = current.borrow();
+        let ReadoutScope::Rows(slots) = &*current else {
+            return Ok(None);
+        };
+        let mut start = 0;
+        let mut rows = Vec::new();
+        for (count, overlay) in slots.iter() {
+            let end = start + count;
+            let overlap = end.min(range.end).saturating_sub(start.max(range.start));
+            if overlap > 0 {
+                rows.push((overlap, overlay.clone()));
+            }
+            if end >= range.end {
+                return Ok(Some(rows));
+            }
+            start = end;
+        }
+        Err(invalid("subspace readout row index out of range"))
+    })?;
+    rows.as_deref().map(override_readout_rows).transpose()
+}
+
 pub(crate) fn apply_readout(hidden: &Array, point: HookPoint) -> Result<Array> {
     READOUT.with(|current| match &*current.borrow() {
         ReadoutScope::Single(overlay) => overlay.apply(hidden, point),
@@ -598,125 +630,4 @@ pub(crate) fn test_bank(width: usize, device: Device, hook: HookPoint) -> Subspa
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const W0: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-
-    fn snapshot(dtype: &str, coefficient: f32) -> Vec<u8> {
-        let bits = coefficient.to_bits();
-        let data = if dtype == "BF16" {
-            [(bits >> 16) as u16, 0]
-                .into_iter()
-                .flat_map(u16::to_le_bytes)
-                .collect::<Vec<_>>()
-        } else {
-            [bits, 0]
-                .into_iter()
-                .flat_map(u32::to_le_bytes)
-                .collect::<Vec<_>>()
-        };
-        let header = format!(
-            r#"{{"__metadata__":{{"rustymetal.format":"{SUBSPACE_BANK_FORMAT}","w0_sha256":"{W0}","hidden_size":"2","hook_point":"readout_pre_norm","subspaces":"[{{\"id\":1,\"name\":\"first\",\"rank\":1,\"layers\":[],\"ortho_err_f64\":0}}]"}},"subspace.1.readout.U":{{"dtype":"{dtype}","shape":[2,1],"data_offsets":[0,{}]}}}}"#,
-            data.len()
-        );
-        (header.len() as u64)
-            .to_le_bytes()
-            .into_iter()
-            .chain(header.bytes())
-            .chain(data)
-            .collect()
-    }
-
-    #[test]
-    fn subspace_bank_checks_snapshot_w0_shape_and_f64_orthonormality() -> Result<()> {
-        for dtype in ["F32", "BF16"] {
-            let raw = snapshot(dtype, 1.0);
-            let bank = SubspaceBank::from_snapshot(&raw, Some(W0), 2, 1, Device::Cpu)?;
-            assert_eq!(bank.digest, sha256(&raw));
-            assert_eq!(bank.entries[&1].bases[0].dtype(), crate::Dtype::F32);
-            assert_eq!(bank.entries[&1].bases[0].to_bits()?, [1.0f32.to_bits(), 0]);
-            assert!(matches!(
-                SubspaceBank::from_snapshot(&raw, Some("wrong"), 2, 1, Device::Cpu),
-                Err(Error::InvalidArgument(msg)) if msg == "subspace bank: W0Identity mismatch"
-            ));
-            assert!(matches!(
-                SubspaceBank::from_snapshot(&raw, Some(W0), 3, 1, Device::Cpu),
-                Err(Error::Format(msg)) if msg == "subspace bank: hidden_size mismatch"
-            ));
-            for bad in [0.5, f32::NAN] {
-                assert!(
-                    SubspaceBank::from_snapshot(&snapshot(dtype, bad), Some(W0), 2, 1, Device::Cpu)
-                        .is_err()
-                );
-            }
-        }
-        for (coefficient, accepted) in [(1.000_004, true), (1.000_006, false)] {
-            let bank = SubspaceBank::from_snapshot(
-                &snapshot("F32", coefficient),
-                Some(W0),
-                2,
-                1,
-                Device::Cpu,
-            );
-            assert_eq!(
-                bank.is_ok(),
-                accepted,
-                "F64 Gram residual around ortho_tol_f32(1)"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn subspace_overlay_off_zero_nodes_and_guard_restores_on_unwind() -> Result<()> {
-        let bank = test_bank(2, Device::Cpu, HookPoint::ReadoutPreNorm);
-        let active = bank.select(&[(1, 1.0)])?;
-        let zero = bank.select(&[(1, 0.0), (2, -0.0)])?;
-        let x = Array::from_slice(&[-0.0, f32::from_bits(1), 1.0, 2.0], &[2, 2], Device::Cpu)?;
-        let want_active = super::super::project_out_subspace(&x, &bank.entries[&1].bases[0], 1.0)?;
-        let _active = active.override_readout()?;
-        assert_eq!(
-            apply_readout(&x, HookPoint::ReadoutPreNorm)?.to_bits()?,
-            want_active.to_bits()?
-        );
-        assert!(
-            std::panic::catch_unwind(|| {
-                let _zero = zero.override_readout().unwrap();
-                let y = apply_readout(&x, HookPoint::ReadoutPreNorm).unwrap();
-                assert_eq!(x.ptr_id(), y.ptr_id(), "zero-strength readout added a node");
-                assert_eq!(x.to_bits().unwrap(), y.to_bits().unwrap());
-                panic!("unwind the request");
-            })
-            .is_err()
-        );
-        assert_eq!(
-            apply_readout(&x, HookPoint::ReadoutPreNorm)?.to_bits()?,
-            want_active.to_bits()?
-        );
-        assert_eq!(active.kv_modifier_hash(), [0; 32]);
-        assert_eq!(zero.kv_modifier_hash(), [0; 32]);
-        Ok(())
-    }
-
-    #[test]
-    fn trunk_modifier_hash_is_canonical_and_execution_is_refused() -> Result<()> {
-        let bank = test_bank(2, Device::Cpu, HookPoint::TrunkLayers);
-        let a = bank.select(&[(1, 1.0), (2, 2.0)])?;
-        let b = bank.select(&[(2, 2.0), (1, 1.0)])?;
-        assert_ne!(a.kv_modifier_hash(), [0; 32]);
-        assert_eq!(a.kv_modifier_hash(), b.kv_modifier_hash());
-        assert_eq!(
-            bank.select(&[(1, -0.0), (2, 2.0)])?.kv_modifier_hash(),
-            bank.select(&[(2, 2.0)])?.kv_modifier_hash()
-        );
-        assert_ne!(
-            a.kv_modifier_hash(),
-            bank.select(&[(1, 1.0), (2, -2.0)])?.kv_modifier_hash()
-        );
-        assert!(
-            matches!(a.override_readout(), Err(Error::Unsupported(msg)) if msg == "subspace: trunk execution is not supported")
-        );
-        Ok(())
-    }
-}
+mod tests;

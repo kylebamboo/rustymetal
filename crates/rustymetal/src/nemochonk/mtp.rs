@@ -167,25 +167,25 @@ impl NemoChonkMtpHead {
         // 9. shared_head_norm (also fed to chained step m + 1).
         let h_next = self.shared_head_norm.forward(&out)?;
 
-        // 10. Draft logits directly via model lm_head (no second output_norm).
-        let h_2d = h_next.try_reshape(&[rows, d])?;
-        let unemb_f32 = model
-            .nemochonk
-            .as_ref()
-            .is_none_or(|nc| nc.config.unemb_logits_in_fp32);
-        let head_in = if unemb_f32 || h_2d.dtype() == act_dt {
-            h_2d
-        } else {
-            h_2d.try_astype(act_dt)?
+        // 10. Project only the draft readout, leaving the carried h_next unchanged.
+        let readout = || {
+            let raw = out.try_reshape(&[rows, d])?;
+            let normed = h_next.try_reshape(&[rows, d])?;
+            let head_in = LlamaModel::draft_readout_input(&raw, &normed, |x| self.shared_head_norm.forward(x))?;
+            if model.nemochonk.as_ref().is_none_or(|nc| nc.config.unemb_logits_in_fp32) {
+                Ok(head_in)
+            } else {
+                head_in.try_astype(act_dt)
+            }
         };
         let logits = match logits_mode {
             DraftLogitsMode::Skip => None,
             DraftLogitsMode::Full => {
-                let raw = model.head_linear().forward_with(&head_in, mm)?;
+                let raw = model.head_linear().forward_with(&readout()?, mm)?;
                 Some(model.head_post().apply(&raw)?)
             }
             DraftLogitsMode::Pruned(ph) => {
-                let raw = ph.forward_with(&head_in, mm)?;
+                let raw = ph.forward_with(&readout()?, mm)?;
                 let mut post = model.head_post();
                 post.vocab_slice = None;
                 Some(post.apply(&raw)?)
@@ -436,6 +436,9 @@ impl CascadeKv for NemoChonkMtpState {
 }
 
 #[cfg(test)]
+mod subspace_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::kvcache::persist::{StateReader, StateWriter};
@@ -533,14 +536,12 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn nemochonk_mtp_slot_store_encode_decode_roundtrip() -> Result<()> {
+    pub(super) fn tiny_nemochonk_model() -> Result<LlamaModel> {
         use crate::nemochonk::{
             DEFAULT_RELU_CLAMP, NemoChonkBlockSpec, NemoChonkConfig, NemoChonkDsaConfig,
             NemoChonkExtra, NemoChonkFfnKind, NemoChonkGdpConfig, NemoChonkMoeConfig,
         };
         use crate::nn::{Config, Embedding};
-        use crate::serve::slot_store::{decode_state, encode_state, model_fingerprint};
         use crate::{AttnImpl, ExecMode, MatmulImpl};
 
         let nc = NemoChonkConfig {
@@ -563,7 +564,7 @@ mod tests {
         };
         let emb_w = Array::from_slice(&[0.0f32; 16], &[2, 8], Device::Cpu)?;
         let nw = Array::from_slice(&[1.0f32; 8], &[8], Device::Cpu)?;
-        let model = LlamaModel {
+        Ok(LlamaModel {
             config: Config {
                 hidden_size: 8, num_layers: 2, num_heads: 2, num_kv_heads: 1, head_dim: 4,
                 intermediate_size: 16, vocab_size: 2, rms_norm_eps: 1e-5, rope_theta: 10000.0,
@@ -594,8 +595,14 @@ mod tests {
             source_dir: None, max_position_embeddings: None, pooling_type: None,
             w0_identity: None, wsp_mutated: false, wsp_patch_digest: None, wsp_edit_epoch: 0,
             checkpoint_every: 0,
-        };
+        })
+    }
 
+    #[test]
+    fn nemochonk_mtp_slot_store_encode_decode_roundtrip() -> Result<()> {
+        use crate::serve::slot_store::{decode_state, encode_state, model_fingerprint};
+
+        let model = tiny_nemochonk_model()?;
         let kv_cfg = KvCacheConfig::default();
         let fp = model_fingerprint(&model, &kv_cfg, "test-nemochonk-mtp")?;
         let mut cache = model.new_cache_with(kv_cfg)?;

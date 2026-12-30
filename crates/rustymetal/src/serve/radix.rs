@@ -182,6 +182,18 @@ pub(super) fn next_prefill_end(
     end
 }
 
+#[cfg(test)]
+thread_local! {
+    static SAMPLE_LOGITS: std::cell::RefCell<Option<Vec<Vec<u32>>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn capture_sample_logits<T>(run: impl FnOnce() -> T) -> (T, Vec<Vec<u32>>) {
+    let previous = SAMPLE_LOGITS.replace(Some(Vec::new()));
+    let result = run();
+    (result, SAMPLE_LOGITS.replace(previous).unwrap_or_default())
+}
+
 pub(super) fn sample_one(
     logits: &Array,
     params: &SamplerChainParams,
@@ -191,6 +203,13 @@ pub(super) fn sample_one(
     step: usize,
     ext: &mut super::logprobs::SampleExt,
 ) -> Result<u32> {
+    #[cfg(test)]
+    SAMPLE_LOGITS.with_borrow_mut(|rows| -> Result<()> {
+        if let Some(rows) = rows {
+            rows.push(logits.to_bits()?);
+        }
+        Ok(())
+    })?;
     #[cfg(test)]
     let observed = super::http_audio_exact::observe_logits(logits)?;
     let s32 = u32::try_from(step).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;

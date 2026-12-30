@@ -195,16 +195,19 @@ impl Qwen4MtpHead {
                 let hc_refs: Vec<&Array> = step_slots.iter().map(|&s| &cur_hcs[s]).collect();
                 let step_toks: Vec<u32> = step_slots.iter().map(|&s| cur_toks[s]).collect();
                 let mut step_states = collect_mut_mtp_states(states, &step_slots)?;
-                let (next_hcs, full_logits_opt, pruned_logits_opt) = self.forward_step_batch_1tok(
-                    model,
-                    &hc_refs,
-                    &step_toks,
-                    &mut step_states,
-                    &full_logit_rows,
-                    &pruned_logit_rows,
-                    pruned_head,
-                    &commit_state,
-                )?;
+                let (next_hcs, full_logits_opt, pruned_logits_opt) = {
+                    let _step_readout = LlamaModel::gather_draft_readout_rows(&step_slots)?;
+                    self.forward_step_batch_1tok(
+                        model,
+                        &hc_refs,
+                        &step_toks,
+                        &mut step_states,
+                        &full_logit_rows,
+                        &pruned_logit_rows,
+                        pruned_head,
+                        &commit_state,
+                    )?
+                };
 
                 // Evaluate full and pruned multi-row argmax + committed state arrays in ONE `eval_single_cb`.
                 let full_argmax_all = match full_logits_opt.as_ref() {
@@ -254,6 +257,8 @@ impl Qwen4MtpHead {
                         crate::eval::eval_single_cb(&roots)?;
                     }
                 }
+                #[cfg(test)]
+                tests::observe_full_logits(step, &step_slots, &full_logit_rows, full_logits_opt.as_ref())?;
                 let full_argmax_bits = read_batched_argmax(full_argmax_all.as_ref(), full_logit_rows.len())?;
                 let pruned_argmax_bits =
                     read_batched_argmax(pruned_argmax_all.as_ref(), pruned_logit_rows.len())?;
@@ -412,10 +417,101 @@ fn read_batched_argmax(gpu_argmax_all: Option<&Array>, expected_rows: usize) -> 
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/tiny_qwen4.rs"]
+mod tiny_qwen4;
+
+#[cfg(test)]
 mod tests {
-    use super::read_batched_argmax;
+    use super::{Qwen4MtpHead, Qwen4MtpState, read_batched_argmax, tiny_qwen4};
     use crate::eval::{LOCAL_COMMAND_BUFFERS, LOCAL_COUNTS, eval_single_cb};
     use crate::{Array, Device, Dtype, Result};
+
+    type DraftRow = (usize, usize, Vec<u32>);
+
+    thread_local! {
+        static FULL_LOGITS: std::cell::RefCell<Option<std::sync::mpsc::Sender<DraftRow>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn observe_full_logits(
+        step: usize, slots: &[usize], rows: &[usize], logits: Option<&Array>,
+    ) -> Result<()> {
+        FULL_LOGITS.with_borrow(|sink| {
+            if let (Some(sink), Some(logits)) = (sink, logits) {
+                for (row, &local_slot) in rows.iter().enumerate() {
+                    let bits = logits.try_slice(0, row, row + 1)?.to_bits()?;
+                    let _ = sink.send((step, slots[local_slot], bits));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn subspace_qwen4_mixed_draft_depth_keeps_surviving_off_row_at_zero_ulp() -> Result<()> {
+        use crate::nn::{Linear, Mixer};
+        use crate::steer::bank::{HookPoint, SubspaceOverlay, override_readout_rows, test_bank};
+
+        let path = crate::tmp_path::TmpPath::new("subspace_qwen4", "mixed-draft-depth.gguf");
+        tiny_qwen4::write_dense_f32(&path)?;
+        let mut model = crate::gguf::Gguf::open(&path, Device::Cpu)?.load_model()?;
+        model.exec_mode = crate::ExecMode::Exact;
+        let q4 = model.qwen4.as_ref().unwrap();
+        let layer = &model.layers[3];
+        let Mixer::Attention(attn) = &layer.mixer else { panic!("expected QSA") };
+        let d = model.config.hidden_size;
+        let hc = q4.config.hc_count;
+        let head = Qwen4MtpHead {
+            enorm: layer.input_norm.clone(),
+            hnorm_w: layer.input_norm.weight.try_broadcast_to(&[hc, d])?,
+            eh_proj: Linear::Dense {
+                w: Array::from_slice(&tiny_qwen4::det_vec(37, d * 2 * d, 0.125), &[d, 2 * d], model.device)?,
+                bias: None,
+            },
+            hc_attn: q4.layers[3].hc_attn.clone(),
+            attn: attn.clone(),
+            indexer: q4.layers[3].indexer.clone(),
+            hc_ffn: q4.layers[3].hc_ffn.clone(),
+            ffn: layer.mlp.clone(),
+            hc_head: q4.head_hc.clone(),
+            eps: model.config.rms_norm_eps,
+        };
+        let hidden = Array::from_slice(&tiny_qwen4::det_vec(51, hc * d, 0.25), &[1, 1, hc, d], model.device)?;
+        let bank = test_bank(d, model.device, HookPoint::ReadoutPostNorm);
+        let on = bank.select(&[(1, 1.0)])?;
+        let cfg = crate::kvcache::KvCacheConfig::default();
+        let mut solo_state = Qwen4MtpState::new(cfg);
+        let (carry, first) = head.forward_step(&model, &hidden, &[5], Some(&mut solo_state), true)?;
+        let first = first.unwrap();
+        let first_token = first.try_argmax(-1)?.to_bits()?[0];
+        let (_, second) = head.forward_step(
+            &model, &carry, &[first_token], Some(&mut solo_state.clone()), true,
+        )?;
+        let second = second.unwrap().to_bits()?;
+        {
+            let _readout = on.override_readout()?;
+            let (_, steered) = head.forward_step(&model, &carry, &[first_token], Some(&mut solo_state), true)?;
+            assert_ne!(steered.unwrap().to_bits()?, second);
+        }
+
+        let _readout = override_readout_rows(&[(1, on), (1, SubspaceOverlay::default())])?;
+        let mut on_state = Qwen4MtpState::new(cfg);
+        let mut off_state = Qwen4MtpState::new(cfg);
+        let (tx, rx) = std::sync::mpsc::channel();
+        FULL_LOGITS.set(Some(tx));
+        let drafts = head.propose_draft_batch(
+            &model, &[&hidden, &hidden], &[5, 5], &mut [&mut on_state, &mut off_state],
+            &[], &[1, 2], vec![None, None],
+        );
+        FULL_LOGITS.set(None);
+        let drafts = drafts?;
+        assert_eq!((drafts[0].len(), drafts[1].len()), (1, 2));
+        let rows: Vec<_> = rx.try_iter().collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1], (0, 1, first.to_bits()?));
+        assert_eq!(rows[2], (1, 1, second));
+        Ok(())
+    }
 
     #[test]
     fn multi_row_argmax_single_cb_matches_per_row_bit_exact() -> Result<()> {

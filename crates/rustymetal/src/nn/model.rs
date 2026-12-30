@@ -385,6 +385,8 @@ impl LlamaModel {
                     cache.begin_chunk(&mut ck, part.len())?;
                     let last = e >= t;
                     let logits = if last || !last_only {
+                        let rows = if last_only { 0..1 } else { s..e };
+                        let _readout = crate::steer::bank::slice_readout_rows(rows)?;
                         Some(self.forward_in(part, cache, last_only, Call::Chunk { rope_end: end }, nanbeige)?)
                     } else {
                         self.hidden_with_mtp_capture(part, cache, Some(end), nanbeige)?;

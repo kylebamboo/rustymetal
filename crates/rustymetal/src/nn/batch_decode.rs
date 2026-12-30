@@ -128,7 +128,7 @@ impl LlamaModel {
                 let last_only = all_rows_per_slot.is_some_and(|f| !f[s]);
                 let readout_end = readout_start + if last_only { 1 } else { toks.len() };
                 let res = (|| {
-                    let _readout = crate::steer::bank::gather_readout_rows(readout_start..readout_end)?;
+                    let _readout = crate::steer::bank::slice_readout_rows(readout_start..readout_end)?;
                     if capture_spec_steps && !(caches[s].is_sealed() && last_only) {
                         caches[s].forward_speculative_with_last_only(self, toks, last_only)
                     } else {
@@ -490,6 +490,9 @@ impl LlamaModel {
 }
 
 #[cfg(test)]
+mod subspace_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::kvcache::KvCacheConfig;
@@ -498,7 +501,7 @@ mod tests {
     use crate::Device;
     use std::collections::{HashMap, HashSet};
 
-    fn tiny_test_model(dev: Device) -> Result<LlamaModel> {
+    pub(super) fn tiny_test_model(dev: Device) -> Result<LlamaModel> {
         let (d, h, hkv, hd, f, vocab, layers) = (16usize, 2usize, 2usize, 8usize, 32usize, 96usize, 1usize);
         let cfg = format!(
             r#"{{"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":{layers},"num_attention_heads":{h},"num_key_value_heads":{hkv},"head_dim":{hd},"intermediate_size":{f},"vocab_size":{vocab},"rms_norm_eps":1e-06,"rope_theta":10000.0,"tie_word_embeddings":false}}"#
@@ -540,53 +543,6 @@ mod tests {
         add("model.norm.weight".into(), &[d], 1.0)?;
         add("lm_head.weight".into(), &[vocab, d], 0.0)?;
         LlamaModel::from_weights(config, &Weights::from_arrays(wts), dev)
-    }
-
-    #[test]
-    fn subspace_off_bypass_zero_ulp_solo_and_mixed_batch() -> Result<()> {
-        use crate::steer::bank::{HookPoint, override_readout_rows, test_bank};
-
-        for device in [Device::Cpu, Device::Gpu] {
-            let mut model = tiny_test_model(device)?;
-            model.exec_mode = crate::ExecMode::Exact;
-            let prompt = [3, 7, 13];
-            let cfg = KvCacheConfig { store_dtype: Some(crate::Dtype::F32), ..Default::default() };
-            let mut basis = vec![0.0; model.config.hidden_size];
-            basis[0] = 1.0;
-            let basis = Array::from_slice(&basis, &[model.config.hidden_size, 1], device)?;
-            for point in [HookPoint::ReadoutPreNorm, HookPoint::ReadoutPostNorm] {
-                let bank = test_bank(model.config.hidden_size, device, point);
-                let on = bank.select(&[(1, 1.0)])?;
-                let off = bank.select(&[(1, -0.0)])?;
-                let mut cold = model.new_cache_with(cfg)?;
-                let unbanked = model.forward(&prompt, &mut cold, true)?.to_bits()?;
-                let off_solo = {
-                    let _off = off.override_readout()?;
-                    model.forward(&prompt, &mut model.new_cache_with(cfg)?, true)?.to_bits()?
-                };
-                assert_eq!(off_solo, unbanked);
-                let hidden = model.hidden_states(&prompt)?.try_slice(0, 2, 3)?;
-                let expected = if point == HookPoint::ReadoutPreNorm {
-                    model.norm_hidden_for_logits(&crate::steer::project_out_subspace(&hidden, &basis, 1.0)?)?
-                } else {
-                    crate::steer::project_out_subspace(&model.norm_hidden_for_logits(&hidden)?, &basis, 1.0)?
-                };
-                let expected = model.head_linear().forward_with(&expected, model.effective_matmul())?.to_bits()?;
-                assert_ne!(expected, unbanked);
-
-                let mut cache0 = model.new_cache_with(cfg)?;
-                let mut cache1 = model.new_cache_with(cfg)?;
-                for cache in [&mut cache0, &mut cache1] {
-                    let logits = model.forward(&prompt[..2], cache, true)?;
-                    cache.eval_arrays(&[&logits])?;
-                }
-                let _batch = override_readout_rows(&[(1, off), (1, on)])?;
-                let mixed = model.forward_batch_decode(&[13, 13], &mut [&mut cache0, &mut cache1])?;
-                assert_eq!(mixed.try_slice(0, 0, 1)?.to_bits()?, unbanked);
-                assert_eq!(mixed.try_slice(0, 1, 2)?.to_bits()?, expected);
-            }
-        }
-        Ok(())
     }
 
     fn graph_has_shape(root: &Array, target: &[usize]) -> bool {

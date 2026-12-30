@@ -639,21 +639,21 @@ mod tests {
             assert_eq!(job.prefix_namespace(), ns);
             run_admit_phase(&ctx, &mut state, Vec::new(), vec![(job, Instant::now())]);
 
-            let slot = &mut state.slots[0];
+            let slot = &state.slots[0];
             let act = slot.active.as_ref().unwrap();
             let n = prompt.len() - 1;
             assert_eq!((act.prefill_pos, act.reused_tokens, slot.cache.len()), (n, n, n));
             assert!(act.next_logits.is_none());
-            {
+            let cold = {
                 let _overlay = consumer.override_readout()?;
-                let cold = model.forward(&prompt, &mut model.new_cache(), true)?.to_bits()?;
-                let warm = slot.cache.require_contiguous_mut()?;
-                let replayed = model.forward(&prompt[n..], warm, true)?.to_bits()?;
-                assert_ne!(producer_bits, cold);
-                assert_eq!(replayed, cold);
-                warm.truncate_stateless(n)?;
-            }
-            assert_eq!(step_one_prefill(&ctx, &mut state, None), 1);
+                model.forward(&prompt, &mut model.new_cache(), true)?.to_bits()?
+            };
+            assert_ne!(producer_bits, cold);
+            let (steps, sampled_logits) = crate::serve::radix::capture_sample_logits(|| {
+                step_one_prefill(&ctx, &mut state, None)
+            });
+            assert_eq!(steps, 1);
+            assert_eq!(sampled_logits, vec![cold]);
             assert!(rx.try_iter().any(|event| matches!(
                 event, JobEvent::Done { reused_tokens, completion_tokens: 1, .. } if reused_tokens == n
             )));

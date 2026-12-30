@@ -422,6 +422,10 @@ relative to a draft head's own final normalization. Omitted and zero-strength en
 are an identity, including both signs of zero. With all entries off, the readout takes
 the existing path with zero projection or cast nodes. In mixed batches, only active
 rows undergo projection arithmetic. OFF rows retain their original activation bits.
+Chunked forwards preserve the readout selection of each emitted row. Ragged MTP proposal
+steps retain each active slot's selection as slots finish drafting. NemoChonk projects
+relative to its shared head norm before the optional activation-dtype cast for unembedding,
+while the next draft step receives the original normalized hidden state.
 
 On bank load, the stored F32 values, or the exact F32 expansion of BF16 values, must
 pass the host F64 Frobenius Gram check `||U^T U - I_r||_F <= ortho_tol_f32(r)`.
