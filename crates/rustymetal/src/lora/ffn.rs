@@ -31,7 +31,11 @@ pub(crate) fn adapt_batch_projections<const N: usize>(
         if base.len() != modules.len() {
             return Err(Error::Internal("LoRA bank: mismatched projection outputs".into()));
         }
-        return base.into_iter().zip(modules).map(|(y, &m)| bank.adapt(layer, m, x, y)).collect();
+        if !modules.iter().any(|&m| bank.has(layer, m)) {
+            return Ok(base);
+        }
+        let x32 = x.try_astype(Dtype::F32)?.try_contiguous()?;
+        return base.into_iter().zip(modules).map(|(y, &m)| bank.adapt(layer, m, &x32, y)).collect();
     }
     let active = model.active_adapter();
     let layers = modules.map(|m| active.get(layer, m));
@@ -107,7 +111,8 @@ pub(crate) fn feed_forward_batch(model: &LlamaModel, i: usize, layer: &Block, h:
     };
     let _reap_blk = crate::prune::reap_collect::enter_block(i);
     let mm = model.effective_matmul();
-    let activation = if !bank.has(i, M::Gate) && !bank.has(i, M::Up)
+    let adapt_gate_up = bank.has(i, M::Gate) || bank.has(i, M::Up);
+    let activation = if !adapt_gate_up
         && let Some(fused) = mlp.gate_up.try_fast_gguf_act(h, false, mm)?
     {
         fused
@@ -115,7 +120,12 @@ pub(crate) fn feed_forward_batch(model: &LlamaModel, i: usize, layer: &Block, h:
         let gu = mlp.gate_up.forward_with(h, mm)?;
         let [gate, up]: [Array; 2] = gu.try_into()
             .map_err(|_| Error::Internal("gate_up yields two outputs".into()))?;
-        Array::try_swiglu(&bank.adapt(i, M::Gate, h, gate)?, &bank.adapt(i, M::Up, h, up)?)?
+        if adapt_gate_up {
+            let x32 = h.try_astype(Dtype::F32)?.try_contiguous()?;
+            Array::try_swiglu(&bank.adapt(i, M::Gate, &x32, gate)?, &bank.adapt(i, M::Up, &x32, up)?)?
+        } else {
+            Array::try_swiglu(&gate, &up)?
+        }
     };
     bank.adapt(i, M::Down, &activation, mlp.down.forward_with(&activation, mm)?)
 }

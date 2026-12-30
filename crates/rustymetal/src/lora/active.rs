@@ -487,6 +487,41 @@ mod tests {
     }
 
     #[test]
+    fn nested_lora_bank_guards_restore_model_scope_on_unwind() -> Result<()> {
+        use crate::eval::step_control::StepControlBlock;
+        use crate::lora::{LoraBankStep, LoraMoeBank};
+        use crate::{Device, Dtype};
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/kimi_linear_tiny/model.gguf");
+        let gguf = crate::gguf::Gguf::open(&fixture, Device::Cpu)?;
+        let model = gguf.load_model()?;
+        let other = gguf.load_model()?;
+        let bank = Arc::new(LoraMoeBank::pack(&[], Dtype::F32, Device::Cpu)?);
+        let block = StepControlBlock::new(1, 0)?;
+        let outer = LoraBankStep::new(Arc::clone(&bank), block, Device::Cpu)?;
+        let inner = LoraBankStep::new(bank, block, Device::Cpu)?;
+        assert!(active_lora_bank(&model).is_none());
+        {
+            let _outer = override_lora_bank(&model, outer);
+            let original = active_lora_bank(&model)
+                .ok_or_else(|| Error::Internal("outer LoRA bank scope missing".into()))?;
+            assert!(active_lora_bank(&other).is_none());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _inner = override_lora_bank(&other, inner);
+                assert!(active_lora_bank(&model).is_none());
+                assert!(active_lora_bank(&other).is_some());
+                panic!("simulated forward panic");
+            }));
+            assert!(result.is_err());
+            assert!(active_lora_bank(&model).is_some_and(|step| Rc::ptr_eq(&original, &step)));
+            assert!(active_lora_bank(&other).is_none());
+        }
+        assert!(active_lora_bank(&model).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn nested_override_guards_restore_trunk_and_mtp_on_unwind() -> Result<()> {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/kimi_linear_tiny/model.gguf");

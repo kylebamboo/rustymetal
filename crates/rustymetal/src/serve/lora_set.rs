@@ -172,6 +172,14 @@ struct HeadSelection {
 pub(crate) struct LoadedLora {
     pub path: String,
     pub adapter: Arc<LoraAdapter>,
+    supports_dense_decode_bank: bool,
+}
+
+impl LoadedLora {
+    fn new(path: String, adapter: Arc<LoraAdapter>) -> Self {
+        let supports_dense_decode_bank = adapter.supports_dense_decode_bank();
+        Self { path, adapter, supports_dense_decode_bank }
+    }
 }
 
 /// The server's runtime adapters (empty unless started with `--lora` or a read-only
@@ -445,7 +453,7 @@ pub(crate) fn load_bank_entries(model: &LlamaModel, specs: &[LoraSpec], init_wit
         };
         adapter.check_model(model)?;
         eprintln!("rustymetal serve: LoRA adapter {} = {} (scale {})", entries.len(), spec.path, spec.scale);
-        entries.push(LoadedLora { path: spec.path.clone(), adapter: Arc::new(adapter) });
+        entries.push(LoadedLora::new(spec.path.clone(), Arc::new(adapter)));
         scales.push(if init_without_apply { 0.0 } else { spec.scale });
     }
     Ok((entries, scales))
@@ -614,7 +622,7 @@ mod tests {
         let adapter = Arc::new(LoraAdapter::from_lowrank_layers(&model, layers));
         let bank = LoraBank::default();
         bank.install_with_modalities(
-            vec![LoadedLora { path: "head".into(), adapter }],
+            vec![LoadedLora::new("head".into(), adapter)],
             vec![1.0], vec![LoraModality::TextOnly],
         )?;
         let default = bank.request_key(&json::parse("{}")?).unwrap();
@@ -708,7 +716,7 @@ mod tests {
         let ad = LoraAdapter::from_lowrank_layers(&model, layers);
         let bank = LoraBank::default();
         bank.install(
-            vec![LoadedLora { path: "dummy".into(), adapter: Arc::new(ad) }],
+            vec![LoadedLora::new("dummy".into(), Arc::new(ad))],
             vec![0.5],
         )
         .unwrap();

@@ -1,10 +1,30 @@
 //! Route one Fast native decode batch without partitioning its base projections.
 
 use super::*;
-use crate::lora::{LoraBankGuard, LoraBankStep, override_lora_bank};
+use crate::lora::{LoraBankGuard, LoraBankStep, Module, override_lora_bank};
+use crate::nn::{FeedForward, Linear, Projections};
 use crate::serve::radix::EngineSlot;
 use crate::{Device, Dtype, ExecMode};
 use crate::eval::step_control::{MAX_GRAPH_SLOTS, SLOT_ACTIVE, SLOT_MODALITY_SHIFT, StepControlBlock};
+
+fn slot_modality(slot: &EngineSlot) -> u32 {
+    if let Some(modality) = slot.lora.key.turn_modality {
+        return modality;
+    }
+    if let Some(active) = &slot.active {
+        let mut modality = 0;
+        if !active.job.media.is_empty() { modality |= MODALITY_IMAGE; }
+        if !active.job.audio.is_empty() { modality |= MODALITY_AUDIO; }
+        if modality != 0 {
+            return modality;
+        }
+    }
+    if slot.cache.as_contiguous().is_some_and(KvCache::has_media_rows) {
+        MODALITY_IMAGE | MODALITY_AUDIO
+    } else {
+        MODALITY_TEXT
+    }
+}
 
 impl LoraBank {
     /// Whether the native bridge can execute this batch with one packed adapter pass.
@@ -28,8 +48,7 @@ impl LoraBank {
             return Ok(false);
         }
         let first = &slots[0].lora.key;
-        let needs_routing = slots.iter().any(|slot| slot.lora.key != *first
-            || slot.lora.key.lora.iter().any(|&(_, _, modality)| modality != LoraModality::All));
+        let needs_routing = slots.iter().any(|slot| slot.lora.key != *first);
         Ok(needs_routing && slots.iter().all(|slot| {
             let key = &slot.lora.key;
             key.lowrank.is_none() && key.loop_depth.is_none()
@@ -37,9 +56,64 @@ impl LoraBank {
                     !cache.is_sealed() && cache.ring_chunk_cap() != Some(0)
                 )
                 && key.entries().all(|(head, _)| self.entries().get(head).is_some_and(|entry|
-                    entry.adapter.supports_dense_decode_bank()
+                    entry.supports_dense_decode_bank
                 ))
-        }))
+        }) && !self.changes_gguf_activation(model, slots))
+    }
+
+    fn changes_gguf_activation(&self, model: &LlamaModel, slots: &[&EngineSlot]) -> bool {
+        if model.effective_matmul() != crate::MatmulImpl::Fast {
+            return false;
+        }
+        let modules = [Module::Gate, Module::Up];
+        model.layers.iter().enumerate().any(|(layer, block)| {
+            let FeedForward::Dense(mlp) = &block.mlp else { return false };
+            let Projections::Fused { layer: Linear::Gguf { w, bias: None }, sizes } = &mlp.gate_up else {
+                return false;
+            };
+            if sizes.len() != 2 || sizes[0] != sizes[1] || !w.cols().is_multiple_of(32)
+                || !crate::eval::fast_quant::supports_t1_fused_gguf(w.format())
+            {
+                return false;
+            }
+            let mut any_active = false;
+            let mut any_bypassed = false;
+            let mut any_partition_adapted = false;
+            for slot in slots {
+                let modality = slot_modality(slot);
+                let active = slot.lora.key.lora.iter().any(|&(head, bits, scope)| {
+                    scope.mask() & modality != 0
+                        && self.entries().get(head as usize).is_some_and(|entry| modules.iter().any(|&m| {
+                            entry.adapter.get(layer, m).is_some_and(|projection| {
+                                reference::ops::mul(f32::from_bits(bits), projection.scale) != 0.0
+                            })
+                        }))
+                });
+                any_active |= active;
+                any_bypassed |= !active;
+                any_partition_adapted |= slot.lora.adapter.as_ref().is_some_and(|adapter| {
+                    modules.iter().any(|&m| adapter.get(layer, m).is_some())
+                });
+            }
+            // Legacy LoRA presence also disables fusion for zero-alpha layers.
+            (any_active && any_bypassed) || (!any_active && any_partition_adapted)
+        })
+    }
+
+    fn decode_bank(&self, device: Device) -> Result<Arc<LoraMoeBank>> {
+        if let Some(bank) = self.packed.get() {
+            return Ok(Arc::clone(bank));
+        }
+        let heads: Vec<_> = self.entries().iter().map(|entry|
+            entry.supports_dense_decode_bank.then_some(entry.adapter.as_ref())
+        ).collect();
+        let dtype = if heads.iter().flatten().all(|head| head.has_native_bf16_weights()) {
+            Dtype::BF16
+        } else {
+            Dtype::F32
+        };
+        let bank = Arc::new(LoraMoeBank::pack_slots(&heads, dtype, device)?);
+        Ok(Arc::clone(self.packed.get_or_init(|| bank)))
     }
 
     pub(in crate::serve) fn packed_decode_guard<'model>(
@@ -62,20 +136,7 @@ impl LoraBank {
                     control.paged_write_block = page;
                 }
             }
-            let mut modality = 0;
-            if let Some(active) = &slot.active {
-                if !active.job.media.is_empty() { modality |= MODALITY_IMAGE; }
-                if !active.job.audio.is_empty() { modality |= MODALITY_AUDIO; }
-            }
-            if let Some(admitted_modality) = slot.lora.key.turn_modality {
-                modality = admitted_modality;
-            } else if modality == 0 {
-                modality = if slot.cache.as_contiguous().is_some_and(KvCache::has_media_rows) {
-                    MODALITY_IMAGE | MODALITY_AUDIO
-                } else {
-                    MODALITY_TEXT
-                };
-            }
+            let modality = slot_modality(slot);
             control.slot_flags = SLOT_ACTIVE | (modality << SLOT_MODALITY_SHIFT);
             let mut routes = Vec::with_capacity(slot.lora.key.lora.len());
             for &(head, bits, scope) in &slot.lora.key.lora {
@@ -86,16 +147,10 @@ impl LoraBank {
             }
             control.set_lora_heads(&routes)?;
         }
-        let bank = if let Some(bank) = self.packed.get() {
-            Arc::clone(bank)
-        } else {
-            let heads: Vec<_> = self.entries().iter().map(|entry|
-                entry.adapter.supports_dense_decode_bank().then_some(entry.adapter.as_ref())
-            ).collect();
-            let bank = Arc::new(LoraMoeBank::pack_slots(&heads, Dtype::BF16, model.device)?);
-            Arc::clone(self.packed.get_or_init(|| bank))
-        };
-        let step = LoraBankStep::new(bank, block, model.device)?;
+        let step = LoraBankStep::new(self.decode_bank(model.device)?, block, model.device)?;
         Ok(override_lora_bank(model, step))
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests;

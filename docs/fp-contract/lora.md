@@ -246,13 +246,23 @@ mismatch, or a disabled/zero-gain WSP region excludes the corresponding head bef
 any adapter arithmetic. With no effective heads, the output preserves the base storage
 bits, including signed zero, subnormals and NaN payloads.
 
-For each effective head, start the shrink sum at positive zero and use f32 FMA in input
-column order. Expand from positive zero with f32 FMA in rank order, visiting only the
-head's actual rank. Accumulate the scaled head results in routing order using f32 FMA,
-then add to the widened base and round once to the base dtype. F32 bank weights match
-the CPU definition at zero ULP, and active results match legacy partitioned serving
-within 1e-5 maximum absolute and relative error. BF16 bank weights round once to
-nearest even at packing and use the same f32 accumulation, with relative error at
-most 1e-2 against partitioned serving. The relative logit check divides the maximum
-absolute difference by the maximum absolute reference logit on the same KV bridge.
-Exact mode continues to use the existing partitioned LoRA op order.
+For each effective head and rank, the 32 shrink lanes start at positive zero and
+accumulate with f32 FMA in strided input column order (lane, lane + 32, …). The lanes
+reduce with f32 addition in a fixed XOR butterfly at offsets 16, 8, 4, 2, 1.
+Expand from positive zero with f32 FMA in rank order, visiting only the head's actual
+rank. Accumulate the scaled head results in routing order using f32 FMA, then add
+to the widened base and round once to the base dtype. Active arithmetic uses the
+safe-math DAZ/FTZ and canonical NaN rules. Bypassed outputs copy the raw bits.
+
+F32 bank weights match the CPU definition at zero ULP, and active results match
+legacy partitioned serving within 1e-5 maximum absolute and relative error.
+Serving uses BF16 packing only for native BF16 weights. Explicit BF16 packing
+rounds to nearest even and refuses a non-finite result. BF16 uses the same f32
+accumulation, with relative error at most 1e-2 against partitioned serving. The
+relative logit check divides the maximum absolute difference by the maximum
+absolute reference logit on the same KV bridge.
+
+Homogeneous batches use the existing adapter partition. Mixed batches also
+partition when a Gate/Up adapter would disable eligible GGUF activation fusion
+for a bypassed slot. Exact mode continues to use the existing partitioned LoRA
+op order. Coda/MTP and live WSP overlay routing are deferred to Slice C5.
