@@ -51,9 +51,9 @@ fn serve_models_config_rejects_cli_override_and_validates_effective_policy() {
         cfg.to_str().unwrap(),
         "--kv-quant=auto",
     ]);
-    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(code, Some(2), "{stderr}");
     assert!(
-        stderr.contains(r#"refusing --kv-quant (set \"kv_quant\""#),
+        stderr.contains(r#"refusing --kv-quant (set "kv_quant""#),
         "{stderr}"
     );
 
@@ -205,8 +205,8 @@ fn sparse_kv_models_config_refuses_invalid_effective_policy_before_loading() {
         assert!(err.lines().any(|line| line == expected), "{fields}: {err}");
     }
     let (code, _, err) = run_code(&["serve", "--models-config", cfg.to_str().unwrap(), "--kv-sparse-top-k=8"]);
-    assert_eq!(code, Some(1), "{err}");
-    assert!(err.contains(r#"refusing --kv-sparse-top-k (set \"kv_sparse_top_k\""#), "{err}");
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains(r#"refusing --kv-sparse-top-k (set "kv_sparse_top_k""#), "{err}");
 }
 
 #[test]

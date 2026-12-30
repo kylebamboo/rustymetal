@@ -555,8 +555,8 @@ fn explicit_serve_knobs_override_tune_cache_in_each_config_mode() {
         Duration::from_secs(10),
     );
     let stderr = String::from_utf8(refused.stderr).unwrap();
-    assert!(!refused.status.success(), "{stderr}");
-    for diagnostic in [r#"--slots (set \"slots\""#, r#"--prefill-chunk (set \"prefill_chunk\""#] {
+    assert_eq!(refused.status.code(), Some(2), "{stderr}");
+    for diagnostic in [r#"--slots (set "slots""#, r#"--prefill-chunk (set "prefill_chunk""#] {
         assert!(stderr.contains(diagnostic), "missing {diagnostic:?} in {stderr}");
     }
 

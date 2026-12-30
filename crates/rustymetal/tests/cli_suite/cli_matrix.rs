@@ -554,9 +554,9 @@ fn cli_matrix_serve_reasoning_cache_policy_and_sort_tools() {
     assert!(err.contains("\"sort_tools\" must be a boolean"));
 
     let (code, _, err) = run_code(&["serve", "--models-config", bad_config, "--reasoning-cache-policy", "off", "--sort-tools"]);
-    assert_eq!(code, Some(1));
+    assert_eq!(code, Some(2), "{err}");
     for (flag, key) in [("--reasoning-cache-policy", "reasoning_cache_policy"), ("--sort-tools", "sort_tools")] {
-        assert!(err.contains(&format!(r#"{flag} (set \"{key}\" in the file, per model or under \"defaults\")"#)), "{err}");
+        assert!(err.contains(&format!(r#"{flag} (set "{key}" in the file, per model or under "defaults")"#)), "{err}");
     }
 
     let (code, out, err) = run_with_xdg(

@@ -326,10 +326,10 @@ fn models_config_matrix() {
     let mc = tmp.join("models.json");
     std::fs::write(&mc, r#"{"models":[{"path":"/tmp/m"}]}"#).unwrap();
     let (c, o, e) = run_code(&["serve", "--models-config", mc.to_str().unwrap(), "--fuse-adapter", "/tmp/ad"]);
-    assert_eq!(c, Some(1), "expected exit 1, got {c:?}, err={e}");
+    assert_eq!(c, Some(2), "{e}");
     assert!(o.is_empty());
     assert!(
-        e.contains("refusing --fuse-adapter (set \\\"models[].fuse_adapter\\\" in the file)"),
+        e.contains(r#"refusing --fuse-adapter (set "models[].fuse_adapter" in the file)"#),
         "{e}"
     );
 }

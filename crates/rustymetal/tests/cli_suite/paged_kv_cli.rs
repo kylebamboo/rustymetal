@@ -150,8 +150,8 @@ fn cli_matrix_serve_paged_kv_interactions() {
         ),
         (
             &["--models-config", "/tmp/nonexistent.json", "--paged-kv"][..],
-            1,
-            "--paged-kv (set \\\"paged_kv\\\" in the file, per model or under \\\"defaults\\\")",
+            2,
+            r#"--paged-kv (set "paged_kv" in the file, per model or under "defaults")"#,
         ),
         // Multi-`-m` inherits `--paged-kv` and enforces per-model mmproj checks.
         (
@@ -405,9 +405,9 @@ fn spill_router_cli_rejects_an_implicit_alias_collision_and_spill_overrides() {
         ),
     ] {
         let (code, _, err) = run_code(&["serve", "--models-config", config_path, spelling]);
-        assert_eq!(code, Some(1), "{spelling}: {err}");
+        assert_eq!(code, Some(2), "{spelling}: {err}");
         assert!(
-            err.contains(&format!("refusing {flag} (set")) && err.contains(key),
+            err.contains(&format!(r#"refusing {flag} (set "{key}""#)),
             "{spelling}: {err}"
         );
     }

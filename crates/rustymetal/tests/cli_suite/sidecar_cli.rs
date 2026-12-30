@@ -467,13 +467,13 @@ fn sidecar_cli_mtp_model_syntax_mutexes_and_parent_acceptance() {
         assert!(stderr.contains(want_multi), "{argv:?}: {stderr}");
     }
 
-    // serve --models-config + CLI --mtp-model -> Err (exit 1; main() prints Debug).
+    // serve --models-config + CLI --mtp-model -> exit 2 with a router field hint.
     let tmp = crate::TmpPath::dir("mtp-cli-cfg", "root");
     let cfg_path = tmp.join("models.json");
     std::fs::write(&cfg_path, r#"{"models":[{"path":"/tmp/t.gguf"}]}"#).unwrap();
     let (code, _, stderr) = run_code(&["serve", "--models-config", cfg_path.to_str().unwrap(), "--mtp-model", "m.gguf"]);
-    assert_eq!(code, Some(1), "{stderr}");
-    assert!(stderr.contains(r#"refusing --mtp-model (set \"models[].mtp_model\" in the file)"#), "{stderr}");
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains(r#"refusing --mtp-model (set "models[].mtp_model" in the file)"#), "{stderr}");
 
     // Active MTP parent acceptance: serve accepts --mtp-min-accept / --pruned-draft-head / --spec-max-ctx;
     // generate accepts --mtp-min-accept and still rejects --draft-k / --draft-max / --draft-p-min.
