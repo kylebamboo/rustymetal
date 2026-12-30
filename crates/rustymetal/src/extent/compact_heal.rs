@@ -467,7 +467,7 @@ pub(super) fn heal_and_seal_compacted(
         let (ht, _, _) = forward_with_extent_overlay(model, inp, None, &full_frozen, &target_usize, false)?;
         let hn = model.norm_hidden_for_logits(&ht)?;
         if use_kl65 {
-            let logits = model.head_post().apply(&model.head_linear().forward(&hn)?)?.try_astype(Dtype::F32)?;
+            let logits = model.head_post().apply(&model.try_head_linear()?.forward(&hn)?)?.try_astype(Dtype::F32)?;
             crate::eval(&[&hn, &logits])?;
             let vocab_u32 = u32::try_from(model.config.vocab_size)
                 .map_err(|_| Error::InvalidArgument("extent compact: vocab_size exceeds u32::MAX".into()))?;

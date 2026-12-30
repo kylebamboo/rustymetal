@@ -414,9 +414,9 @@ impl LlamaModel {
         crate::wsp::W0Identity::from_safetensors_dir(dir, self).map(|identity| identity.w0_sha256)
     }
 
-    /// Output vocabulary projection (`lm_head`, or tied `embed_tokens`).
-    pub(crate) fn head_linear(&self) -> &Linear {
-        self.lm_head.as_ref().unwrap_or(&self.embed.0)
+    pub(crate) fn try_head_linear(&self) -> Result<&Linear> {
+        self.lm_head.as_ref().or_else(|| self.embed.resident_linear())
+            .ok_or_else(|| Error::InvalidArgument("host-offloaded embed_tokens requires an independent output projection".into()))
     }
 
     /// Differentiable post-`lm_head` logit transform (`logit_scale`, `final_logit_softcapping`,
@@ -461,7 +461,7 @@ impl LlamaModel {
         } else {
             self.effective_matmul()
         };
-        let raw = self.head_linear().forward_with(&h, mm)?;
+        let raw = self.try_head_linear()?.forward_with(&h, mm)?;
         self.head_post().apply(&raw)
     }
 
@@ -489,7 +489,7 @@ impl LlamaModel {
             {
                 h = h.try_astype(crate::Dtype::F32)?;
             }
-            let raw = self.head_linear().forward_with(&h, crate::MatmulImpl::Exact)?;
+            let raw = self.try_head_linear()?.forward_with(&h, crate::MatmulImpl::Exact)?;
             self.head_post().apply(&raw)
         };
         let mut r0 = 0usize;

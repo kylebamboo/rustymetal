@@ -235,7 +235,7 @@ impl SidecarDraftHead {
                 mode.unwrap_or(PrunedDraftHeadMode::Blocks256),
                 table,
                 Some(path),
-                target.head_linear(),
+                target.try_head_linear()?,
                 vocab,
                 &tok_sha,
             )?;

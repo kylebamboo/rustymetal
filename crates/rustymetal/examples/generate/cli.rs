@@ -56,6 +56,7 @@ chat, multimodal & extended sampling options:
   --mirostat-lr, --mirostat-eta E  Mirostat v2 learning rate eta >= 0 (default: 0.1)
 
 advanced / research options:
+  --offload-embed   Gather untied GGUF token embeddings on the host
   --fuse-adapter DIR               Load a PEFT / Unsloth / rustymetal LoRA adapter and merge it into the dense float weights at load
                                    (each weight keeps its dtype; refuses quantised bases; not with --adapter or --mtp K > 0)
   --wsp-patch PATH                 Apply a WSP edits.json (v2) or session.json (v1) overlay onto dense safetensors W0 at load
@@ -238,6 +239,8 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
             only_pos = true;
         } else if a == "--cpu" || a == "--raw" || a == "--add-special" || a == "--f32-residual" || a == "--exact" || a == "--t2" || a == "--no-tune-profile" || a == "--no-autotune" || a == "--prefetch" || a == "--no-mmap" {
             flags.push(a);
+        } else if rustymetal::offload::cli::is_offload_embed_flag(&a) {
+            offload.offload_embed = true;
         } else if a == "--autotune" {
             autotune = true;
         } else if a == "--recalibrate" {
@@ -503,11 +506,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
                 "--audio" => audio.push(take_val()?),
                 "--loop-passes" => {
                     let v = take_val()?;
-                    let n: usize = v.parse().map_err(|_| bad("an integer >= 1", &v))?;
-                    if n == 0 {
-                        return Err(bad("an integer >= 1", &v));
-                    }
-                    loop_passes = Some(n);
+                    loop_passes = Some(v.parse().ok().filter(|&n| n > 0).ok_or_else(|| bad("an integer >= 1", &v))?);
                 }
                 _ if rustymetal::extent::cli::is_extent_flag(name.as_str()) => {
                     let v = take_val()?;
@@ -581,9 +580,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
     }
     let cpu = flags.iter().any(|a| a == "--cpu");
     let no_mmap = flags.iter().any(|a| a == "--no-mmap");
-    if let Err(msg) = rustymetal::offload::cli::validate_cli_combinations(&offload, no_mmap, cpu) {
-        return Err(ParseFail::Usage(Some(msg)));
-    }
+    super::startup::check_offload_flags(&offload, no_mmap, cpu, fuse_adapter.is_some()).map_err(ParseFail::Usage)?;
     if allow_routed_experts && wsp_patch.is_none() {
         return Err(ParseFail::Error(Error::InvalidArgument(
             "--allow-routed-experts requires --wsp-patch".into(),

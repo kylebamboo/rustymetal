@@ -40,6 +40,7 @@ pub struct ModelEntryConfig {
     pub attn_impl: AttnImpl,
     pub matmul_impl: MatmulImpl,
     pub f32_residual: bool,
+    pub offload: crate::offload::OffloadOptions,
     /// Optional explicit byte estimate override (mainly for tests / in-memory models).
     pub estimated_bytes_override: Option<u64>,
 }
@@ -80,6 +81,7 @@ impl ModelEntryConfig {
             attn_impl: AttnImpl::Exact,
             matmul_impl: MatmulImpl::Exact,
             f32_residual: false,
+            offload: crate::offload::OffloadOptions::default(),
             estimated_bytes_override: None,
         }
     }

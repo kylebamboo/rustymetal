@@ -154,3 +154,26 @@ impl LoopGuardFields {
         }))
     }
 }
+
+pub(super) fn parse_model_mem_budget(value: &crate::json::Json) -> crate::Result<u64> {
+    use crate::Error;
+    let invalid = || Error::InvalidArgument("mem_budget must be a byte size >= 1M (e.g. 512M, 48G)".into());
+    if let Some(s) = value.as_str() {
+        return crate::offload::cli::parse_mem_budget_mib(s).map_err(|_| invalid());
+    }
+    value.as_u64().filter(|&n| n >= 1 << 20).map(|n| n >> 20).ok_or_else(invalid)
+}
+
+pub(super) fn parse_lora_specs(arr: &[crate::json::Json]) -> crate::Result<Vec<super::LoraSpec>> {
+    use super::LoraSpec;
+    let mut specs = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(path) = item.as_str() {
+            specs.push(LoraSpec { path: path.to_owned(), scale: 1.0 });
+        } else if let Some(path) = opt_str(item, "path")? {
+            let scale = item.get("scale").and_then(crate::json::Json::as_f64).map_or(1.0, |f| f as f32);
+            specs.push(LoraSpec { path, scale });
+        }
+    }
+    Ok(specs)
+}

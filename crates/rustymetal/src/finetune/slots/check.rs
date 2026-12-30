@@ -119,7 +119,7 @@ fn check_dense_model_inner(
             "save_safetensors does not support multimodal checkpoints with language_model_prefix (use save_checkpoint with src_dir so non-decoder weights are preserved)".into(),
         ));
     }
-    match &model.embed.0 {
+    match model.embed.resident_linear().ok_or_else(|| Error::Unsupported(crate::finetune::HOST_EMBED_FINETUNE_ERR.into()))? {
         Linear::Dense { w, bias: None } if w.dtype().is_float() => {}
         Linear::Dense { bias: Some(_), .. } => return Err(Error::Unsupported("embedding bias is not supported".into())),
         _ => return Err(Error::Unsupported("full fine-tuning requires a dense float embed_tokens weight".into())),

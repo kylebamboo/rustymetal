@@ -455,7 +455,7 @@ impl Glm5MtpBlock {
         let logits = match logits_mode {
             DraftLogitsMode::Skip => None,
             DraftLogitsMode::Full => {
-                let raw = self.head_proj.as_ref().unwrap_or(model.head_linear()).forward_with(&readout()?, mm)?;
+                let raw = self.head_proj.as_ref().map_or_else(|| model.try_head_linear(), Ok)?.forward_with(&readout()?, mm)?;
                 Some(model.head_post().apply(&raw)?)
             }
             DraftLogitsMode::Pruned(ph) => {

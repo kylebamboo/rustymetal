@@ -215,7 +215,7 @@ fn check_duplication_and_parallel_knobs(
     offload_budgets: &[RatchetBudget<'_>],
     wsp_patch_budgets: &[RatchetBudget<'_>],
 ) -> Vec<String> {
-    const OFFLOAD_FLAGS: &[&str] = &["--offload", "--mem-budget", "--mem-budget-mib", "--moe-cache-mib", "--pin-moe-layers"];
+    const OFFLOAD_FLAGS: &[&str] = &["--offload-embed", "--offload", "--mem-budget", "--mem-budget-mib", "--moe-cache-mib", "--pin-moe-layers"];
     const WSP_PATCH_FLAGS: &[&str] = &["--wsp-patch", "--allow-routed-experts"];
 
     let cfg_test_files = find_cfg_test_files(sources);
@@ -365,6 +365,10 @@ fn serve_flags_stay_in_sync_with_models_config() {
         extract_fn_body(&serve_cli_code, "is_spill"),
         extract_fn_body(&serve_cli_code, "spill_val"),
     );
+    let serve_offload = non_test_code(&read_rel("crates/rustymetal/src/offload/cli.rs"));
+    let serve_all = format!("{serve_all}\n{}\n{}",
+        extract_fn_body(&serve_offload, "is_offload_embed_flag"),
+        extract_fn_body(&serve_offload, "is_mem_budget_flag"));
     let v = check_serve_config_parity(
         &serve_all,
         &read_rel("crates/rustymetal/src/serve/config.rs"),
@@ -381,6 +385,7 @@ fn cli_flag_duplication_and_parallel_knob_ratchets() {
         ("crates/rustymetal/examples/eval_ppl/main.rs", &[("--offload", 1), ("--moe-cache-mib", 1), ("--pin-moe-layers", 1)]),
         ("crates/rustymetal/examples/serve/main.rs", &[("--offload", 1)]),
         ("crates/rustymetal/examples/serve/encoder.rs", &[("--offload", 1)]),
+        ("crates/rustymetal/src/serve/config.rs", &[("--offload-embed", 1), ("--mem-budget", 1), ("--mem-budget-mib", 1)]),
     ];
     const WSP_PATCH_BUDGETS: &[RatchetBudget<'_>] = &[
         ("crates/rustymetal/examples/draft_train.rs", &[("--wsp-patch", 1), ("--allow-routed-experts", 1)]),

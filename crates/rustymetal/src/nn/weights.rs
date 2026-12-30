@@ -23,6 +23,7 @@ pub struct Weights {
     gguf: HashMap<String, GgufWeight>,
     /// NVMe SSD offloaded MoE expert handles by name (`--offload moe|layer|auto`).
     offloaded: HashMap<String, crate::moe_store::OffloadedExpert>,
+    host_embed: Option<(String, crate::gguf::HostEmbedTable)>,
 }
 
 impl Weights {
@@ -256,17 +257,17 @@ impl Weights {
             }
             files.push(st);
         }
-        Ok(Weights { files, index, arrays: HashMap::new(), gguf: HashMap::new(), offloaded: HashMap::new() })
+        Ok(Weights { files, index, arrays: HashMap::new(), gguf: HashMap::new(), offloaded: HashMap::new(), host_embed: None })
     }
 
     /// Weights given as arrays by name (e.g. a GGUF file's tensors under Hugging Face names).
     pub fn from_arrays(arrays: HashMap<String, Array>) -> Weights {
-        Weights { files: vec![], index: HashMap::new(), arrays, gguf: HashMap::new(), offloaded: HashMap::new() }
+        Weights { files: vec![], index: HashMap::new(), arrays, gguf: HashMap::new(), offloaded: HashMap::new(), host_embed: None }
     }
 
     /// Arrays plus GGUF block-quantised weights, by name.
     pub fn from_parts(arrays: HashMap<String, Array>, gguf: HashMap<String, GgufWeight>) -> Weights {
-        Weights { files: vec![], index: HashMap::new(), arrays, gguf, offloaded: HashMap::new() }
+        Weights { files: vec![], index: HashMap::new(), arrays, gguf, offloaded: HashMap::new(), host_embed: None }
     }
 
     /// Arrays, GGUF block-quantised weights, and NVMe SSD offloaded MoE expert handles, by name.
@@ -275,7 +276,16 @@ impl Weights {
         gguf: HashMap<String, GgufWeight>,
         offloaded: HashMap<String, crate::moe_store::OffloadedExpert>,
     ) -> Weights {
-        Weights { files: vec![], index: HashMap::new(), arrays, gguf, offloaded }
+        Weights { files: vec![], index: HashMap::new(), arrays, gguf, offloaded, host_embed: None }
+    }
+
+    pub(crate) fn with_host_embed(mut self, name: String, table: Option<crate::gguf::HostEmbedTable>) -> Self {
+        self.host_embed = table.map(|table| (name, table));
+        self
+    }
+
+    pub(crate) fn host_embed(&self, name: &str) -> Option<&crate::gguf::HostEmbedTable> {
+        self.host_embed.as_ref().filter(|(key, _)| key == name).map(|(_, table)| table)
     }
 
     /// An NVMe SSD offloaded MoE expert handle by name, if `name` is offloaded.
@@ -301,6 +311,7 @@ impl Weights {
             || self.arrays.contains_key(name)
             || self.gguf.contains_key(name)
             || self.offloaded.contains_key(name)
+            || self.host_embed(name).is_some()
     }
 
     pub fn get(&self, name: &str) -> Result<Array> {
@@ -317,6 +328,7 @@ impl Weights {
             .chain(self.arrays.keys())
             .chain(self.gguf.keys())
             .chain(self.offloaded.keys())
+            .chain(self.host_embed.iter().map(|(name, _)| name))
             .map(String::as_str)
     }
 

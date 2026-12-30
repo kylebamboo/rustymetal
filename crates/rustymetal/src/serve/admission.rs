@@ -1,6 +1,6 @@
 //! Header-only memory checks for standalone serving.
 
-use crate::gguf::{Gguf, GgufLoadOptions};
+use crate::gguf::GgufLoadOptions;
 use crate::kvcache::KvQuant;
 use crate::preflight::autotune::ModelByteInventory;
 use crate::{Device, Error, Result};
@@ -30,14 +30,22 @@ impl NemoChonkAdmission {
         if arch != Some("nemochonk") {
             return Ok(None);
         }
-        let header = Gguf::open_external_header(path)?;
-        let inventory = ModelByteInventory::from_path(path)?;
+        let directory = crate::gguf::GgufHeaderPlan::read(path, &crate::offload::OffloadOptions::default())?;
+        let inventory = ModelByteInventory::from_gguf_plan(&directory)?;
+        Self::from_plan(&directory, &inventory, device, cfg, load)
+    }
+
+    pub(crate) fn from_plan(
+        directory: &crate::gguf::GgufHeaderPlan,
+        inventory: &ModelByteInventory,
+        device: Device, cfg: &super::ServeConfig, load: GgufLoadOptions,
+    ) -> Result<Option<Self>> {
+        if inventory.model_arch != "nemochonk" {
+            return Ok(None);
+        }
+        let header = directory.metadata_view(device);
         let has_mtp = !load.skip_mtp && inventory.mtp_region.is_some();
-        let weights = if has_mtp {
-            inventory.resident_weight_bytes
-        } else {
-            inventory.resident_weight_bytes.saturating_sub(inventory.mtp_region.as_ref().map_or(0, |m| m.resident_bytes()))
-        };
+        let weights = inventory.effective_resident_bytes(false, load.skip_mtp);
         if cfg.embeddings_only {
             return Ok(Some(Self { weights, kv_per_slot: 0, workspace: 0 }));
         }

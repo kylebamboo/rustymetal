@@ -179,7 +179,7 @@ impl LiveModelEvaluator {
     ) -> Result<Self, String> {
         let offload = OffloadOptions::default();
         let (mut model, tok) = if is_gguf_model_path(model_path) {
-            let g = Gguf::open_with_offload(model_path, Device::Gpu, &offload)
+            let g = Gguf::open_with_options(model_path, Device::Gpu, GgufLoadOptions::default(), &offload, None, None)
                 .map_err(|e| format!("tune: failed opening GGUF {}: {e}", model_path.display()))?;
             let tok = Tokenizer::from_gguf(&g)
                 .map_err(|e| format!("tune: failed loading GGUF tokenizer: {e}"))?;

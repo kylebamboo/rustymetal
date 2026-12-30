@@ -18,7 +18,7 @@ use crate::glm5::model::{
     Glm5Config, Glm5DsaBlock, Glm5Extra, Glm5KdaBlock, Glm5Layer, Glm5LayerKind, Glm5Mixer, KdaQkv,
 };
 use crate::moe::{SharedExpert, SparseMoe};
-use crate::nn::{Embedding, FeedForward, LlamaModel, Mlp, Projections};
+use crate::nn::{FeedForward, LlamaModel, Mlp, Projections};
 use crate::{Array, Dtype, Error, Result};
 
 /// Whether `gguf` names a tensor a Kimi-Linear file may hold (`layers` decoder blocks).
@@ -107,6 +107,7 @@ impl Gguf {
         mc: &ModelConfig,
         opts: GgufLoadOptions,
         moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+        host_embed: Option<crate::gguf::HostEmbedTable>,
     ) -> Result<LlamaModel> {
         let Some(cfg) = mc.glm5.clone() else {
             return Err(Error::Internal("load_kimi_linear_model without a hybrid config".into()));
@@ -249,7 +250,7 @@ impl Gguf {
 
         Ok(LlamaModel {
             config: c.clone(),
-            embed: Embedding(linear("token_embd.weight")?, opts.f32_residual),
+            embed: super::embedding::load_embedding(host_embed, opts.f32_residual, || linear("token_embd.weight"))?,
             layers: Vec::new(),
             norm: norm("output_norm.weight")?,
             lm_head: if opt("output.weight") { Some(linear("output.weight")?) } else { None },

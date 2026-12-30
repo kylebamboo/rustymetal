@@ -1,7 +1,7 @@
 use crate::serve::tokens::{Arg, Args, Values};
 use std::path::Path;
 
-pub(super) fn validate_loop_guard_args(args: &[String], model: &Path) -> Result<(), String> {
+pub(super) fn validate_loop_guard_args(args: &[String], model: Option<&Path>) -> Result<(), String> {
     use rustymetal::serve::loop_guard::{LoopGuardFlags, check_encoder_path};
     let mut flags = LoopGuardFlags::default();
     let mut embeddings = false;
@@ -17,7 +17,7 @@ pub(super) fn validate_loop_guard_args(args: &[String], model: &Path) -> Result<
             _ => {}
         }
     }
-    if flags.resolve(embeddings)?.is_some() {
+    if flags.resolve(embeddings)?.is_some() && let Some(model) = model {
         check_encoder_path(model)?;
     }
     Ok(())

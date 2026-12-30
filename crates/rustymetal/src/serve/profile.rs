@@ -88,6 +88,25 @@ impl ServeModelCapabilities {
     }
 }
 
+/// Resolve the effective inline depth from the same cache snapshot used for admission.
+#[doc(hidden)]
+pub fn preopen_mtp_depth(
+    cfg: &ServeConfig, tune: &AppliedServeTuneEntry, draft_model: bool, inline_blocked: bool,
+) -> Option<usize> {
+    if inline_blocked || draft_model || cfg.paged_kv || cfg.embeddings_only
+        || cfg.draft_head.is_some() || cfg.fuse_adapter.is_some() || cfg.mtp_model.is_some()
+    {
+        return Some(0);
+    }
+    cfg.mtp_draft_k.or_else(|| {
+        if cfg.explicit_tune_overrides.contains(ExplicitServeOverrides::SPEC_K) || !cfg.lora.is_empty() {
+            return None;
+        }
+        tune.serve_knobs.as_ref().and_then(|k| k.spec_k)
+            .filter(|&k| k == 0 || !cfg.kv_config.quant.is_some_and(|q| q.is_tq4()))
+    })
+}
+
 /// Apply validated `tune_profile.json` `serve_knobs` strictly below explicit CLI flags,
 /// `--low-mem`, `--embeddings`, `--slots auto`, and model capability gates.
 ///

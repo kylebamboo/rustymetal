@@ -360,7 +360,7 @@ pub(super) fn finalize_optim_step(
         let h_sup_chk = model.norm_hidden_for_logits(&h_chk.try_take_rows(&pending.sup_idx)?)?;
         let logits_chk = model
             .head_post()
-            .apply(&model.head_linear().forward(&h_sup_chk)?)?
+            .apply(&model.try_head_linear()?.forward(&h_sup_chk)?)?
             .try_astype(Dtype::F32)?;
         crate::eval(&[&logits_chk])?;
         if logits_chk.to_vec()?.iter().any(|v| !v.is_finite()) {

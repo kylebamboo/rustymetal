@@ -26,6 +26,20 @@ version changes, that step’s fetched rows are excluded from cache insertion. S
 the clone-shared `PleTable` overlay generation at entry and before writing the final
 cache, which detects apply-and-restore cycles between the samples (§12.1).
 
+### Host token embedding and bundled MTP
+
+An untied GGUF can place `token_embd.weight` in host memory while keeping its separate output
+projection resident. In Exact mode this gather matches the resident embedding bit for bit on CPU
+and Metal. F16 and BF16 rows keep the stored halfwords unless the residual stream is F32. Widened
+float and quantized rows use the existing reference decoder, including the scale from the selected
+NVFP4 source row. F32 rows preserve the resident F32 input semantics. Token order, repeated ids and
+output dtype are independent of gather size and worker count. An empty gather has shape `[0, cols]`.
+An out-of-vocabulary id is an invalid argument.
+
+When bundled MTP is disabled before open, its tensor ranges are excluded from device weight
+windows and prefetch. The decoder trunk uses the same weights and arithmetic as a resident load
+with the bundled head disabled.
+
 ## 2. Parity Lemmas
 
 1. **L1 (Byte Identity):** Streamed bytes equal resident bytes bit-for-bit. Block-quantised lookup

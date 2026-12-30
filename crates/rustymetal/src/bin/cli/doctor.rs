@@ -366,6 +366,13 @@ pub fn inspect_safetensors_dir(dir: &Path, facts: &preflight::Facts) -> LocalMod
 
 /// Scan `models_dir` (and 1-level subdirectories) header-only for `.gguf` and HF safetensors models.
 pub fn scan_local_models(models_dir: &Path, facts: &preflight::Facts) -> Vec<LocalModel> {
+    local_model_paths(models_dir).into_iter().map(|path| {
+        if path.is_dir() { inspect_safetensors_dir(&path, facts) } else { inspect_gguf_header_only(&path, facts) }
+    }).collect()
+}
+
+/// List the same checkpoints without reading their contents.
+pub(super) fn local_model_paths(models_dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(models_dir) else {
         return out;
@@ -387,10 +394,10 @@ pub fn scan_local_models(models_dir: &Path, facts: &preflight::Facts) -> Vec<Loc
             continue;
         }
         if meta.is_file() && fname.ends_with(".gguf") && !is_secondary_gguf_shard(fname) {
-            out.push(inspect_gguf_header_only(&p, facts));
+            out.push(p);
         } else if meta.is_dir() {
             if is_safetensors_model_dir(&p) {
-                out.push(inspect_safetensors_dir(&p, facts));
+                out.push(p);
             } else if let Ok(sub_rd) = fs::read_dir(&p) {
                 let mut sub_paths: Vec<PathBuf> = sub_rd.flatten().map(|e| e.path()).collect();
                 sub_paths.sort();
@@ -409,7 +416,7 @@ pub fn scan_local_models(models_dir: &Path, facts: &preflight::Facts) -> Vec<Loc
                         && sf.ends_with(".gguf")
                         && !is_secondary_gguf_shard(sf)
                     {
-                        out.push(inspect_gguf_header_only(&sp, facts));
+                        out.push(sp);
                     }
                 }
             }

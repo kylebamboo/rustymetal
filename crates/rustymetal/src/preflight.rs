@@ -609,6 +609,19 @@ pub fn estimate_weight_split(path: &Path, map_files: bool) -> Result<(u64, u64)>
     }
 }
 
+/// Device weight bytes and owned host table bytes for a planned GGUF open.
+pub(crate) fn planned_gguf_weight_split(
+    plan: &crate::gguf::GgufHeaderPlan, placement: crate::gguf::GgufPlacement, map_files: bool,
+) -> (u64, u64) {
+    let owned_host = if map_files { 0 } else {
+        plan.header().tensors.iter()
+            .filter(|t| (placement.offload_embed && t.name == "token_embd.weight")
+                || is_host_only_gguf_ple_tensor(&t.name))
+            .fold(0u64, |total, t| total.saturating_add(t.nbytes as u64))
+    };
+    (placement.metal_weight_bytes, owned_host)
+}
+
 /// Phase A resident weight bytes for `map_files`: subtracts skipped multimodal towers, and when
 /// `map_files == true` also subtracts host-`mmap`'d PLE tables (`0 B` Metal / anonymous RAM).
 pub fn estimate_weight_bytes_with(path: &Path, map_files: bool) -> Result<u64> {

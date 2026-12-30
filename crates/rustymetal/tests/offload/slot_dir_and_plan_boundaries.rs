@@ -37,6 +37,7 @@ fn limits(budget: u64, margin: u64) -> PreflightMemoryLimits {
 fn footprint() -> ModelMemoryFootprint {
     ModelMemoryFootprint {
         fixed_backbone_bytes: 10_000,
+        untied_embed_bytes: 0,
         kv_and_scratch_bytes: 1024,
         engram_table_bytes: 0,
         moe_layers: 0,

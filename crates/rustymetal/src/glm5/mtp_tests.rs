@@ -142,7 +142,7 @@ pub(crate) fn tiny_glm54_model_with_kpool(dev: Device, share_for_mtp: bool, kpoo
     };
     LlamaModel {
         config: cfg,
-        embed: Embedding(lin(1, vocab, d), false),
+        embed: Embedding::device(lin(1, vocab, d), false),
         layers: vec![],
         norm: norm(2, d),
         lm_head: Some(lin(3, vocab, d)),

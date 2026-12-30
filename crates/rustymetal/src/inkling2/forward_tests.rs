@@ -178,7 +178,7 @@ fn build_synth_loop_model(dev: Device, n_phys: usize, core_start: usize, core_en
     };
     let mut m = LlamaModel {
         config,
-        embed: Embedding(lin(vocab, d, &mut seed, 0.4, dev)?, false),
+        embed: Embedding::device(lin(vocab, d, &mut seed, 0.4, dev)?, false),
         layers: Vec::new(),
         norm: norm(d, &mut seed, dev)?,
         lm_head: Some(lin(vocab, d, &mut seed, 0.35, dev)?),

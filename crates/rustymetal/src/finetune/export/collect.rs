@@ -128,7 +128,7 @@ pub(super) fn export_decoder_tensors(
     }
     let prefix = &model.decoder_prefix;
     let mut out = vec![];
-    push_linear_export(&mut out, &format!("{prefix}embed_tokens"), &model.embed.0)?;
+    push_linear_export(&mut out, &format!("{prefix}embed_tokens"), model.embed.resident_linear().ok_or_else(|| Error::Unsupported(crate::finetune::HOST_EMBED_FINETUNE_ERR.into()))?)?;
     for (i, b) in model.layers.iter().enumerate() {
         let lp = format!("{prefix}layers.{i}");
         push_norm_export(&mut out, format!("{lp}.input_layernorm.weight"), &b.input_norm)?;

@@ -58,49 +58,38 @@ fn infer_zero_tensor_split_count(path: &Path) -> Option<usize> {
 /// Upper bound on bytes read by header-only non-mmap GGUF inspection (`64 MiB`).
 pub(crate) const MAX_GGUF_HEADER_BYTES: usize = 64 << 20;
 
-/// Parse only the GGUF header from an already-open [`std::fs::File`] using plain reads
-/// (zero `mmap`, zero Metal device/context initialisation, bounded by `max_bytes`). Rewinds `f`
-/// to offset 0 before reading and returns `(header, file_len)` from the same open file descriptor.
-pub(crate) fn parse_header_from_open_file_bounded(
+/// Read the structural directory within the caller's header budget. Payload validation
+/// is separate so the open planner can check split metadata and embedding eligibility first.
+pub(super) fn read_header_directory(
+    f: &mut std::fs::File,
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(Header, usize)> {
+    use std::io::{Seek as _, SeekFrom};
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+    let meta = f.metadata().map_err(io)?;
+    if !meta.is_file() {
+        return Err(crate::filemap::format_err(path, "expected a regular GGUF file"));
+    }
+    let total = usize::try_from(meta.len())
+        .map_err(|_| crate::filemap::format_err(path, "file length overflows usize"))?;
+    f.seek(SeekFrom::Start(0)).map_err(io)?;
+    let header = super::parse::read_file_directory(f, total.min(max_bytes))
+        .map_err(|m| crate::filemap::format_err(path, m))?;
+    Ok((header, total))
+}
+
+/// Parse only the GGUF header from an already-open file within the caller's byte budget.
+/// Returns the header and file length from the same open file descriptor.
+pub(super) fn parse_header_from_open_file_bounded(
     f: &mut std::fs::File,
     path: &Path,
     max_bytes: usize,
 ) -> Result<(Header, u64)> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    let meta = f.metadata().map_err(io)?;
-    if !meta.is_file() {
-        return Err(Error::Format(format!("{}: expected a regular GGUF file", path.display())));
-    }
-    let file_len = meta.len();
-    let total = usize::try_from(file_len)
-        .map_err(|_| Error::Format(format!("{}: file length overflows usize", path.display())))?;
-    f.seek(SeekFrom::Start(0)).map_err(io)?;
-    let cap = total.min(max_bytes);
-    let mut want = if cap == 0 { 0 } else { (1usize << 20).min(cap).max(1) };
-    let mut buf = Vec::new();
-    loop {
-        let need = want.saturating_sub(buf.len());
-        if need > 0 {
-            let before = buf.len();
-            f.by_ref().take(need as u64).read_to_end(&mut buf).map_err(io)?;
-            if buf.len() == before && buf.len() < want {
-                // File shrunk or EOF reached early; let parser report exact truncation error.
-                return parse_with(&buf, total)
-                    .map(|h| (h, file_len))
-                    .map_err(|m| Error::Format(format!("{}: {m}", path.display())));
-            }
-        }
-        match parse_with(&buf, total) {
-            Ok(h) => return Ok((h, file_len)),
-            Err(m) if buf.len() >= cap => {
-                return Err(Error::Format(format!("{}: {m}", path.display())));
-            }
-            Err(_) => {
-                want = want.saturating_mul(4).min(cap);
-            }
-        }
-    }
+    let (mut header, total) = read_header_directory(f, path, max_bytes)?;
+    super::parse::validate_payload(&mut header, total)
+        .map_err(|m| crate::filemap::format_err(path, m))?;
+    Ok((header, total as u64))
 }
 
 /// Parse only the GGUF header of `path` using plain [`std::fs::File`] reads (zero `mmap`,
@@ -187,7 +176,7 @@ fn open_shard_image(path: &Path, max: usize, header_only: bool) -> Result<(FileI
         for t in &h.tensors {
             let r = (t.offset, t.offset.saturating_add(t.nbytes));
             if crate::ple_store::is_ple_table_tensor_name(&t.name) {
-                barriers.push(crate::filemap::OpenBarrier::host_ple(r.0, r.1));
+                barriers.push(crate::filemap::OpenBarrier::host_table(r.0, r.1));
             } else {
                 spans.push(r);
             }
@@ -288,7 +277,11 @@ pub(super) fn open_gguf_inner(
     if first_missing.is_none() {
         check_split_total(split_total, header.tensors.len() + skipped_ple_tensors, images.len())?;
     }
-    let g = Gguf { header, images, shard_files, tensor_shard, by_key, by_name, device };
+    let g = Gguf {
+        header, images, shard_files, tensor_shard, by_key, by_name, device,
+        mtp_skipped: false, embed_barrier_active: false,
+        physical_layers: 0, block_count: 0,
+    };
     if !header_only && crate::filemap::prefetch_weight_files() {
         g.prefetch_weights();
     }
@@ -341,7 +334,7 @@ fn read_split_headers(path: &Path, include_sibling_tensors: bool) -> Result<Head
 
 const MAX_INDEX_BYTES: usize = 64 << 20;
 
-fn insert_split_name(names: &mut HashSet<String>, index_bytes: &mut usize, name: String) -> Result<()> {
+pub(super) fn insert_split_name(names: &mut HashSet<String>, index_bytes: &mut usize, name: String) -> Result<()> {
     if names.contains(&name) {
         return Err(duplicate_tensor(&name));
     }
@@ -363,7 +356,7 @@ pub(crate) fn validate_primary_header(path: &Path, h: &Header) -> Result<()> {
     Ok(())
 }
 
-fn primary_split_meta(path: &Path, header: &Header) -> Result<(Option<usize>, Option<usize>)> {
+pub(super) fn primary_split_meta(path: &Path, header: &Header) -> Result<(Option<usize>, Option<usize>)> {
     let split_no = header_usize(header, "split.no")?;
     let mut split_count = header_usize(header, "split.count")?;
     let split_total = header_usize(header, "split.tensors.count")?;
@@ -387,14 +380,14 @@ fn primary_split_meta(path: &Path, header: &Header) -> Result<(Option<usize>, Op
     Ok((split_count, split_total))
 }
 
-fn split_siblings(path: &Path, count: usize) -> Result<impl Iterator<Item = (usize, PathBuf)>> {
+pub(super) fn split_siblings(path: &Path, count: usize) -> Result<impl Iterator<Item = (usize, PathBuf)>> {
     let (dir, stem, ext) = split_shard1_parts(path, count)?;
     Ok((1..count).map(move |s| {
         (s, dir.join(format!("{stem}-{:05}-of-{count:05}.{ext}", s + 1)))
     }))
 }
 
-fn missing_shard(path: &Path, s: usize, count: usize) -> Error {
+pub(super) fn missing_shard(path: &Path, s: usize, count: usize) -> Error {
     Error::Io(format!("missing GGUF split shard {} of {count}: {}", s + 1, path.display()))
 }
 
@@ -402,7 +395,7 @@ fn duplicate_tensor(name: &str) -> Error {
     Error::Format(format!("duplicate tensor {name:?} across GGUF split shards"))
 }
 
-fn check_split_total(want: Option<usize>, found: usize, shards: usize) -> Result<()> {
+pub(super) fn check_split_total(want: Option<usize>, found: usize, shards: usize) -> Result<()> {
     if let Some(want) = want && found != want {
         return Err(Error::Format(format!(
             "GGUF metadata: split.tensors.count is {want}, found {found} tensors across {shards} shard(s)"
@@ -411,7 +404,7 @@ fn check_split_total(want: Option<usize>, found: usize, shards: usize) -> Result
     Ok(())
 }
 
-fn validate_sibling_split_meta(
+pub(super) fn validate_sibling_split_meta(
     sib_path: &Path,
     sib_hdr: &Header,
     s: usize,

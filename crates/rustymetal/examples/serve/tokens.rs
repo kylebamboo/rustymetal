@@ -59,7 +59,7 @@ impl<I: Iterator<Item = String>> Args<I> {
 }
 
 fn is_switch(name: &str) -> bool {
-    super::is_allow_routed_experts(name) || matches!(
+    super::is_allow_routed_experts(name) || rustymetal::offload::cli::is_offload_embed_flag(name) || matches!(
         name,
         "-h" | "--help" | "--cpu" | "--exact" | "--t2" | "--fast"
             | "--no-tune-profile" | "--no-autotune" | "--autotune" | "--recalibrate"

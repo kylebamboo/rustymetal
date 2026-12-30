@@ -317,6 +317,9 @@ pub fn excise_model(model: &mut LlamaModel, bundle: &DirectionBundle, cfg: &Exci
 /// architecture, where the edit is refused, so a caller (the `abliterate --mode excise` CLI) can
 /// refuse before probing or [`super::auto_select`] sweeps.
 pub fn check_excise_supported(model: &LlamaModel, cfg: &ExciseConfig) -> Result<()> {
+    if cfg.include_embed && model.embed.resident_linear().is_none() {
+        return Err(Error::Unsupported("excise_model --include-embed requires resident dense embed_tokens (disable --offload-embed)".into()));
+    }
     if model.deepseek41.is_some() {
         return Err(Error::Unsupported("excise_model is not supported on DeepSeek-V4.1 models".into()));
     }
@@ -409,7 +412,7 @@ pub fn excise_model_with_routing(
         } else {
             validate_basis_host(&arr)?;
         }
-        let Linear::Dense { w, .. } = &model.embed.0 else {
+        let Some(Linear::Dense { w, .. }) = model.embed.resident_linear() else {
             return Err(Error::Unsupported("excise_model --include-embed requires dense embed_tokens".into()));
         };
         let embed_mode = if model.lm_head.is_none() {
@@ -514,7 +517,7 @@ pub fn excise_model_with_routing(
     let mut biases_modified = 0usize;
     let mut experts_modified = 0usize;
     let embed_modified = if let Some(ep) = embed_patch {
-        if let Linear::Dense { w, .. } = &mut model.embed.0 {
+        if let Some(Linear::Dense { w, .. }) = model.embed.resident_linear_mut() {
             *w = ep;
         }
         matrices_modified += 1;

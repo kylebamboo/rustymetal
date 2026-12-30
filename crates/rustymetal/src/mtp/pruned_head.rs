@@ -286,20 +286,13 @@ pub fn read_rmvf_file(
 }
 
 /// Select the base LM-head [`Linear`] used by `model`'s MTP head (falls back to `model.head_linear()`).
-pub(crate) fn base_draft_head_linear(model: &LlamaModel) -> &Linear {
-    match model.mtp_head() {
-        Some(crate::mtp::MtpHeadRef::DeepSeek2(h)) => h
-            .blocks
-            .first()
-            .and_then(|b| b.head_proj.as_ref())
-            .unwrap_or_else(|| model.head_linear()),
-        Some(crate::mtp::MtpHeadRef::Glm5(h)) => h
-            .blocks
-            .first()
-            .and_then(|b| b.head_proj.as_ref())
-            .unwrap_or_else(|| model.head_linear()),
-        _ => model.head_linear(),
-    }
+pub(crate) fn base_draft_head_linear(model: &LlamaModel) -> Result<&Linear> {
+    let head = match model.mtp_head() {
+        Some(crate::mtp::MtpHeadRef::DeepSeek2(h)) => h.blocks.first().and_then(|b| b.head_proj.as_ref()),
+        Some(crate::mtp::MtpHeadRef::Glm5(h)) => h.blocks.first().and_then(|b| b.head_proj.as_ref()),
+        _ => None,
+    };
+    head.map_or_else(|| model.try_head_linear(), Ok)
 }
 
 fn linear_device(linear: &Linear) -> Device {
@@ -491,7 +484,7 @@ impl PrunedDraftHead {
                 if model.mtp_head().is_none() {
                     return Ok((None, None));
                 }
-                let base_head = base_draft_head_linear(model);
+                let base_head = base_draft_head_linear(model)?;
                 let pruned = Self::from_linear(base_head, block_count, &table.token_ids)?;
                 Ok((Some(pruned), None))
             }

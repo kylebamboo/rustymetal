@@ -8,7 +8,7 @@ use super::Gguf;
 use super::config::{GgufLoadOptions, ModelConfig};
 use super::tensor_load::TensorLoader;
 use crate::glm5::model::{Glm5Extra, Glm5Layer, Glm5LayerKind, Glm5Mixer};
-use crate::nn::{Embedding, LlamaModel};
+use crate::nn::{LlamaModel};
 use crate::{Dtype, Error, Result};
 
 impl Gguf {
@@ -17,6 +17,7 @@ impl Gguf {
         mc: &ModelConfig,
         opts: GgufLoadOptions,
         moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+        host_embed: Option<crate::gguf::HostEmbedTable>,
     ) -> Result<LlamaModel> {
         let Some(g5_cfg) = mc.glm5.clone() else {
             return Err(Error::Internal("load_glm5_model without Glm5Config".into()));
@@ -42,7 +43,7 @@ impl Gguf {
             None => Vec::new(),
         };
 
-        let embed = Embedding(tl.linear("token_embd.weight")?, opts.f32_residual);
+        let embed = super::embedding::load_embedding(host_embed, opts.f32_residual, || tl.linear("token_embd.weight"))?;
         let norm = tl.norm("output_norm.weight")?;
         let head = if self.info("output.weight").is_some() { Some(tl.linear("output.weight")?) } else { None };
 

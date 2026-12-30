@@ -165,7 +165,7 @@ pub(crate) fn inspect_backward_quant_formats(
     l_start: usize,
 ) -> BackwardQuantSummary {
     let mut summary = BackwardQuantSummary::default();
-    summary.record_linear(model.head_linear());
+    if let Ok(head) = model.try_head_linear() { summary.record_linear(head); }
     let n = if let Some(nh) = model.nemotron_h.as_deref() {
         if nh.config.lfm2.is_some() { nh.layers.len() / 2 } else { nh.layers.len() }
     } else {

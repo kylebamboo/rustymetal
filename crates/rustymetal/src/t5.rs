@@ -369,7 +369,7 @@ impl T5EncoderModel {
         } else {
             "embed_tokens"
         };
-        let word_embeddings = Embedding(lin(emb_name)?, false);
+        let word_embeddings = Embedding::device(lin(emb_name)?, false);
         let rel_attn_bias = get_arr(&format!(
             "{p}block.0.layer.0.SelfAttention.relative_attention_bias.weight"
         ))?;
@@ -685,7 +685,7 @@ impl EncoderWspModel for T5EncoderModel {
     }
 
     fn wsp_collect_arrays(&self, out: &mut Vec<Array>) {
-        push_linear_arrays(&self.word_embeddings.0, out);
+        push_linear_arrays(self.word_embeddings.linear(), out);
         out.push(self.rel_attn_bias.clone());
         for l in &self.layers {
             out.push(l.attn_norm.clone());

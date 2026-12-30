@@ -356,7 +356,9 @@ impl LlamaModel {
             || self.arch_id() == crate::nn::ArchId::MiniCpm5;
         let mut mlx_bits: Option<u32> = None;
         let mut dense_dt: Option<Dtype> = None;
-        inspect_lin(&self.embed.0, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
+        if let Some(embed) = self.embed.resident_linear() {
+            inspect_lin(embed, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
+        }
         if let Some(ple) = self.gemma4.as_ref().and_then(|g| g.ple.as_ref()) {
             inspect_lin(&ple.model_projection, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
         }
@@ -508,8 +510,9 @@ pub(super) fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
             check_ffn(&mtp.ffn, "Qwen4 MTP")?;
         }
     }
-    check_lin(&model.embed.0, "embed_tokens")?;
-    if matches!(&model.embed.0, Linear::Dense { bias: Some(_), .. }) {
+    let embed = model.embed.resident_linear().ok_or_else(|| Error::Unsupported(super::HOST_EMBED_MERGE_ERR.into()))?;
+    check_lin(embed, "embed_tokens")?;
+    if matches!(embed, Linear::Dense { bias: Some(_), .. }) {
         return Err(Error::Unsupported("embedding bias is not supported".into()));
     }
     if let Some(ple) = model.gemma4.as_ref().and_then(|g| g.ple.as_ref()) {

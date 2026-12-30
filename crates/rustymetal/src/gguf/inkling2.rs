@@ -8,7 +8,7 @@ use crate::inkling2::{
     Inkling2LoopConfig, Inkling2LoopLayer, Inkling2Moe, ShortConvWeight,
 };
 use crate::moe::Experts;
-use crate::nn::{Embedding, LlamaModel, Linear, Projections, RmsNorm};
+use crate::nn::{LlamaModel, Linear, Projections, RmsNorm};
 use crate::{Array, Dtype, Error, GgufFormat, Result};
 use std::collections::HashSet;
 
@@ -202,6 +202,7 @@ impl Gguf {
         mc: &ModelConfig,
         opts: GgufLoadOptions,
         moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+        host_embed: Option<crate::gguf::HostEmbedTable>,
     ) -> Result<LlamaModel> {
         let c = &mc.config;
         let ic = mc.inkling2.as_ref().ok_or_else(|| Error::Internal("missing Inkling2Config".into()))?.clone();
@@ -311,7 +312,10 @@ impl Gguf {
             Ok(sw)
         };
 
-        let embed_lin = load_lin(&mut seen, "token_embd.weight", c.vocab_size, c.hidden_size, false)?;
+        if host_embed.is_some() { seen.insert("token_embd.weight".into()); }
+        let embed = super::embedding::load_embedding(host_embed, opts.f32_residual, || {
+            load_lin(&mut seen, "token_embd.weight", c.vocab_size, c.hidden_size, false)
+        })?;
         let tok_norm = load_norm(&mut seen, "token_embd_norm.weight")?;
         let output_norm = load_norm(&mut seen, "output_norm.weight")?;
         let output_res_query = load_query(&mut seen, "output_res_query.weight", 1)?;
@@ -447,7 +451,7 @@ impl Gguf {
 
         let model = LlamaModel {
             config: c.clone(),
-            embed: Embedding(embed_lin, opts.f32_residual),
+            embed,
             layers: Vec::new(),
             norm: output_norm,
             lm_head,

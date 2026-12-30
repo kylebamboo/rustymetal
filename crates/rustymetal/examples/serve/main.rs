@@ -13,7 +13,7 @@ use encoder::{EncoderFlags, LoadingResponder, run_encoder_serve};
 use rustymetal::nn::LlamaModel;
 use rustymetal::preflight::autotune::parse_byte_size;
 use rustymetal::serve::config::ExplicitServeOverrides;
-use rustymetal::serve::profile::{ExplicitServeFlags, unified::apply_serve_profile};
+use rustymetal::serve::profile::{ExplicitServeFlags, unified::apply_serve_unified_or_legacy};
 use rustymetal::serve::{
     LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile,
 };
@@ -90,6 +90,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             exact_t2 = false;
         } else if a == "--no-tune-profile" || a == "--no-autotune" {
             cfg.no_tune_profile = true;
+        } else if rustymetal::offload::cli::is_offload_embed_flag(&a) {
+            offload.offload_embed = true;
+            offload_flag_seen.get_or_insert_with(|| a.clone());
         } else if a == "--autotune" {
             cfg.autotune = true;
         } else if a == "--recalibrate" {
@@ -387,6 +390,11 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         usage();
     }
 
+    if let Err(msg) = rustymetal::offload::cli::validate_embed_cli(&offload, no_mmap, cpu, cfg.fuse_adapter.is_some()) {
+        eprintln!("{msg}");
+        usage();
+    }
+
     // Mounted staging still requires an explicit single slot because profiles can tune defaults.
     cli::validate_extent_cli(&extent_args, models_config_path.is_some(), !multi_models.is_empty(), &cfg, explicit.slots_auto);
 
@@ -435,6 +443,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         draft_path.is_some(), explicit.low_mem, !mmproj.is_empty(), tq4_protect_explicit,
     );
     cli::validate_sidecar_flags(&mut cfg, draft_path.is_some(), &seen_flags);
+    if cfg.mtp_draft_k == Some(0) && seen_flags.iter().any(|f| f == "--mtp-p-min") {
+        eprintln!("--mtp-p-min requires --mtp K > 0");
+        usage();
+    }
     if cfg.mtp_draft_k.is_some_and(|k| k > 0) && draft_path.is_some() {
         eprintln!("--mtp cannot be combined with --draft-model (choose one speculative decoder)");
         usage();
@@ -444,6 +456,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         if let Some(m) = model_opt.take() {
             multi_models.push(m);
         }
+        args::check_alias_list_offload(&seen_flags);
         for (set, flag, hint) in [
             (cfg.mtp_model.is_some(), "--mtp-model", "set \"mtp_model\" per model in a --models-config file"),
             (cfg.fuse_adapter.is_some(), "--fuse-adapter", "set \"fuse_adapter\" per model in a --models-config file"),
@@ -461,9 +474,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             (offload_flag_seen.is_some(), offload_flag_seen.as_deref().unwrap_or("--offload"), "offload needs a single model"),
         ] {
             if set {
-                return Err(Error::InvalidArgument(format!(
-                    "{flag} is not supported with -m ALIAS=PATH or several -m models ({hint})"
-                )));
+                return Err(args::alias_list_flag_error(flag, hint));
             }
         }
         let mut router_cfg = RouterConfig {
@@ -538,11 +549,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         ));
     }
     cfg.validate()?;
+    let header = args::read_gguf_startup(path, &offload)?;
     args::check_loop_passes_startup(path, &cfg);
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
     let device = if cpu { Device::Cpu } else { Device::Gpu };
     let kv_res = args::precheck_paged_admission_cli(path, device, cpu || exact_t2, attn, f32_residual, &cfg, &offload, explicit.slots_auto)?;
-    // Bind immediately and serve `503 Loading model` through load and warmup.
+    let (tune, placement) = args::prepare_single_gguf(
+        header.as_ref(), path, device, !cpu && !exact_t2, f32_residual, &mut cfg, &offload, kv_res,
+        ExplicitServeFlags { draft_model: draft_path.is_some(), ..explicit }, !extent_args.is_empty(),
+    )?;
+    // Serve 503 during load and warmup.
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|e| Error::Io(format!("cannot bind {bind_addr}: {e}")))?;
@@ -583,17 +599,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         + usize::from(cfg.mtp_model.is_some())) as u64;
     let est_core_fds = rustymetal::extent::estimate_core_fds(path, extra_fds);
     rustymetal::extent::precheck_extent_paths_and_fds(&extent_args, est_core_fds, None)?;
-    // MTP blocks are only loaded when MTP can run (`--mtp 0` / `--no-mtp`, `--draft-model`, or `--extent*` disable it).
-    let skip_mtp = cfg.paged_kv
-        || cfg.mtp_draft_k == Some(0)
-        || draft_path.is_some()
-        || cfg.draft_head.is_some()
-        || !extent_args.is_empty()
-        || cfg.fuse_adapter.is_some();
-    args::precheck_resident_nemochonk(
-        path, device, &cfg, rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp }, &offload, explicit,
+    let (tok, mut model, core_fds) = args::load_single_model(
+        path, device, f32_residual, header.as_ref().zip(placement), &offload, extra_fds, est_core_fds,
     )?;
-    let (tok, mut model, core_fds) = args::load_single_model(path, device, f32_residual, skip_mtp, &offload, kv_res, extra_fds, est_core_fds)?;
     cli::apply_loop_passes_cli(&mut model, cfg.loop_passes);
     if let Some(ref mp) = cfg.mtp_model {
         rustymetal::nemochonk::mtp_sidecar::attach_mtp_sidecar(&mut model, mp)?;
@@ -622,8 +630,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     model.matmul_impl = matmul;
     model.exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
     model.attn_impl = rustymetal::serve::profile::resolve_attn_for_model(attn, model.exec_mode, &model, &cfg.kv_config);
-    let prof_path = rustymetal::preflight::autotune::default_tune_profile_path();
-    if let Some(msg) = apply_serve_profile(prof_path.as_deref(), path, &mut model, Some(&tok), &mut cfg, explicit)? {
+    if let Some(msg) = apply_serve_unified_or_legacy(tune, path, &mut model, Some(&tok), &mut cfg, explicit)? {
         eprintln!("{msg}");
     }
     let _thresholds = rustymetal::T1ThresholdsGuard::new(cfg.t1_thresholds)?;

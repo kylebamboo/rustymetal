@@ -39,6 +39,9 @@ mod arch_caps;
 mod config;
 mod deepseek2;
 mod deepseek41;
+mod embedding;
+mod host_embed;
+pub(crate) use host_embed::HostEmbedTable;
 mod kimi_linear;
 mod gemma4;
 mod glm5;
@@ -56,7 +59,10 @@ mod model;
 mod moe;
 mod names;
 mod muse;
+mod open_plan;
 mod parse;
+pub use open_plan::{GgufHeaderPlan, GgufPlacement, GgufPrimaryHeader, EMBED_REQUIRES_GGUF};
+pub(crate) use open_plan::{is_gguf, is_mtp_tensor};
 mod prefetch;
 mod qwen4;
 mod repack;
@@ -483,6 +489,10 @@ pub struct Gguf {
     by_key: HashMap<String, usize>,
     by_name: HashMap<String, usize>,
     device: Device,
+    mtp_skipped: bool,
+    embed_barrier_active: bool,
+    physical_layers: usize,
+    block_count: usize,
 }
 
 impl Gguf {
@@ -501,6 +511,9 @@ impl Gguf {
         device: Device,
         offload: &crate::offload::OffloadOptions,
     ) -> Result<Gguf> {
+        if offload.offload_embed {
+            return Self::open_with_options(path, device, GgufLoadOptions::default(), offload, None, None);
+        }
         let max = crate::context()?.device.max_buffer_length();
         split::open_gguf_inner(path.as_ref(), device, max, false, Some(offload))
     }
@@ -521,7 +534,7 @@ impl Gguf {
     }
 
     pub(crate) fn open_external_header(path: &Path) -> Result<Gguf> {
-        split::open_gguf_inner(path, Device::Cpu, 0, true, None)
+        Ok(GgufHeaderPlan::inspect(path)?.metadata_view(Device::Cpu))
     }
 
     /// [`Gguf::open`] as if the device's largest buffer were `max` bytes.
@@ -571,11 +584,13 @@ impl Gguf {
 
     pub(super) fn lookup(&self, name: &str) -> Result<(&TensorInfo, &FileImage)> {
         let &i = self.by_name.get(name).ok_or_else(|| Error::InvalidArgument(format!("no tensor named {name:?}")))?;
-        Ok((&self.header.tensors[i], &self.images[self.tensor_shard[i]]))
+        let image = self.images.get(self.tensor_shard[i])
+            .ok_or_else(|| Error::Unsupported("cannot read tensor bytes from a GGUF header directory".into()))?;
+        Ok((&self.header.tensors[i], image))
     }
 
     fn need(&self, name: &str) -> Result<&TensorInfo> {
-        self.lookup(name).map(|(t, _)| t)
+        self.info(name).ok_or_else(|| Error::InvalidArgument(format!("no tensor named {name:?}")))
     }
 
     pub(crate) fn tensor_slice(&self, name: &str, begin: usize, end: usize) -> Result<&[u8]> {

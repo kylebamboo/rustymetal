@@ -72,7 +72,7 @@ fn loss(
     teacher: &[TeacherRow],
     kl: fn(&Array, &[TeacherRow]) -> Result<Array>,
 ) -> Result<Array> {
-    let head = target.head_linear();
+    let head = target.try_head_linear()?;
     // The dense matmul VJP uses the head weight dtype for both operands and output.
     let raw = match head {
         Linear::Dense { w, .. } => head.forward(&student.try_astype(w.dtype())?)?,

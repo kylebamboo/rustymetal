@@ -468,10 +468,10 @@ fn reasoning_replay_gqa_swa_sealed_tq4_gdn_and_shortconv_match_fresh_next_turn_0
         let embed = (0..32 * 128)
             .map(|_| rng.uniform(-0.2, 0.2))
             .collect::<Vec<_>>();
-        model.embed.0 = crate::nn::Linear::Dense {
+        model.embed = crate::nn::Embedding::device(crate::nn::Linear::Dense {
             w: Array::from_slice(&embed, &[32, 128], model.device)?.try_astype(Dtype::BF16)?,
             bias: None,
-        };
+        }, false);
         model.exec_mode = ExecMode::Exact;
         model.attn_impl = AttnImpl::Flash;
         if swa {

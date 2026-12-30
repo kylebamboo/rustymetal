@@ -57,11 +57,7 @@ pub fn compute_checkpoint_fingerprint(
     path: &Path,
     identity: &CheckpointProfileIdentity,
 ) -> Result<CheckpointFingerprint> {
-    let mut hash = FingerprintHash::new();
-    hash.update_len_prefixed(b"rustymetal checkpoint profile");
-    hash.update_u64_le(UNIFIED_PROFILE_SCHEMA_VERSION);
-    hash.update_len_prefixed(identity.gpu_device_signature.as_bytes());
-    hash.update_len_prefixed(identity.rustymetal_git_sha.as_bytes());
+    let mut hash = profile_hash(identity);
     let mut samples = Samples::default();
     if path
         .extension()
@@ -109,19 +105,46 @@ pub fn compute_checkpoint_fingerprint(
     Ok(hash.finish())
 }
 
+fn profile_hash(identity: &CheckpointProfileIdentity) -> FingerprintHash {
+    let mut hash = FingerprintHash::new();
+    hash.update_len_prefixed(b"rustymetal checkpoint profile");
+    hash.update_u64_le(UNIFIED_PROFILE_SCHEMA_VERSION);
+    hash.update_len_prefixed(identity.gpu_device_signature.as_bytes());
+    hash.update_len_prefixed(identity.rustymetal_git_sha.as_bytes());
+    hash
+}
+
+pub(crate) fn fingerprint_from_gguf_plan(
+    plan: &crate::gguf::GgufHeaderPlan, identity: &CheckpointProfileIdentity,
+) -> Result<CheckpointFingerprint> {
+    let mut hash = profile_hash(identity);
+    let mut samples = Samples::default();
+    hash.update_len_prefixed(b"GGUF");
+    hash.update_u64_le(plan.fingerprint_shards().count() as u64);
+    for (path, len, start, tensors) in plan.fingerprint_shards() {
+        let file = open_checkpoint(path)?;
+        if file.metadata().map_err(|e| io(path, e))?.len() != len {
+            return Err(Error::Format(format!("{}: GGUF changed after header validation", path.display())));
+        }
+        hash_gguf_shard(path, file, len, start, tensors, &mut hash, &mut samples)?;
+    }
+    samples.hash_into(&mut hash)?;
+    Ok(hash.finish())
+}
+
 fn hash_gguf(path: &Path, hash: &mut FingerprintHash, samples: &mut Samples) -> Result<()> {
     let mut file = open_checkpoint(path)?;
     let (head, len) = crate::gguf::parse_header_from_open_file(&mut file, path)?;
     let count = validate_gguf_split_meta(path, &head.metadata, head.tensors.is_empty())?;
     hash.update_u64_le(count as u64);
-    hash_gguf_shard(path, file, len, head, hash, samples)?;
+    hash_gguf_shard(path, file, len, head.data_start, &head.tensors, hash, samples)?;
     if count > 1 {
         let (dir, stem, ext) = parse_gguf_split_shard1_parts(path, count)?;
         for idx in 2..=count {
             let shard = dir.join(format!("{stem}-{idx:05}-of-{count:05}.{ext}"));
             file = open_checkpoint(&shard)?;
             let (head, len) = crate::gguf::parse_header_from_open_file(&mut file, &shard)?;
-            hash_gguf_shard(&shard, file, len, head, hash, samples)?;
+            hash_gguf_shard(&shard, file, len, head.data_start, &head.tensors, hash, samples)?;
         }
     }
     Ok(())
@@ -131,7 +154,8 @@ fn hash_gguf_shard(
     path: &Path,
     mut file: File,
     len: u64,
-    head: crate::gguf::Header,
+    data_start: usize,
+    tensors: &[crate::gguf::TensorInfo],
     hash: &mut FingerprintHash,
     samples: &mut Samples,
 ) -> Result<()> {
@@ -142,14 +166,14 @@ fn hash_gguf_shard(
         &mut file,
         path,
         len,
-        head.data_start,
-        head.data_start.min(GGUF_HEADER_MAX_BYTES),
+        data_start,
+        data_start.min(GGUF_HEADER_MAX_BYTES),
     )?;
     samples.observe(
         file,
         path,
-        head.data_start,
-        head.tensors.iter().filter(|t| t.nbytes != 0).map(|t| {
+        data_start,
+        tensors.iter().filter(|t| t.nbytes != 0).map(|t| {
             (
                 t.offset,
                 t.nbytes,

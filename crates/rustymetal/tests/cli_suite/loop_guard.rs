@@ -174,7 +174,10 @@ fn cli_matrix_daemon_loop_guard_passthrough() {
         assert_eq!(status, Some(0), "{err}");
     }
     let dir = encoder_fixture();
-    refuses(&["daemon", "start", dir.to_str().unwrap(), "--dry-run", "--", "--loop-guard"], ENCODER);
+    let (status, plan, err) = run_code(&["daemon", "start", dir.to_str().unwrap(), "--dry-run", "--", "--loop-guard"]);
+    assert_eq!(status, Some(0), "{err}");
+    assert!(plan.contains("--loop-guard"));
+    refuses(&["daemon", "start", dir.to_str().unwrap(), "--", "--loop-guard"], ENCODER);
     let (status, plan, err) = run_code(&[
         "daemon", "start", MISSING, "--dry-run", "--json", "--", "--loop-guard",
         "--loop-guard-close-ratio", "0.95", "--effort-elasticity", "--effort-default=low",

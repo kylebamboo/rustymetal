@@ -52,6 +52,18 @@ Other flags: `--host` (default `127.0.0.1`), `-p, --port` (`8080`; `0` = ephemer
 rustymetal serve --host 127.0.0.1 --port 8090 --slots 4 --ctx-size 32768 --prefill-chunk 2048 --profile auto --alias my-model model.gguf
 ```
 
+### Host token embeddings and bundled MTP
+
+Standalone `serve --offload-embed` keeps an untied GGUF token table in host memory. In a router file,
+`offload_embed: true` forces the same placement. A model's `offload_embed: false` restores automatic
+placement when defaults force it. Use `mem_budget` per model or in defaults with a byte count or a
+string such as `"48G"`. The effective cap is the smallest of the per-model cap, the router's available
+budget, and the usable host limit. Both settings belong in the router file when using `--models-config`.
+
+`--no-mtp`, `--mtp 0`, `--mtp=0`, and `mtp_draft_k: 0` exclude the bundled head from weight
+mapping and prefetch. A matching profile that selects zero depth also excludes it when a higher
+priority setting leaves the depth unspecified.
+
 ## Serving profiles
 
 The scheduler uses `ceil = min(prefill_chunk, mem_ceiling)`. On GPU, startup headroom

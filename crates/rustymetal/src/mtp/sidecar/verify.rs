@@ -79,7 +79,7 @@ impl SidecarDraftHead {
                     let (logits, shortlist) = match mode {
                         DraftLogitsMode::Skip => (None, None),
                         DraftLogitsMode::Full => (
-                            Some(post.apply(&target.head_linear().forward(&hidden)?)?),
+                            Some(post.apply(&target.try_head_linear()?.forward(&hidden)?)?),
                             None,
                         ),
                         DraftLogitsMode::Pruned(head) => {

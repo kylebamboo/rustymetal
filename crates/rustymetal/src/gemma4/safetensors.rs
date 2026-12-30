@@ -648,7 +648,7 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
     };
     Ok(LlamaModel {
         config,
-        embed: Embedding(embed_lin, false),
+        embed: Embedding::device(embed_lin, false),
         layers: blocks,
         norm: final_norm,
         lm_head,

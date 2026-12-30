@@ -157,7 +157,7 @@ impl Slot {
             FeedForward::Moe(_) => Err(Error::Unsupported(format!("layer {i} is MoE"))),
         };
         match self {
-            Slot::EmbedW => Self::dense_w(&m.embed.0, "embed_tokens"),
+            Slot::EmbedW => Self::dense_w(m.embed.resident_linear().ok_or_else(|| Error::Unsupported(super::HOST_EMBED_FINETUNE_ERR.into()))?, "embed_tokens"),
             Slot::QkvFusedW(i) => match &attn(i)?.qkv {
                 Projections::Fused { layer, .. } => Self::dense_w(layer, "qkv"),
                 Projections::Separate(_) | Projections::Grouped { .. } => Err(Error::InvalidArgument(format!("layer {i} qkv is not fused"))),
@@ -267,7 +267,7 @@ impl Slot {
             _ => {}
         }
         let dst = match self {
-            Slot::EmbedW => Self::dense_w_mut(&mut m.embed.0, "embed_tokens")?,
+            Slot::EmbedW => Self::dense_w_mut(m.embed.resident_linear_mut().ok_or_else(|| Error::Unsupported(super::HOST_EMBED_FINETUNE_ERR.into()))?, "embed_tokens")?,
             Slot::QkvFusedW(i) => {
                 let a = m.layers.get_mut(i).and_then(|b| b.attn_mut()).ok_or_else(|| Error::InvalidArgument(format!("layer {i} not attention")))?;
                 match &mut a.qkv {

@@ -147,7 +147,7 @@ fn unmapped_barriers_preserve_slices_and_reject_partial_overlap() {
     for fallback in [false, true] {
         let mut f = std::fs::File::open(&path).unwrap();
         let (img, ()) = FileImage::open_unmapped(&path, &mut f, usize::MAX, fallback, &|_, _| {
-            Ok((ds, (), vec![(0, 128), (384, 512)], vec![OpenBarrier::host_ple(128, 384)]))
+            Ok((ds, (), vec![(0, 128), (384, 512)], vec![OpenBarrier::host_table(128, 384)]))
         })
         .unwrap();
         assert!(!img.is_mapped());
@@ -354,4 +354,26 @@ fn macos_non_16k_page_triggers_mapped_fallback_rule() {
     assert!(!should_fallback_mapped_page(false, 4096), "4 KiB Linux maps directly");
     assert!(!should_fallback_mapped_page(false, PAGE_SIZE), "16 KiB Linux maps directly");
     assert!(!should_fallback_mapped_page(false, 65_536), "64 KiB Grace Linux maps directly");
+}
+
+#[test]
+fn coalesced_barriers_keep_occupied_pages_and_skip_padding() {
+    let p = 4096;
+    let spans = [(p, 2 * p + 200), (5 * p, 5 * p + 16), (9 * p + 32, 10 * p)];
+    let barriers = [
+        (2 * p + 256, 3 * p + 5),
+        (3 * p + 32, 4 * p + 20),
+        (4 * p + 32, 5 * p),
+        (5 * p + 32, 6 * p + 5),
+        (6 * p + 32, 7 * p + 20),
+        (7 * p + 32, 9 * p + 32),
+    ];
+    let windows = plan_windows_with_barriers_for(10 * p, usize::MAX, &spans, &barriers, p);
+    for (begin, end) in spans {
+        assert!(windows.iter().any(|&(start, len)| start <= begin && start + len >= end));
+    }
+    for (begin, end) in [(3 * p, 5 * p), (6 * p, 9 * p)] {
+        assert!(windows.iter().all(|&(start, len)| start + len <= begin || end <= start));
+    }
+    assert!(plan_windows_with_barriers_for(10 * p, usize::MAX, &[], &barriers, p).is_empty());
 }

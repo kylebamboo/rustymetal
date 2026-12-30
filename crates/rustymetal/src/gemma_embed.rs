@@ -305,7 +305,7 @@ impl GemmaEncoderModel {
             }
         };
 
-        let word_embeddings = Embedding(lin(&format!("{p}embed_tokens"))?, false);
+        let word_embeddings = Embedding::device(lin(&format!("{p}embed_tokens"))?, false);
         let mut layers = Vec::with_capacity(config.num_layers);
         for i in 0..config.num_layers {
             let lp = format!("{p}layers.{i}");
@@ -646,7 +646,7 @@ impl EncoderWspModel for GemmaEncoderModel {
     }
 
     fn wsp_collect_arrays(&self, out: &mut Vec<Array>) {
-        push_linear_arrays(&self.word_embeddings.0, out);
+        push_linear_arrays(self.word_embeddings.linear(), out);
         for l in &self.layers {
             out.push(l.attn_norm.clone());
             push_proj_arrays(&l.qkv, out);

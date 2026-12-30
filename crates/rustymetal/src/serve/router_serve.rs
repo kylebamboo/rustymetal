@@ -89,6 +89,7 @@ pub fn serve_router_with_listener(
             router.wake_hook(),
             router.watcher(),
             plan.load_reserve,
+            plan.gguf,
         )?;
         used = used.saturating_add(bundle.memory_bytes);
         initial.push((h.alias().to_string(), bundle));

@@ -289,29 +289,83 @@ pub(super) fn precheck_fuse_adapter_cli(
     }
 }
 
+pub(super) fn read_gguf_startup(
+    path: &std::path::Path, offload: &rustymetal::offload::OffloadOptions,
+) -> rustymetal::Result<Option<rustymetal::gguf::GgufHeaderPlan>> {
+    let gguf = path.extension().is_some_and(|s| s.eq_ignore_ascii_case("gguf"));
+    if !gguf && !offload.offload_embed { return Ok(None); }
+    match rustymetal::gguf::GgufHeaderPlan::read(path, offload) {
+        Ok(plan) => Ok(Some(plan)),
+        Err(rustymetal::Error::InvalidArgument(msg)) if offload.offload_embed => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_single_gguf(
+    header: Option<&rustymetal::gguf::GgufHeaderPlan>,
+    path: &std::path::Path,
+    device: rustymetal::Device,
+    fast: bool,
+    f32_residual: bool,
+    cfg: &mut rustymetal::serve::ServeConfig,
+    offload: &rustymetal::offload::OffloadOptions,
+    paged: Option<rustymetal::serve::admission::PagedLoadReserve>,
+    explicit: rustymetal::serve::profile::ExplicitServeFlags,
+    inline_blocked: bool,
+) -> rustymetal::Result<(rustymetal::preflight::autotune::AppliedServeTuneEntry, Option<rustymetal::gguf::GgufPlacement>)> {
+    use rustymetal::preflight::autotune::{ModelByteInventory, default_tune_profile_path, resolve_checkpoint_tune_profile_with_inventory};
+    let inventory = header.and_then(|h| ModelByteInventory::from_gguf_plan(h).ok());
+    let mode = if fast { rustymetal::ExecMode::Fast } else { rustymetal::ExecMode::Exact };
+    let mut tune = resolve_checkpoint_tune_profile_with_inventory(
+        default_tune_profile_path().as_deref(), path, cfg.profile, mode,
+        device == rustymetal::Device::Cpu, cfg.no_tune_profile, inventory.as_ref(),
+    );
+    if cfg.mtp_draft_k.is_none() && !cfg.paged_kv && !cfg.embeddings_only {
+        rustymetal::serve::profile::unified::apply_preopen_gguf_profile(
+            header, rustymetal::preflight::autotune::UnifiedProfileMode {
+                exec_mode: mode, device, no_tune_profile: cfg.no_tune_profile, recalibrate: cfg.recalibrate || cfg.autotune,
+            }, &mut tune,
+        );
+    }
+    let Some(header) = header else { return Ok((tune, None)) };
+    let depth = rustymetal::serve::profile::preopen_mtp_depth(cfg, &tune, explicit.draft_model, inline_blocked);
+    let load = rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp: depth == Some(0) };
+    let reserve = paged.map(|r| r.kv_bytes).or_else(|| {
+        inventory.as_ref().map(|v| v.f16_kv_bytes_per_token
+            .saturating_mul(cfg.ctx_size as u64).saturating_mul(cfg.slots.max(1) as u64))
+    });
+    let placement = header.placement_with_mtp(device, load, offload, reserve, paged.and_then(|r| r.budget_bytes), depth.is_none())?;
+    if cfg.mtp_model.is_none() {
+        cfg.mtp_draft_k = if placement.load.skip_mtp { Some(0) } else { depth };
+        if cfg.mtp_draft_k.is_some() {
+            cfg.explicit_tune_overrides.insert(rustymetal::serve::config::ExplicitServeOverrides::SPEC_K);
+        }
+    }
+    precheck_resident_nemochonk(path, device, cfg, placement.load, offload, explicit)?;
+    Ok((tune, Some(placement)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_single_model(
     path: &std::path::Path,
     device: rustymetal::Device,
     f32_residual: bool,
-    skip_mtp: bool,
+    planned: Option<(&rustymetal::gguf::GgufHeaderPlan, rustymetal::gguf::GgufPlacement)>,
     offload: &rustymetal::offload::OffloadOptions,
-    paged_reserve: Option<rustymetal::serve::admission::PagedLoadReserve>,
     extra_fds: u64,
     est_core_fds: u64,
 ) -> rustymetal::Result<(rustymetal::tokenizer::Tokenizer, rustymetal::nn::LlamaModel, u64)> {
-    if path.extension().is_some_and(|e| e == "gguf") {
-        let g = rustymetal::gguf::Gguf::open_with_offload(path, device, offload)?;
+    if let Some((header, placement)) = planned {
+        let g = rustymetal::gguf::Gguf::open_planned(header, device, placement)?;
         g.check_arch()?;
         let gguf_fds = (g.shard_paths().count() as u64).max(1).saturating_add(extra_fds);
         Ok((
             rustymetal::tokenizer::Tokenizer::from_gguf(&g)?,
-            g.load_model_with_offload_and_kv_reserve(
-                rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp },
-                offload,
-                paged_reserve.map(|r| r.kv_bytes),
-                paged_reserve.and_then(|r| r.budget_bytes),
-            )?,
+            g.load_planned_model(placement, offload)?,
             gguf_fds,
         ))
     } else {
@@ -523,4 +577,20 @@ pub(super) fn check_models_config_flags(seen_flags: &[String]) {
         eprintln!("{message}");
         std::process::exit(2);
     }
+}
+
+pub(super) fn alias_list_flag_error(flag: &str, hint: &str) -> rustymetal::Error {
+    rustymetal::Error::InvalidArgument(alias_list_flag_message(flag, hint))
+}
+
+pub(super) fn check_alias_list_offload(flags: &[String]) {
+    use rustymetal::offload::cli::{is_mem_budget_flag, is_offload_embed_flag};
+    if let Some(flag) = flags.iter().find(|name| is_offload_embed_flag(name) || is_mem_budget_flag(name)) {
+        eprintln!("{}", alias_list_flag_message(flag, "offload needs a single model"));
+        std::process::exit(2);
+    }
+}
+
+fn alias_list_flag_message(flag: &str, hint: &str) -> String {
+    format!("{flag} is not supported with -m ALIAS=PATH or several -m models ({hint})")
 }

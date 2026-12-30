@@ -32,6 +32,38 @@ impl Gguf {
         Ok(est)
     }
 
+    pub(crate) fn nemochonk_runtime_reserve(&self, mc: &ModelConfig, skip_mtp: bool) -> Option<(crate::kvcache::KvEstimate, u64)> {
+        let g = self;
+        mc.nemochonk.as_ref().map(|nc| {
+        let c = &mc.config;
+        let mtp_prefix = format!("blk.{}.", c.num_layers);
+        let has_mtp = !skip_mtp
+            && mc.mtp_layers > 0
+            && g.tensors().iter().any(|t| t.name.starts_with(&mtp_prefix));
+        let dims = crate::kvcache::KvDims {
+            layers: nc.attention_block_count(),
+            heads: c.num_heads,
+            kv_heads: c.num_kv_heads,
+            head_dim: c.head_dim,
+            dt: Dtype::BF16,
+            device: g.device(),
+            attn: crate::AttnImpl::Flash,
+        };
+        let ctx = mc
+            .context_length
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(2048)
+            .clamp(1, 2048);
+        let kv_cfg = crate::kvcache::KvCacheConfig::default();
+        let mut est = crate::kvcache::estimate(&dims, 1, ctx, &kv_cfg, crate::kvcache::KvUse::PromptThenDecode);
+        crate::nemochonk::forward::adjust_kv_estimate_cfg(
+            &mut est, nc, has_mtp, c, Dtype::BF16, 1, ctx, &kv_cfg, crate::kvcache::KvUse::PromptThenDecode,
+        );
+        let spec_b = crate::nemochonk::forward::spec_steps_bytes(nc, has_mtp, Dtype::BF16) as u64;
+        (est, spec_b)
+    })
+    }
+
     /// Load the decoder as a [`LlamaModel`] on the file's device. Tensors are mapped from
     /// GGUF reference names (`token_embd`, `blk.N.attn_q`, ...) to the Hugging Face names
     /// [`LlamaModel::from_weights`] expects; unknown tensors are refused. Architectures:
@@ -77,12 +109,18 @@ impl Gguf {
         kv_reserve_bytes: Option<u64>,
         budget_override_bytes: Option<u64>,
     ) -> Result<LlamaModel> {
+        if self.mtp_skipped && !opts.skip_mtp {
+            return Err(Error::InvalidArgument(
+                "gguf: cannot load MTP weights from a Gguf opened with skip_mtp=true (reopen without skip_mtp)".into(),
+            ));
+        }
         // Hadamard-folded weights (PrismML files: `prism.hadamard.*`) read a rotated input; ignoring the rotation would
         // load a different, broken model
         self.reject_hadamard_folded_weights()?;
         let mc = self.model_config()?;
+        let host_embed = self.host_embedding(offload.offload_embed, mc.config.vocab_size, mc.config.hidden_size)?;
         if mc.arch == Arch::DeepSeek41 {
-            return self.load_deepseek41_model(&mc, opts, offload);
+            return self.load_deepseek41_model(&mc, opts, offload, host_embed);
         }
         let ple_overrides = crate::ple_store::resolve_external_overrides(offload, Some(self))?;
         if !offload.engram_shards().is_empty() {
@@ -137,34 +175,6 @@ impl Gguf {
         if self.device == Device::Cpu && offload.mode.requires_streaming() {
             return Err(Error::InvalidArgument(format!("--cpu cannot be combined with --offload {}", offload.mode.as_str())));
         }
-        let arch_kv_override = mc.nemochonk.as_ref().map(|nc| {
-            let c = &mc.config;
-            let mtp_prefix = format!("blk.{}.", c.num_layers);
-            let has_mtp = !opts.skip_mtp
-                && mc.mtp_layers > 0
-                && self.tensors().iter().any(|t| t.name.starts_with(&mtp_prefix));
-            let dims = crate::kvcache::KvDims {
-                layers: nc.attention_block_count(),
-                heads: c.num_heads,
-                kv_heads: c.num_kv_heads,
-                head_dim: c.head_dim,
-                dt: Dtype::BF16,
-                device: self.device,
-                attn: crate::AttnImpl::Flash,
-            };
-            let ctx = mc
-                .context_length
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(2048)
-                .clamp(1, 2048);
-            let kv_cfg = crate::kvcache::KvCacheConfig::default();
-            let mut est = crate::kvcache::estimate(&dims, 1, ctx, &kv_cfg, crate::kvcache::KvUse::PromptThenDecode);
-            crate::nemochonk::forward::adjust_kv_estimate_cfg(
-                &mut est, nc, has_mtp, c, Dtype::BF16, 1, ctx, &kv_cfg, crate::kvcache::KvUse::PromptThenDecode,
-            );
-            let spec_b = crate::nemochonk::forward::spec_steps_bytes(nc, has_mtp, Dtype::BF16) as u64;
-            (est, spec_b)
-        });
         let resolved = crate::moe_store::gguf_load::plan_and_build_gguf_offload(
             self,
             &mc,
@@ -173,7 +183,6 @@ impl Gguf {
             offload,
             ple_table_bytes,
             has_ple_or_engram,
-            arch_kv_override,
             kv_reserve_bytes,
             budget_override_bytes,
         )?;
@@ -213,25 +222,25 @@ impl Gguf {
         let max_pos = mc.context_length.and_then(|v| usize::try_from(v).ok()).filter(|&v| v > 0);
         let pooling_type = mc.pooling_type;
         let mut model = if mc.arch.is_inkling2() {
-            self.load_inkling2_model(&mc, opts, moe_store.as_ref())?
+            self.load_inkling2_model(&mc, opts, moe_store.as_ref(), host_embed)?
         } else if mc.arch == Arch::Gemma4 {
-            self.load_gemma4_model(&mc, opts, moe_store.as_ref())?
+            self.load_gemma4_model(&mc, opts, moe_store.as_ref(), host_embed)?
         } else if mc.arch == Arch::DeepSeek2 {
-            self.load_deepseek2_model(&mc, opts, moe_store.as_ref())?
+            self.load_deepseek2_model(&mc, opts, moe_store.as_ref(), host_embed)?
         } else if mc.arch == Arch::Glm5Next {
-            self.load_glm5_model(&mc, opts, moe_store.as_ref())?
+            self.load_glm5_model(&mc, opts, moe_store.as_ref(), host_embed)?
         } else if mc.arch == Arch::KimiLinear {
-            self.load_kimi_linear_model(&mc, opts, moe_store.as_ref())?
+            self.load_kimi_linear_model(&mc, opts, moe_store.as_ref(), host_embed)?
         } else if mc.arch == Arch::GptOss {
-            self.load_gpt_oss_model(&mc, opts, moe_store.as_ref())?
+            self.load_gpt_oss_model(&mc, opts, moe_store.as_ref(), host_embed)?
         } else if mc.arch.is_nemotron_h() {
-            self.load_nemotron_h_model(&mc, opts, moe_store.as_ref())?
+            self.load_nemotron_h_model(&mc, opts, moe_store.as_ref(), host_embed)?
         } else if mc.arch == Arch::NemoChonk {
-            self.load_nemochonk_model(&mc, opts, moe_store.as_ref())?
+            self.load_nemochonk_model(&mc, opts, moe_store.as_ref(), host_embed)?
         } else if mc.arch.is_lfm2() {
-            self.load_lfm2_model(&mc, opts, moe_store.as_ref())?
+            self.load_lfm2_model(&mc, opts, moe_store.as_ref(), host_embed)?
         } else {
-            self.load_standard_model(mc, opts, moe_store.as_ref(), ple_overrides, planned_rung, free_ram_bytes, llama_divisors)?
+            self.load_standard_model(mc, opts, moe_store.as_ref(), ple_overrides, planned_rung, free_ram_bytes, llama_divisors, host_embed)?
         };
         model.sampling_arch = self
             .get("general.architecture")
@@ -261,6 +270,7 @@ impl Gguf {
         planned_rung: OffloadRung,
         free_ram_bytes: u64,
         llama_divisors: Option<Vec<f32>>,
+        host_embed: Option<crate::gguf::HostEmbedTable>,
     ) -> Result<LlamaModel> {
         let has_divisors = llama_divisors.is_some();
         if let Some(divisors) = llama_divisors {
@@ -281,6 +291,11 @@ impl Gguf {
         // may mix quantised and float ssm_out tensors, and a float one is un-tiled)
         let mut out_tiled = std::collections::HashSet::new();
         for t in self.tensors() {
+            if (host_embed.is_some() && t.name == super::open_plan::EMBED_NAME)
+                || (opts.skip_mtp && super::is_mtp_tensor(&t.name, c.num_layers, c.num_layers.saturating_add(mc.mtp_layers)))
+            {
+                continue;
+            }
             if self.is_nvfp4_scale_of(&t.name) {
                 continue; // folded into the NVFP4 weight's planes (`tensor_scale`)
             }
@@ -502,7 +517,8 @@ impl Gguf {
         };
         let mut m = LlamaModel::from_weights_owned(
             mc.config,
-            Weights::from_parts_with_offload(arrays, quantised, offloaded_exps),
+            Weights::from_parts_with_offload(arrays, quantised, offloaded_exps)
+                .with_host_embed("model.embed_tokens.weight".into(), host_embed),
             self.device,
         )?;
         if let Some(gates) = minicpm_gates {
@@ -540,7 +556,7 @@ impl Gguf {
         }
         if opts.f32_residual {
             m.f32_residual = true;
-            m.embed.1 = true;
+            m.embed.set_f32_out();
         }
         Ok(m)
     }

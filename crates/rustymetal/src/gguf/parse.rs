@@ -3,23 +3,54 @@
 
 use super::{ArrayValue, DEFAULT_ALIGNMENT, GgmlType, Header, MAX_DEPTH, MAX_DIMS, TensorInfo, Value};
 
-struct Cursor<'a> {
-    b: &'a [u8],
-    pos: usize,
+use std::fs::File;
+use std::io::Read as _;
+
+enum Input<'a> {
+    Bytes(&'a [u8]),
+    File { file: &'a mut File, buf: Vec<u8>, base: usize },
 }
 
-impl<'a> Cursor<'a> {
+struct Cursor<'a> {
+    input: Input<'a>,
+    pos: usize,
+    limit: usize,
+    guaranteed_end: usize,
+}
+
+impl Cursor<'_> {
     fn remaining(&self) -> usize {
-        self.b.len() - self.pos
+        self.limit - self.pos
     }
 
-    fn take(&mut self, n: usize, what: &str) -> std::result::Result<&'a [u8], String> {
+    // Count checks in the grammar establish how many bytes must still belong to the header.
+    fn reserve_header_bytes(&mut self, n: usize) {
+        self.guaranteed_end = self.guaranteed_end.max(self.pos + n.min(self.remaining()));
+    }
+
+    fn take(&mut self, n: usize, what: &str) -> std::result::Result<&[u8], String> {
         if n > self.remaining() {
             return Err(format!("{what}: needs {n} bytes at offset {}, file has {} left", self.pos, self.remaining()));
         }
-        let s = &self.b[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(s)
+        let start = self.pos;
+        let end = start + n;
+        self.pos = end;
+        match &mut self.input {
+            Input::Bytes(bytes) => Ok(&bytes[start..end]),
+            Input::File { file, buf, base } => {
+                let buffered_end = *base + buf.len();
+                if end > buffered_end {
+                    let unread = buffered_end - start;
+                    buf.copy_within(start - *base.., 0);
+                    *base = start;
+                    let read_end = end.max(self.guaranteed_end.min(start.saturating_add(64 << 10)));
+                    buf.resize(read_end - start, 0);
+                    file.read_exact(&mut buf[unread..])
+                        .map_err(|e| format!("{what}: cannot read header bytes at offset {buffered_end}: {e}"))?;
+                }
+                Ok(&buf[start - *base..end - *base])
+            }
+        }
     }
 
     fn array<const N: usize>(&mut self, what: &str) -> std::result::Result<[u8; N], String> {
@@ -106,6 +137,7 @@ fn read_array(c: &mut Cursor, depth: usize, what: &str) -> std::result::Result<A
     if n.checked_mul(min).is_none_or(|b| b > c.remaining()) {
         return Err(format!("{what}: array of {n} elements of type {ty} exceeds the {} bytes left", c.remaining()));
     }
+    c.reserve_header_bytes(n * min);
     Ok(match ty {
         0 => ArrayValue::U8(c.take(n, what)?.to_vec()),
         1 => ArrayValue::I8(read_n(c, n, what, i8::from_le_bytes)?),
@@ -117,14 +149,16 @@ fn read_array(c: &mut Cursor, depth: usize, what: &str) -> std::result::Result<A
         7 => ArrayValue::Bool(c.take(n, what)?.iter().map(|&b| read_bool(b, what)).collect::<std::result::Result<_, _>>()?),
         8 => {
             let mut v = Vec::with_capacity(n);
-            for _ in 0..n {
+            for i in 0..n {
+                c.reserve_header_bytes((n - i) * min);
                 v.push(c.string(what)?);
             }
             ArrayValue::String(v)
         }
         9 => {
             let mut v = Vec::with_capacity(n);
-            for _ in 0..n {
+            for i in 0..n {
+                c.reserve_header_bytes((n - i) * min);
                 v.push(read_array(c, depth + 1, what)?);
             }
             ArrayValue::Array(v)
@@ -143,7 +177,18 @@ pub(super) fn parse(file: &[u8]) -> std::result::Result<Header, String> {
 /// [`parse`] of a file whose first bytes are `file` and whose length is `total_len` (a header-only read: the tensor
 /// extents are checked against the whole file, the data section may lie past `file`).
 pub(super) fn parse_with(file: &[u8], total_len: usize) -> std::result::Result<Header, String> {
-    let mut c = Cursor { b: file, pos: 0 };
+    let cursor = Cursor { input: Input::Bytes(file), pos: 0, limit: file.len(), guaranteed_end: 0 };
+    let mut header = read_directory(cursor)?;
+    validate_payload(&mut header, total_len)?;
+    Ok(header)
+}
+
+pub(super) fn read_file_directory(file: &mut File, limit: usize) -> std::result::Result<Header, String> {
+    let input = Input::File { file, buf: Vec::new(), base: 0 };
+    read_directory(Cursor { input, pos: 0, limit, guaranteed_end: 24.min(limit) })
+}
+
+fn read_directory(mut c: Cursor<'_>) -> std::result::Result<Header, String> {
     if c.array::<4>("magic")? != *b"GGUF" {
         return Err("not a GGUF file (bad magic)".into());
     }
@@ -163,6 +208,7 @@ pub(super) fn parse_with(file: &[u8], total_len: usize) -> std::result::Result<H
     let mut metadata = Vec::with_capacity(n_kv);
     let mut keys = std::collections::HashSet::with_capacity(n_kv);
     for i in 0..n_kv {
+        c.reserve_header_bytes((n_kv - i) * 13);
         let key = c.string(&format!("metadata key {i}"))?;
         let ty = c.u32(&format!("type of {key:?}"))?;
         let v = read_value(&mut c, ty, &format!("value of {key:?}"))?;
@@ -183,6 +229,7 @@ pub(super) fn parse_with(file: &[u8], total_len: usize) -> std::result::Result<H
     let mut tensors = Vec::with_capacity(n_tensors);
     let mut names = std::collections::HashSet::with_capacity(n_tensors);
     for i in 0..n_tensors {
+        c.reserve_header_bytes((n_tensors - i) * 24);
         let name = c.string(&format!("tensor {i} name"))?;
         let what = format!("tensor {name:?}");
         let nd = c.u32(&what)? as usize;
@@ -211,6 +258,7 @@ pub(super) fn parse_with(file: &[u8], total_len: usize) -> std::result::Result<H
         if !offset.is_multiple_of(alignment) {
             return Err(format!("{what}: offset {offset} is not a multiple of the alignment {alignment}"));
         }
+        offset.checked_add(nbytes).ok_or_else(|| format!("{what}: byte extent overflows"))?;
         if !names.insert(name.clone()) {
             return Err(format!("duplicate tensor name {name:?}"));
         }
@@ -228,15 +276,21 @@ pub(super) fn parse_with(file: &[u8], total_len: usize) -> std::result::Result<H
             }
         }
     }
-    let mut data_start = c.pos.checked_next_multiple_of(alignment).ok_or("data section offset overflows")?;
-    if data_start > total_len {
+    let data_start = c.pos.checked_next_multiple_of(alignment).ok_or("data section offset overflows")?;
+    Ok(Header { version, alignment, data_start, metadata, tensors })
+}
+
+/// Validate a structural directory before it is admitted for weight access.
+pub(super) fn validate_payload(header: &mut Header, total_len: usize) -> std::result::Result<(), String> {
+    let Header { tensors, data_start, .. } = header;
+    if *data_start > total_len {
         if tensors.iter().any(|t| t.nbytes > 0) {
             return Err(format!("data section starts at {data_start}, past the end of the file ({} bytes)", total_len));
         }
-        data_start = total_len; // no tensor data: a header-only file need not be padded
+        *data_start = total_len; // no tensor data: a header-only file need not be padded
     }
-    let data_len = total_len - data_start;
-    for t in &tensors {
+    let data_len = total_len - *data_start;
+    for t in tensors.iter() {
         if t.offset.checked_add(t.nbytes).is_none_or(|e| e > data_len) {
             return Err(format!("tensor {:?}: bytes [{}, +{}) outside the data section of {data_len} bytes", t.name, t.offset, t.nbytes));
         }
@@ -248,5 +302,5 @@ pub(super) fn parse_with(file: &[u8], total_len: usize) -> std::result::Result<H
             return Err(format!("tensors {:?} and {:?} overlap", w[0].2, w[1].2));
         }
     }
-    Ok(Header { version, alignment, data_start, metadata, tensors })
+    Ok(())
 }

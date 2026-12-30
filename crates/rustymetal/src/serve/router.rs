@@ -501,13 +501,8 @@ impl Router {
         let mut used = self.memory_used_bytes();
         let avail = self.memory_budget_bytes.saturating_sub(used);
         let host_override = self.host_limit_override();
-        let plan = match super::loader::estimate_model_bytes_for_router_budget(
-            &target.cfg,
-            profile_path.as_deref(),
-            Some(self.memory_budget_bytes),
-            used,
-            host_override,
-        ) {
+        let prepared = super::loader::prepare_model_admission(&target.cfg, profile_path.as_deref()).map_err(map_est_err)?;
+        let plan = match prepared.for_budget(Some(self.memory_budget_bytes), used, host_override) {
             Ok(plan) if used <= self.memory_budget_bytes && plan.fits(avail) => plan,
             Ok(plan) if used == 0 => {
                 let eff_budget = plan.effective_limit(avail);
@@ -524,13 +519,7 @@ impl Router {
             Err(e) if used == 0 => return Err(map_est_err(e)),
             _ => {
                 // Verify the model can fit within the effective full budget before evicting anything.
-                let full_plan = super::loader::estimate_model_bytes_for_router_budget(
-                    &target.cfg,
-                    profile_path.as_deref(),
-                    Some(self.memory_budget_bytes),
-                    0,
-                    host_override,
-                )
+                let full_plan = prepared.for_budget(Some(self.memory_budget_bytes), 0, host_override)
                 .map_err(map_est_err)?;
                 if !full_plan.fits(self.memory_budget_bytes) {
                     let eff_budget = full_plan.effective_limit(self.memory_budget_bytes);
@@ -569,13 +558,7 @@ impl Router {
                     projected = projected.saturating_sub(cand.reserved_bytes());
                     to_evict.push(cand);
                     let post_avail = self.memory_budget_bytes.saturating_sub(projected);
-                    if let Ok(cand_plan) = super::loader::estimate_model_bytes_for_router_budget(
-                        &target.cfg,
-                        profile_path.as_deref(),
-                        Some(self.memory_budget_bytes),
-                        projected,
-                        host_override,
-                    ) && projected <= self.memory_budget_bytes
+                    if let Ok(cand_plan) = prepared.for_budget(Some(self.memory_budget_bytes), projected, host_override) && projected <= self.memory_budget_bytes
                         && cand_plan.fits(post_avail)
                     {
                         planned = Some((projected, cand_plan));
@@ -600,16 +583,8 @@ impl Router {
                 used = self.memory_used_bytes();
                 let post_avail = self.memory_budget_bytes.saturating_sub(used);
                 if used != expected_used && final_plan.load_reserve.is_some() {
-                    let pinned_tune = final_plan.tune;
-                    final_plan = super::loader::estimate_model_bytes_for_router_budget(
-                        &target.cfg,
-                        profile_path.as_deref(),
-                        Some(self.memory_budget_bytes),
-                        used,
-                        host_override,
-                    )
+                    final_plan = prepared.for_budget(Some(self.memory_budget_bytes), used, host_override)
                     .map_err(map_est_err)?;
-                    final_plan.tune = pinned_tune;
                 }
                 if used > self.memory_budget_bytes || !final_plan.fits(post_avail) {
                     return Err((
@@ -636,6 +611,7 @@ impl Router {
             wake,
             self.watcher(),
             plan.load_reserve,
+            plan.gguf,
         ) {
             Ok(b) => b,
             Err(e) => {

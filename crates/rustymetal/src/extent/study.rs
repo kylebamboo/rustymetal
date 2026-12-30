@@ -588,7 +588,7 @@ pub fn cache_teacher_doc(
     let hidden = model.hidden_states(&tokens[..tokens.len() - 1])?;
     let h_norm = model.norm_hidden_for_logits(&hidden)?;
     let n_sup = sup_pos.len();
-    let vocab_size = model.head_linear().out_features() as u32;
+    let vocab_size = model.try_head_linear()?.out_features() as u32;
     let mut records = Vec::with_capacity(n_sup);
     let chunk_rows = super::loss::LOSS_CHUNK_ROWS;
     for lo in (0..n_sup).step_by(chunk_rows) {
@@ -596,7 +596,7 @@ pub fn cache_teacher_doc(
         let hc = h_norm.try_slice(0, lo, hi)?;
         let logits = model
             .head_post()
-            .apply(&model.head_linear().forward(&hc)?)?
+            .apply(&model.try_head_linear()?.forward(&hc)?)?
             .try_astype(Dtype::F32)?;
         records.extend(build_rmtc_records_from_logits(&logits, vocab_size)?);
     }

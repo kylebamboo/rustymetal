@@ -78,6 +78,7 @@ advanced / research options:
                                    with a `lora` field; see docs/CLI_REFERENCE.md
   --lora-scaled PATH:SCALE[,...]   Load a LoRA adapter with a global default scale
   --lora-init-without-apply        Load all adapters with global scale 0
+  --offload-embed                  Gather untied GGUF token embeddings from host memory
   --fuse-adapter DIR               Merge one PEFT / Unsloth / rustymetal LoRA/DoRA adapter into dense float weights at load
   --extent PATH                    Mount a sealed MoE .extent.gguf sidecar (repeatable; single-model only)
   --extent-dir DIR                 Mount all *.extent.gguf files from DIR in lexical order (repeatable)
@@ -379,11 +380,12 @@ pub fn load_draft(
 ) -> rustymetal::Result<rustymetal::nn::LlamaModel> {
     let t0 = std::time::Instant::now();
     let (dtok, mut dm) = if path.extension().is_some_and(|e| e == "gguf") {
-        let g = rustymetal::gguf::Gguf::open(path, device)?;
+        let load = rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp: true };
+        let g = rustymetal::gguf::Gguf::open_with_options(path, device, load, &Default::default(), None, None)?;
         g.check_arch()?;
         (
             rustymetal::tokenizer::Tokenizer::from_gguf(&g)?,
-            g.load_model_with(rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp: true })?,
+            g.load_model_with(load)?,
         )
     } else {
         (

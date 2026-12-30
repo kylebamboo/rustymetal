@@ -10,7 +10,7 @@ mod cli;
 use rustymetal::nn::LlamaModel;
 use rustymetal::preflight::autotune::{
     KvChoice, ServeProfile, TunedServeKnobs, UnifiedProfileMode, default_tune_profile_path,
-    resolve_checkpoint_tune_profile,
+    resolve_checkpoint_tune_profile_with_inventory,
 };
 use rustymetal::serve::config::ExplicitServeOverrides;
 use rustymetal::serve::profile::unified::{
@@ -62,61 +62,8 @@ fn validate_spec_parent(args: &cli::GenerateArgs) {
     }
 }
 
-fn inline_mtp_legal(args: &cli::GenerateArgs) -> bool {
-    args.adapter.is_none()
-        && args.fuse_adapter.is_none()
-        && args.draft_model_path.is_none()
-        && args.draft_head_path.is_none()
-        && args.extents.is_empty()
-}
-
-fn apply_generate_tuned_spec(args: &mut cli::GenerateArgs, knobs: &TunedServeKnobs) -> (bool, Vec<String>) {
-    let mut applied = Vec::new();
-    if args.explicit_tune_overrides.contains(ExplicitServeOverrides::SPEC_K)
-        || args.kv.quant.is_some_and(|quant| quant.is_tq4())
-    {
-        return (false, applied);
-    }
-    if let Some(k) = knobs.spec_k.filter(|&k| k > 0) {
-        if inline_mtp_legal(args) {
-            args.mtp_draft_k = Some(k);
-            return (true, applied);
-        }
-        applied.push("spec_k skipped (adapter or draft model active)".into());
-    }
-    (false, applied)
-}
-
-fn apply_generate_tuned_kv(
-    model: &LlamaModel, args: &mut cli::GenerateArgs, knobs: &TunedServeKnobs, applied: &mut Vec<String>,
-) {
-    let mask = args.explicit_tune_overrides;
-    if !args.low_mem {
-        if let Some(chunk) = knobs.prefill_chunk && !mask.contains(ExplicitServeOverrides::PREFILL_CHUNK) {
-            args.kv.prefill_chunk = Some(chunk);
-            applied.push(format!("prefill_chunk={chunk}"));
-        }
-        if let Some(choice) = knobs.kv_quant
-            && !mask.contains(ExplicitServeOverrides::KV_QUANT)
-            && !mask.contains(ExplicitServeOverrides::KV_SPARSE_TOP_K)
-        {
-            let (quant, name) = match choice {
-                KvChoice::F16 => (None, "none"),
-                KvChoice::Tq4 => (Some(rustymetal::offload::cli::tq4_mode_for_model(model, &args.kv)), "tq4"),
-            };
-            let can_quantize = args.draft_model_path.is_none() && args.draft_head_path.is_none()
-                && args.mtp_model.is_none()
-                && args.mtp_draft_k.is_none_or(|k| k == 0)
-                && !model.arch_caps().kv.bypass_tq4_to_latent;
-            if (quant.is_none() || can_quantize)
-                && model.new_cache_with(rustymetal::kvcache::KvCacheConfig { quant, ..args.kv }).is_ok()
-            {
-                args.kv.quant = quant;
-                applied.push(format!("kv_quant={name}"));
-            }
-        }
-    }
-}
+mod startup;
+use startup::{apply_generate_tuned_kv, apply_generate_tuned_spec, inline_mtp_legal, read_gguf_startup};
 
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let Some(mut parsed) = cli::parse_args(raw_args)? else {
@@ -164,21 +111,31 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         no_tune_profile,
         recalibrate: parsed.recalibrate,
     };
+    let model_path = std::path::PathBuf::from(&parsed.dir);
+    let dir = model_path.as_path();
+    let header = read_gguf_startup(dir, &parsed.offload)?;
+    let inventory = header.as_ref().and_then(|h| rustymetal::preflight::autotune::ModelByteInventory::from_gguf_plan(h).ok());
     let profile_path = default_tune_profile_path();
-    let tune = if profile_mode.enabled() && (parsed.recalibrate || parsed.autotune) {
+    let mut tune = if profile_mode.enabled() && (parsed.recalibrate || parsed.autotune) {
         None
     } else {
-        Some(resolve_checkpoint_tune_profile(
+        Some(resolve_checkpoint_tune_profile_with_inventory(
             profile_path.as_deref(), std::path::Path::new(&parsed.dir),
-            ServeProfile::Auto, exec_mode, cpu, no_tune_profile,
+            ServeProfile::Auto, exec_mode, cpu, no_tune_profile, inventory.as_ref(),
         ))
     };
+    if let Some(tune) = tune.as_mut() && parsed.mtp_draft_k.is_none() {
+        rustymetal::serve::profile::unified::apply_preopen_gguf_profile(header.as_ref(), profile_mode, tune);
+    }
     let (tuned_spec, mut applied_knobs) = tune.as_ref().and_then(|t| t.serve_knobs.as_ref()).map_or(
         (false, Vec::new()), |knobs| apply_generate_tuned_spec(&mut parsed, knobs),
     );
-    let skip_mtp = parsed.mtp_draft_k.is_none_or(|k| k == 0) || !inline_mtp_legal(&parsed);
-    let model_path = std::path::PathBuf::from(&parsed.dir);
-    let dir = model_path.as_path();
+    let default_mtp = parsed.mtp_draft_k.is_none();
+    if default_mtp && let Some(inv) = &inventory {
+        parsed.mtp_draft_k = Some(inv.arch_caps.default_mtp_k);
+    }
+    let skip_mtp = parsed.mtp_draft_k.is_none_or(|k| k == 0) || !inline_mtp_legal(&parsed)
+        || parsed.mtp_model.is_some();
     if parsed.draft_head_path.is_none() && parsed.wsp_patch.is_some()
         && let Err(Error::Unsupported(msg)) = rustymetal::wsp::check_wsp_patch_model_path(dir)
     {
@@ -204,16 +161,18 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if parsed.low_mem {
         rustymetal::alloc::set_max_cached_bytes(256 << 20);
     }
-    let (tok, mut model, core_fds) = if dir.extension().is_some_and(|e| e == "gguf") {
-        let g = rustymetal::gguf::Gguf::open_with_offload(dir, device, &parsed.offload)?;
+    let (tok, mut model, core_fds) = if let Some(header) = &header {
+        let load = rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp };
+        let placement = header.placement_with_mtp(device, load, &parsed.offload, None, None, default_mtp)?;
+        if placement.load.skip_mtp && parsed.mtp_model.is_none() {
+            parsed.mtp_draft_k = Some(0);
+        }
+        let g = rustymetal::gguf::Gguf::open_planned(header, device, placement)?;
         g.check_arch()?;
         let gguf_fds = (g.shard_paths().count() as u64).max(1).saturating_add(extra_fds);
         (
             Tokenizer::from_gguf(&g)?,
-            g.load_model_with_offload(
-                rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp },
-                &parsed.offload,
-            )?,
+            g.load_planned_model(placement, &parsed.offload)?,
             gguf_fds,
         )
     } else {
@@ -317,18 +276,14 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         eprintln!("{}", summary.format(&profile));
         rustymetal::T1ThresholdsGuard::new(profile.t1_thresholds)?
     } else {
-        let tune = tune.unwrap_or_else(|| resolve_checkpoint_tune_profile(
-            profile_path.as_deref(), dir, ServeProfile::Auto, exec_mode, cpu, no_tune_profile,
+        let tune = tune.unwrap_or_else(|| resolve_checkpoint_tune_profile_with_inventory(
+            profile_path.as_deref(), dir, ServeProfile::Auto, exec_mode, cpu, no_tune_profile, inventory.as_ref(),
         ));
         if let Some(notice) = &tune.notice {
             eprintln!("{notice}");
         }
-        if tuned_spec {
-            if model.mtp_head().is_some() {
-                applied_knobs.push(format!("spec_k={}", parsed.mtp_draft_k.unwrap_or(0)));
-            } else {
-                parsed.mtp_draft_k = None;
-            }
+        if tuned_spec && (model.mtp_head().is_some() || parsed.mtp_draft_k == Some(0)) {
+            applied_knobs.push(format!("spec_k={}", parsed.mtp_draft_k.unwrap_or(0)));
         }
         if let Some(knobs) = tune.serve_knobs.as_ref() {
             apply_generate_tuned_kv(&model, &mut parsed, knobs, &mut applied_knobs);
@@ -505,7 +460,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let draft_model = if let Some(ref dpath) = parsed.draft_model_path {
         let ddir = std::path::Path::new(dpath.as_str());
         let mut dm = if ddir.extension().is_some_and(|e| e == "gguf") {
-            let g = rustymetal::gguf::Gguf::open(ddir, device)?;
+            let g = rustymetal::gguf::Gguf::open_with_options(
+                ddir, device, rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp: true },
+                &rustymetal::offload::OffloadOptions::default(), None, None,
+            )?;
             g.check_arch()?;
             g.load_model_with(rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp: true })?
         } else {

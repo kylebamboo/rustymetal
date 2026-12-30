@@ -208,7 +208,8 @@ fn resolve_kv_impl(
                 ..Default::default()
             }
         };
-        inv.resident_weight_bytes = inv.resident_weight_bytes.max(model.weight_bytes() as u64);
+        inv.resident_weight_bytes = inv.effective_resident_bytes(model.embed.is_host_offloaded(), model.mtp_head().is_none())
+            .max(model.weight_bytes() as u64);
         let facts = if model.device == Device::Cpu {
             crate::preflight::probe_cpu()
         } else {

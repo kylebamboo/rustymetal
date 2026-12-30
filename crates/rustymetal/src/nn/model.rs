@@ -305,12 +305,19 @@ impl LlamaModel {
             (_, Some(h)) => (Some(lin(w, &h)?), h),
             (Some(false), None) => return Err(Error::Format("tie_word_embeddings is false but there is no lm_head.weight".into())),
         };
-        let embed = Embedding(lin(w, embed_name.trim_end_matches(".weight"))?, false);
-        if embed.0.out_features() != config.vocab_size || embed.0.in_features() != config.hidden_size {
+        let embed = if let Some(table) = w.host_embed(&embed_name) {
+            if lm_head.is_none() {
+                return Err(Error::InvalidArgument("host-offloaded embed_tokens requires an independent output projection".into()));
+            }
+            Embedding::host(table.clone(), false)
+        } else {
+            Embedding::device(lin(w, embed_name.trim_end_matches(".weight"))?, false)
+        };
+        if embed.shape()[0] != config.vocab_size || embed.shape()[1] != config.hidden_size {
             return Err(Error::Format(format!(
                 "embedding is [{}, {}], config has vocab_size {} and hidden_size {}",
-                embed.0.out_features(),
-                embed.0.in_features(),
+                embed.shape()[0],
+                embed.shape()[1],
                 config.vocab_size,
                 config.hidden_size
             )));

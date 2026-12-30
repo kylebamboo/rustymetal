@@ -36,7 +36,7 @@ fn tiny_model(num_layers: usize, heads: usize, kv_heads: usize, head_dim: usize)
             quantization: None, moe: None, hybrid: None, language_model_prefix: false,
             layer_attn: None, attn_temp_scale: None, sliding_window: None,
         },
-        embed: Embedding(Linear::Dense { w: weight, bias: None }, false),
+        embed: Embedding::device(Linear::Dense { w: weight, bias: None }, false),
         layers: Vec::new(), norm, lm_head: None, device: Device::Cpu, adapter: None,
         attn_impl: AttnImpl::Exact, matmul_impl: MatmulImpl::Exact, exec_mode: ExecMode::Exact,
         install_in_progress: false, steer: None, decoder_prefix: "model.".into(), lm_head_prefix: "lm_head".into(),
@@ -612,7 +612,7 @@ fn glm_loop_rounded_backing_matches_runtime_and_limits_fit_and_speculation() -> 
 #[test]
 fn glm_mla_default_bf16_and_explicit_f32_match_store_and_growth_honors_reserve() -> Result<()> {
     let mut model = glm_model()?;
-    let Linear::Dense { w, .. } = &mut model.embed.0 else {
+    let Some(Linear::Dense { w, .. }) = model.embed.resident_linear_mut() else {
         return Err(Error::Internal("missing synthetic dense embedding".into()));
     };
     *w = w.try_astype(Dtype::F32)?;

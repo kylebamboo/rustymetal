@@ -195,6 +195,7 @@ fn small_engram_cache_cap_checked_alignment_and_zero_geometry_guards() {
     };
     let stream_engram = ModelMemoryFootprint {
         fixed_backbone_bytes: (7 << 30),
+        untied_embed_bytes: 0,
         kv_and_scratch_bytes: (1 << 30) - (140 << 20),
         engram_table_bytes: 200 << 20,
         moe_layers: 0,
@@ -211,6 +212,7 @@ fn small_engram_cache_cap_checked_alignment_and_zero_geometry_guards() {
     }
     let small_engram_moe = ModelMemoryFootprint {
         fixed_backbone_bytes: 4 << 30,
+        untied_embed_bytes: 0,
         kv_and_scratch_bytes: 1 << 30,
         engram_table_bytes: 4 << 20,
         moe_layers: 8,
@@ -228,6 +230,7 @@ fn small_engram_cache_cap_checked_alignment_and_zero_geometry_guards() {
 
     let zero_moe = ModelMemoryFootprint {
         fixed_backbone_bytes: 1 << 30,
+        untied_embed_bytes: 0,
         kv_and_scratch_bytes: 1 << 30,
         engram_table_bytes: 0,
         moe_layers: 4,
@@ -243,6 +246,7 @@ fn small_engram_cache_cap_checked_alignment_and_zero_geometry_guards() {
 
     let ovf_moe = ModelMemoryFootprint {
         fixed_backbone_bytes: 0,
+        untied_embed_bytes: 0,
         kv_and_scratch_bytes: 0,
         engram_table_bytes: 0,
         moe_layers: 1,
@@ -258,6 +262,7 @@ fn small_engram_cache_cap_checked_alignment_and_zero_geometry_guards() {
 
     let zero_layer = ModelMemoryFootprint {
         fixed_backbone_bytes: 0,
+        untied_embed_bytes: 0,
         kv_and_scratch_bytes: 0,
         engram_table_bytes: 0,
         moe_layers: 0,
@@ -274,6 +279,7 @@ fn small_engram_cache_cap_checked_alignment_and_zero_geometry_guards() {
     let tiny_limits = PreflightMemoryLimits { metal_working_set_budget_bytes: 64 << 20, ..limits };
     let huge_layer = ModelMemoryFootprint {
         fixed_backbone_bytes: 10 << 20,
+        untied_embed_bytes: 0,
         kv_and_scratch_bytes: 10 << 20,
         engram_table_bytes: 0,
         moe_layers: 2,
@@ -351,6 +357,7 @@ fn planner_uses_hybrid_kv_estimate_and_auto_disables_mtp_on_rung2() {
     );
     let fp = ModelMemoryFootprint {
         fixed_backbone_bytes: 16 << 30,
+        untied_embed_bytes: 0,
         kv_and_scratch_bytes: 0,
         engram_table_bytes: 8 << 30,
         moe_layers: 32,

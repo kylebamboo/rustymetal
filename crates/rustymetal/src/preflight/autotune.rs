@@ -20,6 +20,7 @@ pub use caps::{ArchTuneCaps, KvQuantCap};
 
 pub use headers::detect_model_arch;
 pub use fingerprint::{CheckpointFingerprint, CheckpointProfileIdentity, compute_checkpoint_fingerprint};
+pub(crate) use fingerprint::fingerprint_from_gguf_plan;
 pub use profile_store::{
     ProfileSummary, UnifiedProfile, UnifiedProfileKnobs, UnifiedProfileMode, UnifiedProfileStore,
     apply_unified_profile_overrides,
@@ -30,7 +31,7 @@ pub use tune_profile::{
     TuneProfileLoadOutcome, TunedServeKnobs, apply_serve_tune_profile,
     apply_serve_tune_profile_entry, current_tune_profile_key, default_tune_profile_path,
     default_tune_profile_path_from,
-    format_ignore_warning, format_skip_notice, resolve_checkpoint_tune_profile, resolve_tune_profile, resolve_tune_profile_entry, wired_ram_bucket_gib,
+    format_ignore_warning, format_skip_notice, resolve_checkpoint_tune_profile, resolve_checkpoint_tune_profile_with_inventory, resolve_tune_profile, resolve_tune_profile_entry, wired_ram_bucket_gib,
 };
 
 #[cfg(test)]
@@ -259,6 +260,11 @@ impl ModelByteInventory {
                 path.display()
             )))
         }
+    }
+
+    #[doc(hidden)]
+    pub fn from_gguf_plan(plan: &crate::gguf::GgufHeaderPlan) -> Result<Self> {
+        gguf_headers::inventory_from_gguf_plan(plan)
     }
 
     /// Non-streamable resident weight bytes, independent of region visit counts.

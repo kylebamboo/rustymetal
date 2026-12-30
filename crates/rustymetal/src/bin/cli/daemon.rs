@@ -8,7 +8,6 @@ use crate::cli::models;
 use kernels::metal::host::{self, HostError, PidRusage};
 use rustymetal::json::Json;
 use kernels::metal::sys::fs::{OpenNofollowOptions, create_dir_private, set_file_mode, set_mode};
-use rustymetal::preflight;
 use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
@@ -19,6 +18,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod loop_guard;
+mod offload_args;
+mod dry_run;
+use dry_run::print_dry_run_plan;
 mod state_json;
 pub use state_json::{format_state_json, parse_state_json};
 use state_json::state_json_fields;
@@ -194,7 +196,7 @@ pub fn build_serve_spawn_spec(
             _ => {}
         }
     }
-    loop_guard::validate_loop_guard_args(extra_args, Path::new(model))?;
+    loop_guard::validate_loop_guard_args(extra_args, None)?;
     let mut args = vec![
         "serve".into(), "--metrics".into(), "--host".into(), host.into(), "--port".into(), port.to_string(),
     ];
@@ -474,6 +476,7 @@ fn prepare_start(args: &[String], usage_str: &str) -> (StartOpts, ServeSpawnSpec
             refuse("unknown flag --video-frames");
         }
     }
+    let offload = offload_args::validate(&opts.extra_args).unwrap_or_else(|e| refuse(&e));
     let resolved = config::load_resolved(&CliOverrides {
         host: opts.host.clone(),
         port: opts.port,
@@ -487,14 +490,14 @@ fn prepare_start(args: &[String], usage_str: &str) -> (StartOpts, ServeSpawnSpec
         .clone()
         .or(resolved.default_model)
         .unwrap_or_else(|| fail("no model specified (pass <model> or run `rustymetal models use`)"));
-    let facts = preflight::probe();
-    let model_path = models::resolve_local_model(&model_query, &resolved.models_dir, &facts)
-        .map(|m| m.path.display().to_string());
-    let path = model_path.as_deref().unwrap_or(&model_query);
+    let resolved_model = models::resolve_daemon_model(&model_query, &resolved.models_dir, opts.dry_run);
+    let (model_path, primary) = resolved_model.unzip();
+    let model = model_path.as_deref().unwrap_or_else(|| Path::new(&model_query));
+    let path = model.to_string_lossy();
     let spec = build_serve_spawn_spec(
         &resolved.host,
         resolved.port,
-        path,
+        &path,
         opts.alias.as_deref(),
         opts.ctx_size,
         opts.slots.as_deref(),
@@ -503,30 +506,24 @@ fn prepare_start(args: &[String], usage_str: &str) -> (StartOpts, ServeSpawnSpec
         opts.allow_unauthenticated_bind,
     )
     .unwrap_or_else(|e| refuse(&e));
-    if model_path.is_none() && !opts.dry_run && !Path::new(path).exists() {
-        fail(&format!("model '{model_query}' not found in {}", resolved.models_dir.display()));
+    if !opts.dry_run {
+        if model_path.is_none() && !model.exists() {
+            fail(&format!("model '{model_query}' not found in {}", resolved.models_dir.display()));
+        }
+        loop_guard::validate_loop_guard_args(&opts.extra_args, Some(model)).unwrap_or_else(|e| refuse(&e));
+        if offload.offload_embed {
+            let result = match primary.flatten() {
+                Some(header) => header.into_open_plan(&offload),
+                None => rustymetal::gguf::GgufHeaderPlan::read(model, &offload),
+            };
+            match result {
+                Ok(_) => {}
+                Err(rustymetal::Error::InvalidArgument(msg)) => refuse(&msg),
+                Err(err) => fail(&err.to_string()),
+            }
+        }
     }
     (opts, spec)
-}
-
-fn print_dry_run_plan(opts: &StartOpts, spec: &ServeSpawnSpec, dir: &Path) {
-    if opts.as_json {
-        let doc = Json::Object(vec![
-            ("dry_run".into(), Json::Bool(true)),
-            ("host".into(), Json::String(spec.host.clone())),
-            ("port".into(), Json::from_u64(u64::from(spec.port))),
-            ("model".into(), Json::String(spec.model.clone())),
-            ("api_key_set".into(), Json::Bool(spec.api_key_set)),
-            ("state_dir".into(), Json::String(dir.display().to_string())),
-            ("args".into(), Json::Array(spec.args.iter().cloned().map(Json::String).collect())),
-        ]);
-        println!("{}", doc.to_json());
-    } else {
-        println!(
-            "daemon start (dry-run): http://{}:{} model={} api_key_set={} args={}",
-            spec.host, spec.port, spec.model, spec.api_key_set, spec.args.join(" ")
-        );
-    }
 }
 
 fn spawn_prepared(opts: StartOpts, spec: ServeSpawnSpec, dir: &Path) {

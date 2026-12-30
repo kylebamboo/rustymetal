@@ -442,7 +442,7 @@ pub fn run_streaming_prelude_dir(opts: &CachePreludeOpts) -> Result<CachePrelude
     // Embed tokens via unmapped pread (zero mmap) and drop embed weight before allocating ring.
     let mut x = {
         let embed_w = catalog.read_array_unmapped(&embed_name, opts.device)?;
-        let emb = Embedding(Linear::Dense { w: embed_w, bias: None }, false);
+        let emb = Embedding::device(Linear::Dense { w: embed_w, bias: None }, false);
         let h = emb
             .forward(&token_ids_vec, opts.device)?
             .try_reshape(&[b, opts.seq_len, model_cfg.hidden_size])?;

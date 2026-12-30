@@ -1,8 +1,8 @@
 //! Header-only reservation for router admission.
 
-use super::{estimate_path_kv_bytes, estimate_path_weight_bytes, mmproj_bytes_budget};
+use super::{estimate_path_kv_bytes, estimate_path_kv_bytes_with_header, estimate_path_weight_bytes, mmproj_bytes_budget};
 use crate::kvcache::KvCacheConfig;
-use crate::preflight::autotune::{AppliedServeTuneEntry, KvChoice, ModelByteInventory, resolve_checkpoint_tune_profile, solve_auto_kv};
+use crate::preflight::autotune::{AppliedServeTuneEntry, KvChoice, ModelByteInventory, resolve_checkpoint_tune_profile_with_inventory, solve_auto_kv};
 use crate::serve::router::ModelEntryConfig;
 use crate::{Error, Result};
 use std::path::Path;
@@ -22,6 +22,13 @@ pub(crate) struct RouterAdmissionPlan {
     pub(crate) total_bytes: u64,
     pub(crate) tune: AppliedServeTuneEntry,
     pub(crate) load_reserve: Option<RouterPagedLoadReserve>,
+    pub(crate) gguf: Option<RouterGgufLoad>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RouterGgufLoad {
+    pub(crate) header: crate::gguf::GgufHeaderPlan,
+    pub(crate) placement: crate::gguf::GgufPlacement,
 }
 
 impl RouterAdmissionPlan {
@@ -37,23 +44,6 @@ impl RouterAdmissionPlan {
     pub(crate) fn fits(&self, avail: u64) -> bool {
         self.total_bytes <= self.effective_limit(avail)
     }
-}
-
-fn try_llama4_gguf_header(path: &Path) -> Option<crate::gguf::Header> {
-    if !path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-    {
-        return None;
-    }
-    let h = crate::gguf::parse_header_from_file(path).ok()?;
-    let arch = h
-        .metadata
-        .iter()
-        .find(|(k, _)| k == "general.architecture")
-        .and_then(|(_, v)| v.as_str());
-    (arch == Some("llama4")).then_some(h)
 }
 
 /// Estimate total resident unified memory (`weights + slots * kv`) **without** mapping or
@@ -91,6 +81,25 @@ pub(crate) fn estimate_model_bytes_for_router_budget(
     used_bytes: u64,
     host_limit_override: Option<u64>,
 ) -> Result<RouterAdmissionPlan> {
+    prepare_model_admission(cfg, profile_path)?.for_budget(router_budget_bytes, used_bytes, host_limit_override)
+}
+
+/// Budget-independent inputs reused for each potential router eviction.
+pub(crate) struct PreparedRouterAdmission<'a> {
+    cfg: &'a ModelEntryConfig,
+    tune: AppliedServeTuneEntry,
+    gguf: Option<crate::gguf::GgufHeaderPlan>,
+    load: crate::gguf::GgufLoadOptions,
+    default_mtp: bool,
+    weight_bytes: u64,
+    kv_bytes: u64,
+    checked_total: bool,
+}
+
+pub(crate) fn prepare_model_admission<'a>(
+    cfg: &'a ModelEntryConfig,
+    profile_path: Option<&Path>,
+) -> Result<PreparedRouterAdmission<'a>> {
     let Some(path) = cfg.path.as_deref() else {
         return Err(Error::InvalidArgument(format!(
             "model {:?} has no path configured for dynamic loading",
@@ -99,16 +108,34 @@ pub(crate) fn estimate_model_bytes_for_router_budget(
     };
     crate::serve::fuse_adapter::precheck_entry_fuse(cfg, path)?;
     cfg.validate_paged_kv_startup()?;
-    let tune = resolve_checkpoint_tune_profile(
+    let gguf = if crate::gguf::is_gguf(path) && (cfg.estimated_bytes_override.is_none() || cfg.offload.offload_embed) {
+        Some(crate::gguf::GgufHeaderPlan::read(path, &cfg.offload)?)
+    } else if cfg.offload.offload_embed {
+        return Err(Error::InvalidArgument(crate::gguf::EMBED_REQUIRES_GGUF.into()));
+    } else {
+        None
+    };
+    let inventory = gguf.as_ref().and_then(|header| ModelByteInventory::from_gguf_plan(header).ok());
+    let mut tune = resolve_checkpoint_tune_profile_with_inventory(
         profile_path, path, cfg.serve.profile, cfg.exec_mode,
-        cfg.device == crate::Device::Cpu, cfg.serve.no_tune_profile,
+        cfg.device == crate::Device::Cpu, cfg.serve.no_tune_profile, inventory.as_ref(),
     );
     if let Some(ov) = cfg.estimated_bytes_override {
-        return Ok(RouterAdmissionPlan { total_bytes: ov, tune, load_reserve: None });
+        return Ok(PreparedRouterAdmission {
+            cfg, tune, gguf: None, load: crate::gguf::GgufLoadOptions::default(), default_mtp: false,
+            weight_bytes: ov, kv_bytes: 0, checked_total: false,
+        });
     }
-    let skip_mtp = cfg.serve.mtp_draft_k == Some(0) || cfg.draft_path.is_some()
-        || cfg.serve.draft_head.is_some() || cfg.serve.fuse_adapter.is_some();
-    let load = crate::gguf::GgufLoadOptions { f32_residual: cfg.f32_residual, skip_mtp };
+    if cfg.serve.mtp_draft_k.is_none() && !cfg.serve.paged_kv && !cfg.serve.embeddings_only {
+        crate::serve::profile::unified::apply_preopen_gguf_profile(
+            gguf.as_ref(), crate::preflight::autotune::UnifiedProfileMode {
+                exec_mode: cfg.exec_mode, device: cfg.device,
+                no_tune_profile: cfg.serve.no_tune_profile, recalibrate: cfg.serve.recalibrate || cfg.serve.autotune,
+            }, &mut tune,
+        );
+    }
+    let depth = crate::serve::profile::preopen_mtp_depth(&cfg.serve, &tune, cfg.draft_path.is_some(), false);
+    let load = crate::gguf::GgufLoadOptions { f32_residual: cfg.f32_residual, skip_mtp: depth == Some(0) };
     let mut planned = cfg.serve.clone();
     if !planned.explicit_tune_overrides.contains(crate::serve::config::ExplicitServeOverrides::PREFILL_CHUNK)
         && let Some(chunk) = tune.serve_knobs.as_ref().and_then(|k| k.prefill_chunk)
@@ -134,48 +161,10 @@ pub(crate) fn estimate_model_bytes_for_router_budget(
     }
     extra_weight_bytes = extra_weight_bytes.saturating_add(mmproj_bytes_budget(!cfg.mmproj.is_empty(), &cfg.mmproj)?);
 
-    if cfg.serve.paged_kv
-        && !cfg.serve.embeddings_only
-        && !crate::encoder::is_encoder_path(path)
-        && let Some(header) = try_llama4_gguf_header(path)
-    {
-        let kv_bytes = estimate_router_paged_kv_bytes(cfg, path)?;
-        let facts = if cfg.device == crate::Device::Cpu {
-            crate::preflight::probe_cpu()
-        } else {
-            crate::preflight::probe()
-        };
-        let host_limit = host_limit_override
-            .or_else(|| crate::serve::slots::usable_memory(facts.physical_memory, facts.effective_wired_limit()));
-        let effective_total = router_budget_bytes.into_iter().chain(host_limit).min();
-        let cap = effective_total.map(|limit| limit.saturating_sub(used_bytes));
-        let (planned_weight_bytes, _) = crate::serve::admission::plan_llama4_paged_offload(
-            path,
-            &header,
-            cfg.device,
-            cfg.f32_residual,
-            &crate::offload::OffloadOptions::default(),
-            kv_bytes,
-            &facts,
-            cap,
-        )?;
-        let total_bytes = planned_weight_bytes
-            .saturating_add(extra_weight_bytes)
-            .saturating_add(kv_bytes);
-        return Ok(RouterAdmissionPlan {
-            total_bytes,
-            tune,
-            load_reserve: Some(RouterPagedLoadReserve {
-                kv_bytes,
-                budget_bytes: cap,
-                planned_weight_bytes,
-            }),
-        });
-    }
-
-    let nemo = crate::serve::admission::NemoChonkAdmission::from_path(path, cfg.device, &planned, load)?;
-    let weight_bytes = match nemo { Some(plan) => plan.weights, None => estimate_path_weight_bytes(path)? }
-        .saturating_add(extra_weight_bytes);
+    let nemo = match (&gguf, &inventory) {
+        (Some(header), Some(inv)) => crate::serve::admission::NemoChonkAdmission::from_plan(header, inv, cfg.device, &planned, load)?,
+        _ => None,
+    };
     let kv_bytes = if cfg.serve.embeddings_only || crate::encoder::is_encoder_path(path) {
         0
     } else if cfg.serve.paged_kv {
@@ -188,7 +177,7 @@ pub(crate) fn estimate_model_bytes_for_router_budget(
             eprintln!("{}", plan.ledger(slots));
             plan.runtime_bytes(slots)
         } else if kv_config.quant == Some(crate::kvcache::KvQuant::Auto) {
-            let inv = ModelByteInventory::from_path(path)?;
+            let inv = inventory.clone().map_or_else(|| ModelByteInventory::from_path(path), Ok)?;
             let facts = if cfg.device == crate::Device::Cpu { crate::preflight::probe_cpu() } else { crate::preflight::probe() };
             let candidates = inv.auto_kv_candidates(cfg.serve.ctx_size, cfg.serve.prefill_chunk);
             if kv_config.store_dtype == Some(crate::Dtype::F32) {
@@ -199,11 +188,11 @@ pub(crate) fn estimate_model_bytes_for_router_budget(
                 solve_auto_kv(&inv, &facts, cfg.serve.ctx_size, slots, candidates, crate::alloc::max_cached_bytes() as u64)?.1
             }
         } else if let Some((k, v)) = kv_config.quant.and_then(crate::kvcache::KvQuant::sealed_widths) {
-            crate::preflight::autotune::ModelByteInventory::from_path(path)?
+            inventory.clone().map_or_else(|| ModelByteInventory::from_path(path), Ok)?
                 .sealed_kv_residency_bytes(cfg.serve.ctx_size, cfg.serve.prefill_chunk, k as u64 + v as u64)
                 .saturating_mul(slots as u64)
         } else {
-            estimate_path_kv_bytes(path, cfg.serve.ctx_size, slots, &kv_config)
+            estimate_path_kv_bytes_with_header(path, cfg.serve.ctx_size, slots, &kv_config, gguf.as_ref().map(|h| h.header()))
         };
         if sidecar.is_some() {
             total = total.saturating_add((4 << 20) * slots as u64);
@@ -214,17 +203,49 @@ pub(crate) fn estimate_model_bytes_for_router_budget(
         total = total.saturating_add(crate::serve::spec_sidecar::mtp_model_kv_bytes(cfg, slots));
         total
     };
-    if cfg.serve.paged_kv && crate::serve::paged::is_muse_paged_header(path) {
-        let total_bytes = weight_bytes.checked_add(kv_bytes).ok_or_else(|| {
-            Error::InvalidArgument(crate::kvcache::pool::geom::ERR_LOCAL_KV_BUDGET_OVERFLOW.into())
-        })?;
-        return Ok(RouterAdmissionPlan { total_bytes, tune, load_reserve: None });
-    }
-    Ok(RouterAdmissionPlan {
-        total_bytes: weight_bytes.saturating_add(kv_bytes),
-        tune,
-        load_reserve: None,
+    let weight_bytes = if gguf.is_some() { 0 } else { estimate_path_weight_bytes(path)? };
+    let checked_total = cfg.serve.paged_kv && if let Some(header) = &gguf {
+        header.header().get("general.architecture").and_then(crate::gguf::Value::as_str) == Some("muse-glimmer")
+    } else {
+        crate::serve::paged::is_muse_paged_header(path)
+    };
+    Ok(PreparedRouterAdmission {
+        cfg, tune, gguf, load, default_mtp: depth.is_none(), kv_bytes, checked_total,
+        weight_bytes: weight_bytes.saturating_add(extra_weight_bytes),
     })
+}
+
+impl PreparedRouterAdmission<'_> {
+    pub(crate) fn for_budget(
+        &self, router_budget_bytes: Option<u64>, used_bytes: u64, host_limit_override: Option<u64>,
+    ) -> Result<RouterAdmissionPlan> {
+        let cfg = self.cfg;
+        let kv_bytes = self.kv_bytes;
+        let (weight_bytes, load_reserve, gguf) = if let Some(header) = &self.gguf {
+            let facts = if cfg.device == crate::Device::Cpu { crate::preflight::probe_cpu() } else { crate::preflight::probe() };
+            let host = host_limit_override
+                .or_else(|| crate::serve::slots::usable_memory(facts.physical_memory, facts.effective_wired_limit()));
+            let cap = router_budget_bytes.into_iter().chain(host).min()
+                .map(|n| n.saturating_sub(used_bytes))
+                .into_iter().chain(cfg.offload.mem_budget_mib.and_then(|m| m.checked_mul(1 << 20))).min();
+            let placement = header.placement_with_mtp(cfg.device, self.load, &cfg.offload, Some(kv_bytes), cap, self.default_mtp)?;
+            let (metal, host) = crate::preflight::planned_gguf_weight_split(header, placement, crate::filemap::map_weight_files());
+            let weights = metal.saturating_add(host);
+            let reserve = RouterPagedLoadReserve { kv_bytes, budget_bytes: cap, planned_weight_bytes: weights };
+            (weights, Some(reserve), Some(RouterGgufLoad { header: header.clone(), placement }))
+        } else {
+            (0, None, None)
+        };
+        let weight_bytes = weight_bytes.saturating_add(self.weight_bytes);
+        let total_bytes = if self.checked_total {
+            weight_bytes.checked_add(kv_bytes).ok_or_else(|| {
+                Error::InvalidArgument(crate::kvcache::pool::geom::ERR_LOCAL_KV_BUDGET_OVERFLOW.into())
+            })?
+        } else {
+            weight_bytes.saturating_add(kv_bytes)
+        };
+        Ok(RouterAdmissionPlan { total_bytes, tune: self.tune.clone(), load_reserve, gguf })
+    }
 }
 
 /// Paged KV + workspace reservation for router admission and GGUF offload planning.

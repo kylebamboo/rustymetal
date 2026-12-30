@@ -14,6 +14,8 @@ use crate::moe::Experts;
 use crate::nn::{FeedForward, LlamaModel, Mixer};
 use crate::{Array, Dtype, Error, Result};
 use inspect::check_all_dense_for_merge;
+
+const HOST_EMBED_MERGE_ERR: &str = "LoRA merge_into does not support host-offloaded embed_tokens (disable --offload-embed)";
 use patch::{
     BlockPatch, FfnPatch, MixerPatch, all_merge_slots_have_dtype, merge_weight, plan_linear,
     plan_merged_patches, plan_norm, plan_projections,
@@ -77,6 +79,9 @@ impl LoraAdapter {
     }
 
     fn precheck_merge_checked(&self, model: &LlamaModel, target_dtype: Option<Dtype>) -> Result<()> {
+        if model.embed.resident_linear().is_none() {
+            return Err(Error::Unsupported(HOST_EMBED_MERGE_ERR.into()));
+        }
         if let Some(dt) = target_dtype
             && !dt.is_float()
         {
@@ -150,7 +155,7 @@ impl LoraAdapter {
         self.precheck_merge_checked(model, target_dtype)?;
 
         let expert_mask = super::routed::validate_and_mask(model, &self.config)?;
-        let embed_patch = plan_linear(&model.embed.0, None, target_dtype)?;
+        let embed_patch = plan_linear(model.embed.resident_linear().ok_or_else(|| Error::Unsupported(HOST_EMBED_MERGE_ERR.into()))?, None, target_dtype)?;
         let mut block_patches = Vec::with_capacity(model.layers.len());
         for (i, b) in model.layers.iter().enumerate() {
             let lo = |m: Module| self.get(i, m);
@@ -307,7 +312,7 @@ impl LoraAdapter {
         }
 
         // Commit all evaluated weights atomically.
-        embed_patch.apply(&mut model.embed.0)?;
+        embed_patch.apply(model.embed.resident_linear_mut().ok_or_else(|| Error::Unsupported(HOST_EMBED_MERGE_ERR.into()))?)?;
         for (bp, b) in block_patches.into_iter().zip(&mut model.layers) {
             bp.input_norm.apply(&mut b.input_norm);
             bp.post_attn_norm.apply(&mut b.post_attn_norm);

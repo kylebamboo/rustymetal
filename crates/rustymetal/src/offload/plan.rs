@@ -52,6 +52,7 @@ impl PreflightMemoryLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OffloadPlan {
     AllResident,
+    HostEmbedTable,
     StreamEngramOnly {
         engram_row_cache_bytes: u64,
     },
@@ -71,7 +72,7 @@ impl OffloadPlan {
     /// Coarse rung identifier (`Rung 0..3`).
     pub const fn rung(&self) -> OffloadRung {
         match self {
-            Self::AllResident => OffloadRung::AllResident,
+            Self::AllResident | Self::HostEmbedTable => OffloadRung::AllResident,
             Self::StreamEngramOnly { .. } => OffloadRung::StreamEngramOnly,
             Self::HybridMoePool { .. } => OffloadRung::HybridMoePool,
             Self::SequentialLayerDoubleBuffer { .. } => OffloadRung::SequentialLayerDoubleBuffer,
@@ -81,7 +82,7 @@ impl OffloadPlan {
     /// Number of MoE layers offloaded under this plan.
     pub const fn offloaded_moe_layers(&self, total_moe_layers: usize) -> usize {
         match self {
-            Self::AllResident | Self::StreamEngramOnly { .. } => 0,
+            Self::AllResident | Self::HostEmbedTable | Self::StreamEngramOnly { .. } => 0,
             Self::HybridMoePool { resident_moe_layers, .. } => {
                 total_moe_layers.saturating_sub(*resident_moe_layers)
             }
@@ -94,6 +95,7 @@ impl OffloadPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelMemoryFootprint {
     pub fixed_backbone_bytes: u64,
+    pub untied_embed_bytes: u64,
     pub kv_and_scratch_bytes: u64,
     pub engram_table_bytes: u64,
     pub moe_layers: usize,
@@ -235,6 +237,15 @@ pub fn plan_auto_offload(
         return Ok(OffloadPlan::AllResident);
     }
 
+    let fixed = if should_auto_offload_embed(total_all, 0, m.untied_embed_bytes, usable) {
+        if total_all.saturating_sub(m.untied_embed_bytes) <= usable {
+            return Ok(OffloadPlan::HostEmbedTable);
+        }
+        fixed.saturating_sub(m.untied_embed_bytes)
+    } else {
+        fixed
+    };
+
     let engram_cache = m.engram_table_bytes.min(MAX_ENGRAM_ROW_CACHE_BYTES);
     let fixed_plus_moe = fixed
         .checked_add(total_moe)
@@ -354,4 +365,40 @@ pub const fn effective_mtp_draft_k(
         return 0;
     }
     model_default_k
+}
+
+/// Prefer host placement once the fully resident working set exceeds the Metal cap.
+pub(crate) fn should_auto_offload_embed(resident: u64, reserve: u64, untied_embed: u64, cap: u64) -> bool {
+    untied_embed != 0 && resident.saturating_add(reserve) > cap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gguf_embed_auto_budget_boundary() {
+        let m = ModelMemoryFootprint {
+            fixed_backbone_bytes: 32 << 20,
+            untied_embed_bytes: 8 << 20,
+            kv_and_scratch_bytes: 4 << 20,
+            engram_table_bytes: 0,
+            moe_layers: 0,
+            experts_per_layer: 0,
+            top_k_per_token: 0,
+            bytes_per_expert: 0,
+            max_layer_bytes: 4 << 20,
+        };
+        let limit = |metal| PreflightMemoryLimits {
+            metal_working_set_budget_bytes: metal,
+            system_free_ram_bytes: 512 << 20,
+            safety_margin_bytes: 0,
+        };
+        assert_eq!(plan_auto_offload(&m, &limit(36 << 20)), Ok(OffloadPlan::AllResident));
+        assert_eq!(plan_auto_offload(&m, &limit((36 << 20) + 1)), Ok(OffloadPlan::AllResident));
+        assert_eq!(plan_auto_offload(&m, &limit((36 << 20) - 1)), Ok(OffloadPlan::HostEmbedTable));
+        assert_eq!(plan_auto_offload(&m, &limit(28 << 20)), Ok(OffloadPlan::HostEmbedTable));
+        assert_ne!(plan_auto_offload(&m, &limit((28 << 20) - 1)), Ok(OffloadPlan::HostEmbedTable));
+        assert!(!should_auto_offload_embed(32 << 20, 4 << 20, 0, 28 << 20));
+    }
 }

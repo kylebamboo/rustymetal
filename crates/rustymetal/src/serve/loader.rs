@@ -6,7 +6,7 @@ mod kv_est;
 #[cfg(test)]
 use admission::{estimate_model_bytes, estimate_model_bytes_for_budget};
 pub(crate) use admission::{
-    RouterAdmissionPlan, RouterPagedLoadReserve, estimate_model_bytes_for_router_budget,
+    RouterAdmissionPlan, RouterGgufLoad, RouterPagedLoadReserve, estimate_model_bytes_for_router_budget, prepare_model_admission,
 };
 
 use super::engine::SharedScheduler;
@@ -116,6 +116,13 @@ pub(crate) fn kv_bytes_per_token_for_elems(elems: u64, is_mla: bool, kv_cfg: &Kv
 }
 
 fn estimate_path_kv_bytes(path: &Path, ctx_size: usize, slots: usize, kv_cfg: &KvCacheConfig) -> u64 {
+    estimate_path_kv_bytes_with_header(path, ctx_size, slots, kv_cfg, None)
+}
+
+fn estimate_path_kv_bytes_with_header(
+    path: &Path, ctx_size: usize, slots: usize, kv_cfg: &KvCacheConfig,
+    header: Option<&crate::gguf::Header>,
+) -> u64 {
     let eff_ctx = kv_cfg
         .window
         .map_or(ctx_size, |w| w.saturating_add(kv_cfg.sinks).min(ctx_size)) as u64;
@@ -142,7 +149,7 @@ fn estimate_path_kv_bytes(path: &Path, ctx_size: usize, slots: usize, kv_cfg: &K
     }
     // GGUF: the KV geometry from the header (the file is mapped, never read into memory). The
     // fixed fallback only applies when the header lacks it.
-    let per_tok = match gguf_kv_geometry(path) {
+    let per_tok = match header.map_or_else(|| gguf_kv_geometry(path), gguf_kv_geometry_from_header) {
         Some(GgufKvGeom { is_mla: false, uniform_gqa: Some((layers, kv_heads, head_dim)), .. }) => {
             uniform_gqa_kv_bytes_per_token(layers, kv_heads, head_dim, kv_cfg)
         }
@@ -170,13 +177,17 @@ fn gguf_kv_elems_per_token(path: &Path) -> Option<u64> {
 /// KV geometry from a GGUF header via plain reads (zero `mmap`, zero Metal init).
 fn gguf_kv_geometry(path: &Path) -> Option<GgufKvGeom> {
     let h = crate::gguf::parse_header_from_file(path).ok()?;
+    gguf_kv_geometry_from_header(&h)
+}
+
+fn gguf_kv_geometry_from_header(h: &crate::gguf::Header) -> Option<GgufKvGeom> {
     let hdr_get = |k: &str| h.metadata.iter().find(|(mk, _)| mk == k).map(|(_, v)| v);
     let arch = hdr_get("general.architecture")?.as_str()?.to_string();
     let get = |k: &str| hdr_get(&format!("{arch}.{k}"));
     let int = |k: &str| get(k).and_then(crate::gguf::Value::as_u64);
     // Nanbeige runs its `block_count` blocks `num_loops` times, each pass with its own KV slots
     let loops = if arch == "nanbeige" { int("num_loops").unwrap_or(1).max(1) } else { 1 };
-    let layers = int("block_count")?.saturating_mul(loops);
+    let layers = int("block_count")?.saturating_sub(int("nextn_predict_layers").unwrap_or(0)).saturating_mul(loops);
     if let Some(rank) = int("attention.kv_lora_rank") {
         let rope = int("rope.dimension_count").unwrap_or(64);
         // a per-layer `head_count_kv` array marks the layers that cache (Kimi-Linear: 0 is a KDA layer, whose state does not grow)
@@ -194,7 +205,7 @@ fn gguf_kv_geometry(path: &Path) -> Option<GgufKvGeom> {
     let key_len = int("attention.key_length").or_else(|| int("embedding_length").map(|d| d / heads.max(1)))?;
     let value_len = int("attention.value_length").unwrap_or(key_len);
     if arch == "gemma4" {
-        let elems = gemma4_gguf_kv_elems(&h, layers, heads, key_len, value_len)?;
+        let elems = gemma4_gguf_kv_elems(h, layers, heads, key_len, value_len)?;
         return Some(GgufKvGeom { elems, is_mla: false, uniform_gqa: None });
     }
     let (kv_heads_total, uniform_hkv) = match get("attention.head_count_kv") {
@@ -266,6 +277,7 @@ pub(crate) fn load_model_bundle(
     wake_hook: Arc<dyn Fn() + Send + Sync>,
     watcher: Option<Arc<DisconnectWatcher>>,
     load_reserve: Option<RouterPagedLoadReserve>,
+    gguf_load: Option<RouterGgufLoad>,
 ) -> Result<LoadedBundle> {
     cfg.validate_draft_startup()?;
     cfg.validate_loop_passes_startup()?;
@@ -293,11 +305,8 @@ pub(crate) fn load_model_bundle(
     } else if cfg.wsp_scales.is_any_set() {
         return Err(Error::InvalidArgument(crate::wsp::WSP_SCALES_REQUIRE_PATCH_CLI_ERR.into()));
     }
-    // MTP blocks are only loaded when MTP can run (not with `--mtp 0`, a draft model, or `--fuse-adapter`).
-    let skip_mtp = cfg.serve.mtp_draft_k == Some(0)
-        || cfg.draft_path.is_some()
-        || cfg.serve.draft_head.is_some()
-        || cfg.serve.fuse_adapter.is_some();
+    let depth = super::profile::preopen_mtp_depth(&cfg.serve, &tune, cfg.draft_path.is_some(), false);
+    let skip_mtp = gguf_load.as_ref().map_or(depth == Some(0), |p| p.placement.load.skip_mtp);
     let (kv_reserve, budget_override, planned_weight_bytes) = if let Some(res) = load_reserve {
         (Some(res.kv_bytes), res.budget_bytes, Some(res.planned_weight_bytes))
     } else if cfg.serve.paged_kv
@@ -309,7 +318,10 @@ pub(crate) fn load_model_bundle(
     } else {
         (None, None, None)
     };
-    let (tok, mut model) = load_one(path, cfg.device, cfg.f32_residual, skip_mtp, kv_reserve, budget_override)?;
+    let (tok, mut model) = load_one(
+        path, cfg.device, crate::gguf::GgufLoadOptions { f32_residual: cfg.f32_residual, skip_mtp },
+        &cfg.offload, kv_reserve, budget_override, gguf_load.as_ref(),
+    )?;
     super::spec_sidecar::attach_mtp_model(&mut model, &cfg.serve)?;
     let mounted_wsp = if let Some(wp) = cfg.wsp_patch.as_deref() {
         super::wsp_mount::apply_or_mount_wsp_patch(&mut model, Some(path), wp, &cfg.wsp_scales, cfg.wsp_allow_routed_experts, has_lora, skip_mtp)?
@@ -337,6 +349,12 @@ pub(crate) fn load_model_bundle(
     }
     let mut resolved = cfg.clone();
     resolved.serve.fused_adapter = fused_summary;
+    if cfg.serve.mtp_model.is_none()
+        && let Some(depth) = if skip_mtp { Some(0) } else { depth }
+    {
+        resolved.serve.mtp_draft_k = Some(depth);
+        resolved.serve.explicit_tune_overrides.insert(super::config::ExplicitServeOverrides::SPEC_K);
+    }
     let explicit = super::profile::ExplicitServeFlags {
         mtp: cfg.serve.mtp_model.is_some(),
         draft_model: cfg.draft_path.is_some() || cfg.serve.draft_head.is_some(),
@@ -354,7 +372,10 @@ pub(crate) fn load_model_bundle(
     let cfg = &resolved;
     let draft = match cfg.draft_path.as_deref() {
         Some(dp) => {
-            let (dtok, mut dm) = load_one(dp, cfg.device, cfg.f32_residual, true, None, None)?;
+            let (dtok, mut dm) = load_one(
+                dp, cfg.device, crate::gguf::GgufLoadOptions { f32_residual: cfg.f32_residual, skip_mtp: true },
+                &crate::offload::OffloadOptions::default(), None, None, None,
+            )?;
             let draft_kv = cfg.serve.kv_config.for_draft();
             dm.attn_impl = if model.attn_impl == crate::AttnImpl::Flash
                 && !super::profile::supports_flash_attention(&dm, &draft_kv)
@@ -379,25 +400,29 @@ pub(crate) fn load_model_bundle(
 fn load_one(
     path: &Path,
     device: crate::Device,
-    f32_residual: bool,
-    skip_mtp: bool,
+    load: crate::gguf::GgufLoadOptions,
+    offload: &crate::offload::OffloadOptions,
     kv_reserve_bytes: Option<u64>,
     budget_override_bytes: Option<u64>,
+    gguf_load: Option<&RouterGgufLoad>,
 ) -> Result<(Tokenizer, LlamaModel)> {
     let is_gguf = path
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
     if is_gguf {
-        let g = crate::gguf::Gguf::open(path, device)?;
+        let g = if let Some(plan) = gguf_load {
+            crate::gguf::Gguf::open_planned(&plan.header, device, plan.placement)?
+        } else {
+            crate::gguf::Gguf::open_with_options(path, device, load, offload, kv_reserve_bytes, budget_override_bytes)?
+        };
         g.check_arch()?;
         let tok = Tokenizer::from_gguf(&g)?;
-        let m = g.load_model_with_offload_and_kv_reserve(
-            crate::gguf::GgufLoadOptions { f32_residual, skip_mtp },
-            &crate::offload::OffloadOptions::default(),
-            kv_reserve_bytes,
-            budget_override_bytes,
-        )?;
+        let m = if let Some(plan) = gguf_load {
+            g.load_planned_model(plan.placement, offload)?
+        } else {
+            g.load_model_with_offload_and_kv_reserve(load, offload, kv_reserve_bytes, budget_override_bytes)?
+        };
         Ok((tok, m))
     } else {
         let tok = Tokenizer::from_file(path.join("tokenizer.json"))?;

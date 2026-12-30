@@ -302,39 +302,8 @@ impl Linear {
     }
 }
 
-/// Token embedding table (dense or quantised); can serve as a tied output projection.
-/// Second field (`f32_out`): when true (`--f32-residual`), widens `F16`/`BF16` gathered rows to `F32`.
-#[derive(Clone)]
-pub struct Embedding(pub(crate) Linear, pub(crate) bool);
-
-impl Embedding {
-    /// The table as a layer (also the tied output projection).
-    pub fn linear(&self) -> &Linear {
-        &self.0
-    }
-
-    /// Rows for `tokens` (all must be < vocab size), shape [T, D].
-    pub fn forward(&self, tokens: &[u32], device: Device) -> Result<Array> {
-        let v = self.0.out_features();
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= v) {
-            return Err(Error::InvalidArgument(format!("token id {t} >= vocabulary size {v}")));
-        }
-        let idx = Array::from_indices(tokens, &[tokens.len()], device)?;
-        match &self.0 {
-            Linear::Dense { w, .. } => {
-                let rows = w.try_take_rows(&idx)?;
-                if self.1 && rows.dtype() != crate::Dtype::F32 { rows.try_astype(crate::Dtype::F32) } else { Ok(rows) }
-            }
-            Linear::Quantized { wq, scales, biases, group, bits, .. } => {
-                let rows = Array::try_dequantize(&wq.try_take_rows(&idx)?, &scales.try_take_rows(&idx)?, &biases.try_take_rows(&idx)?, *group, *bits)?;
-                if self.1 && rows.dtype() != crate::Dtype::F32 { rows.try_astype(crate::Dtype::F32) } else { Ok(rows) }
-            }
-            // GGUF tables: gather the quantised rows, dequantise to f32 (the activation dtype
-            // of GGUF models with a quantised embedding, as in the GGUF reference)
-            Linear::Gguf { w, .. } => w.try_take_rows(&idx)?.try_dequantize(crate::Dtype::F32),
-        }
-    }
-}
+mod embedding;
+pub use embedding::Embedding;
 
 #[derive(Clone)]
 pub struct RmsNorm {

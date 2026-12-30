@@ -270,7 +270,7 @@ pub(super) fn all_merge_slots_have_dtype(model: &LlamaModel, dt: Dtype) -> bool 
         Some(raw) => raw.dtype() == dt,
         None => n.weight.dtype() == dt,
     };
-    if !lin_ok(&model.embed.0) || !norm_ok(&model.norm) {
+    if model.embed.resident_linear().is_none_or(|embed| !lin_ok(embed)) || !norm_ok(&model.norm) {
         return false;
     }
     if model.lm_head.as_ref().is_some_and(|h| !lin_ok(h)) {

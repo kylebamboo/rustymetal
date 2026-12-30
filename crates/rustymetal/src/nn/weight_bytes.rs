@@ -50,6 +50,11 @@ impl LlamaModel {
         g4.saturating_add(q4).saturating_add(ds)
     }
 
+    /// Owned host bytes for the offloaded token table.
+    pub fn host_only_embed_owned_bytes(&self) -> usize {
+        self.embed.host_owned_bytes()
+    }
+
     fn count_weight_bytes(&self, include_adapter: bool) -> (usize, usize) {
         let mut seen_bufs = std::collections::HashSet::new();
         let mut seen_views = std::collections::HashSet::new();

@@ -14,7 +14,7 @@ use crate::deepseek2::{
     DeepSeek2Config, DeepSeek2Extra, DeepSeek2MtpBlock, DeepSeek2MtpHead, MlaBlock, MlaQueryProj,
 };
 use crate::moe::{Experts, SharedExpert, SparseMoe};
-use crate::nn::{Embedding, FeedForward, Linear, LlamaModel, Mlp, Projections, RmsNorm};
+use crate::nn::{FeedForward, Linear, LlamaModel, Mlp, Projections, RmsNorm};
 use crate::{Array, Dtype, Error, GgufFormat, GgufWeight, Result};
 
 fn is_known_deepseek2_tensor(gguf: &str, layers: usize, mtp_layers: usize) -> bool {
@@ -133,6 +133,7 @@ impl Gguf {
         mc: &ModelConfig,
         opts: GgufLoadOptions,
         moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+        host_embed: Option<crate::gguf::HostEmbedTable>,
     ) -> Result<LlamaModel> {
         let Some(ds_cfg) = mc.deepseek2.clone() else {
             return Err(Error::Internal("load_deepseek2_model without DeepSeek2Config".into()));
@@ -264,7 +265,7 @@ impl Gguf {
             Ok(Experts::Dense { w: detach(w)? })
         };
 
-        let embed = Embedding(load_linear("token_embd.weight")?, opts.f32_residual);
+        let embed = super::embedding::load_embedding(host_embed, opts.f32_residual, || load_linear("token_embd.weight"))?;
         let norm = load_norm("output_norm.weight")?;
         let head = if self.info("output.weight").is_some() {
             Some(load_linear("output.weight")?)

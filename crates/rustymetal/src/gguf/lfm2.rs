@@ -11,7 +11,7 @@ use super::Gguf;
 use crate::lfm2::{Lfm2Config, ShortConv};
 use crate::moe::{SparseMoe, V3RoutingConfig};
 use crate::nemotron_h::{NemotronHConfig, NemotronHExtra, NhBlock, NhKind, NhMixer};
-use crate::nn::{Attention, Config, Embedding, FeedForward, LlamaModel, Mlp, Projections, RmsNorm};
+use crate::nn::{Attention, Config, FeedForward, LlamaModel, Mlp, Projections, RmsNorm};
 use crate::{Array, Error, Result};
 
 /// `expert_gating_func` value for sigmoid routing (the only one LFM2-MoE uses).
@@ -161,6 +161,7 @@ impl Gguf {
         mc: &ModelConfig,
         opts: GgufLoadOptions,
         moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+        host_embed: Option<crate::gguf::HostEmbedTable>,
     ) -> Result<LlamaModel> {
         let nh = mc.nemotron_h.as_ref().ok_or_else(|| Error::Internal("missing NemotronHConfig".into()))?.clone();
         let lf = nh.lfm2.clone().ok_or_else(|| Error::Internal("missing Lfm2Config".into()))?;
@@ -173,7 +174,7 @@ impl Gguf {
         }
         let rd = TensorReader::new(self, moe_store);
         let norm = |w: Array| RmsNorm { weight: w, eps: c.rms_norm_eps, zc_raw: None };
-        let embed = rd.linear("token_embd.weight", c.vocab_size, d)?;
+        let embed = super::embedding::load_embedding(host_embed, true, || rd.linear("token_embd.weight", c.vocab_size, d))?;
         let output_norm = norm(rd.float("token_embd_norm.weight", &[d])?);
         let lm_head = if self.info("output.weight").is_some() { Some(rd.linear("output.weight", c.vocab_size, d)?) } else { None };
         let (h, hkv, hd) = (c.num_heads, c.num_kv_heads, c.head_dim);
@@ -224,7 +225,7 @@ impl Gguf {
         rd.finish()?;
         Ok(LlamaModel {
             config: c,
-            embed: Embedding(embed, true),
+            embed,
             layers: Vec::new(),
             norm: output_norm,
             lm_head,

@@ -274,7 +274,8 @@ fn load_model_and_meta(
 ) -> Result<(LlamaModel, Tokenizer, ModelInfo, bool), String> {
     let slug = bare_model_slug(path);
     if path.extension().and_then(|e| e.to_str()) == Some("gguf") {
-        let g = Gguf::open_with_offload(path, device, offload)
+        let load = GgufLoadOptions { skip_mtp: true, ..Default::default() };
+        let g = Gguf::open_with_options(path, device, load, offload, None, None)
             .map_err(|e| format!("bench: failed opening GGUF {}: {e}", path.display()))?;
         let mut file_bytes = g.shard_paths().fold(0u64, |acc, sp| {
             acc.saturating_add(fs::metadata(sp).map_or(0, |m| m.len()))
@@ -286,7 +287,7 @@ fn load_model_and_meta(
         let family = g.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
         let quant = doctor::resolve_gguf_quant(&g);
         let tok = Tokenizer::from_gguf(&g).map_err(|e| format!("bench: failed loading GGUF tokenizer: {e}"))?;
-        let model = g.load_model_with_offload(GgufLoadOptions::default(), offload)
+        let model = g.load_model_with_offload(load, offload)
             .map_err(|e| format!("bench: failed loading GGUF model: {e}"))?;
         let info = ModelInfo { model_name: slug, model_family: family, quant, format: "gguf".into(), file_bytes, active_bytes };
         Ok((model, tok, info, offload.mode.requires_streaming()))

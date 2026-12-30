@@ -249,7 +249,7 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
         }
         lin(&m.up, v);
     };
-    lin(model.embed.linear(), &mut v);
+    if let Some(resident) = model.embed.resident_linear() { lin(resident, &mut v); }
     for b in &model.layers {
         let (p, o, extra) = match &b.mixer {
             Mixer::Attention(a) => (

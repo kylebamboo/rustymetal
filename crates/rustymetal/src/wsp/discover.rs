@@ -258,7 +258,7 @@ pub fn run_streaming_discover_dir_with_final_hidden(
     // Embed prompts + shifted MTP next-tokens (strictly preserving mtp_len = sl.saturating_sub(1)).
     let (mut x_h, mut x_b, emb_mtp_h, emb_mtp_b, mtp_s, mtp_sl_h, mtp_sl_b) = {
         let embed_w = catalog.read_array_unmapped(embed_name, opts.device)?;
-        let emb = Embedding(Linear::Dense { w: embed_w, bias: None }, false);
+        let emb = Embedding::device(Linear::Dense { w: embed_w, bias: None }, false);
         let xh = emb.forward(&tok_h, opts.device)?.try_reshape(&[bh, opts.seq_len, gcfg.hidden])?;
         let xb = emb.forward(&tok_b, opts.device)?.try_reshape(&[bb, opts.seq_len, gcfg.hidden])?;
         if has_mtp && opts.seq_len >= 2 {

@@ -145,10 +145,43 @@ pub fn resolve_external_overrides(opts: &OffloadOptions, backbone: Option<&Gguf>
 
 /// Fail-closed check for an absent numbered GGUF split when `--ple` is active.
 pub fn validate_absent_ple_split(first_missing_1based: usize, split_count: usize, split_total: Option<usize>, found_tensors: &[TensorInfo], overrides: &BTreeMap<u16, PleTensorDescriptor>) -> Result<()> {
+    let names = overrides.values().map(|d| (d.tensor_name.as_str(), d.has_scale_tensor));
+    validate_absent_ple_split_names(first_missing_1based, split_count, split_total, found_tensors, names)
+}
+
+pub(crate) fn read_ple_override_names(
+    opts: &OffloadOptions,
+) -> Result<BTreeMap<u16, (String, bool)>> {
+    let mut names = BTreeMap::new();
+    for path in opts.ple_shards() {
+        let g = Gguf::open_external_header(path)?;
+        let mut found = false;
+        for tensor in g.tensors() {
+            if let Some((id, scale)) = table_id_for_kind(&tensor.name, true) {
+                found = true;
+                names.insert(id, (tensor.name.clone(), g.info(&scale).is_some()));
+            }
+        }
+        if !found {
+            return Err(Error::InvalidArgument(format!(
+                "offload: --ple shard has no per_layer_token_embd.weight (--ple shard {}: missing tensor \"per_layer_token_embd.weight\")",
+                path.display(),
+            )));
+        }
+    }
+    Ok(names)
+}
+
+pub(crate) fn validate_absent_ple_split_names<'a>(
+    first_missing_1based: usize, split_count: usize, split_total: Option<usize>,
+    found_tensors: &[TensorInfo], names: impl Iterator<Item = (&'a str, bool)>,
+) -> Result<()> {
     let mut ov = 0usize;
-    for d in overrides.values() {
-        if !found_tensors.iter().any(|t| t.name == d.tensor_name) { ov += 1; }
-        if d.has_scale_tensor && let Some(sn) = d.tensor_name.strip_suffix(".weight").map(|b| format!("{b}.scale")) && !found_tensors.iter().any(|t| t.name == sn) {
+    for (name, has_scale) in names {
+        if !found_tensors.iter().any(|t| t.name == name) { ov += 1; }
+        if has_scale && let Some(sn) = name.strip_suffix(".weight").map(|b| format!("{b}.scale"))
+            && !found_tensors.iter().any(|t| t.name == sn)
+        {
             ov += 1;
         }
     }

@@ -145,19 +145,42 @@ pub const HELP_FLAGS: &str = "\
   --ple, --shard PATH              External GGUF shard overriding per_layer_token_embd.weight (repeatable)
   --engram PATH                    External GGUF shard supplying Engram lookup tables (repeatable)";
 
+/// Whether this is the bare token embedding offload switch.
+pub fn is_offload_embed_flag(name: &str) -> bool { name == "--offload-embed" }
+
+/// Refuse explicit host embedding requests that cannot run in the selected workflow.
+pub fn validate_embed_cli(
+    opts: &OffloadOptions, no_mmap: bool, cpu: bool, fuse_adapter: bool,
+) -> core::result::Result<(), &'static str> {
+    if !opts.offload_embed { return Ok(()); }
+    if cpu { return Err("--offload-embed cannot be combined with --cpu"); }
+    if no_mmap { return Err("--offload-embed cannot be combined with --no-mmap"); }
+    if opts.mode == OffloadMode::None { return Err("--offload-embed cannot be combined with --offload none"); }
+    if fuse_adapter { return Err("--offload-embed cannot be combined with --fuse-adapter"); }
+    Ok(())
+}
+
+/// Whether this flag takes a per-model working-set cap.
+pub fn is_mem_budget_flag(name: &str) -> bool {
+    matches!(name, "--mem-budget" | "--mem-budget-mib")
+}
+
 /// True if `name` is one of the valued offload CLI flags.
 pub fn is_offload_flag(name: &str) -> bool {
-    matches!(
+    is_mem_budget_flag(name) || matches!(
         name,
         "--offload"
-            | "--mem-budget"
-            | "--mem-budget-mib"
             | "--moe-cache-mib"
             | "--pin-moe-layers"
             | "--ple"
             | "--shard"
             | "--engram"
     )
+}
+
+pub(crate) fn parse_mem_budget_mib(value: &str) -> core::result::Result<u64, &'static str> {
+    crate::preflight::autotune::parse_byte_size(value).filter(|&b| b >= 1 << 20)
+        .map(|bytes| bytes >> 20).ok_or("a byte size >= 1M (e.g. 512M, 48G)")
 }
 
 /// Parse one valued offload CLI flag (`name`, `value`) into `opts`.
@@ -175,10 +198,7 @@ pub fn parse_offload_flag(
             Ok(true)
         }
         "--mem-budget" => {
-            let bytes = crate::preflight::autotune::parse_byte_size(value)
-                .filter(|&b| b >= (1u64 << 20))
-                .ok_or("a byte size >= 1M (e.g. 512M, 48G)")?;
-            opts.mem_budget_mib = Some(bytes >> 20);
+            opts.mem_budget_mib = Some(parse_mem_budget_mib(value)?);
             Ok(true)
         }
         "--mem-budget-mib" => {
@@ -258,6 +278,7 @@ pub fn validate_cli_combinations(
     no_mmap: bool,
     cpu: bool,
 ) -> core::result::Result<(), String> {
+    validate_embed_cli(opts, no_mmap, cpu, false).map_err(str::to_owned)?;
     if no_mmap && opts.mode.requires_streaming() {
         return Err(format!(
             "--no-mmap cannot be combined with --offload {}",

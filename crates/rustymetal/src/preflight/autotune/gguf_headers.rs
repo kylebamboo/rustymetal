@@ -29,20 +29,15 @@ pub(super) fn detect_gguf_arch(path: &Path) -> Option<String> {
 }
 
 pub(super) fn inventory_from_gguf(path: &Path) -> Result<ModelByteInventory> {
-    let h0 = crate::gguf::parse_header_from_file(path)?;
-    let meta = parse_gguf_meta(&h0, path)?;
-    let mut all_tensors = h0.tensors;
+    let plan = crate::gguf::GgufHeaderPlan::inspect(path)?;
+    inventory_from_gguf_plan(&plan)
+}
 
-    let split_count = validate_gguf_split_meta(path, &h0.metadata, all_tensors.is_empty())?;
-    if split_count > 1 {
-        let (dir, stem, ext) = parse_gguf_split_shard1_parts(path, split_count)?;
-        for idx in 2..=split_count {
-            let sib = dir.join(format!("{stem}-{idx:05}-of-{split_count:05}.{ext}"));
-            let hs = crate::gguf::parse_header_from_file(&sib)?;
-            all_tensors.extend(hs.tensors);
-        }
-    }
-
+pub(super) fn inventory_from_gguf_plan(plan: &crate::gguf::GgufHeaderPlan) -> Result<ModelByteInventory> {
+    let path = plan.path();
+    let header = plan.header();
+    let meta = parse_gguf_meta(header, path)?;
+    let all_tensors = &header.tensors;
     let nvfp4_bases: HashSet<String> = all_tensors
         .iter()
         .filter(|t| t.ty == GgmlType::NVFP4)
@@ -96,7 +91,7 @@ pub(super) fn inventory_from_gguf(path: &Path) -> Result<ModelByteInventory> {
     let mut saw_output = false;
     let mut saw_mtp_tensor = false;
 
-    for t in &all_tensors {
+    for t in all_tensors {
         if !seen.insert(t.name.clone()) {
             continue;
         }
@@ -122,7 +117,7 @@ pub(super) fn inventory_from_gguf(path: &Path) -> Result<ModelByteInventory> {
         } else if t.name == "output.weight" {
             saw_output = true;
             inv.lm_head_read_bytes = inv.lm_head_read_bytes.saturating_add(nbytes);
-        } else if is_gguf_mtp(&t.name, meta.phys_layers) {
+        } else if plan.is_mtp(&t.name) {
             saw_mtp_tensor = true;
             add_tensor_to_region(&mut mtp, nbytes, is_gguf_routed_expert(&t.name));
         } else {
@@ -551,15 +546,28 @@ fn is_gguf_routed_expert(name: &str) -> bool {
     name.contains("_exps.") || name.contains(".experts.")
 }
 
-fn is_gguf_mtp(name: &str, phys_layers: usize) -> bool {
-    if name.starts_with("mtp.") || name.starts_with("nextn.") {
-        return true;
-    }
-    phys_layers > 0 && extract_gguf_blk_index(name).is_some_and(|l| l >= phys_layers)
-}
+
 
 fn extract_gguf_blk_index(name: &str) -> Option<usize> {
     let rest = name.strip_prefix("blk.")?;
     let end = rest.find('.')?;
     rest[..end].parse::<usize>().ok()
+}
+
+impl ModelByteInventory {
+    /// Estimated device weight residency after host embedding and bundled-MTP placement.
+    pub fn effective_resident_bytes(&self, offload_embed: bool, skip_mtp: bool) -> u64 {
+        self.resident_weight_bytes.saturating_sub(self.excluded_bytes(offload_embed, skip_mtp))
+    }
+
+    /// Estimated non-streamable device weight bytes after placement.
+    pub fn effective_spine_bytes(&self, offload_embed: bool, skip_mtp: bool) -> u64 {
+        self.spine_resident_bytes().saturating_sub(self.excluded_bytes(offload_embed, skip_mtp))
+    }
+
+    fn excluded_bytes(&self, offload_embed: bool, skip_mtp: bool) -> u64 {
+        let embed = if offload_embed && !self.tied_embeddings { self.embed_bytes } else { 0 };
+        let mtp = if skip_mtp { self.mtp_region.as_ref().map_or(0, RegionWeightBytes::resident_bytes) } else { 0 };
+        embed.saturating_add(mtp)
+    }
 }

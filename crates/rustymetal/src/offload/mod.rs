@@ -90,6 +90,8 @@ impl core::fmt::Display for OffloadRung {
 pub struct OffloadOptions {
     pub mode: OffloadMode,
     pub mem_budget_mib: Option<u64>,
+    /// Force host gather for an untied GGUF token table. False uses automatic placement.
+    pub offload_embed: bool,
     pub moe_cache_mib: u64,
     pub ple_shard: Option<PathBuf>,
     pub engram_shard: Option<PathBuf>,

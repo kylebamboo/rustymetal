@@ -519,7 +519,7 @@ pub(crate) fn load_with_options(
     let unit_hd = Array::from_slice(&vec![1.0f32; hd], &[hd], device)?;
     let model = LlamaModel {
         config,
-        embed: Embedding(Linear::Dense { w: embed_arr, bias: None }, false),
+        embed: Embedding::device(Linear::Dense { w: embed_arr, bias: None }, false),
         layers: Vec::new(),
         norm: output_norm,
         lm_head,

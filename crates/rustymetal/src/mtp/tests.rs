@@ -148,11 +148,11 @@ fn subspace_native_glm_mtp_draft_and_verify_readout_parity() -> Result<()> {
     };
     assert_eq!(carry_base.to_bits()?, carry_on.to_bits()?);
     let projected = crate::steer::project_out_subspace(&carry_base.try_reshape(&[1, width])?, &basis, 1.0)?;
-    let expected_draft = model.head_post().apply(&model.head_linear().forward_with(&projected, model.effective_matmul())?)?;
+    let expected_draft = model.head_post().apply(&model.try_head_linear()?.forward_with(&projected, model.effective_matmul())?)?;
     assert_ne!(draft_base.unwrap().to_bits()?, expected_draft.to_bits()?);
     assert_eq!(draft_on.unwrap().to_bits()?, expected_draft.to_bits()?);
 
-    let shortlist = super::PrunedDraftHead::from_linear(model.head_linear(), 256, &[7, 8, 9])?;
+    let shortlist = super::PrunedDraftHead::from_linear(model.try_head_linear()?, 256, &[7, 8, 9])?;
     let (_, pruned) = {
         let _guard = on.override_readout()?;
         block.forward_step_with_head(

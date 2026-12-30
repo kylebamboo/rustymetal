@@ -9,7 +9,7 @@ use super::{Gguf, SUPPORTED_QUANT};
 use crate::mamba2::{Mamba2Config, Mamba2Layer};
 use crate::moe::Experts;
 use crate::nemotron_h::{NemotronHConfig, NemotronHExtra, NhBlock, NhKind, NhMixer, NhMoe};
-use crate::nn::{Attention, Config, Embedding, Linear, LlamaModel, Projections, RmsNorm};
+use crate::nn::{Attention, Config, Linear, LlamaModel, Projections, RmsNorm};
 use crate::{Array, Dtype, Error, GgufFormat, Result};
 
 const LAYER_TENSORS: [&str; 30] = [
@@ -347,6 +347,7 @@ impl Gguf {
         mc: &ModelConfig,
         opts: GgufLoadOptions,
         moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+        host_embed: Option<crate::gguf::HostEmbedTable>,
     ) -> Result<LlamaModel> {
         let nh = mc.nemotron_h.as_ref().ok_or_else(|| Error::Internal("missing NemotronHConfig".into()))?.clone();
         let c = mc.config.clone();
@@ -360,7 +361,7 @@ impl Gguf {
         let rd = TensorReader::new(self, moe_store);
         let (float, linear, experts) = (|n: &str, s: &[usize]| rd.float(n, s), |n: &str, o: usize, i: usize| rd.linear(n, o, i), |n: &str, s: [usize; 3]| rd.experts(n, s));
         let norm = |w: Array| RmsNorm { weight: w, eps: c.rms_norm_eps, zc_raw: None };
-        let embed = linear("token_embd.weight", c.vocab_size, d)?;
+        let embed = super::embedding::load_embedding(host_embed, true, || linear("token_embd.weight", c.vocab_size, d))?;
         let output_norm = norm(float("output_norm.weight", &[d])?);
         let lm_head = if self.info("output.weight").is_some() { Some(linear("output.weight", c.vocab_size, d)?) } else { None };
         let m = nh.mamba.as_ref().ok_or_else(|| Error::Internal("missing Mamba2Config".into()))?;
@@ -422,7 +423,7 @@ impl Gguf {
         rd.finish()?;
         let model = LlamaModel {
             config: c,
-            embed: Embedding(embed, true),
+            embed,
             layers: Vec::new(),
             norm: output_norm,
             lm_head,

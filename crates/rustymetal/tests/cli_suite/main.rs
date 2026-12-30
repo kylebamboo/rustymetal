@@ -39,6 +39,7 @@ mod kv_load_policy_boundaries;
 mod loop_guard;
 mod lora_resume;
 mod mtp_policy_cli;
+mod host_embed;
 mod paged_kv_cli;
 mod periodic_checkpoint_boundaries;
 mod quantize;

@@ -44,7 +44,7 @@ fn subspace_off_bypass_zero_ulp_solo_and_mixed_batch() -> Result<()> {
                 )?
             };
             let expected = model
-                .head_linear()
+                .try_head_linear()?
                 .forward_with(&expected, model.effective_matmul())?
                 .to_bits()?;
             assert_ne!(expected, unbanked);

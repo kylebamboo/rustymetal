@@ -275,6 +275,26 @@ pub fn resolve_unified_profile_in(
     }
 }
 
+/// Resolve the unified cache's speculative depth from an already validated GGUF directory.
+#[doc(hidden)]
+pub fn apply_preopen_gguf_profile(
+    header: Option<&crate::gguf::GgufHeaderPlan>,
+    mode: UnifiedProfileMode,
+    legacy: &mut AppliedServeTuneEntry,
+) {
+    let Some(header) = header.filter(|h| mode.enabled() && !mode.recalibrate && h.has_bundled_mtp()) else { return };
+    let Some(dir) = UnifiedProfileStore::default_dir().filter(|dir| dir.is_dir()) else { return };
+    let facts = crate::preflight::probe();
+    let identity = CheckpointProfileIdentity::current(&facts);
+    let Ok(fingerprint) = crate::preflight::autotune::fingerprint_from_gguf_plan(header, &identity) else { return };
+    let store = UnifiedProfileStore::new(dir, fingerprint, identity);
+    if let Ok(Some((profile, ()))) = store.load_with_topology(mode, || ())
+        && let Some(k) = profile.serve_knobs.spec_k
+    {
+        legacy.serve_knobs.get_or_insert_with(TunedServeKnobs::default).spec_k = Some(k);
+    }
+}
+
 /// Apply a resolved [`UnifiedProfile`] onto single-model or router `serve` configuration using
 /// [`apply_unified_profile_overrides`] so explicit CLI / `models-config` flags always win.
 pub fn apply_unified_profile_to_serve(

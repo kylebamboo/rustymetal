@@ -613,7 +613,7 @@ pub(super) fn run_streaming_glm_loop_prelude(
 
     let mut x = {
         let embed_w = catalog.read_array_unmapped(embed_name, opts.device)?;
-        let emb = Embedding(Linear::Dense { w: embed_w, bias: None }, false);
+        let emb = Embedding::device(Linear::Dense { w: embed_w, bias: None }, false);
         let h = emb
             .forward(token_ids_vec, opts.device)?
             .try_reshape(&[b, opts.seq_len, gcfg.hidden])?;

@@ -58,35 +58,35 @@ pub(super) fn prefetch_shard_ranges(
 }
 
 impl Gguf {
-    /// Hint the kernel to read every shard's non-PLE tensor data into the page cache now,
+    /// Hint the kernel to read each shard’s device-weight data into the page cache now,
     /// sequentially and in the background (`--prefetch`): a model that is not cached otherwise
     /// pages its weights in on demand, in the order its first tokens touch them. All
     /// `per_layer_token_embd.*` ranges are skipped so 20–209 GB PLE/Engram shards never hit
     /// `MADV_WILLNEED` OOM (`PleTable`'s warmup gate alone decides their residency). No effect on
     /// a file read into memory ([`crate::set_map_weight_files`]).
     pub fn prefetch_weights(&self) {
-        let has_ple = self
-            .header
-            .tensors
-            .iter()
-            .any(|t| is_ple_tensor_name(&t.name));
-        if !has_ple {
+        let excluded = |name: &str| {
+            is_ple_tensor_name(name)
+                || (self.embed_barrier_active && name == super::open_plan::EMBED_NAME)
+                || (self.mtp_skipped && super::is_mtp_tensor(name, self.physical_layers, self.block_count))
+        };
+        if !self.header.tensors.iter().any(|t| excluded(&t.name)) {
             return self.images.iter().for_each(FileImage::prefetch);
         }
         for (shard_idx, img) in self.images.iter().enumerate() {
-            let ple_spans: Vec<(usize, usize)> = self
+            let barriers: Vec<(usize, usize)> = self
                 .header
                 .tensors
                 .iter()
                 .enumerate()
                 .filter(|&(ti, t)| {
                     self.tensor_shard[ti] == shard_idx
-                        && is_ple_tensor_name(&t.name)
+                        && excluded(&t.name)
                         && t.nbytes > 0
                 })
                 .map(|(_, t)| (t.offset, t.offset.saturating_add(t.nbytes)))
                 .collect();
-            let Some(&(first_b, first_e)) = ple_spans.first() else {
+            let Some(&(first_b, first_e)) = barriers.first() else {
                 img.prefetch();
                 continue;
             };
@@ -94,12 +94,20 @@ impl Gguf {
                 continue;
             };
             let raw = abs_first_b - first_b;
-            let abs_excl: Vec<(usize, usize)> = ple_spans
+            let abs_excl: Vec<(usize, usize)> = barriers
                 .into_iter()
                 .map(|(b, e)| (raw.saturating_add(b), raw.saturating_add(e)))
                 .collect();
             for (off, len) in prefetch_shard_ranges(raw, m.as_bytes().len(), &abs_excl) {
-                m.advise_willneed(off, len);
+                let begin = off - raw;
+                let end = begin + len;
+                // The carved range can consist entirely of padding between excluded tensors.
+                if self.header.tensors.iter().enumerate().any(|(i, t)| {
+                    self.tensor_shard[i] == shard_idx && !excluded(&t.name)
+                        && t.nbytes != 0 && t.offset < end && t.offset + t.nbytes > begin
+                }) {
+                    m.advise_willneed(off, len);
+                }
             }
         }
     }

@@ -442,6 +442,20 @@ pub fn resolve_checkpoint_tune_profile(
     cpu: bool,
     no_tune_profile: bool,
 ) -> AppliedServeTuneEntry {
+    resolve_checkpoint_tune_profile_with_inventory(profile_path, model_path, profile, exec_mode, cpu, no_tune_profile, None)
+}
+
+/// Resolve the same profile with a model inventory already read during pre-open planning.
+#[doc(hidden)]
+pub fn resolve_checkpoint_tune_profile_with_inventory(
+    profile_path: Option<&Path>,
+    model_path: &Path,
+    profile: ServeProfile,
+    exec_mode: ExecMode,
+    cpu: bool,
+    no_tune_profile: bool,
+    inventory: Option<&ModelByteInventory>,
+) -> AppliedServeTuneEntry {
     let bypass = no_tune_profile || cpu || exec_mode == ExecMode::Exact;
     if bypass {
         return resolved_serve_entry(resolve_tune_profile_entry(
@@ -453,10 +467,12 @@ pub fn resolve_checkpoint_tune_profile(
     }) {
         return resolved_serve_entry(TuneProfileEntryOutcome::Missing);
     }
-    let key = if let Ok(inventory) = ModelByteInventory::from_path(model_path) {
-        current_tune_profile_key(&inventory, profile)
-    } else {
-        return resolved_serve_entry(TuneProfileEntryOutcome::Missing);
+    let key = match inventory {
+        Some(inventory) => current_tune_profile_key(inventory, profile),
+        None => match ModelByteInventory::from_path(model_path) {
+            Ok(inventory) => current_tune_profile_key(&inventory, profile),
+            Err(_) => return resolved_serve_entry(TuneProfileEntryOutcome::Missing),
+        },
     };
     resolved_serve_entry(resolve_tune_profile_entry(profile_path, &key, exec_mode, cpu, no_tune_profile))
 }

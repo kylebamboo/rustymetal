@@ -8,6 +8,9 @@ use crate::nn::LlamaModel;
 use crate::optim::AdamW;
 use crate::{Array, AttnImpl, BinaryOp, Dtype, Error, Result};
 
+const HOST_EMBED_FINETUNE_ERR: &str =
+    "full fine-tuning requires a resident dense float embed_tokens weight (disable --offload-embed)";
+
 pub mod export;
 mod slots;
 

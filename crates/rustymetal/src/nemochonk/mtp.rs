@@ -181,7 +181,7 @@ impl NemoChonkMtpHead {
         let logits = match logits_mode {
             DraftLogitsMode::Skip => None,
             DraftLogitsMode::Full => {
-                let raw = model.head_linear().forward_with(&readout()?, mm)?;
+                let raw = model.try_head_linear()?.forward_with(&readout()?, mm)?;
                 Some(model.head_post().apply(&raw)?)
             }
             DraftLogitsMode::Pruned(ph) => {
@@ -572,7 +572,7 @@ mod tests {
                 quantization: None, moe: None, hybrid: None, language_model_prefix: false,
                 layer_attn: None, attn_temp_scale: None, sliding_window: None,
             },
-            embed: Embedding(Linear::Dense { w: emb_w, bias: None }, false),
+            embed: Embedding::device(Linear::Dense { w: emb_w, bias: None }, false),
             layers: Vec::new(),
             norm: RmsNorm { weight: nw, eps: 1e-5, zc_raw: None },
             lm_head: None,

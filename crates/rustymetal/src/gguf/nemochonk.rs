@@ -16,7 +16,7 @@ use crate::nemochonk::{
     NemoChonkGdpLayer, NemoChonkMixer, NemoChonkMoe, NemoChonkMoeConfig, NemoChonkMqaLayer,
     NemoChonkMtpHead, NemoChonkWideConn, WIDE_RESIDUAL_STREAMS,
 };
-use crate::nn::{Config, Embedding, LlamaModel, Projections, RmsNorm};
+use crate::nn::{Config, LlamaModel, Projections, RmsNorm};
 use crate::{Array, Dtype, Error, Result};
 
 const LAYER_TENSORS: [&str; 38] = [
@@ -531,6 +531,7 @@ impl Gguf {
         mc: &ModelConfig,
         opts: GgufLoadOptions,
         moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+        host_embed: Option<crate::gguf::HostEmbedTable>,
     ) -> Result<LlamaModel> {
         let nc = mc
             .nemochonk
@@ -568,7 +569,7 @@ impl Gguf {
         let linear = |n: &str, o: usize, i: usize| rd.linear(n, o, i);
         let rms = |w: Array| RmsNorm { weight: w, eps: c.rms_norm_eps, zc_raw: None };
 
-        let embed = linear("token_embd.weight", c.vocab_size, d)?;
+        let embed = super::embedding::load_embedding(host_embed, opts.f32_residual, || linear("token_embd.weight", c.vocab_size, d))?;
         let output_norm = rms(float("output_norm.weight", &[d])?);
         let lm_head = if self.info("output.weight").is_some() {
             Some(linear("output.weight", c.vocab_size, d)?)
@@ -702,7 +703,7 @@ impl Gguf {
         rd.finish()?;
         Ok(LlamaModel {
             config: c,
-            embed: Embedding(embed, opts.f32_residual),
+            embed,
             layers: Vec::new(),
             norm: output_norm,
             lm_head,

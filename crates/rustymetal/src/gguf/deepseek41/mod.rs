@@ -20,7 +20,7 @@ use crate::deepseek41::{
     ffn::Ffn,
     hc::Hc,
 };
-use crate::nn::{Embedding, LlamaModel};
+use crate::nn::{LlamaModel};
 use crate::offload::{OffloadMode, OffloadOptions};
 use crate::{Dtype, Error, Result};
 
@@ -168,6 +168,7 @@ impl Gguf {
         mc: &ModelConfig,
         opts: GgufLoadOptions,
         offload: &OffloadOptions,
+        host_embed: Option<crate::gguf::HostEmbedTable>,
     ) -> Result<LlamaModel> {
         if !matches!(offload.mode, OffloadMode::None | OffloadMode::Auto)
             || offload.moe_cache_mib > 0
@@ -214,10 +215,10 @@ impl Gguf {
             },
             used: RefCell::new(HashSet::new()),
         };
-        let embed = Embedding(
-            tl.linear("token_embd.weight", c.hidden_size, c.vocab_size)?,
-            opts.f32_residual,
-        );
+        if host_embed.is_some() { tl.used.borrow_mut().insert("token_embd.weight".into()); }
+        let embed = super::embedding::load_embedding(host_embed, opts.f32_residual, || {
+            tl.linear("token_embd.weight", c.hidden_size, c.vocab_size)
+        })?;
         let head = tl.linear("output.weight", c.hidden_size, c.vocab_size)?;
         let norm = tl.norm("output_norm.weight", c.hidden_size)?;
         let mut layers = Vec::with_capacity(c.num_layers);

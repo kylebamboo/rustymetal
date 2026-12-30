@@ -10,7 +10,7 @@ use crate::gemma4::{
 };
 use crate::moe::Experts;
 use crate::nn::{
-    Attention, Block, Embedding, FeedForward, LayerAttnLayout, Linear, LlamaModel, Mixer, Mlp,
+    Attention, Block, FeedForward, LayerAttnLayout, Linear, LlamaModel, Mixer, Mlp,
     Projections, RmsNorm,
 };
 use crate::{Array, Dtype, Error, GgufFormat, GgufWeight, Result};
@@ -273,6 +273,7 @@ impl Gguf {
         mc: &ModelConfig,
         opts: GgufLoadOptions,
         moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+        host_embed: Option<crate::gguf::HostEmbedTable>,
     ) -> Result<LlamaModel> {
         let g4 = mc.gemma4.as_ref().ok_or_else(|| Error::Internal("missing Gemma4Config".into()))?.clone();
         let mut c = mc.config.clone();
@@ -483,7 +484,9 @@ impl Gguf {
             }
         }
 
-        let embed_lin = load_linear("token_embd.weight", c.vocab_size, c.hidden_size, false, &mut detach_list)?;
+        let embed = super::embedding::load_embedding(host_embed, opts.f32_residual, || {
+            load_linear("token_embd.weight", c.vocab_size, c.hidden_size, false, &mut detach_list)
+        })?;
         let output_norm = load_norm("output_norm.weight", c.hidden_size, &mut detach_list)?;
         let lm_head = if self.info("output.weight").is_some() {
             Some(load_linear("output.weight", c.vocab_size, c.hidden_size, false, &mut detach_list)?)
@@ -665,7 +668,7 @@ impl Gguf {
 
         Ok(LlamaModel {
             config: c,
-            embed: Embedding(embed_lin, opts.f32_residual),
+            embed,
             layers: blocks,
             norm: output_norm,
             lm_head,

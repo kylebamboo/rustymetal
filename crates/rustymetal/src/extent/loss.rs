@@ -166,7 +166,7 @@ pub fn kl65_loss_chunked(
         return Err(Error::InvalidArgument("extent step: no scored tokens".into()));
     }
     let h = model.norm_hidden_for_logits(x_sup)?;
-    let head = model.head_linear();
+    let head = model.try_head_linear()?;
     let post = model.head_post();
     let chunk = effective_loss_chunk_rows();
     let row_kls = if n <= chunk {
@@ -478,7 +478,7 @@ pub fn extent_lm_nll_loss_chunked(
         return Err(Error::InvalidArgument("extent step: no scored tokens".into()));
     }
     let h = model.norm_hidden_for_logits(x_sup)?;
-    let head = model.head_linear();
+    let head = model.try_head_linear()?;
     let post = model.head_post();
     let chunk = effective_loss_chunk_rows();
     let nll_chunk = |lin: &Linear, hc: &Array, ids: &[u32]| -> Result<Array> {

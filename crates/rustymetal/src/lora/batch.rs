@@ -60,7 +60,7 @@ fn head_nll_chunk(head: &Linear, hc: &Array, ids_slice: &[u32], post: crate::mus
 pub(crate) fn target_nlls(model: &LlamaModel, x_tgt: &Array, ids: &[u32]) -> Result<Array> {
     let n = ids.len();
     let h = model.norm_hidden_for_logits(x_tgt)?;
-    let head = model.head_linear();
+    let head = model.try_head_linear()?;
     let post = model.head_post();
     let forced = LOSS_CHUNK_ROWS_FORCE.load(Ordering::Relaxed);
     let chunk = if forced > 0 { forced } else { LOSS_CHUNK_ROWS };

@@ -23,6 +23,7 @@ pub use prefetch::{
     PLE_PREFETCH_WORKERS, PlePrefetchPool, PreadFile, TableBinding, should_enable_ple_f_nocache,
     try_enable_nocache,
 };
+pub(crate) use shard_resolver::{read_ple_override_names, validate_absent_ple_split_names};
 pub use shard_resolver::{
     PleTensorDescriptor, descriptor_from_gguf, is_ple_table_tensor_name, parse_engram_metadata,
     ple_only_tensor_table_id, resolve_external_overrides, validate_absent_ple_split,

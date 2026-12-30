@@ -26,7 +26,7 @@ fn subspace_nemochonk_full_pruned_and_skip_draft_readout_at_zero_ulp() -> Result
             bias: None,
         })
     };
-    model.embed = Embedding(
+    model.embed = Embedding::device(
         Linear::Dense {
             w: zeros(&[2, d])?.try_astype(Dtype::BF16)?,
             bias: None,
@@ -113,7 +113,7 @@ fn subspace_nemochonk_full_pruned_and_skip_draft_readout_at_zero_ulp() -> Result
     let mut axis = vec![0.0f32; d];
     axis[0] = 1.0;
     let basis = Array::from_slice(&axis, &[d, 1], Device::Cpu)?;
-    let pruned = PrunedDraftHead::from_linear(model.head_linear(), 256, &[1, 0])?;
+    let pruned = PrunedDraftHead::from_linear(model.try_head_linear()?, 256, &[1, 0])?;
     for unemb_fp32 in [true, false] {
         model
             .nemochonk
@@ -135,7 +135,7 @@ fn subspace_nemochonk_full_pruned_and_skip_draft_readout_at_zero_ulp() -> Result
             } else {
                 projected.try_astype(Dtype::BF16)?
             };
-            let expected = model.head_linear().forward(&input)?;
+            let expected = model.try_head_linear()?.forward(&input)?;
             assert_ne!(expected.to_bits()?, off.as_ref().unwrap().to_bits()?);
             {
                 let _overlay = overlay.override_readout()?;

@@ -531,7 +531,7 @@ mod tests {
             Ok(crate::nn::Linear::Dense { w: Array::from_slice(&vals, &[o, k], Device::Cpu)?, bias: None })
         };
         let norm = crate::nn::RmsNorm::new(Array::from_slice(&vec![1.0f32; d], &[d], Device::Cpu)?, 1e-6);
-        nh.embed = crate::nn::Embedding(mk_lin(v, d)?, true);
+        nh.embed = crate::nn::Embedding::device(mk_lin(v, d)?, true);
         nh.norm = norm.clone();
         nh.f32_residual = true;
         let mk_mlp = |mk_lin: &mut dyn FnMut(usize, usize) -> Result<crate::nn::Linear>| -> Result<crate::nemotron_h::NhBlock> {
@@ -590,7 +590,7 @@ mod tests {
         //    omitting slot 1 removes the only distinguishing slot between `(0, 2)` and `(1, 1)`
         //    and must still be rejected while intact `FAF` migrates cleanly.
         let mut faf = tiny_gqa_model(0, 64, Device::Cpu);
-        faf.embed = crate::nn::Embedding(mk_lin(v, d)?, true);
+        faf.embed = crate::nn::Embedding::device(mk_lin(v, d)?, true);
         faf.norm = norm.clone();
         faf.f32_residual = true;
         let faf_layers = vec![mk_mlp(&mut mk_lin)?, mk_attn(&mut mk_lin)?, mk_mlp(&mut mk_lin)?];

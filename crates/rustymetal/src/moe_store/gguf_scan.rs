@@ -185,16 +185,7 @@ pub(super) fn scan_moe_layers(
     f32_residual: bool,
     enable_f_nocache: bool,
 ) -> Result<Vec<PhysicalMoeLayerDesc>> {
-    let arch = arch_kind(mc.arch);
-    let embd_ty = g.info("token_embd.weight").map_or(crate::gguf::GgmlType::F32, |t| t.ty);
-    let top_k = mc.config.moe.as_ref().map(|m| m.num_experts_per_tok)
-        .or_else(|| mc.gemma4.as_ref().map(|g4| g4.num_experts_per_tok))
-        .or_else(|| mc.nemotron_h.as_ref().map(|nh| nh.num_experts_per_tok))
-        .or_else(|| mc.nemochonk.as_ref().filter(|nc| nc.has_moe()).map(|nc| nc.moe.num_experts_per_tok))
-        .unwrap_or(0);
-    if top_k == 0 {
-        return Ok(Vec::new());
-    }
+    let embd_ty = g.info("token_embd.weight").map_or(GgmlType::F32, |t| t.ty);
     let mut blobs: BTreeMap<PathBuf, (usize, Arc<dyn RandomAccessBlob>)> = BTreeMap::new();
     let mut open_blob = |path: &std::path::Path| -> Result<(usize, Arc<dyn RandomAccessBlob>)> {
         if let Some(hit) = blobs.get(path) {
@@ -206,6 +197,68 @@ pub(super) fn scan_moe_layers(
         blobs.insert(path.to_path_buf(), (id, Arc::clone(&arc)));
         Ok((id, arc))
     };
+    let layers = scan_layer_components(g, mc, |part| {
+        let ComponentGeometry { name, role, rows, cols, stride_mul, inner_mul, num_experts } = part;
+        let (t, path, file_off) = g.tensor_file_offset(name)?;
+        let (raw_fmt, spec, raw_dense_dtype) =
+            build_component_spec(mc.arch, embd_ty, f32_residual, name, t.ty, rows, cols)?;
+        let (source_id, blob) = open_blob(path)?;
+        let nvfp4_scales = if matches!(raw_fmt, OffloadWeightFormat::Gguf(crate::GgufFormat::NVFP4)) {
+            let true_rows = num_experts
+                .checked_mul(rows)
+                .and_then(|v| v.checked_mul(stride_mul))
+                .ok_or(MoeStoreError::ArithmeticOverflow)?;
+            let raw_sc = g.tensor_scale(name, true_rows, num_experts)?;
+            Some(classify_nvfp4_scales(raw_sc, num_experts, rows, stride_mul, inner_mul)?)
+        } else {
+            None
+        };
+        Ok(ComponentSource {
+            role, source_id, tensor_data_offset: file_off as u64,
+            expert_file_stride_bytes: spec.raw_expert_bytes.checked_mul(stride_mul).ok_or(MoeStoreError::ArithmeticOverflow)?,
+            expert_inner_offset_bytes: spec.raw_expert_bytes.checked_mul(inner_mul).ok_or(MoeStoreError::ArithmeticOverflow)?,
+            spec, nvfp4_scales, raw_dense_dtype, blob,
+            extent_segments: Vec::new(),
+        })
+    })?;
+    Ok(layers.into_iter().map(|l| PhysicalMoeLayerDesc {
+        phys_layer: l.phys_layer, visit_count_per_forward: l.visit_count_per_forward,
+        topology: l.topology, num_experts: l.num_experts, top_k: l.top_k, components: l.components,
+    }).collect())
+}
+
+struct LayerComponents<T> {
+    phys_layer: u16,
+    visit_count_per_forward: u8,
+    topology: MoeTopologyKind,
+    num_experts: usize,
+    top_k: usize,
+    components: Vec<T>,
+}
+
+#[derive(Clone, Copy)]
+struct ComponentGeometry<'a> {
+    name: &'a str,
+    role: ComponentRole,
+    rows: usize,
+    cols: usize,
+    stride_mul: usize,
+    inner_mul: usize,
+    num_experts: usize,
+}
+
+fn scan_layer_components<T>(
+    g: &Gguf, mc: &ModelConfig, mut make: impl FnMut(ComponentGeometry<'_>) -> Result<T>,
+) -> Result<Vec<LayerComponents<T>>> {
+    let arch = arch_kind(mc.arch);
+    let top_k = mc.config.moe.as_ref().map(|m| m.num_experts_per_tok)
+        .or_else(|| mc.gemma4.as_ref().map(|g4| g4.num_experts_per_tok))
+        .or_else(|| mc.nemotron_h.as_ref().map(|nh| nh.num_experts_per_tok))
+        .or_else(|| mc.nemochonk.as_ref().filter(|nc| nc.has_moe()).map(|nc| nc.moe.num_experts_per_tok))
+        .unwrap_or(0);
+    if top_k == 0 {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     for i in 0..mc.config.num_layers {
         let p = |s: &str| format!("blk.{i}.{s}");
@@ -224,28 +277,8 @@ pub(super) fn scan_moe_layers(
         let dn_sh = dn_info.shape();
         if dn_sh.len() != 3 { continue; }
         let num_experts = dn_sh[0];
-        let mut make_src = |name: &str, role: ComponentRole, rows: usize, cols: usize, stride_mul: usize, inner_mul: usize| -> Result<ComponentSource> {
-            let (t, path, file_off) = g.tensor_file_offset(name)?;
-            let (raw_fmt, spec, raw_dense_dtype) =
-                build_component_spec(mc.arch, embd_ty, f32_residual, name, t.ty, rows, cols)?;
-            let (source_id, blob) = open_blob(path)?;
-            let nvfp4_scales = if matches!(raw_fmt, OffloadWeightFormat::Gguf(crate::GgufFormat::NVFP4)) {
-                let true_rows = num_experts
-                    .checked_mul(rows)
-                    .and_then(|v| v.checked_mul(stride_mul))
-                    .ok_or(MoeStoreError::ArithmeticOverflow)?;
-                let raw_sc = g.tensor_scale(name, true_rows, num_experts)?;
-                Some(classify_nvfp4_scales(raw_sc, num_experts, rows, stride_mul, inner_mul)?)
-            } else {
-                None
-            };
-            Ok(ComponentSource {
-                role, source_id, tensor_data_offset: file_off as u64,
-                expert_file_stride_bytes: spec.raw_expert_bytes.checked_mul(stride_mul).ok_or(MoeStoreError::ArithmeticOverflow)?,
-                expert_inner_offset_bytes: spec.raw_expert_bytes.checked_mul(inner_mul).ok_or(MoeStoreError::ArithmeticOverflow)?,
-                spec, nvfp4_scales, raw_dense_dtype, blob,
-                extent_segments: Vec::new(),
-            })
+        let mut make_src = |name: &str, role, rows, cols, stride_mul, inner_mul| {
+            make(ComponentGeometry { name, role, rows, cols, stride_mul, inner_mul, num_experts })
         };
         let (topology, components) = if let Some(gu_info) = g.info(&gu_name) {
             let gu_sh = gu_info.shape();
@@ -280,7 +313,7 @@ pub(super) fn scan_moe_layers(
         } else {
             continue;
         };
-        out.push(PhysicalMoeLayerDesc {
+        out.push(LayerComponents {
             phys_layer: u16::try_from(i).map_err(|_| MoeStoreError::ArithmeticOverflow)?,
             visit_count_per_forward: visit_count(mc, i),
             topology, num_experts, top_k, components,
@@ -288,6 +321,19 @@ pub(super) fn scan_moe_layers(
     }
     Ok(out)
 }
+
+pub(crate) fn scan_header_moe_meta(g: &Gguf, mc: &ModelConfig, f32_residual: bool) -> Result<Vec<MoeLayerMetaDesc>> {
+    let embd_ty = g.info("token_embd.weight").map_or(GgmlType::F32, |t| t.ty);
+    let layers = scan_layer_components(g, mc, |part| {
+        let t = g.info(part.name).ok_or_else(|| crate::Error::Format(format!("missing tensor {:?}", part.name)))?;
+        Ok(build_component_spec(mc.arch, embd_ty, f32_residual, part.name, t.ty, part.rows, part.cols)?.1)
+    })?;
+    Ok(layers.into_iter().map(|l| MoeLayerMetaDesc {
+        phys_layer: l.phys_layer, visit_count_per_forward: l.visit_count_per_forward,
+        topology: l.topology, num_experts: l.num_experts, top_k: l.top_k, components: l.components,
+    }).collect())
+}
+
 
 #[cfg(test)]
 mod tests {

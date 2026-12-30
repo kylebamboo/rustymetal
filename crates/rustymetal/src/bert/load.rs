@@ -95,7 +95,7 @@ impl BertModel {
             BertArch::EuroBert => format!("{p}embed_tokens"),
             _ => format!("{p}embeddings.word_embeddings"),
         };
-        let word_embeddings = Embedding(lin(&emb_name)?, false);
+        let word_embeddings = Embedding::device(lin(&emb_name)?, false);
         if word_embeddings.linear().out_features() != config.vocab_size
             || word_embeddings.linear().in_features() != config.hidden_size
         {

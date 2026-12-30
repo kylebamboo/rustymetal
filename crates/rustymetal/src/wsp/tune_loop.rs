@@ -507,7 +507,7 @@ fn evaluate(
             .flat_map(|row| &row[1..])
             .copied()
             .collect();
-        let x = Embedding(
+        let x = Embedding::device(
             Linear::Dense {
                 w: embed,
                 bias: None,

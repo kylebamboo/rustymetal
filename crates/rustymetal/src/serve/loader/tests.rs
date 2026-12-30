@@ -98,7 +98,7 @@ fn router_load_keeps_slots_kv_t1_and_attention_from_admission_snapshot() -> Resu
     // The fixture's 16-wide heads cannot build a Q8 draft cache (minimum group width is 32).
     let mut target_only = cfg.clone();
     target_only.draft_path = None;
-    let loaded = load_model_bundle(&target_only, snapshot.clone(), None, false, Arc::new(|| {}), None, None)?;
+    let loaded = load_model_bundle(&target_only, snapshot.clone(), None, false, Arc::new(|| {}), None, None, None)?;
     assert!(loaded.sched.watcher().is_none());
     assert_eq!(loaded.sched.slot_snapshots().len(), 2);
     assert_eq!(loaded.kv_config.quant, Some(KvQuant::Q8));
@@ -107,12 +107,11 @@ fn router_load_keeps_slots_kv_t1_and_attention_from_admission_snapshot() -> Resu
 
     let watcher = DisconnectWatcher::new().ok_or_else(|| Error::Io("missing test disconnect watcher".into()))?;
     let watched = load_model_bundle(
-        &target_only, snapshot.clone(), None, false, Arc::new(|| {}), Some(Arc::clone(&watcher)), None,
-    )?;
+        &target_only, snapshot.clone(), None, false, Arc::new(|| {}), Some(Arc::clone(&watcher)), None, None)?;
     assert!(watched.sched.watcher().is_some_and(|actual| Arc::ptr_eq(&watcher, &actual)));
 
     cfg.serve.kv_config = f16;
-    let loaded = load_model_bundle(&cfg, snapshot, None, false, Arc::new(|| {}), None, None)?;
+    let loaded = load_model_bundle(&cfg, snapshot, None, false, Arc::new(|| {}), None, None, None)?;
     assert_eq!(loaded.draft.as_ref().map(|draft| draft.attn_impl), Some(crate::AttnImpl::Flash));
     Ok(())
 }
@@ -379,7 +378,7 @@ fn gemma4_paged_router_accounts_effective_prefill_chunk() -> Result<()> {
             .ok_or_else(|| Error::Internal("missing Gemma4 paged estimate".into()))?;
         assert_eq!(est_total, est_weights.saturating_add(pre_kv), "estimate_model_bytes KV mismatch (chunk={chunk})");
 
-        let bundle = load_model_bundle(&entry, tune, None, false, Arc::new(|| {}), None, None)?;
+        let bundle = load_model_bundle(&entry, tune, None, false, Arc::new(|| {}), None, None, None)?;
         assert_eq!(bundle.kv_config.prefill_chunk, Some(chunk));
         let loaded_kv = bundle.memory_bytes.saturating_sub(bundle.model.weight_bytes() as u64);
         let want_loaded_kv = (PagedKvPool::estimate_bucketed_bytes_for_model(&bundle.model, nb, block_size, &bundle.kv_config) as u64)
@@ -401,7 +400,7 @@ fn gemma4_paged_router_accounts_effective_prefill_chunk() -> Result<()> {
             est_weights.saturating_add(pre_kv),
             "programmatic KvQuant::Auto on F32 Gemma4 must reserve BF16 dense, not F32 (chunk={chunk})"
         );
-        let bundle_auto = load_model_bundle(&entry_auto, tune_auto, None, false, Arc::new(|| {}), None, None)?;
+        let bundle_auto = load_model_bundle(&entry_auto, tune_auto, None, false, Arc::new(|| {}), None, None, None)?;
         assert_eq!(bundle_auto.kv_config.quant, None, "loaded Gemma4 paged Auto must resolve to dense None");
         let loaded_auto_kv = bundle_auto.memory_bytes.saturating_sub(bundle_auto.model.weight_bytes() as u64);
         assert_eq!(loaded_auto_kv, pre_kv, "Auto pre-load estimate must equal loaded bundle KV bytes (chunk={chunk})");
@@ -528,7 +527,7 @@ fn nemotron_h_paged_reservation_matches_loaded_chunk_and_detached_state() -> Res
         assert!(pre_load > previous);
         previous = pre_load;
 
-        let bundle = load_model_bundle(&entry, tune, None, false, Arc::new(|| {}), None, None)?;
+        let bundle = load_model_bundle(&entry, tune, None, false, Arc::new(|| {}), None, None, None)?;
         assert_eq!(bundle.kv_config.prefill_chunk, Some(chunk));
         let model = &bundle.model;
         let loaded_kv = bundle.memory_bytes - model.weight_bytes() as u64;
@@ -569,8 +568,75 @@ fn nemotron_h_paged_reservation_matches_loaded_chunk_and_detached_state() -> Res
     let code_pre = estimate_path_paged_kv_bytes_checked(&path, ctx, slots, &kv, false, 64, Some(32))?
         .ok_or_else(|| Error::Internal("missing Nemotron-H code profile estimate".into()))?;
     assert_eq!(code_reserved, estimate_path_weight_bytes(&path)? + code_pre);
-    let code_bundle = load_model_bundle(&code_entry, code_tune, None, false, Arc::new(|| {}), None, None)?;
+    let code_bundle = load_model_bundle(&code_entry, code_tune, None, false, Arc::new(|| {}), None, None, None)?;
     assert_eq!(code_bundle.memory_bytes - code_bundle.model.weight_bytes() as u64, code_pre);
     assert!(estimate_path_paged_kv_bytes_checked(&path, usize::MAX, slots, &kv, false, ctx, None).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gguf_disabled_mtp_open_admission_agree() -> Result<()> {
+    use crate::gguf::{GgmlType, Gguf, Value};
+    use crate::gguf_write::{GgufWriter, TensorSpec};
+    use crate::preflight::autotune::{ModelByteInventory, current_tune_profile_key};
+
+    let dir = crate::tmp_path::TmpPath::dir("router-mtp-fence", "split");
+    let first = dir.join("decoder-00001-of-00002.gguf");
+    let last = dir.join("decoder-00002-of-00002.gguf");
+    let names = [
+        ("token_embd.weight", vec![32, 32]),
+        ("output.weight", vec![32, 32]),
+    ];
+    let tags = [
+        ("general.architecture".into(), Value::String("qwen3".into())),
+        ("qwen3.embedding_length".into(), Value::U32(32)),
+        ("qwen3.feed_forward_length".into(), Value::U32(32)),
+        ("qwen3.block_count".into(), Value::U32(2)),
+        ("qwen3.nextn_predict_layers".into(), Value::U32(1)),
+        ("qwen3.attention.head_count".into(), Value::U32(1)),
+        ("qwen3.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-5)),
+        ("split.no".into(), Value::U32(0)),
+        ("split.count".into(), Value::U32(2)),
+        ("split.tensors.count".into(), Value::U32(3)),
+    ];
+    let io = |e: std::io::Error| Error::Io(e.to_string());
+    let mut writer = GgufWriter::new(std::fs::File::create(&first).map_err(io)?, &tags, names.into_iter()
+        .map(|(name, dims)| TensorSpec { name: name.into(), ty: GgmlType::F32, dims }).collect())?;
+    writer.write_tensor(&[0; 4096])?;
+    writer.write_tensor(&[0; 4096])?;
+    writer.finish()?;
+    let tags = [("split.no".into(), Value::U32(1)), ("split.count".into(), Value::U32(2))];
+    let mut writer = GgufWriter::new(std::fs::File::create(&last).map_err(io)?, &tags, vec![
+        TensorSpec { name: "blk.1.norm.weight".into(), ty: GgmlType::F32, dims: vec![32] },
+    ])?;
+    writer.write_tensor(&[0; 128])?;
+    writer.finish()?;
+    let inv = ModelByteInventory::from_path(&first)?;
+    let mut cfg = ModelEntryConfig::from_serve("mtp-fence", Some(first), crate::serve::ServeConfig {
+        ctx_size: 64, slots: 1, ..Default::default()
+    });
+    let key = crate::json::Json::Object(current_tune_profile_key(&inv, cfg.serve.profile).json_fields()).to_json();
+    let identity = key.trim_end_matches('}');
+    let profile = dir.join("tune_profile.json");
+    for (cached, explicit, skip) in [(0, None, true), (2, None, false), (2, Some(0), true), (0, Some(2), false)] {
+        cfg.serve.mtp_draft_k = explicit;
+        std::fs::write(&profile, format!(
+            r#"{{"schema_version":2,"entries":[{identity},"t1_thresholds":{{"t1_gemm_min_m":12}},"serve_knobs":{{"spec_k":{cached}}}}}]}}"#,
+        )).map_err(io)?;
+        let n = crate::weight_file_mappings_created();
+        let admission = estimate_model_bytes_for_budget(&cfg, Some(&profile), Some(64 << 20))?;
+        assert_eq!(crate::weight_file_mappings_created(), n);
+        let prepared = admission.gguf.ok_or_else(|| Error::Internal("missing GGUF admission plan".into()))?;
+        let bytes = inv.effective_resident_bytes(false, skip);
+        assert_eq!(prepared.placement.metal_weight_bytes, bytes);
+        assert_eq!(prepared.placement.load.skip_mtp, skip);
+        let g = Gguf::open_planned(&prepared.header, cfg.device, prepared.placement)?;
+        match g.raw_bytes("blk.1.norm.weight") {
+            Err(Error::Unsupported(s)) if skip => assert!(s.starts_with("cannot read skipped byte range [")),
+            Ok(bytes) if !skip => assert_eq!(bytes, [0; 128]),
+            other => panic!("unexpected MTP read: {other:?}"),
+        }
+    }
     Ok(())
 }

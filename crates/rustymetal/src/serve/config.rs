@@ -7,7 +7,7 @@ use super::router::{ModelEntryConfig, RouterConfig};
 use super::{LoraSpec, ServeConfig};
 use crate::json::{self, Json};
 use crate::{AttnImpl, Device, Error, ExecMode, MatmulImpl, Result};
-use json_io::{opt_bool, opt_f32, opt_str, opt_u64, opt_usize, parse_bytes_json, parse_wsp_scale_json};
+use json_io::{parse_model_mem_budget, opt_bool, opt_f32, opt_str, opt_u64, opt_usize, parse_bytes_json, parse_wsp_scale_json};
 use std::path::{Path, PathBuf};
 
 pub use super::paged::validate_paged_kv_config;
@@ -169,6 +169,8 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
             Error::InvalidArgument(format!("models[{idx}] is missing required string \"path\""))
         })?;
         let p = PathBuf::from(&path_str);
+        crate::offload::cli::validate_embed_cli(&entry.offload, !crate::filemap::map_weight_files(), cpu, entry.serve.fuse_adapter.is_some())
+            .map_err(|msg| Error::InvalidArgument(msg.into()))?;
         if entry.serve.loop_guard.is_some() && crate::encoder::is_encoder_path(&p) {
             return Err(Error::InvalidArgument(format!(
                 "models[{idx}]: {}", super::loop_guard::ENCODER_REFUSAL
@@ -399,6 +401,8 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--wsp-mtp-scale" => "wsp_mtp_scale",
         "--allow-routed-experts" => "wsp_allow_routed_experts",
         "--loop-passes" => "loop_passes",
+        "--offload-embed" => "offload_embed",
+        "--mem-budget" | "--mem-budget-mib" => "mem_budget",
         _ => return None,
     })
 }
@@ -464,6 +468,12 @@ fn apply_model_fields(
     if let Some(v) = opt_usize(obj, "slots")? {
         entry.serve.slots = v;
         entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::SLOTS);
+    }
+    if let Some(v) = obj.get("offload_embed").filter(|x| !x.is_null()) {
+        entry.offload.offload_embed = v.as_bool().ok_or_else(|| Error::InvalidArgument("offload_embed must be a bool".into()))?;
+    }
+    if let Some(v) = obj.get("mem_budget").filter(|x| !x.is_null()) {
+        entry.offload.mem_budget_mib = Some(parse_model_mem_budget(v)?);
     }
     if let Some(v) = opt_usize(obj, "ctx_size")? {
         entry.serve.ctx_size = v;
@@ -709,18 +719,7 @@ fn apply_model_fields(
         super::sampling::apply_models_config_sampling_defaults(&mut entry.serve.sampling_defaults, sd)?;
     }
     if let Some(arr) = obj.get("lora").and_then(Json::as_array) {
-        entry.serve.lora.clear();
-        for item in arr {
-            if let Some(s) = item.as_str() {
-                entry.serve.lora.push(LoraSpec { path: s.to_string(), scale: 1.0 });
-            } else if let Some(p) = opt_str(item, "path")? {
-                let scale = item
-                    .get("scale")
-                    .and_then(Json::as_f64)
-                    .map_or(1.0, |f| f as f32);
-                entry.serve.lora.push(LoraSpec { path: p, scale });
-            }
-        }
+        entry.serve.lora = json_io::parse_lora_specs(arr)?;
     }
     if let Some(v) = obj.get("wsp_scale").filter(|v| !v.is_null()) {
         entry.wsp_scales.scale = Some(parse_wsp_scale_json(v, "wsp-scale")?);

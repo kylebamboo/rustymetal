@@ -163,7 +163,7 @@ impl SafeTensors {
                 if skip(&t.name) {
                     barriers.push(OpenBarrier::skip(t.begin, t.end));
                 } else if is_host_only_ple_safetensor(&t.name) {
-                    barriers.push(OpenBarrier::host_ple(t.begin, t.end));
+                    barriers.push(OpenBarrier::host_table(t.begin, t.end));
                 } else {
                     spans.push((t.begin, t.end));
                 }

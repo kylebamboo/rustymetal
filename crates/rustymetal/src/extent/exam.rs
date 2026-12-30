@@ -119,11 +119,11 @@ pub fn evaluate_core_drift_t0(
             forward_with_extent_overlay(model, inp, None, open_layers, target_layers, false)?;
         let lb = model
             .head_post()
-            .apply(&model.head_linear().forward(&model.norm_hidden_for_logits(&hb)?)?)?
+            .apply(&model.try_head_linear()?.forward(&model.norm_hidden_for_logits(&hb)?)?)?
             .try_astype(Dtype::F32)?;
         let lc = model
             .head_post()
-            .apply(&model.head_linear().forward(&model.norm_hidden_for_logits(&hc)?)?)?
+            .apply(&model.try_head_linear()?.forward(&model.norm_hidden_for_logits(&hc)?)?)?
             .try_astype(Dtype::F32)?;
         crate::eval(&[&lb, &lc])?;
         let v = lb.shape()[1];
@@ -301,7 +301,7 @@ fn greedy_generate_exact(
         let last_row = h.try_slice(0, tokens.len() - 1, tokens.len())?;
         let logits = model
             .head_post()
-            .apply(&model.head_linear().forward(&model.norm_hidden_for_logits(&last_row)?)?)?
+            .apply(&model.try_head_linear()?.forward(&model.norm_hidden_for_logits(&last_row)?)?)?
             .try_astype(Dtype::F32)?;
         crate::eval(&[&logits])?;
         let row = logits.to_vec()?;

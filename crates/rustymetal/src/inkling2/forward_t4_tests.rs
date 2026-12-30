@@ -290,7 +290,7 @@ fn inkling2_grad_checkpoint_t4_safety_guards_unwind_and_mini_estimate() -> Resul
     //    `ck=0` (`> 40 GiB`) -> `ck=1` (`< 12 GiB`) monotonically, and `ck=2 == ck=1`.
     let mut mini = build_synth_loop_model(Device::Cpu, 1, 0, 0)?;
     mini.adapter = None;
-    mini.embed = Embedding(
+    mini.embed = Embedding::device(
         Linear::Dense {
             w: Array::scalar(0.0, Device::Cpu)?.try_astype(Dtype::BF16)?.try_reshape(&[1, 1])?,
             bias: None,

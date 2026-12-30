@@ -6,7 +6,7 @@ use super::config::{GgufLoadOptions, ModelConfig, md_err};
 use super::{Gguf, SUPPORTED_QUANT};
 use crate::gpt_oss::{GptOssConfig, GptOssExtra, GptOssLayerExtra};
 use crate::moe::{Experts, SparseMoe, V3RoutingConfig};
-use crate::nn::{Attention, Block, Embedding, FeedForward, Linear, LlamaModel, Mixer, Projections, RmsNorm};
+use crate::nn::{Attention, Block, FeedForward, Linear, LlamaModel, Mixer, Projections, RmsNorm};
 use crate::{Array, Dtype, Error, GgufFormat, Result};
 
 /// Loads a float tensor of a given shape in a dtype (detached from the mapped file).
@@ -77,6 +77,7 @@ impl Gguf {
         mc: &ModelConfig,
         opts: GgufLoadOptions,
         moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+        host_embed: Option<crate::gguf::HostEmbedTable>,
     ) -> Result<LlamaModel> {
         let go = mc.gpt_oss.as_ref().ok_or_else(|| Error::Internal("missing GptOssConfig".into()))?.clone();
         let c = mc.config.clone();
@@ -137,7 +138,9 @@ impl Gguf {
         let norm = |w: Array| RmsNorm { weight: w, eps: c.rms_norm_eps, zc_raw: None };
         let norm_dt = if opts.f32_residual { Dtype::F32 } else { act };
 
-        let embed = linear("token_embd.weight", c.vocab_size, d, None, &mut float)?;
+        let embed = super::embedding::load_embedding(host_embed, opts.f32_residual, || {
+            linear("token_embd.weight", c.vocab_size, d, None, &mut float)
+        })?;
         let output_norm = norm(float("output_norm.weight", &[d], norm_dt)?);
         let lm_head = if self.info("output.weight").is_some() { Some(linear("output.weight", c.vocab_size, d, None, &mut float)?) } else { None };
         let mut blocks = Vec::with_capacity(c.num_layers);
@@ -183,7 +186,7 @@ impl Gguf {
         }
         Ok(LlamaModel {
             config: c,
-            embed: Embedding(embed, opts.f32_residual),
+            embed,
             layers: blocks,
             norm: output_norm,
             lm_head,

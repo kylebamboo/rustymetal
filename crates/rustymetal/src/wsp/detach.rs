@@ -611,7 +611,9 @@ pub(crate) fn count_model_params(model: &LlamaModel) -> u64 {
     let mut seen_logical = HashSet::new();
     let mut logical_quant = 0u64;
 
-    account_linear_quant(&model.embed.0, &mut skip_ids, &mut seen_logical, &mut logical_quant);
+    if let Some(embed) = model.embed.resident_linear() {
+        account_linear_quant(embed, &mut skip_ids, &mut seen_logical, &mut logical_quant);
+    }
     if let Some(lm) = &model.lm_head {
         account_linear_quant(lm, &mut skip_ids, &mut seen_logical, &mut logical_quant);
     }

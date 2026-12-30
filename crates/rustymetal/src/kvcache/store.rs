@@ -259,7 +259,7 @@ impl crate::nn::LlamaModel {
     /// cacheless [`crate::nn::LlamaModel::hidden_states`] path bit for bit.
     pub fn activation_dtype(&self) -> Dtype {
         // Nemotron-H / LFM2 compute their mixers and routing in f32: residual stream is f32 whatever the file's dtype
-        if self.f32_residual || self.arch_caps().kv.forces_f32_residual { Dtype::F32 } else { crate::linear::activation_dtype(self.embed.linear()) }
+        if self.f32_residual || self.arch_caps().kv.forces_f32_residual { Dtype::F32 } else { self.embed.activation_dtype() }
     }
 }
 

@@ -283,6 +283,9 @@ fn cli_daemon_dry_run_non_loopback_refusal_and_stale_pid_never_signals() {
     let _ = sleeper.wait();
 }
 
+#[path = "consumer_s3_host_embed.rs"]
+mod host_embed_restart;
+
 #[test]
 fn cli_daemon_restart_dry_run_and_invalid_opts_preserve_running_daemon() {
     let td = TempDir::new("restart-guard");

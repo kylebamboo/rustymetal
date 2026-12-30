@@ -707,7 +707,7 @@ fn legacy_tq4_boundary_restore_rebuilds_and_appends_for_nanbeige_and_nemotron_h(
             crate::nn::Linear::Dense { w: Array::from_slice(&vals, &[o, k], Device::Cpu).unwrap(), bias: None }
         };
         let norm = crate::nn::RmsNorm::new(Array::from_slice(&vec![1.0f32; d], &[d], Device::Cpu).unwrap(), 1e-6);
-        base.embed = crate::nn::Embedding(mk_lin(v, d), true);
+        base.embed = crate::nn::Embedding::device(mk_lin(v, d), true);
         base.norm = norm.clone();
         base.f32_residual = true;
         let attn = crate::nn::Attention {
