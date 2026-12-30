@@ -216,6 +216,7 @@ fn t8_periodic_fork_equivalence_zero_ulp_lora_and_dpo() {
     assert!(lora_out.join(CHECKPOINTS_DIR).join("step-000004").join(TRAINER_STATE_FILE).is_file());
     assert!(!lora_out.join(CHECKPOINTS_DIR).join("step-000006").exists());
 
+    let lora_full_state = peek_trainer_state(&lora_out, true).unwrap();
     for step in ["step-000002", "step-000004"] {
         let fork_out = tmp.join(format!("cli_lora_fork_{step}"));
         let (fc, _, flog) = run_cmd(&[
@@ -224,6 +225,11 @@ fn t8_periodic_fork_equivalence_zero_ulp_lora_and_dpo() {
             "--data", data_sft.to_str().unwrap(), "--out", fork_out.to_str().unwrap(), model_dir.to_str().unwrap(),
         ]);
         assert_eq!(fc, Some(0), "CLI lora-train fork {step} failed: {flog}");
+        let fork_state = peek_trainer_state(&fork_out, true).unwrap();
+        assert_eq!(
+            fork_state.next_example_idx, lora_full_state.next_example_idx,
+            "CLI lora-train fork {step}: next_example_idx mismatch"
+        );
         assert_eq!(
             std::fs::read(lora_out.join(WEIGHTS_FILE)).unwrap(),
             std::fs::read(fork_out.join(WEIGHTS_FILE)).unwrap(),
@@ -253,21 +259,31 @@ fn t8_periodic_fork_equivalence_zero_ulp_lora_and_dpo() {
         "--data", data_dpo.to_str().unwrap(), "--out", dpo_out.to_str().unwrap(), model_dir.to_str().unwrap(),
     ]);
     assert_eq!(dc, Some(0), "CLI dpo-train --save-every 2 failed: {dlog}");
+    let dpo_full_state = peek_trainer_state(&dpo_out, true).unwrap();
     for step in ["step-000002", "step-000004"] {
         let sdir = dpo_out.join(CHECKPOINTS_DIR).join(step);
         for f in [WEIGHTS_FILE, CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, "dpo_ref_meta.json"] {
             assert!(sdir.join(f).is_file(), "DPO periodic {step} missing {f}");
         }
         let dpo_fork = tmp.join(format!("cli_dpo_fork_{step}"));
-        let (fc, _, flog) = run_cmd(&[
+        let mut fork_args = vec![
             "dpo-train", "--cpu", "--raw", "--skip-preflight",
             "--resume", sdir.to_str().unwrap(),
             "--data", data_dpo.to_str().unwrap(), "--out", dpo_fork.to_str().unwrap(), model_dir.to_str().unwrap(),
-        ]);
+        ];
+        if step == "step-000002" {
+            fork_args.extend(["--save-every", "2"]);
+        }
+        let (fc, _, flog) = run_cmd(&fork_args);
         assert_eq!(fc, Some(0), "CLI dpo-train fork {step} failed: {flog}");
         assert!(
             flog.contains("ref logprobs: cache hit") && !flog.contains("ref logprobs: computed"),
             "CLI dpo-train fork {step} must hit parent auto ref cache: {flog}"
+        );
+        let fork_state = peek_trainer_state(&dpo_fork, true).unwrap();
+        assert_eq!(
+            fork_state.next_example_idx, dpo_full_state.next_example_idx,
+            "CLI dpo-train fork {step}: next_example_idx mismatch"
         );
         assert_eq!(
             std::fs::read(dpo_out.join(WEIGHTS_FILE)).unwrap(),
@@ -280,6 +296,38 @@ fn t8_periodic_fork_equivalence_zero_ulp_lora_and_dpo() {
             "CLI dpo-train fork {step}: optimizer_state.safetensors mismatch"
         );
     }
+
+    // 2nd-hop anchored DPO periodic fork (`A -> B (step-000002..6, --save-every 2) -> C (B/checkpoints/step-000004..6)`):
+    // B persisted the validated auto ref cache into B/ before publishing snapshots, so C hits B's cache with 0 recompute!
+    let dpo_hop_b = tmp.join("cli_dpo_fork_step-000002");
+    let dpo_hop_c = tmp.join("cli_dpo_fork_hop2_c");
+    let b_step4 = dpo_hop_b.join(CHECKPOINTS_DIR).join("step-000004");
+    assert!(b_step4.join("dpo_ref_meta.json").is_file(), "hop B missing step-000004 dpo_ref_meta.json");
+    let (hc, _, hlog) = run_cmd(&[
+        "dpo-train", "--cpu", "--raw", "--skip-preflight",
+        "--resume", b_step4.to_str().unwrap(),
+        "--data", data_dpo.to_str().unwrap(), "--out", dpo_hop_c.to_str().unwrap(), model_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(hc, Some(0), "CLI dpo-train 2nd-hop fork C failed: {hlog}");
+    assert!(
+        hlog.contains("ref logprobs: cache hit") && !hlog.contains("ref logprobs: computed"),
+        "CLI dpo-train 2nd-hop fork C must hit B's persisted auto ref cache with zero recompute: {hlog}"
+    );
+    assert_eq!(
+        peek_trainer_state(&dpo_hop_c, true).unwrap().next_example_idx,
+        dpo_full_state.next_example_idx,
+        "CLI dpo-train 2nd-hop fork C: next_example_idx mismatch"
+    );
+    assert_eq!(
+        std::fs::read(dpo_out.join(WEIGHTS_FILE)).unwrap(),
+        std::fs::read(dpo_hop_c.join(WEIGHTS_FILE)).unwrap(),
+        "CLI dpo-train 2nd-hop fork C: adapter_model.safetensors mismatch"
+    );
+    assert_eq!(
+        std::fs::read(dpo_out.join(OPTIMIZER_STATE_FILE)).unwrap(),
+        std::fs::read(dpo_hop_c.join(OPTIMIZER_STATE_FILE)).unwrap(),
+        "CLI dpo-train 2nd-hop fork C: optimizer_state.safetensors mismatch"
+    );
 }
 
 #[test]
@@ -456,6 +504,60 @@ fn t8_keep_last_pruning_symlink_refusal_no_double_save_schema_and_cli_matrix() {
     .unwrap_err();
     assert!(lerr.to_string().contains("unsafe file or symlink"), "{lerr}");
 
+    // 3b. Non-monotonic rerun retention (`{4, 6}` + commit `2` with `K=2`): protects `2` so `latest.json`
+    //     remains valid, prunes lowest unprotected step (`4`), and retains `{2, 6}`.
+    let nm_out = tmp.join("non_monotonic_out");
+    let nm_ckpts = nm_out.join(CHECKPOINTS_DIR);
+    for existing in [4u64, 6u64] {
+        std::fs::create_dir_all(nm_ckpts.join(step_dir_name(existing))).unwrap();
+    }
+    let nm_res = save_periodic_checkpoint(&nm_out, 2, 8, Some(2), &[], |staged| {
+        for f in [WEIGHTS_FILE, CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE] {
+            std::fs::copy(prune_out.join(f), staged.join(f)).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(nm_res.pruned_steps, vec![4], "expected step 4 pruned on non-monotonic commit");
+    assert!(nm_ckpts.join("step-000002").is_dir(), "protected step 2 must remain");
+    assert!(!nm_ckpts.join("step-000004").exists(), "step 4 must be pruned");
+    assert!(nm_ckpts.join("step-000006").is_dir(), "step 6 must remain");
+    let nm_latest = read_latest_checkpoint(&nm_out).unwrap();
+    assert_eq!(nm_latest.completed_steps, 2);
+    assert_eq!(nm_latest.path, "checkpoints/step-000002");
+    assert!(nm_out.join(&nm_latest.path).is_dir(), "latest.json target must exist");
+
+    // 3c. Hardening checks: staging-specific missing-file error, single-component filename checks,
+    //     and strict `LatestCheckpoint::from_json` validation.
+    let miss_err = save_periodic_checkpoint(&tmp.join("miss_staged"), 2, 6, None, &[], |_| Ok(())).unwrap_err();
+    assert!(
+        miss_err.to_string().contains("staged periodic dir") && !miss_err.to_string().contains("--resume: missing"),
+        "expected staging-specific missing-file error, got: {miss_err}"
+    );
+    let bad_extra = save_periodic_checkpoint(&tmp.join("bad_extra"), 2, 6, None, &["../escape"], |_| Ok(())).unwrap_err();
+    assert!(bad_extra.to_string().contains("single path component"), "{bad_extra}");
+    let bad_atomic = rustymetal::lora::checkpoint::write_atomic_file_checked(
+        &tmp.join("bad_atomic"),
+        "sub/file.json",
+        b"{}",
+    )
+    .unwrap_err();
+    assert!(bad_atomic.to_string().contains("single path component"), "{bad_atomic}");
+    let latest_json = LatestCheckpoint {
+        completed_steps: 2,
+        total_steps: 6,
+        path: "checkpoints/step-000002".into(),
+        save_reason: SaveReason::PeriodicStep,
+    }
+    .to_json();
+    let bad_steps = latest_json.replace("\"completed_steps\": 2", "\"completed_steps\": 9");
+    assert!(LatestCheckpoint::from_json(&json::parse(&bad_steps).unwrap()).unwrap_err().to_string().contains("exceeds total_steps"));
+    let bad_path = latest_json.replace("\"checkpoints/step-000002\"", "\"\"");
+    assert!(LatestCheckpoint::from_json(&json::parse(&bad_path).unwrap()).unwrap_err().to_string().contains("must not be empty"));
+    let bad_latest_reason = latest_json.replace("\"periodic_step\"", "\"bogus\"");
+    let blr_err = LatestCheckpoint::from_json(&json::parse(&bad_latest_reason).unwrap()).unwrap_err().to_string();
+    assert!(blr_err.contains("latest.json: invalid save_reason"), "{blr_err}");
+
     // 4. Deterministic no-double-save with `yield_ctl`: pre-created yield file + `--save-every 1`
     //    guarantees step 1 is BOTH a periodic boundary AND yield boundary -> yield wins, zero
     //    `step-000001` created, `<out>/` + `latest.json` record step 1 (`cooperative_yield`).
@@ -536,6 +638,48 @@ fn t8_keep_last_pruning_symlink_refusal_no_double_save_schema_and_cli_matrix() {
         assert_eq!(st.save_reason, Some(expected));
         assert_eq!(st.checkpoint_id, parsed_orig.checkpoint_id);
     }
+
+    // Live `checkpoint_id` recomputation across two `SaveReason`s + full resume-validator load
+    // (`LoraTrainer::from_checkpoint`) of a legacy snapshot missing `optimizer_kind` & `save_reason`.
+    let examples = make_examples(3);
+    let ds_sha = dataset_sha256(&examples, true, false, 0, ChatDelimiters::raw());
+    let sched = LrSchedule::new(LrScheduleKind::Constant, 1e-3, 0.0, 0, 6).unwrap();
+    let mut m_live = build_model(ModelKind::DenseBf16, Device::Cpu, 101);
+    let (bm_sha, tok_sha) = in_memory_model_sha256(&m_live).unwrap();
+    LoraAdapter::new(&m_live, base_lora_cfg(19, 0.0)).unwrap().install_into(&mut m_live).unwrap();
+    let mut tr_live = LoraTrainer::new(&m_live, sched.max_lr, 0.0).unwrap();
+    let mut next_live = 0usize;
+    run_steps(&mut m_live, &mut tr_live, sched, &examples, 1, 1, 0, 0, 2, &mut next_live);
+    let meta_live = make_meta((&bm_sha, &tok_sha, &ds_sha), next_live, examples.len(), 1, 1, sched);
+    let live_dir_a = tmp.join("live_reason_periodic");
+    let live_dir_b = tmp.join("live_reason_completed");
+    tr_live
+        .save_checkpoint_with_reason(&live_dir_a, &m_live, &meta_live, Some(SaveReason::PeriodicStep))
+        .unwrap();
+    tr_live
+        .save_checkpoint_with_reason(&live_dir_b, &m_live, &meta_live, Some(SaveReason::Completed))
+        .unwrap();
+    let st_a = peek_trainer_state(&live_dir_a, false).unwrap();
+    let st_b = peek_trainer_state(&live_dir_b, false).unwrap();
+    assert_eq!(st_a.save_reason, Some(SaveReason::PeriodicStep));
+    assert_eq!(st_b.save_reason, Some(SaveReason::Completed));
+    assert_eq!(st_a.checkpoint_id, st_b.checkpoint_id, "save_reason must not change live checkpoint_id");
+
+    // Strip `optimizer_kind` and `save_reason` from `live_dir_a` and verify full `from_checkpoint`!
+    let raw_a = std::fs::read_to_string(live_dir_a.join(TRAINER_STATE_FILE)).unwrap();
+    let stripped_a: String = raw_a
+        .lines()
+        .filter(|l| !l.contains("\"optimizer_kind\":") && !l.contains("\"save_reason\":"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(live_dir_a.join(TRAINER_STATE_FILE), format!("{stripped_a}\n")).unwrap();
+    let mut m_legacy = build_model(ModelKind::DenseBf16, Device::Cpu, 101);
+    let expect_live = ResumeExpectations::new(bm_sha, tok_sha, ds_sha, examples.len());
+    let loaded_legacy = LoraTrainer::from_checkpoint(&live_dir_a, &mut m_legacy, &expect_live).unwrap();
+    assert_eq!(loaded_legacy.completed_steps, 2);
+    assert_eq!(loaded_legacy.state.optimizer_kind, OPTIMIZER_KIND_ADAMW);
+    assert_eq!(loaded_legacy.state.save_reason, None);
+    assert_eq!(loaded_legacy.state.checkpoint_id, st_a.checkpoint_id);
 
     // Unknown `optimizer_kind` and invalid `save_reason` fail closed with Error::Format.
     let bad_opt = state_text.replace("\"optimizer_kind\": \"adamw\"", "\"optimizer_kind\": \"riemannion\"");

@@ -398,3 +398,86 @@ fn lora_train_cli_wsp_patch_resume_parity_refusals_and_init_adapter() {
     assert!(!split_out.join(OPTIMIZER_STATE_FILE).exists());
     assert!(!split_out.join(TRAINER_STATE_FILE).exists());
 }
+
+#[test]
+fn cli_matrix_periodic_checkpoint_preload_refusals() {
+    let work = TmpPath::dir("cli_periodic_preload", "root");
+    let victim = work.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    let victim_file = victim.join("target.txt");
+    std::fs::write(&victim_file, b"keep").unwrap();
+
+    // 1. Flag validation matrix (`exit 2`, zero weights loaded) across space and `=` forms.
+    let fresh_out = work.join("nonexistent_out");
+    let fresh_s = fresh_out.to_str().unwrap();
+    let fresh_eq = format!("--out={fresh_s}");
+    for cmd in ["lora-train", "dpo-train"] {
+        for (flags, needle) in [
+            (vec!["--save-every", "0", "--out", fresh_s], "invalid argument: --save-every must be >= 1"),
+            (vec!["--save-every=0", &fresh_eq], "invalid argument: --save-every must be >= 1"),
+            (vec!["--keep-last-checkpoints", "0", "--out", fresh_s], "invalid argument: --keep-last-checkpoints must be >= 1"),
+            (vec!["--keep-last-checkpoints=0", &fresh_eq], "invalid argument: --keep-last-checkpoints must be >= 1"),
+            (vec!["--save-every=2", "--keep-last-checkpoints=0", &fresh_eq], "invalid argument: --keep-last-checkpoints must be >= 1"),
+            (vec!["--keep-last-checkpoints", "2", "--out", fresh_s], "invalid argument: --keep-last-checkpoints requires --save-every"),
+            (vec!["--keep-last-checkpoints=2", &fresh_eq], "invalid argument: --keep-last-checkpoints requires --save-every"),
+        ] {
+            let mut args = vec![cmd];
+            args.extend(flags);
+            args.push(MISSING);
+            let (code, _, err) = run_code(&args);
+            assert_eq!(code, Some(2), "{args:?}: expected exit 2, got {code:?}: {err}");
+            assert!(err.contains(needle), "{args:?}: expected {needle:?} in {err:?}");
+        }
+    }
+
+    // 2. Destination safety pre-load refusals (`exit 2` before loading `MISSING`):
+    //    symlink/non-dir at `<out>`, symlink/non-dir at `<out>/checkpoints`,
+    //    and symlink/dir at `<out>/checkpoints/latest.json`.
+    let out_sym = work.join("out_sym");
+    std::os::unix::fs::symlink(&victim, &out_sym).unwrap();
+    let out_file = work.join("out_file");
+    std::fs::write(&out_file, b"not-a-dir").unwrap();
+
+    let ckpt_sym_out = work.join("ckpt_sym_out");
+    std::fs::create_dir_all(&ckpt_sym_out).unwrap();
+    std::os::unix::fs::symlink(&victim, ckpt_sym_out.join("checkpoints")).unwrap();
+
+    let ckpt_file_out = work.join("ckpt_file_out");
+    std::fs::create_dir_all(&ckpt_file_out).unwrap();
+    std::fs::write(ckpt_file_out.join("checkpoints"), b"not-a-dir").unwrap();
+
+    let latest_sym_out = work.join("latest_sym_out");
+    std::fs::create_dir_all(latest_sym_out.join("checkpoints")).unwrap();
+    std::os::unix::fs::symlink(&victim_file, latest_sym_out.join("checkpoints").join("latest.json")).unwrap();
+
+    let latest_dir_out = work.join("latest_dir_out");
+    std::fs::create_dir_all(latest_dir_out.join("checkpoints").join("latest.json")).unwrap();
+
+    let dest_cases: &[(&std::path::Path, &str)] = &[
+        (&out_sym, "unsafe directory or symlink"),
+        (&out_file, "unsafe directory or symlink"),
+        (&ckpt_sym_out, "unsafe directory or symlink"),
+        (&ckpt_file_out, "unsafe directory or symlink"),
+        (&latest_sym_out, "unsafe file or symlink"),
+        (&latest_dir_out, "unsafe file or symlink"),
+    ];
+    for cmd in ["lora-train", "dpo-train"] {
+        for &(bad_out, needle) in dest_cases {
+            let bs = bad_out.to_str().unwrap();
+            let bs_eq = format!("--out={bs}");
+            for args in [
+                vec![cmd, "--save-every", "2", "--out", bs, MISSING],
+                vec![cmd, "--save-every=2", &bs_eq, MISSING],
+            ] {
+                let (code, _, err) = run_code(&args);
+                assert_eq!(code, Some(2), "{args:?}: expected exit 2, got {code:?}: {err}");
+                assert!(err.contains(needle), "{args:?}: expected {needle:?} in {err:?}");
+            }
+        }
+        // Read-only guarantee: nonexistent `--out` with valid `--save-every` must NOT be created pre-load.
+        let untouched = work.join(format!("untouched_{cmd}"));
+        let (code, _, _) = run_code(&[cmd, "--save-every=2", "--out", untouched.to_str().unwrap(), MISSING]);
+        assert_ne!(code, Some(0));
+        assert!(!untouched.exists(), "{cmd} pre-load check must not create nonexistent --out");
+    }
+}

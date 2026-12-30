@@ -2,12 +2,13 @@
 //! and `--keep-last-checkpoints` pruning (`docs/FP_CONTRACT_LORA_RESUME.md`).
 
 use super::fs::{
-    MAX_JSON_BYTES, check_required_files, ensure_safe_existing_dir, ensure_safe_output_dir,
-    io_err, read_capped_regular_file, same_file, sync_dir, unsafe_dir, unsafe_file,
-    write_atomic_file_checked,
+    MAX_JSON_BYTES, ensure_safe_existing_dir, ensure_safe_output_dir, io_err,
+    read_capped_regular_file, same_file, sync_dir, unsafe_dir, unsafe_file,
+    validate_single_filename, write_atomic_file_checked,
 };
 use super::schema::SaveReason;
 use crate::json::{self, Json};
+use crate::lora::{CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
 use crate::{Error, Result};
 use kernels::metal::sys::{ERRNO_ELOOP, O_NOFOLLOW};
 use std::fs::{File, OpenOptions};
@@ -50,6 +51,57 @@ impl PeriodicCheckpointConfig {
             return Err(Error::InvalidArgument("--keep-last-checkpoints requires --save-every".into()));
         }
         Ok(())
+    }
+
+    /// Read-only pre-load destination safety check (never creates directories).
+    /// If `out_dir`, `out_dir/checkpoints`, or `out_dir/checkpoints/latest.json` already exists,
+    /// verifies non-symlink and expected directory/file type, failing closed with
+    /// [`Error::InvalidArgument`].
+    pub fn validate_destination_preload(out_dir: &Path) -> Result<()> {
+        match std::fs::symlink_metadata(out_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(Error::InvalidArgument(format!(
+                    "lora checkpoint: REFUSED: unsafe directory or symlink at '{}': {e}",
+                    out_dir.display()
+                )));
+            }
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(unsafe_dir(out_dir));
+                }
+            }
+        }
+        let checkpoints_dir = out_dir.join(CHECKPOINTS_DIR);
+        match std::fs::symlink_metadata(&checkpoints_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(Error::InvalidArgument(format!(
+                    "lora checkpoint: REFUSED: unsafe directory or symlink at '{}': {e}",
+                    checkpoints_dir.display()
+                )));
+            }
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(unsafe_dir(&checkpoints_dir));
+                }
+            }
+        }
+        let latest_path = checkpoints_dir.join(LATEST_CHECKPOINT_FILE);
+        match std::fs::symlink_metadata(&latest_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::InvalidArgument(format!(
+                "lora checkpoint: REFUSED: unsafe file or symlink at '{}': {e}",
+                latest_path.display()
+            ))),
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_file() {
+                    Err(unsafe_file(&latest_path))
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     /// Returns `true` when a periodic snapshot should fire at `completed_steps` (`< end_step`).
@@ -152,16 +204,25 @@ impl LatestCheckpoint {
             .get("total_steps")
             .and_then(Json::as_u64)
             .ok_or_else(|| Error::Format("latest.json: field 'total_steps' must be a non-negative integer".into()))?;
+        if completed_steps > total_steps {
+            return Err(Error::Format(format!(
+                "latest.json: completed_steps ({completed_steps}) exceeds total_steps ({total_steps})"
+            )));
+        }
         let path = j
             .get("path")
             .and_then(Json::as_str)
             .map(str::to_string)
             .ok_or_else(|| Error::Format("latest.json: field 'path' must be a string".into()))?;
+        if path.is_empty() {
+            return Err(Error::Format("latest.json: field 'path' must not be empty".into()));
+        }
         let reason_str = j
             .get("save_reason")
             .and_then(Json::as_str)
             .ok_or_else(|| Error::Format("latest.json: field 'save_reason' must be a string".into()))?;
-        let save_reason = SaveReason::parse(reason_str)?;
+        let save_reason = SaveReason::parse(reason_str)
+            .map_err(|_| Error::Format(format!("latest.json: invalid save_reason {reason_str:?}")))?;
         Ok(LatestCheckpoint { completed_steps, total_steps, path, save_reason })
     }
 }
@@ -170,7 +231,11 @@ impl LatestCheckpoint {
 pub fn write_latest_checkpoint(out_dir: &Path, latest: &LatestCheckpoint) -> Result<()> {
     ensure_safe_output_dir(out_dir)?;
     let checkpoints_dir = out_dir.join(CHECKPOINTS_DIR);
+    let existed = std::fs::symlink_metadata(&checkpoints_dir).is_ok();
     ensure_safe_output_dir(&checkpoints_dir)?;
+    if !existed {
+        sync_dir(out_dir)?;
+    }
     write_atomic_file_checked(&checkpoints_dir, LATEST_CHECKPOINT_FILE, latest.to_json().as_bytes())
 }
 
@@ -332,20 +397,39 @@ where
     if keep_last == Some(0) {
         return Err(Error::InvalidArgument("--keep-last-checkpoints must be >= 1".into()));
     }
+    for &extra in extra_required_files {
+        validate_single_filename(extra)?;
+    }
     ensure_safe_output_dir(out_dir)?;
     let checkpoints_dir = out_dir.join(CHECKPOINTS_DIR);
+    let checkpoints_existed = std::fs::symlink_metadata(&checkpoints_dir).is_ok();
     ensure_safe_output_dir(&checkpoints_dir)?;
+    if !checkpoints_existed {
+        sync_dir(out_dir)?;
+    }
 
     let mut staged = StagedDirGuard::create(&checkpoints_dir, completed_steps)?;
     write_into_staged(staged.path())?;
 
     // Verify all 4 base checkpoint files + any extra files (e.g. dpo_ref_meta.json) are real files.
-    check_required_files(staged.path())?;
-    for &extra in extra_required_files {
-        let p = staged.path().join(extra);
-        let md = std::fs::symlink_metadata(&p).map_err(|e| io_err(&p, e))?;
-        if md.file_type().is_symlink() || !md.is_file() {
-            return Err(unsafe_file(&p));
+    for file in [TRAINER_STATE_FILE, OPTIMIZER_STATE_FILE, CONFIG_FILE, WEIGHTS_FILE]
+        .into_iter()
+        .chain(extra_required_files.iter().copied())
+    {
+        let p = staged.path().join(file);
+        match std::fs::symlink_metadata(&p) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_file() {
+                    return Err(unsafe_file(&p));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::Io(format!(
+                    "lora checkpoint: staged periodic dir '{}' missing required file '{file}'",
+                    staged.path().display()
+                )));
+            }
+            Err(e) => return Err(io_err(&p, e)),
         }
     }
     staged.dir_fd.sync_all().map_err(|e| io_err(staged.path(), e))?;
@@ -400,7 +484,7 @@ where
             staged.committed = true;
             sync_dir(&checkpoints_dir)?;
             let old_md = std::fs::symlink_metadata(&old_dir).map_err(|e| io_err(&old_dir, e))?;
-            if old_md.file_type().is_symlink() || !old_md.is_dir() {
+            if old_md.file_type().is_symlink() || !old_md.is_dir() || !same_file(&md, &old_md) {
                 return Err(unsafe_dir(&old_dir));
             }
             std::fs::remove_dir_all(&old_dir).map_err(|e| io_err(&old_dir, e))?;

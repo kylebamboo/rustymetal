@@ -179,29 +179,48 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
   - For `dpo-train --resume` with `pi_ref = "init_adapter"` (`dpo_ref_meta.json`), `--no-ref-cache`,
     `--rewrite-ref-logprobs`, corrupt/unknown `dpo_ref_meta.json`, and cache misses all fail closed
     (`exit 2`, never recomputing `AttachedInitAdapter` from mid-training step-`k` weights).
-  - For `lora-train --resume` with `--loop-depth-eval-jsonl`, `LoopDepthGuard` reloads the step-0
-    baseline from `loop_depth_history.jsonl` (checking `--out`, then `--resume` when
-    `--out != --resume`) only when `--resume` is set, failing closed (`exit 2`) on malformed
-    history or pass-count mismatch.
+  - For `lora-train --resume` with `--loop-depth-eval-jsonl`, `LoopDepthGuard` persists exact
+    `f32::to_bits()` baseline NLLs (`"ref_nlls_bits"` alongside `"ref_nlls"`) atomically in
+    `<out>/loop_depth_ref.json` (and additively in `loop_depth_history.jsonl`) before publishing
+    any checkpoint. On `--resume` without `--loop-depth-ref`, it searches `loop_depth_ref.json`
+    then `loop_depth_history.jsonl` (preferring `"ref_nlls_bits"` with legacy `"ref_nlls"`
+    fallback) across (1) `--out`, (2) `--resume`, and (3) `<root>` when `--resume` is
+    `<root>/checkpoints/step-DDDDDD`. If `start_step > 0` and no baseline is found, it fails
+    closed (`exit 2`, instructing the caller to pass `--loop-depth-ref <k1,k2,...>`) rather than
+    silently rebasing at the first post-resume probe.
 - **In-process periodic checkpointing (`--save-every N`, `--keep-last-checkpoints K`):**
   - Pre-load fail-closed `exit 2` validation in both `lora-train` and `dpo-train`:
     `--save-every 0` (`invalid argument: --save-every must be >= 1`), `--keep-last-checkpoints 0`
-    (`invalid argument: --keep-last-checkpoints must be >= 1`), and `--keep-last-checkpoints K`
-    without `--save-every` (`invalid argument: --keep-last-checkpoints requires --save-every`).
-    Auto-implies `--save-trainer-state` (`save_trainer_state |= save_every.is_some()`).
+    (`invalid argument: --keep-last-checkpoints must be >= 1`), `--keep-last-checkpoints K`
+    without `--save-every` (`invalid argument: --keep-last-checkpoints requires --save-every`),
+    and read-only `PeriodicCheckpointConfig::validate_destination_preload(&out)` (when periodic
+    is enabled and not `--preflight-only`, verifying non-symlink & expected dir/file type for any
+    already-existing `<out>`, `<out>/checkpoints`, and `<out>/checkpoints/latest.json` before
+    loading weights). Auto-implies `--save-trainer-state` (`save_trainer_state |= save_every.is_some()`).
   - Periodic snapshots fire strictly at completed optimizer step boundaries when
     `completed_steps % N == 0 && completed_steps < end_step` and neither `LoopDepthGuard` nor
     `YieldController` already saved/yielded at `completed_steps` (zero double-saves, zero base
     model reloads).
   - Crash-safe directory staging (`lora/checkpoint/periodic.rs`): stages all 4 files (5 on DPO
-    with `dpo_ref_meta.json`) inside `<out>/checkpoints/.tmp-step-{completed_steps:06}-{pid}-{seq}/`,
-    `sync_all()`s every file and the staged directory, verifies `(dev, ino)` & no-symlink safety,
-    atomically renames into `<out>/checkpoints/step-{completed_steps:06}/` (moving any pre-existing
-    same-step dir to `.old-step-...` first and removing `.old-...` only after `<out>/checkpoints/`
-    `sync_all()`), atomically updates `<out>/checkpoints/latest.json` via `crate::json`, and ONLY
-    THEN prunes oldest canonical `step-DDDDDD` directories beyond `--keep-last-checkpoints K`
-    (refusing symlinks fail-closed). Exit/yield/completion saves write cleanly to `<out>/` and
-    atomically update `<out>/checkpoints/latest.json` when `--save-every` is active.
+    when ref caching is active, including `dpo_ref_meta.json`) inside
+    `<out>/checkpoints/.tmp-step-{completed_steps:06}-{pid}-{seq}/`, `sync_all()`s every file and
+    the staged directory, verifies `(dev, ino)` & no-symlink safety, atomically renames into
+    `<out>/checkpoints/step-{completed_steps:06}/` (moving any pre-existing same-step dir to
+    `.old-step-...` first, syncing `<out>/checkpoints/`, verifying `(dev, ino)` before removing
+    `.old-...`, and syncing `<out>` once when `checkpoints/` is newly created), atomically updates
+    `<out>/checkpoints/latest.json` via `crate::json`, and ONLY THEN prunes canonical `step-DDDDDD`
+    directories beyond `--keep-last-checkpoints K` (refusing symlinks fail-closed).
+  - **Retention / non-monotonic rerun rule:** `prune_old_checkpoints` always protects the newly
+    committed `protected_step` so `latest.json` remains valid and prunes lowest canonical step
+    numbers first (e.g. if `<out>/checkpoints/` already holds `{step-000004, step-000006}` and a
+    rerun commits `step-000002` with `K = 2`, step `2` is protected, step `4` is pruned, and
+    `{step-000002, step-000006}` remain). Exit/yield/completion saves write cleanly to `<out>/`
+    and atomically update `<out>/checkpoints/latest.json` when `--save-every` is active.
+  - **Multi-hop anchored DPO forks:** Whenever `dpo-train` loads a validated `RefPolicyMode::AttachedInitAdapter`
+    reference cache from outside `<out>` (inherited auto-cache or explicit `--cache-ref-logprobs`)
+    and `save_trainer_state` is true, it atomically persists that validated cache once to
+    `<out>/ref_nlls_<data>_<ref>.safetensors` (zero recompute) before publishing any periodic or
+    root checkpoint so second-generation forks (`A -> B -> C`) remain self-contained.
   - Resuming independently from any periodic snapshot `step-DDDDDD` to `total_steps` is `0-ULP`
     bit-identical (`to_bits()`) to an uninterrupted run on final loss, `adapter_model.safetensors`,
     `optimizer_state.safetensors`, `lr`, and `next_example_idx`.
@@ -231,13 +250,18 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     fail-closed `pi_ref = "init_adapter"` resume guards), clean HF-checkpoint yield (`exit 75` +
     `config.json`) on `full-train`, plus `LoopDepthGuard` step-0 baseline reload from
     `loop_depth_history.jsonl`.
-  - T8 (`periodic.rs`): `0-ULP` (`to_bits()`) fork-equivalence (`0 -> 6` with `--save-every 2`
-    producing `step-000002`, `step-000004`, and final `<out>`; independent resumes from
-    `step-000002 -> 6` and `step-000004 -> 6` for both `lora-train` and `dpo-train` incl.
-    `dpo_ref_meta.json`), crash-safety (pre-existing `step-000002` preserved intact when sibling
-    `.tmp-*` fails), `--keep-last-checkpoints` pruning + symlink refusal, no-double-save with
-    `yield_ctl` / `depth_guard`, `optimizer_kind` / `save_reason` schema compatibility & fail-closed
-    validation, and CLI `exit 2` validation.
+  - T8 (`periodic.rs` & `periodic_forks.rs`): `0-ULP` (`to_bits()`) fork-equivalence (`0 -> 6`
+    with `--save-every 2` producing `step-000002`, `step-000004`, and final `<out>`; independent
+    resumes from `step-000002 -> 6` and `step-000004 -> 6` for both in-process and CLI
+    `lora-train` and `dpo-train` incl. direct DPO loss/LR `to_bits()`, `next_example_idx`,
+    `dpo_ref_meta.json`, and 2-hop anchored DPO `A -> B -> C` zero-recompute cache persistence),
+    non-coincident `LoopDepthGuard` cadence + 2-hop `loop_depth_ref.json` exact `ref_nlls_bits`
+    preservation + abort parity + missing-baseline fail-closed `exit 2`, crash-safety
+    (pre-existing `step-000002` preserved intact when sibling `.tmp-*` fails), `--keep-last-checkpoints`
+    pruning (incl. non-monotonic `{4, 6}` + commit `2`, `K=2` -> `{2, 6}`) + symlink refusal,
+    no-double-save with `yield_ctl` / `depth_guard`, live `checkpoint_id` invariance across
+    `SaveReason`s + legacy full resume-validator load, `latest.json`/filename hardening, and CLI
+    pre-load `exit 2` validation (`cli_suite::lora_resume::cli_matrix_periodic_checkpoint_preload_refusals`).
 - `crates/rustymetal/tests/cli_suite/` (`lora_resume.rs`): pre-load CLI flag refusals +
   end-to-end `lora-train` `2x2` vs `1x4` CLI parity, `--wsp-patch` split/resume/refusal/warm-start
   lifecycle, and sidecar lifecycle.

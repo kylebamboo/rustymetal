@@ -3,6 +3,9 @@
 //! `--loop-depth-min-final-gain`) and deterministic `--loop-aux-exit-weight` setup hook.
 
 use rustymetal::json::{self, Json};
+use rustymetal::lora::checkpoint::{
+    CHECKPOINTS_DIR, parse_canonical_step_dir, write_atomic_file_checked,
+};
 use rustymetal::lora::{LoraTrainer, validate_loop_aux_exit_weight};
 use rustymetal::nn::{LlamaModel, inkling2_loop_depth_nlls};
 use rustymetal::{Error, Result};
@@ -16,6 +19,8 @@ pub const DEFAULT_LOOP_DEPTH_MAX_DRIFT: f32 = 0.025;
 pub const DEFAULT_LOOP_DEPTH_MIN_FINAL_GAIN: f32 = 0.38;
 /// JSONL log recording every evaluated `(step, nlls, passed)` tuple under `<out_dir>`.
 pub const LOOP_DEPTH_HISTORY_FILE: &str = "loop_depth_history.jsonl";
+/// Atomic JSON baseline snapshot preserving exact `f32::to_bits()` reference NLLs across forks.
+pub const LOOP_DEPTH_REF_FILE: &str = "loop_depth_ref.json";
 /// JSON diagnostic written atomically under `<out_dir>` when a gate violation aborts training.
 pub const LOOP_DEPTH_ABORT_FILE: &str = "loop_depth_abort.json";
 
@@ -113,6 +118,7 @@ impl LoopDepthGuard {
         model: &LlamaModel,
         out_dir: &Path,
         resume_dir: Option<&Path>,
+        start_step: usize,
     ) -> Result<Option<Self>> {
         if !cfg.is_enabled() { return Ok(None); }
         let spans = model.looped_layer_spans();
@@ -126,11 +132,34 @@ impl LoopDepthGuard {
         let ref_nlls = if let Some(r) = &cfg.ref_nlls {
             Some(r.clone())
         } else if let Some(rdir) = resume_dir {
-            match load_baseline_from_history(out_dir, num_passes)? {
-                Some(b) => Some(b),
-                None if rdir != out_dir => load_baseline_from_history(rdir, num_passes)?,
-                None => None,
+            let mut search_dirs: Vec<&Path> = vec![out_dir];
+            if rdir != out_dir {
+                search_dirs.push(rdir);
             }
+            if let Some(root) = periodic_parent_root(rdir)
+                && !search_dirs.contains(&root)
+            {
+                search_dirs.push(root);
+            }
+            let mut found = None;
+            for &dir in &search_dirs {
+                if let Some(b) = load_baseline_from_ref_file(dir, num_passes)? {
+                    found = Some(b);
+                    break;
+                }
+                if let Some(b) = load_baseline_from_history(dir, num_passes)? {
+                    found = Some(b);
+                    break;
+                }
+            }
+            if found.is_none() && start_step > 0 {
+                let searched: Vec<String> = search_dirs.iter().map(|d| d.display().to_string()).collect();
+                return Err(Error::InvalidArgument(format!(
+                    "lora-train: --resume at step {start_step} with --loop-depth-eval-jsonl requires a saved baseline in {LOOP_DEPTH_REF_FILE} or {LOOP_DEPTH_HISTORY_FILE} (searched {}); pass --loop-depth-ref <k1,k2,...>",
+                    searched.join(", ")
+                )));
+            }
+            found
         } else {
             None
         };
@@ -138,6 +167,24 @@ impl LoopDepthGuard {
             eval_every: cfg.eval_every.unwrap_or(1), max_drift: cfg.max_drift,
             min_final_gain: cfg.min_final_gain, num_passes, ref_nlls, out_dir: out_dir.to_path_buf(),
         }))
+    }
+
+    /// Atomically persist the active baseline (`ref_nlls` + exact `ref_nlls_bits`) to
+    /// `<out_dir>/loop_depth_ref.json` so multi-hop forks remain self-contained without adding
+    /// synthetic lines to `loop_depth_history.jsonl`.
+    pub fn persist_baseline(&self) -> Result<()> {
+        let Some(ref_nlls) = &self.ref_nlls else {
+            return Ok(());
+        };
+        if !ref_nlls.iter().all(|v| v.is_finite()) {
+            return Ok(());
+        }
+        let body = format!(
+            "{{\"ref_nlls\":{},\"ref_nlls_bits\":{}}}\n",
+            fmt_f32_array(ref_nlls),
+            fmt_u32_array(ref_nlls),
+        );
+        write_atomic_file_checked(&self.out_dir, LOOP_DEPTH_REF_FILE, body.as_bytes())
     }
 
     pub fn should_eval(&self, completed_steps: usize) -> bool {
@@ -157,10 +204,14 @@ impl LoopDepthGuard {
         if cur.len() != p {
             return Err(Error::Internal(format!("loop-depth guard expected {p} depths, got {}", cur.len())));
         }
+        let newly_established = self.ref_nlls.is_none();
         let ref_nlls = match &self.ref_nlls {
             Some(r) => r.clone(),
             None => { self.ref_nlls = Some(cur.clone()); cur.clone() }
         };
+        if newly_established || step == 0 {
+            self.persist_baseline()?;
+        }
         let mut reasons = Vec::new();
         if let Some((i, &v)) = cur.iter().enumerate().find(|(_, v)| !v.is_finite()) {
             reasons.push(format!("non-finite NLL at pass {}: {v}", i + 1));
@@ -298,18 +349,48 @@ pub fn configure_aux_exit(model: &LlamaModel, trainer: &mut LoraTrainer, weight:
     Ok(passes)
 }
 
-fn load_baseline_from_history(dir: &Path, expected_passes: usize) -> Result<Option<Vec<f32>>> {
-    let path = dir.join(LOOP_DEPTH_HISTORY_FILE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Error::InvalidArgument(format!("lora-train: failed to read {}: {e}", path.display()))),
-    };
-    let Some(first) = text.lines().find(|l| !l.trim().is_empty()) else {
-        return Err(Error::InvalidArgument(format!("lora-train: malformed {}: file is empty", path.display())));
-    };
-    let j = json::parse(first)
-        .map_err(|e| Error::InvalidArgument(format!("lora-train: malformed {}: {e}", path.display())))?;
+fn periodic_parent_root(dir: &Path) -> Option<&Path> {
+    let name = dir.file_name()?.to_str()?;
+    parse_canonical_step_dir(name)?;
+    let parent = dir.parent()?;
+    if parent.file_name().and_then(|n| n.to_str()) == Some(CHECKPOINTS_DIR) {
+        parent.parent()
+    } else {
+        None
+    }
+}
+
+fn parse_ref_nlls_from_json(j: &Json, path: &Path, expected_passes: usize) -> Result<Vec<f32>> {
+    if let Some(bits_val) = j.get("ref_nlls_bits") {
+        let arr = bits_val.as_array().ok_or_else(|| {
+            Error::InvalidArgument(format!("lora-train: malformed {}: \"ref_nlls_bits\" must be an array", path.display()))
+        })?;
+        if arr.len() != expected_passes {
+            return Err(Error::InvalidArgument(format!(
+                "lora-train: {} ref_nlls_bits has {} entries, expected {expected_passes}",
+                path.display(),
+                arr.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(expected_passes);
+        for v in arr {
+            let Some(bits) = v.as_u64().and_then(|u| u32::try_from(u).ok()) else {
+                return Err(Error::InvalidArgument(format!(
+                    "lora-train: malformed {}: non-u32 entry in \"ref_nlls_bits\"",
+                    path.display()
+                )));
+            };
+            let f = f32::from_bits(bits);
+            if !f.is_finite() {
+                return Err(Error::InvalidArgument(format!(
+                    "lora-train: malformed {}: non-finite entry in \"ref_nlls_bits\"",
+                    path.display()
+                )));
+            }
+            out.push(f);
+        }
+        return Ok(out);
+    }
     let arr = j.get("ref_nlls").and_then(Json::as_array).ok_or_else(|| {
         Error::InvalidArgument(format!("lora-train: malformed {}: missing array \"ref_nlls\"", path.display()))
     })?;
@@ -337,11 +418,43 @@ fn load_baseline_from_history(dir: &Path, expected_passes: usize) -> Result<Opti
         }
         out.push(f);
     }
-    Ok(Some(out))
+    Ok(out)
+}
+
+fn load_baseline_from_ref_file(dir: &Path, expected_passes: usize) -> Result<Option<Vec<f32>>> {
+    let path = dir.join(LOOP_DEPTH_REF_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::InvalidArgument(format!("lora-train: failed to read {}: {e}", path.display()))),
+    };
+    let j = json::parse(&text)
+        .map_err(|e| Error::InvalidArgument(format!("lora-train: malformed {}: {e}", path.display())))?;
+    parse_ref_nlls_from_json(&j, &path, expected_passes).map(Some)
+}
+
+fn load_baseline_from_history(dir: &Path, expected_passes: usize) -> Result<Option<Vec<f32>>> {
+    let path = dir.join(LOOP_DEPTH_HISTORY_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::InvalidArgument(format!("lora-train: failed to read {}: {e}", path.display()))),
+    };
+    let Some(first) = text.lines().find(|l| !l.trim().is_empty()) else {
+        return Err(Error::InvalidArgument(format!("lora-train: malformed {}: file is empty", path.display())));
+    };
+    let j = json::parse(first)
+        .map_err(|e| Error::InvalidArgument(format!("lora-train: malformed {}: {e}", path.display())))?;
+    parse_ref_nlls_from_json(&j, &path, expected_passes).map(Some)
 }
 
 fn fmt_f32_array(vals: &[f32]) -> String {
     let parts: Vec<String> = vals.iter().map(|v| if v.is_finite() { format!("{v:.6}") } else { "null".into() }).collect();
+    format!("[{}]", parts.join(","))
+}
+
+fn fmt_u32_array(vals: &[f32]) -> String {
+    let parts: Vec<String> = vals.iter().map(|v| v.to_bits().to_string()).collect();
     format!("[{}]", parts.join(","))
 }
 
@@ -350,7 +463,7 @@ fn format_report_json(rep: &LoopDepthReport, max_drift: f32, min_final_gain: f32
     let d = if rep.max_early_drift.is_finite() { rep.max_early_drift } else { -1.0 };
     let g = if rep.final_gain.is_finite() { rep.final_gain } else { -1.0 };
     format!(
-        "{{\"step\":{},\"nlls\":{},\"ref_nlls\":{},\"max_early_drift\":{d:.6},\"max_drift\":{max_drift:.6},\"final_gain\":{g:.6},\"min_final_gain\":{min_final_gain:.6},\"new_inversions\":{},\"passed\":{},\"reasons\":[{}]}}",
-        rep.step, fmt_f32_array(&rep.nlls), fmt_f32_array(&rep.ref_nlls), rep.new_inversions, rep.passed, reasons.join(","),
+        "{{\"step\":{},\"nlls\":{},\"ref_nlls\":{},\"ref_nlls_bits\":{},\"max_early_drift\":{d:.6},\"max_drift\":{max_drift:.6},\"final_gain\":{g:.6},\"min_final_gain\":{min_final_gain:.6},\"new_inversions\":{},\"passed\":{},\"reasons\":[{}]}}",
+        rep.step, fmt_f32_array(&rep.nlls), fmt_f32_array(&rep.ref_nlls), fmt_u32_array(&rep.ref_nlls), rep.new_inversions, rep.passed, reasons.join(","),
     )
 }

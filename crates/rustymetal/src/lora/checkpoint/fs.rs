@@ -363,9 +363,21 @@ pub(super) fn commit_staged_files(dir: &Path, mut staged: Vec<StagedGuard>) -> R
     sync_dir(dir)
 }
 
+/// Verify `name` is a single normal filename component (no `/`, `\`, `.`, `..`, or empty string).
+pub(super) fn validate_single_filename(name: &str) -> Result<()> {
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) if !name.contains('/') && !name.contains('\\') => Ok(()),
+        _ => Err(Error::InvalidArgument(format!(
+            "lora checkpoint: filename must be a single path component, got {name:?}"
+        ))),
+    }
+}
+
 /// Atomically write `bytes` into `dir/filename` via `O_NOFOLLOW | create_new` staging, `(dev, ino)`
 /// ownership verification, `sync_all()`, atomic rename, and parent directory `sync_all()`.
 pub fn write_atomic_file_checked(dir: &Path, filename: &str, bytes: &[u8]) -> Result<()> {
+    validate_single_filename(filename)?;
     ensure_safe_output_dir(dir)?;
     let mut staged = StagedGuard::create(dir, filename)?;
     let _ = staged.write_bytes_and_sync(bytes)?;

@@ -465,6 +465,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         &model,
         Path::new(&out),
         resume.as_deref().map(Path::new),
+        start_step,
     )?;
     let probe_examples = if let Some(ref pf) = loop_depth_cfg.eval_jsonl {
         let (pe, _) = encode_dataset(&tok, &Some(pf.clone()), effective_raw, effective_no_eos)?;
@@ -534,17 +535,19 @@ pub(super) fn run(args: Args) -> Result<()> {
         dataset_len: examples.len(),
         schedule: sched,
     };
-    if let Some(guard) = depth_guard.as_mut()
-        && start_step == 0
-    {
-        memory.training("loop_depth_eval", 0, None);
-        let rep = guard.evaluate_with(0, || loop_guard::eval_inkling2_probe_set(&model, &probe_examples))?;
-        if !rep.passed {
-            let reason = rep.reasons.join("; ");
-            eprintln!("loop-depth guard aborted at step 0: {reason}");
-            return Err(Error::InvalidArgument(format!("loop-depth guard aborted at step 0: {reason}")));
+    if let Some(guard) = depth_guard.as_mut() {
+        if start_step == 0 {
+            memory.training("loop_depth_eval", 0, None);
+            let rep = guard.evaluate_with(0, || loop_guard::eval_inkling2_probe_set(&model, &probe_examples))?;
+            if !rep.passed {
+                let reason = rep.reasons.join("; ");
+                eprintln!("loop-depth guard aborted at step 0: {reason}");
+                return Err(Error::InvalidArgument(format!("loop-depth guard aborted at step 0: {reason}")));
+            }
+            ckpt.save_to_out(&trainer, &model, next, 0, SaveReason::PeriodicStep, &memory)?;
+        } else {
+            guard.persist_baseline()?;
         }
-        ckpt.save_to_out(&trainer, &model, next, 0, SaveReason::PeriodicStep, &memory)?;
     }
     let yield_ctl = yield_ctl::YieldController::new(yield_cfg, total_steps);
     let mut yield_cb = yield_ctl.step_callback(end_step);

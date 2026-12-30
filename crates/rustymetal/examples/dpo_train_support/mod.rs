@@ -12,8 +12,8 @@ use rustymetal::dpo::{
 use rustymetal::json::{self, Json};
 use rustymetal::lora::checkpoint::{
     CHECKPOINTS_DIR, LatestCheckpoint, PeriodicCheckpointConfig, ResumeExpectations, SaveReason,
-    TrainerCheckpointMeta, peek_trainer_state, save_peft_atomic, save_periodic_checkpoint,
-    write_atomic_file_checked, write_latest_checkpoint,
+    TrainerCheckpointMeta, parse_canonical_step_dir, peek_trainer_state, save_peft_atomic,
+    save_periodic_checkpoint, write_atomic_file_checked, write_latest_checkpoint,
 };
 use rustymetal::lora::{
     DeltaNormClamp, Ia3Config, LoraAdapter, LoraConfig, estimate_memory, save_merged_checkpoint,
@@ -506,18 +506,22 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         };
         let key = RefCacheKey::from_parts(&pairs, &delim, effective_raw, tok_sha, base_sha, init_sha.clone(), pad)?
             .with_ref_mode(mode)?;
+        let out_auto_cache = auto_ref_cache_path(Path::new(&out), &key);
         let (cache_path, is_auto) = match &cache_ref_logprobs {
             Some(p) => (PathBuf::from(p), false),
             None => {
-                let out_cache = auto_ref_cache_path(Path::new(&out), &key);
-                if out_cache.symlink_metadata().is_err()
+                if !rewrite_ref_logprobs
+                    && out_auto_cache.symlink_metadata().is_err()
                     && let Some(rdir) = resume.as_deref()
                     && Path::new(rdir) != Path::new(&out)
                 {
                     let rpath = Path::new(rdir);
                     let resume_cache = auto_ref_cache_path(rpath, &key);
                     let parent_cache = rpath
-                        .parent()
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|n| parse_canonical_step_dir(n).is_some())
+                        .and_then(|_| rpath.parent())
                         .filter(|p| p.file_name().is_some_and(|n| n == CHECKPOINTS_DIR))
                         .and_then(Path::parent)
                         .map(|root| auto_ref_cache_path(root, &key))
@@ -527,19 +531,35 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
                     } else if let Some(pc) = parent_cache {
                         (pc, true)
                     } else {
-                        (out_cache, true)
+                        (out_auto_cache.clone(), true)
                     }
                 } else {
-                    (out_cache, true)
+                    (out_auto_cache.clone(), true)
                 }
             }
         };
         let cache_disp = cache_path.display().to_string();
         let existed = cache_path.symlink_metadata().is_ok();
         let (ref_w, ref_l) = if existed && !rewrite_ref_logprobs {
-            let loaded = load_ref_cache(&cache_path, &key, device)?;
+            let (rw, rl) = load_ref_cache(&cache_path, &key, device)?;
             eprintln!("ref logprobs: cache hit {cache_disp} ({} pairs, pi_ref = {}, key {}…)", pairs.len(), key.pi_ref, key.short_id());
-            loaded
+            if save_trainer_state
+                && mode == RefPolicyMode::AttachedInitAdapter
+                && cache_path != out_auto_cache
+                && out_auto_cache.symlink_metadata().is_err()
+            {
+                let out_path = Path::new(&out);
+                if let Ok(md) = std::fs::symlink_metadata(out_path)
+                    && (md.file_type().is_symlink() || !md.is_dir())
+                {
+                    return Err(Error::InvalidArgument(format!(
+                        "dpo-train: REFUSED: unsafe directory or symlink at '{out}'"
+                    )));
+                }
+                std::fs::create_dir_all(out_path).map_err(|e| Error::Io(format!("{out}: {e}")))?;
+                save_ref_cache_atomic(&out_auto_cache, &rw, &rl, &key, device)?;
+            }
+            (rw, rl)
         } else {
             if resume.is_some() && mode == RefPolicyMode::AttachedInitAdapter {
                 return Err(Error::InvalidArgument(format!(

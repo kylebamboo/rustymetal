@@ -64,7 +64,7 @@ training, resume & optimiser options:
   --save-trainer-state             Persist optimizer_state.safetensors + trainer_state.json alongside PEFT files
                                    (off by default on single-shot runs; auto-implied by --resume, --max-steps-this-run, --save-every, and --yield-on-file)
   --save-every N                   Save crash-safe periodic checkpoints into <out>/checkpoints/step-DDDDDD/ every N steps (N >= 1; auto-implies --save-trainer-state)
-  --keep-last-checkpoints K        Retain only the K newest periodic step-DDDDDD checkpoints after each commit (K >= 1; requires --save-every)
+  --keep-last-checkpoints K        Retain K periodic step-DDDDDD dirs after each commit, protecting the newly committed step and pruning lowest step numbers first (K >= 1; requires --save-every; default: keep all)
   --yield-on-file PATH             Poll PATH (existing file or non-empty dir) at completed step boundaries; flush checkpoint and exit 75
   --min-hold-secs N                Minimum wall-clock seconds before honoring --yield-on-file (default: 300; 0 for immediate test yields)
   --loop-depth-eval-jsonl FILE     Periodic Inkling-2 loop-depth probe JSONL (writes loop_depth_history.jsonl / loop_depth_abort.json)
@@ -402,6 +402,15 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         return Err(Error::InvalidArgument("--max-steps-this-run must be >= 1".into()));
     }
     if let Err(err) = periodic_cfg.validate_cli() {
+        eprintln!("{err}");
+        std::process::exit(2);
+    }
+    if periodic_cfg.is_enabled()
+        && !preflight_only
+        && let Err(err) = rustymetal::lora::checkpoint::PeriodicCheckpointConfig::validate_destination_preload(
+            std::path::Path::new(&out),
+        )
+    {
         eprintln!("{err}");
         std::process::exit(2);
     }
