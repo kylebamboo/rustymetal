@@ -19,6 +19,7 @@ use crate::serve::engine::pick_next_prefill_slot;
 use crate::serve::lora_set::SlotLora;
 use crate::serve::radix::{EngineSlot, emit_verified_token, next_prefill_end};
 use crate::{Error, Result};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -40,6 +41,25 @@ fn same_slot_lora(a: &SlotLora, b: &SlotLora) -> bool {
         (Some(x), Some(y)) => std::sync::Arc::ptr_eq(x, y),
         _ => false,
     }
+}
+
+fn partition_plan_indices(
+    plans: &[PagedChunkPlan],
+    slots: &[EngineSlot],
+    plan_positions: &[usize],
+) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for &pi in plan_positions {
+        let lora = &slots[plans[pi].idx].lora;
+        match groups
+            .iter_mut()
+            .find(|g| same_slot_lora(&slots[plans[g[0]].idx].lora, lora))
+        {
+            Some(g) => g.push(pi),
+            None => groups.push(vec![pi]),
+        }
+    }
+    groups
 }
 
 fn collect_mut_paged_seqs<'a>(
@@ -289,26 +309,22 @@ fn run_paged_decode_chunk(
             return;
         }
     };
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    if use_bank {
-        groups.push((0..plans.len()).collect());
+    let plan_positions: Vec<_> = (0..plans.len()).collect();
+    let mut groups: VecDeque<_> = if use_bank {
+        VecDeque::from([(plan_positions, true)])
     } else {
-        for (pi, p) in plans.iter().enumerate() {
-            match groups
-                .iter_mut()
-                .find(|g| same_slot_lora(&slots[plans[g[0]].idx].lora, &slots[p.idx].lora))
-            {
-                Some(g) => g.push(pi),
-                None => groups.push(vec![pi]),
-            }
-        }
-    }
+        partition_plan_indices(&plans, slots, &plan_positions)
+            .into_iter()
+            .map(|group| (group, false))
+            .collect()
+    };
 
     *clock += 1;
     let step_clock = *clock;
 
-    for mut g in groups {
+    while let Some((mut g, mut group_uses_bank)) = groups.pop_front() {
         // 2-tier LRU reclamation + single-offending-slot isolation under overcommit.
+        let initial_len = g.len();
         let indices = loop {
             if g.is_empty() {
                 break Vec::new();
@@ -341,6 +357,32 @@ fn run_paged_decode_chunk(
             continue;
         }
         let tok_slices: Vec<&[u32]> = g.iter().map(|&pi| plans[pi].tokens.as_slice()).collect();
+        if group_uses_bank && g.len() < initial_len {
+            // The surviving row counts can change the legacy GGUF activation schedules.
+            let step_slots: Vec<_> = indices.iter().map(|&idx| &slots[idx]).collect();
+            match ctx.sched.lora.can_pack_decode(ctx.model, &step_slots, &tok_slices) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let sub_groups = partition_plan_indices(&plans, slots, &g);
+                    if sub_groups.len() == 1 {
+                        group_uses_bank = false;
+                    } else {
+                        for group in sub_groups.into_iter().rev() {
+                            groups.push_front((group, false));
+                        }
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    for &idx in &indices {
+                        if let Some(act) = slots[idx].active.take() {
+                            fail_paged_slot_error(ctx.sched, paged, &mut slots[idx], act.job.req_id, &act.job.tx, &e);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
         let all_rows = vec![false; g.len()];
         let top_k = ctx.kv_cfg.dyadic_sparse.map_or(0, |s| s.top_k);
         let slot_ids: Vec<usize> = indices.iter().map(|&i| slots[i].id).collect();
@@ -370,7 +412,7 @@ fn run_paged_decode_chunk(
         };
         let fwd_res = (|| {
             let step_slots: Vec<_> = indices.iter().map(|&idx| &slots[idx]).collect();
-            let bank = if use_bank && indices.len() > 1 {
+            let bank = if group_uses_bank {
                 Some(ctx.sched.lora.packed_decode_guard(
                     ctx.model, &step_slots, &tok_slices, Some(paged.pool.block_size()),
                 )?)

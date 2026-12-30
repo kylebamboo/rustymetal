@@ -255,3 +255,103 @@ fn serving_bank_partitions_wide_gguf_when_base_and_value_slots_lose_qmv_activati
     assert_eq!(partitioned.try_slice(0, 0, 1)?.to_bits()?, singleton.to_bits()?);
     Ok(())
 }
+
+#[test]
+fn paged_reclamation_regroups_wide_gguf_bank_survivors() -> Result<()> {
+    use crate::kvcache::{KV_BLOCK_SIZE, KvCacheConfig};
+    use crate::serve::chat::ChatRenderConfig;
+    use crate::serve::engine::tick::{EngineCtx, EngineState, run_admit_phase};
+    use crate::serve::engine::{JobEvent, SharedScheduler};
+    use crate::serve::paged::batch::step_ready_decode_batch_paged;
+    use crate::serve::profile::ServeProfile;
+    use crate::serve::radix::reuse::tests::dummy_job;
+    use crate::tokenizer::Tokenizer;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    let mut model = model()?;
+    gguf_gate_up(&mut model, 2080)?;
+    let tok = Tokenizer::from_json(&json::parse(r###"{
+        "pre_tokenizer":{"type":"WhitespaceSplit"},"model":{"type":"WordPiece",
+        "unk_token":"[UNK]","continuing_subword_prefix":"##","vocab":{"[UNK]":0,"a":1,"b":2,"c":3}}
+    }"###)?)?;
+    let render = Arc::new(ChatRenderConfig::build(&tok, false, false, None, None)?);
+    let sched = SharedScheduler::new("paged-regroup".into(), 2 * KV_BLOCK_SIZE, 4, 8, false, None, false, ExecMode::Fast, render);
+    sched.set_paged_kv(true);
+    // Four full prompt blocks leave space for exactly three decode appends.
+    sched.set_paged_kv_test_blocks(Some(7));
+    let bank = &sched.lora;
+    let weights = Array::from_slice(&[0.125; 32], &[1, 32], Device::Gpu)?;
+    let v = LoraLayer::new(weights.clone(), weights.try_t()?, 1.0);
+    bank.install(vec![LoadedLora::new("value".into(), adapter(&model, Module::V, v))], vec![1.0])?;
+    let value = bank.request_key(&json::parse("{}")?)
+        .map_err(|(_, _, message)| Error::Internal(message))?;
+    let ctx = EngineCtx::new(&model, &tok, &sched, KvCacheConfig::default(), KV_BLOCK_SIZE, ServeProfile::Auto, None, 0, 0.0, 0.0)?;
+    let mut state = EngineState::new(&ctx)?;
+    let prompt = vec![1; KV_BLOCK_SIZE];
+    let started = Instant::now();
+    let mut receivers = Vec::new();
+    let jobs = (0..4).map(|idx| {
+        let mut job = dummy_job(prompt.clone());
+        job.req_id = idx + 1;
+        job.cache_prompt = false;
+        if idx == 1 || idx == 2 {
+            job.lora = value.clone();
+        }
+        let (tx, rx) = mpsc::channel();
+        job.tx = tx;
+        receivers.push(rx);
+        (job, started)
+    }).collect();
+    run_admit_phase(&ctx, &mut state, Vec::new(), jobs);
+    let paged = state.paged.as_mut().ok_or_else(|| Error::Internal("fixture requires a paged pool".into()))?;
+    let tokens: [&[u32]; 4] = [&[0], &[1], &[2], &[3]];
+    for (slot, token) in state.slots.iter_mut().zip(tokens) {
+        // Prime exactly one block per slot. The scheduler's prefill step also decodes a token.
+        let _adapter = slot.lora.override_guard();
+        let seq = slot.cache.require_paged_mut()?;
+        model.forward_batch_tokens_paged(&mut paged.pool, &mut [seq], &[&prompt], &[false])?;
+        slot.cached_tokens.extend_from_slice(&prompt);
+        let act = slot.active.as_mut().ok_or_else(|| Error::Internal("fixture requires an active slot".into()))?;
+        act.prefill_pos = prompt.len();
+        // Equal start times make the highest slot index the deterministic victim.
+        act.started_at = started;
+        act.pending_token = Some(token[0]);
+        assert_eq!(slot.cache.len(), KV_BLOCK_SIZE);
+    }
+    let slots: Vec<_> = state.slots.iter().collect();
+    assert!(slots[0].lora.adapter.is_none() && slots[3].lora.adapter.is_none());
+    assert!(slots[1].lora.adapter.is_some() && same_slot_lora(&slots[1].lora, &slots[2].lora));
+    assert!(bank.can_pack_decode(&model, &slots, &tokens)?);
+    assert!(!bank.can_pack_decode(&model, &slots[..3], &tokens[..3])?);
+    assert!(bank.packed.get().is_none());
+
+    assert_eq!(step_ready_decode_batch_paged(&ctx, &mut state, false), (Vec::new(), false));
+    assert!(state.slots[3].active.is_none());
+    assert!(receivers[3].try_iter().any(|event| matches!(event,
+        JobEvent::Error { code: 503, message } if message == "PagedKvPool exhausted (need 4 blocks, 3 free)"
+    )));
+    assert!(bank.packed.get().is_none());
+
+    let mut oracle = crate::kvcache::PagedKvPool::for_model(&model, 6, KV_BLOCK_SIZE, &ctx.kv_cfg)?;
+    // Compare both resulting groups to execution with their legacy adapter and row count.
+    for group in [0..1, 1..3] {
+        let _adapter = state.slots[group.start].lora.override_guard();
+        let mut seqs: Vec<_> = group.clone().map(|_| oracle.new_seq()).collect();
+        for seq in &mut seqs {
+            model.forward_batch_tokens_paged(&mut oracle, &mut [seq], &[&prompt], &[false])?;
+        }
+        let mut seqs: Vec<_> = seqs.iter_mut().collect();
+        let expected = model.forward_batch_tokens_paged(
+            &mut oracle, &mut seqs, &tokens[group.clone()], &vec![false; group.len()],
+        )?;
+        for (idx, want) in group.zip(expected) {
+            let slot = &state.slots[idx];
+            assert_eq!(slot.cache.len(), KV_BLOCK_SIZE + 1);
+            let got = slot.active.as_ref().and_then(|act| act.next_logits.as_ref())
+                .ok_or_else(|| Error::Internal("surviving slot is missing decode logits".into()))?;
+            assert_eq!(got.to_bits()?, want.to_bits()?, "slot {idx}");
+        }
+    }
+    Ok(())
+}
