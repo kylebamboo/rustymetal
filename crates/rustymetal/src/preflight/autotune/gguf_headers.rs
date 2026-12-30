@@ -14,7 +14,9 @@ use super::caps::{
 };
 use super::{ArchTuneCaps, ModelByteInventory, RegionWeightBytes, model_kv_quant_cap};
 use crate::gguf::HeaderArch;
-use crate::gguf::{Arch, ArrayValue, GgmlType, Header as GgufHeader, Value as GgufValue};
+use crate::gguf::{
+    Arch, ArrayValue, GgmlType, GgufPrimaryHeader, Header as GgufHeader, Value as GgufValue,
+};
 use crate::preflight::tensor_repacked_bytes;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashSet};
@@ -29,7 +31,11 @@ pub(super) fn detect_gguf_arch(path: &Path) -> Option<String> {
 }
 
 pub(super) fn inventory_from_gguf(path: &Path) -> Result<ModelByteInventory> {
-    let plan = crate::gguf::GgufHeaderPlan::inspect(path)?;
+    let primary = GgufPrimaryHeader::read(path)?;
+    let header = primary.header();
+    // Report inventory metadata errors before the opener starts discovering sibling shards.
+    validate_gguf_split_meta(path, &header.metadata, header.tensors.is_empty())?;
+    let plan = primary.into_open_plan(&Default::default())?;
     inventory_from_gguf_plan(&plan)
 }
 
