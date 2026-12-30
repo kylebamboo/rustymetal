@@ -9,7 +9,7 @@ use crate::lora::checkpoint::{CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, periodic_
 use crate::lora::{CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
 use crate::nn::{BoundedShardsOutcome, Weights};
 use crate::{Error, Result};
-use std::os::unix::fs::MetadataExt;
+use kernels::metal::sys::fs::{FileId, path_file_id};
 use std::path::{Component, Path, PathBuf};
 
 /// Upper bound on `model.safetensors.index.json` size read during pre-load overlap discovery.
@@ -149,8 +149,8 @@ pub fn same_file_identity(a: &Path, b: &Path) -> Result<bool> {
     if ra == rb {
         return Ok(true);
     }
-    if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b))
-        && (ma.dev(), ma.ino()) == (mb.dev(), mb.ino())
+    if let (Ok(ia), Ok(ib)) = (path_file_id(a), path_file_id(b))
+        && ia == ib
     {
         return Ok(true);
     }
@@ -389,31 +389,31 @@ struct DiagTarget<'a> {
     flag: &'static str,
     raw: &'a Path,
     resolved: PathBuf,
-    dev_ino: Option<(u64, u64)>,
+    file_id: Option<FileId>,
     exists: bool,
 }
 
 impl<'a> DiagTarget<'a> {
     fn inspect(flag: &'static str, raw: &'a Path) -> Result<Self> {
         let resolved = normalize_resolved_path(raw)?;
-        let dev_ino = std::fs::metadata(raw).ok().map(|m| (m.dev(), m.ino()));
+        let file_id = path_file_id(raw).ok();
         let lex = normalize_lexical_path(raw);
-        let exists = dev_ino.is_some() || std::fs::symlink_metadata(&lex).is_ok();
-        Ok(Self { flag, raw, resolved, dev_ino, exists })
+        let exists = file_id.is_some() || std::fs::symlink_metadata(&lex).is_ok();
+        Ok(Self { flag, raw, resolved, file_id, exists })
     }
 }
 
 fn check_diag_against_other(
     diag_resolved: &Path,
-    diag_dev_ino: Option<(u64, u64)>,
+    diag_file_id: Option<FileId>,
     other: &Path,
 ) -> Result<bool> {
     let ro = normalize_resolved_path(other)?;
     if diag_resolved == ro || diag_resolved.starts_with(&ro) || ro.starts_with(diag_resolved) {
         return Ok(true);
     }
-    if let (Some(did), Ok(mo)) = (diag_dev_ino, std::fs::metadata(other))
-        && did == (mo.dev(), mo.ino())
+    if let (Some(did), Ok(oid)) = (diag_file_id, path_file_id(other))
+        && did == oid
     {
         return Ok(true);
     }
@@ -430,7 +430,7 @@ fn direct_parent_fallback_overlap(
     };
     if cmd != "dpo-train" {
         for name in ["loop_depth_ref.json", "loop_depth_history.jsonl"] {
-            if check_diag_against_other(&diag.resolved, diag.dev_ino, &parent_root.join(name))? {
+            if check_diag_against_other(&diag.resolved, diag.file_id, &parent_root.join(name))? {
                 return Ok(true);
             }
         }
@@ -520,12 +520,12 @@ where
             continue;
         }
         let ro = normalize_resolved_path(other)?;
-        let other_dev_ino = std::fs::metadata(other).ok().map(|m| (m.dev(), m.ino()));
+        let other_file_id = path_file_id(other).ok();
         for t in &targets {
             let direct_hit = t.resolved == ro
                 || t.resolved.starts_with(&ro)
                 || ro.starts_with(&t.resolved)
-                || (t.dev_ino.is_some() && t.dev_ino == other_dev_ino)
+                || (t.file_id.is_some() && t.file_id == other_file_id)
                 || direct_parent_fallback_overlap(cmd, t, other)?;
             if direct_hit {
                 return Err(Error::InvalidArgument(format!(
@@ -557,7 +557,7 @@ where
     // 3. Check discovered input file identities (preserves pinned overlap error when known).
     for t in &targets {
         for other in &discovery.paths {
-            if check_diag_against_other(&t.resolved, t.dev_ino, other)? {
+            if check_diag_against_other(&t.resolved, t.file_id, other)? {
                 return Err(Error::InvalidArgument(format!(
                     "{cmd}: {} path overlaps a training input or output",
                     t.flag

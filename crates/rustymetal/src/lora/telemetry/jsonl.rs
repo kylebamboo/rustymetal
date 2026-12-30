@@ -5,10 +5,9 @@ use super::paths::{has_trailing_separator, normalize_lexical_path};
 use crate::json::Json;
 use crate::lora::checkpoint::SaveReason;
 use crate::{Error, Result};
-use kernels::metal::sys::{ERRNO_ELOOP, O_NOFOLLOW};
-use std::fs::{File, OpenOptions};
+use kernels::metal::sys::fs::{OpenNofollowOptions, is_nofollow_err};
+use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -227,13 +226,12 @@ impl TelemetryJsonlWriter<File> {
                 "{cmd}: --telemetry-jsonl must be a regular file path"
             )));
         }
-        let file = OpenOptions::new()
+        let file = OpenNofollowOptions::new()
             .create(true)
             .append(true)
-            .custom_flags(O_NOFOLLOW)
             .open(&norm)
             .map_err(|e| {
-                if e.raw_os_error() == Some(ERRNO_ELOOP) {
+                if is_nofollow_err(&e) || e.kind() == std::io::ErrorKind::IsADirectory {
                     Error::InvalidArgument(format!("{cmd}: --telemetry-jsonl must be a regular file path"))
                 } else {
                     Error::Io(format!("{}: {e}", norm.display()))

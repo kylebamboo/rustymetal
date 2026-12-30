@@ -4,10 +4,11 @@
 use super::paths::{has_trailing_separator, normalize_lexical_path};
 use crate::json::{self, Json};
 use crate::{Error, Result};
-use kernels::metal::sys::{ERRNO_ELOOP, O_NOFOLLOW};
-use std::fs::{File, OpenOptions};
+use kernels::metal::sys::fs::{
+    OpenNofollowOptions, file_id, is_nofollow_err, path_file_id_nofollow,
+};
+use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// Format identifier for `--trace-kernels` output JSON.
@@ -246,13 +247,12 @@ impl<W: Write> KernelTraceFile<W> {
                 "{cmd}: --trace-kernels must be a regular file path"
             )));
         }
-        let file = OpenOptions::new()
+        let file = OpenNofollowOptions::new()
             .write(true)
             .create_new(true)
-            .custom_flags(O_NOFOLLOW)
             .open(&norm)
             .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists || e.raw_os_error() == Some(ERRNO_ELOOP) {
+                if e.kind() == std::io::ErrorKind::AlreadyExists || is_nofollow_err(&e) {
                     Error::InvalidArgument(format!("{cmd}: --trace-kernels output already exists"))
                 } else {
                     Error::Io(format!("{}: {e}", norm.display()))
@@ -270,11 +270,13 @@ impl<W: Write> KernelTraceFile<W> {
     }
 
     fn still_ours(&self) -> bool {
-        match (self.handle.metadata(), std::fs::symlink_metadata(&self.path)) {
-            (Ok(open), Ok(lmd)) => {
-                !lmd.file_type().is_symlink()
-                    && lmd.is_file()
-                    && (open.dev(), open.ino()) == (lmd.dev(), lmd.ino())
+        match (
+            file_id(&self.handle),
+            path_file_id_nofollow(&self.path),
+            std::fs::symlink_metadata(&self.path),
+        ) {
+            (Ok(open_id), Ok(path_id), Ok(lmd)) => {
+                !lmd.file_type().is_symlink() && lmd.is_file() && open_id == path_id
             }
             _ => false,
         }
