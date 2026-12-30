@@ -22,6 +22,20 @@ fn assert_exit2_exact(args: &[&str], expected_line: &str) {
     );
 }
 
+fn minimal_split_gguf_header(split_count: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"GGUF");
+    bytes.extend_from_slice(&3u32.to_le_bytes()); // version 3
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // tensor_count = 0
+    bytes.extend_from_slice(&1u64.to_le_bytes()); // metadata_kv_count = 1
+    let key = b"split.count";
+    bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(key);
+    bytes.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+    bytes.extend_from_slice(&split_count.to_le_bytes());
+    bytes
+}
+
 fn write_synth_resume_state(dir: &Path, completed_steps: u32, total_steps: usize) {
     fs::create_dir_all(dir).unwrap();
     let hex64 = "a".repeat(64);
@@ -95,11 +109,33 @@ pub(super) fn run_contract() {
     let good_telem = work.join("good_telem.jsonl");
     let good_trace = work.join("good_trace.json");
 
+    // External symlink targets & hardlinks for actual model, indexed shard, split GGUF,
+    // init-adapter, and resume-checkpoint files.
+    let snapshot_dir = work.join("snapshot");
+    let ext_model = work.join("ext_model.safetensors");
+    let hard_model = work.join("hard_model.safetensors");
+    let idx_snapshot = work.join("indexed_snapshot");
+    let ext_idx_s1 = work.join("ext_idx_s1.safetensors");
+    let ext_idx_s2 = work.join("ext_idx_s2.safetensors");
+    let hard_idx_s2 = work.join("hard_idx_s2.safetensors");
+    let gguf_dir = work.join("split_gguf");
+    let gguf_s1 = gguf_dir.join("model-00001-of-00002.gguf");
+    let gguf_s2_link = gguf_dir.join("model-00002-of-00002.gguf");
+    let ext_gguf_s2 = work.join("ext_gguf_s2.gguf");
+    let hard_gguf_s2 = work.join("hard_gguf_s2.gguf");
+    let ext_adapter = work.join("ext_adapter.safetensors");
+    let hard_adapter = work.join("hard_adapter.safetensors");
+    let ext_opt = work.join("ext_opt.safetensors");
+    let hard_opt = work.join("hard_opt.safetensors");
+
     fs::create_dir_all(&out_dir).unwrap();
     fs::create_dir_all(&init_dir).unwrap();
     fs::create_dir_all(&merged_dir).unwrap();
     fs::create_dir_all(&yield_empty_dir).unwrap();
     fs::create_dir_all(&telem_dir).unwrap();
+    fs::create_dir_all(&snapshot_dir).unwrap();
+    fs::create_dir_all(&idx_snapshot).unwrap();
+    fs::create_dir_all(&gguf_dir).unwrap();
     fs::write(&data_file, "{}\n").unwrap();
     fs::write(&ref_cache, b"stub").unwrap();
     fs::write(&existing_trace, b"{}\n").unwrap();
@@ -107,6 +143,35 @@ pub(super) fn run_contract() {
     fs::hard_link(&telem_a, &telem_hard).unwrap();
     symlink(&telem_a, &telem_sym).unwrap();
     write_synth_resume_state(&resume_dir, 4, 6);
+
+    fs::write(&ext_model, b"SENTINEL_MODEL_SHARD").unwrap();
+    fs::hard_link(&ext_model, &hard_model).unwrap();
+    symlink(&ext_model, snapshot_dir.join("model.safetensors")).unwrap();
+    fs::write(snapshot_dir.join("tokenizer.json"), b"{}").unwrap();
+
+    fs::write(&ext_idx_s1, b"SENTINEL_IDX_S1").unwrap();
+    fs::write(&ext_idx_s2, b"SENTINEL_IDX_S2").unwrap();
+    fs::hard_link(&ext_idx_s2, &hard_idx_s2).unwrap();
+    symlink(&ext_idx_s1, idx_snapshot.join("shard-a.safetensors")).unwrap();
+    symlink(&ext_idx_s2, idx_snapshot.join("shard-b.safetensors")).unwrap();
+    fs::write(
+        idx_snapshot.join("model.safetensors.index.json"),
+        r#"{"weight_map":{"x":"shard-a.safetensors","y":"shard-b.safetensors"}}"#,
+    )
+    .unwrap();
+
+    fs::write(&gguf_s1, minimal_split_gguf_header(2)).unwrap();
+    fs::write(&ext_gguf_s2, b"SENTINEL_GGUF_S2").unwrap();
+    fs::hard_link(&ext_gguf_s2, &hard_gguf_s2).unwrap();
+    symlink(&ext_gguf_s2, &gguf_s2_link).unwrap();
+
+    fs::write(&ext_adapter, b"SENTINEL_ADAPTER").unwrap();
+    fs::hard_link(&ext_adapter, &hard_adapter).unwrap();
+    symlink(&ext_adapter, init_dir.join("adapter_model.safetensors")).unwrap();
+
+    fs::write(&ext_opt, b"SENTINEL_OPTIMIZER").unwrap();
+    fs::hard_link(&ext_opt, &hard_opt).unwrap();
+    symlink(&ext_opt, resume_dir.join("optimizer_state.safetensors")).unwrap();
 
     let out_s = out_dir.to_str().unwrap();
     let data_s = data_file.to_str().unwrap();
@@ -127,8 +192,27 @@ pub(super) fn run_contract() {
     let telem_sym_s = telem_sym.to_str().unwrap();
     let gt_s = good_telem.to_str().unwrap();
     let gtr_s = good_trace.to_str().unwrap();
+    let snap_s = snapshot_dir.to_str().unwrap();
+    let ext_model_s = ext_model.to_str().unwrap();
+    let hard_model_s = hard_model.to_str().unwrap();
+    let idx_snap_s = idx_snapshot.to_str().unwrap();
+    let ext_idx_s2_s = ext_idx_s2.to_str().unwrap();
+    let hard_idx_s2_s = hard_idx_s2.to_str().unwrap();
+    let gguf_s1_s = gguf_s1.to_str().unwrap();
+    let ext_gguf_s2_s = ext_gguf_s2.to_str().unwrap();
+    let hard_gguf_s2_s = hard_gguf_s2.to_str().unwrap();
+    let ext_adapter_s = ext_adapter.to_str().unwrap();
+    let hard_adapter_s = hard_adapter.to_str().unwrap();
+    let ext_opt_s = ext_opt.to_str().unwrap();
+    let hard_opt_s = hard_opt.to_str().unwrap();
+    let trailing_telem_s = format!("{}/nonexistent_telem/", work.display());
+    let trailing_trace_s = format!("{}/nonexistent_trace/", work.display());
+
+    let is_metal_host = cfg!(target_os = "macos");
 
     for cmd in ["lora-train", "dpo-train"] {
+        let metal_only_msg = format!("{cmd}: --trace-kernels requires the Metal GPU backend");
+
         // 1. --help documents all 3 Slice T2 flags
         let (ok, help_out, help_err) = run_full(&[cmd, "--help"]);
         assert!(ok, "{cmd} --help failed: {help_err}");
@@ -142,12 +226,15 @@ pub(super) fn run_contract() {
             &format!("{cmd}: unknown flag --verify-recompute-norms"),
         );
 
-        // 3. Space vs equals parity and empty/missing path refusals
+        // 3. Space vs equals parity, empty/missing values (incl. before --cpu/--preflight-only),
+        //    and explicit `./--cpu` path preservation
         for args in [
             vec![cmd, "--telemetry-jsonl", "", "--out", out_s, MISSING],
             vec![cmd, "--telemetry-jsonl=", "--out", out_s, MISSING],
             vec![cmd, "--telemetry-jsonl", "   ", "--out", out_s, MISSING],
             vec![cmd, "--out", out_s, MISSING, "--telemetry-jsonl"],
+            vec![cmd, "--out", out_s, MISSING, "--telemetry-jsonl", "--preflight-only"],
+            vec![cmd, "--telemetry-jsonl", "--cpu", "--out", out_s, MISSING],
         ] {
             assert_exit2_exact(&args, &format!("{cmd}: --telemetry-jsonl requires a nonempty path"));
         }
@@ -155,24 +242,84 @@ pub(super) fn run_contract() {
             vec![cmd, "--trace-kernels", "", "--out", out_s, MISSING],
             vec![cmd, "--trace-kernels=", "--out", out_s, MISSING],
             vec![cmd, "--out", out_s, MISSING, "--trace-kernels"],
+            vec![cmd, "--out", out_s, MISSING, "--trace-kernels", "--cpu"],
+            vec![cmd, "--trace-kernels", "--preflight-only", "--out", out_s, MISSING],
         ] {
             assert_exit2_exact(&args, &format!("{cmd}: --trace-kernels requires a nonempty path"));
         }
+        assert_exit2_exact(
+            &[cmd, "--trace-kernels", gtr_s, "--trace-kernels-steps", "--cpu", "--out", out_s, MISSING],
+            &format!("{cmd}: --trace-kernels-steps expects N or N..=M with 1 <= N <= M"),
+        );
 
-        // Valid space vs equals reach identical downstream model-load error (not exit 2)
+        // Explicit `./--cpu` path is preserved (not treated as a flag), with zero writes.
+        let dot_cpu_telem = run_code(&[cmd, "--telemetry-jsonl", "./--cpu", "--out", out_s, MISSING]);
+        assert_ne!(
+            dot_cpu_telem.0,
+            Some(2),
+            "{cmd}: explicit ./--cpu telemetry path should pass pre-load: {}",
+            dot_cpu_telem.2
+        );
+        assert_exit2_exact(
+            &[cmd, "--cpu", "--trace-kernels", "./--cpu", "--out", out_s, MISSING],
+            &metal_only_msg,
+        );
+        if is_metal_host {
+            let dot_cpu_trace = run_code(&[cmd, "--trace-kernels", "./--cpu", "--out", out_s, MISSING]);
+            assert_ne!(
+                dot_cpu_trace.0,
+                Some(2),
+                "{cmd}: explicit ./--cpu trace path should pass pre-load on Metal: {}",
+                dot_cpu_trace.2
+            );
+        } else {
+            assert_exit2_exact(
+                &[cmd, "--trace-kernels", "./--cpu", "--out", out_s, MISSING],
+                &metal_only_msg,
+            );
+        }
+        assert!(!Path::new("./--cpu").exists(), "{cmd}: pre-load must not create ./--cpu");
+
+        // Telemetry-only space vs equals passes pre-load on ALL platforms.
         let eq_telem = format!("--telemetry-jsonl={gt_s}");
+        let sp_telem = run_code(&[cmd, "--telemetry-jsonl", gt_s, "--steps", "4", "--out", out_s, MISSING]);
+        let eq_telem_res = run_code(&[cmd, &eq_telem, "--steps=4", "--out", out_s, MISSING]);
+        assert_eq!(sp_telem, eq_telem_res, "{cmd}: telemetry space vs equals mismatch");
+        assert_ne!(
+            sp_telem.0,
+            Some(2),
+            "{cmd}: valid telemetry-only flags should pass pre-load: {}",
+            sp_telem.2
+        );
+        assert!(!good_telem.exists(), "{cmd}: pre-load must not create telemetry file");
+
+        // Trace space vs equals: passes pre-load on Metal; returns pinned exit-2 Metal refusal on non-Metal.
         let eq_trace = format!("--trace-kernels={gtr_s}");
         let eq_steps = "--trace-kernels-steps=1..=2";
-        let sp = run_code(&[
-            cmd, "--telemetry-jsonl", gt_s, "--trace-kernels", gtr_s, "--trace-kernels-steps", "1..=2",
-            "--steps", "4", "--out", out_s, MISSING,
-        ]);
-        let eq = run_code(&[cmd, &eq_telem, &eq_trace, eq_steps, "--steps=4", "--out", out_s, MISSING]);
-        assert_eq!(sp, eq, "{cmd}: space vs equals mismatch");
-        assert_ne!(sp.0, Some(2), "{cmd}: valid flags should pass pre-load validation: {}", sp.2);
+        if is_metal_host {
+            let sp = run_code(&[
+                cmd, "--telemetry-jsonl", gt_s, "--trace-kernels", gtr_s, "--trace-kernels-steps", "1..=2",
+                "--steps", "4", "--out", out_s, MISSING,
+            ]);
+            let eq = run_code(&[cmd, &eq_telem, &eq_trace, eq_steps, "--steps=4", "--out", out_s, MISSING]);
+            assert_eq!(sp, eq, "{cmd}: space vs equals mismatch");
+            assert_ne!(sp.0, Some(2), "{cmd}: valid flags should pass pre-load validation: {}", sp.2);
+        } else {
+            assert_exit2_exact(
+                &[
+                    cmd, "--telemetry-jsonl", gt_s, "--trace-kernels", gtr_s, "--trace-kernels-steps", "1..=2",
+                    "--steps", "4", "--out", out_s, MISSING,
+                ],
+                &metal_only_msg,
+            );
+            assert_exit2_exact(
+                &[cmd, &eq_telem, &eq_trace, eq_steps, "--steps=4", "--out", out_s, MISSING],
+                &metal_only_msg,
+            );
+        }
         assert!(!good_telem.exists() && !good_trace.exists(), "{cmd}: pre-load must not create diag files");
 
-        // 4. --preflight-only conflicts for all 3 flags
+        // 4. --preflight-only conflicts for all 3 flags (all platforms)
         assert_exit2_exact(
             &[cmd, "--preflight-only", "--telemetry-jsonl", gt_s, MISSING],
             &format!("{cmd}: --telemetry-jsonl cannot be combined with --preflight-only"),
@@ -186,7 +333,7 @@ pub(super) fn run_contract() {
             &format!("{cmd}: --trace-kernels-steps cannot be combined with --preflight-only"),
         );
 
-        // 5. --trace-kernels-steps without --trace-kernels, malformed bounds, and --cpu refusal
+        // 5. --trace-kernels-steps without --trace-kernels, malformed bounds, and --cpu refusal (all platforms)
         assert_exit2_exact(
             &[cmd, "--trace-kernels-steps", "1", "--out", out_s, MISSING],
             &format!("{cmd}: --trace-kernels-steps requires --trace-kernels"),
@@ -204,45 +351,84 @@ pub(super) fn run_contract() {
         }
         assert_exit2_exact(
             &[cmd, "--cpu", "--trace-kernels", gtr_s, "--out", out_s, MISSING],
-            &format!("{cmd}: --trace-kernels requires the Metal GPU backend"),
+            &metal_only_msg,
         );
 
-        // 6. Step-range bounds against --steps, --max-steps-this-run, and --resume metadata (4/6)
-        assert_exit2_exact(
-            &[cmd, "--steps", "3", "--trace-kernels", gtr_s, "--trace-kernels-steps", "4", "--out", out_s, MISSING],
-            &format!("{cmd}: --trace-kernels-steps must be within this invocation's optimizer steps"),
-        );
-        assert_exit2_exact(
-            &[cmd, "--steps", "6", "--max-steps-this-run", "2", "--trace-kernels", gtr_s, "--trace-kernels-steps", "2..=3", "--out", out_s, MISSING],
-            &format!("{cmd}: --trace-kernels-steps must be within this invocation's optimizer steps"),
-        );
-        for out_of_win in ["4", "1..=5", "5..=7"] {
+        // 6. Step-range bounds against --steps, --max-steps-this-run, and --resume metadata (4/6),
+        //    including supported resume window with matching --steps 6 + --max-steps-this-run 1.
+        if is_metal_host {
+            let range_msg = format!("{cmd}: --trace-kernels-steps must be within this invocation's optimizer steps");
             assert_exit2_exact(
-                &[cmd, "--resume", res_s, "--trace-kernels", gtr_s, "--trace-kernels-steps", out_of_win, "--out", out_s, MISSING],
-                &format!("{cmd}: --trace-kernels-steps must be within this invocation's optimizer steps"),
+                &[cmd, "--steps", "3", "--trace-kernels", gtr_s, "--trace-kernels-steps", "4", "--out", out_s, MISSING],
+                &range_msg,
             );
+            assert_exit2_exact(
+                &[cmd, "--steps", "6", "--max-steps-this-run", "2", "--trace-kernels", gtr_s, "--trace-kernels-steps", "2..=3", "--out", out_s, MISSING],
+                &range_msg,
+            );
+            for out_of_win in ["4", "1..=5", "5..=7"] {
+                assert_exit2_exact(
+                    &[cmd, "--resume", res_s, "--trace-kernels", gtr_s, "--trace-kernels-steps", out_of_win, "--out", out_s, MISSING],
+                    &range_msg,
+                );
+            }
+            let in_win = run_code(&[
+                cmd, "--resume", res_s, "--trace-kernels", gtr_s, "--trace-kernels-steps", "5..=6", "--out", out_s, MISSING,
+            ]);
+            assert_ne!(in_win.0, Some(2), "{cmd}: in-window 5..=6 should pass pre-load: {}", in_win.2);
+
+            // Supported resume window with matching --steps 6 + --max-steps-this-run 1 => window 5..=5
+            for out_of_slice in ["4", "6", "5..=6"] {
+                assert_exit2_exact(
+                    &[
+                        cmd, "--resume", res_s, "--steps", "6", "--max-steps-this-run", "1",
+                        "--trace-kernels", gtr_s, "--trace-kernels-steps", out_of_slice, "--out", out_s, MISSING,
+                    ],
+                    &range_msg,
+                );
+            }
+            let in_slice = run_code(&[
+                cmd, "--resume", res_s, "--steps", "6", "--max-steps-this-run", "1",
+                "--trace-kernels", gtr_s, "--trace-kernels-steps", "5", "--out", out_s, MISSING,
+            ]);
+            assert_ne!(in_slice.0, Some(2), "{cmd}: in-slice step 5 should pass pre-load: {}", in_slice.2);
+            assert!(!good_trace.exists(), "{cmd}: step-window checks must not write trace file");
+        } else {
+            assert_exit2_exact(
+                &[
+                    cmd, "--resume", res_s, "--steps", "6", "--max-steps-this-run", "1",
+                    "--trace-kernels", gtr_s, "--trace-kernels-steps", "5", "--out", out_s, MISSING,
+                ],
+                &metal_only_msg,
+            );
+            assert!(!good_trace.exists());
         }
-        let in_win = run_code(&[
-            cmd, "--resume", res_s, "--trace-kernels", gtr_s, "--trace-kernels-steps", "5..=6", "--out", out_s, MISSING,
-        ]);
-        assert_ne!(in_win.0, Some(2), "{cmd}: in-window 5..=6 should pass pre-load: {}", in_win.2);
 
         // 7. Distinct-path checks (identical, hardlink, symlink)
-        assert_exit2_exact(
-            &[cmd, "--telemetry-jsonl", gt_s, "--trace-kernels", gt_s, "--out", out_s, MISSING],
-            &format!("{cmd}: telemetry and kernel trace paths must be distinct"),
-        );
-        assert_exit2_exact(
-            &[cmd, "--telemetry-jsonl", telem_a_s, "--trace-kernels", telem_hard_s, "--out", out_s, MISSING],
-            &format!("{cmd}: telemetry and kernel trace paths must be distinct"),
-        );
-        assert_exit2_exact(
-            &[cmd, "--telemetry-jsonl", telem_a_s, "--trace-kernels", telem_sym_s, "--out", out_s, MISSING],
-            &format!("{cmd}: telemetry and kernel trace paths must be distinct"),
-        );
+        if is_metal_host {
+            let distinct_msg = format!("{cmd}: telemetry and kernel trace paths must be distinct");
+            assert_exit2_exact(
+                &[cmd, "--telemetry-jsonl", gt_s, "--trace-kernels", gt_s, "--out", out_s, MISSING],
+                &distinct_msg,
+            );
+            assert_exit2_exact(
+                &[cmd, "--telemetry-jsonl", telem_a_s, "--trace-kernels", telem_hard_s, "--out", out_s, MISSING],
+                &distinct_msg,
+            );
+            assert_exit2_exact(
+                &[cmd, "--telemetry-jsonl", telem_a_s, "--trace-kernels", telem_sym_s, "--out", out_s, MISSING],
+                &distinct_msg,
+            );
+        }
 
-        // 8. Input/output/yield overlap checks for BOTH diagnostic flags
-        for diag_flag in ["--telemetry-jsonl", "--trace-kernels"] {
+        // 8. Input/output/yield overlap checks (incl. external symlink targets & hardlinks of
+        //    actual model shards, split GGUF siblings, init-adapter weights, and resume checkpoints)
+        let diag_flags: &[&str] = if is_metal_host {
+            &["--telemetry-jsonl", "--trace-kernels"]
+        } else {
+            &["--telemetry-jsonl"]
+        };
+        for &diag_flag in diag_flags {
             let expected = format!("{cmd}: {diag_flag} path overlaps a training input or output");
             assert_exit2_exact(&[cmd, diag_flag, MISSING, "--out", out_s, MISSING], &expected);
             assert_exit2_exact(&[cmd, diag_flag, data_s, "--data", data_s, "--out", out_s, MISSING], &expected);
@@ -253,6 +439,30 @@ pub(super) fn run_contract() {
             assert_exit2_exact(&[cmd, diag_flag, merged_s, "--save-merged", merged_s, "--out", out_s, MISSING], &expected);
             assert_exit2_exact(&[cmd, diag_flag, yf_s, "--yield-on-file", yf_s, "--out", out_s, MISSING], &expected);
             assert_exit2_exact(&[cmd, diag_flag, inside_yd_s, "--yield-on-file", yd_s, "--out", out_s, MISSING], &expected);
+
+            // External symlink targets & hardlinks of actual files inside reserved dirs / split GGUFs
+            assert_exit2_exact(&[cmd, diag_flag, ext_model_s, "--out", out_s, snap_s], &expected);
+            assert_exit2_exact(&[cmd, diag_flag, hard_model_s, "--out", out_s, snap_s], &expected);
+            assert_exit2_exact(&[cmd, diag_flag, ext_idx_s2_s, "--out", out_s, idx_snap_s], &expected);
+            assert_exit2_exact(&[cmd, diag_flag, hard_idx_s2_s, "--out", out_s, idx_snap_s], &expected);
+            assert_exit2_exact(&[cmd, diag_flag, ext_gguf_s2_s, "--out", out_s, gguf_s1_s], &expected);
+            assert_exit2_exact(&[cmd, diag_flag, hard_gguf_s2_s, "--out", out_s, gguf_s1_s], &expected);
+            assert_exit2_exact(
+                &[cmd, diag_flag, ext_adapter_s, "--init-adapter", init_s, "--out", out_s, MISSING],
+                &expected,
+            );
+            assert_exit2_exact(
+                &[cmd, diag_flag, hard_adapter_s, "--init-adapter", init_s, "--out", out_s, MISSING],
+                &expected,
+            );
+            assert_exit2_exact(
+                &[cmd, diag_flag, ext_opt_s, "--resume", res_s, "--out", out_s, MISSING],
+                &expected,
+            );
+            assert_exit2_exact(
+                &[cmd, diag_flag, hard_opt_s, "--resume", res_s, "--out", out_s, MISSING],
+                &expected,
+            );
             if cmd == "dpo-train" {
                 assert_exit2_exact(
                     &[cmd, diag_flag, ref_s, "--cache-ref-logprobs", ref_s, "--out", out_s, MISSING],
@@ -262,12 +472,28 @@ pub(super) fn run_contract() {
         }
         assert!(!yield_file.exists(), "{cmd}: yield file sentinel must not be created");
         assert!(fs::read_dir(&yield_empty_dir).unwrap().next().is_none(), "{cmd}: empty yield dir must stay empty");
+        assert_eq!(fs::read(&ext_model).unwrap(), b"SENTINEL_MODEL_SHARD");
+        assert_eq!(fs::read(&ext_idx_s2).unwrap(), b"SENTINEL_IDX_S2");
+        assert_eq!(fs::read(&ext_gguf_s2).unwrap(), b"SENTINEL_GGUF_S2");
+        assert_eq!(fs::read(&ext_adapter).unwrap(), b"SENTINEL_ADAPTER");
+        assert_eq!(fs::read(&ext_opt).unwrap(), b"SENTINEL_OPTIMIZER");
 
-        // 9. Existing --trace-kernels target and non-regular --telemetry-jsonl target
-        assert_exit2_exact(
-            &[cmd, "--trace-kernels", ex_tr_s, "--out", out_s, MISSING],
-            &format!("{cmd}: --trace-kernels output already exists"),
-        );
+        // 9. Existing --trace-kernels target, non-regular --telemetry-jsonl targets, and trailing `/`
+        if is_metal_host {
+            assert_exit2_exact(
+                &[cmd, "--trace-kernels", ex_tr_s, "--out", out_s, MISSING],
+                &format!("{cmd}: --trace-kernels output already exists"),
+            );
+            assert_exit2_exact(
+                &[cmd, "--trace-kernels", &trailing_trace_s, "--out", out_s, MISSING],
+                &format!("{cmd}: --trace-kernels must be a regular file path"),
+            );
+        } else {
+            assert_exit2_exact(
+                &[cmd, "--trace-kernels", ex_tr_s, "--out", out_s, MISSING],
+                &metal_only_msg,
+            );
+        }
         assert_exit2_exact(
             &[cmd, "--telemetry-jsonl", telem_dir_s, "--out", out_s, MISSING],
             &format!("{cmd}: --telemetry-jsonl must be a regular file path"),
@@ -276,5 +502,11 @@ pub(super) fn run_contract() {
             &[cmd, "--telemetry-jsonl", telem_sym_s, "--out", out_s, MISSING],
             &format!("{cmd}: --telemetry-jsonl must be a regular file path"),
         );
+        assert_exit2_exact(
+            &[cmd, "--telemetry-jsonl", &trailing_telem_s, "--out", out_s, MISSING],
+            &format!("{cmd}: --telemetry-jsonl must be a regular file path"),
+        );
+        assert!(!work.join("nonexistent_telem").exists(), "{cmd}: trailing slash must not create file");
+        assert!(!work.join("nonexistent_trace").exists(), "{cmd}: trailing slash must not create file");
     }
 }

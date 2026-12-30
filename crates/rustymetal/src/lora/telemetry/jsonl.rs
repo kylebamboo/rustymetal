@@ -1,7 +1,7 @@
 //! Strict RFC 8259 JSONL telemetry writer (`rmx-train-telemetry-v1`, schema `1`) using
 //! `crate::json` only (zero external crates).
 
-use super::paths::normalize_lexical_path;
+use super::paths::{has_trailing_separator, normalize_lexical_path};
 use crate::json::Json;
 use crate::lora::checkpoint::SaveReason;
 use crate::{Error, Result};
@@ -214,6 +214,11 @@ pub struct TelemetryJsonlWriter<W: Write> {
 impl TelemetryJsonlWriter<File> {
     /// Open or create `path` for append using `O_NOFOLLOW` and `fstat().is_file()` verification.
     pub fn open_append_file(cmd: &str, path: &Path) -> Result<Self> {
+        if has_trailing_separator(path) {
+            return Err(Error::InvalidArgument(format!(
+                "{cmd}: --telemetry-jsonl must be a regular file path"
+            )));
+        }
         let norm = normalize_lexical_path(path);
         if let Ok(md) = std::fs::symlink_metadata(&norm)
             && (md.file_type().is_symlink() || !md.is_file())

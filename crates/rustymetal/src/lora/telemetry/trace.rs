@@ -1,7 +1,7 @@
 //! Scoped RAII `KernelTraceGuard` and bounded-memory streaming `KernelTraceWriter` /
 //! `KernelTraceFile` (`rmx-train-kernel-trace-v1`, `crate::json` only).
 
-use super::paths::normalize_lexical_path;
+use super::paths::{has_trailing_separator, normalize_lexical_path};
 use crate::json::{self, Json};
 use crate::{Error, Result};
 use kernels::metal::sys::{ERRNO_ELOOP, O_NOFOLLOW};
@@ -226,6 +226,16 @@ impl<W: Write> KernelTraceFile<W> {
         wrap: impl FnOnce(File) -> W,
     ) -> Result<Self> {
         let norm = normalize_lexical_path(path);
+        if std::fs::symlink_metadata(&norm).is_ok() {
+            return Err(Error::InvalidArgument(format!(
+                "{cmd}: --trace-kernels output already exists"
+            )));
+        }
+        if has_trailing_separator(path) {
+            return Err(Error::InvalidArgument(format!(
+                "{cmd}: --trace-kernels must be a regular file path"
+            )));
+        }
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)

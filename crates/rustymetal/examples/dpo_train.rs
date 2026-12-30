@@ -303,17 +303,26 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--data" => data = Some(val("a file")),
             "--out" => out = Some(val("a directory")),
             "--telemetry-jsonl" => {
-                let raw = inline_val.take().map(str::to_string).or_else(|| args.next());
+                let raw = rustymetal::lora::telemetry::TelemetryCliConfig::take_cli_value(
+                    inline_val.take(),
+                    || args.next(),
+                );
                 telemetry_cfg.telemetry_jsonl =
                     Some(rustymetal::lora::telemetry::TelemetryCliConfig::parse_telemetry_path("dpo-train", raw)?);
             }
             "--trace-kernels" => {
-                let raw = inline_val.take().map(str::to_string).or_else(|| args.next());
+                let raw = rustymetal::lora::telemetry::TelemetryCliConfig::take_cli_value(
+                    inline_val.take(),
+                    || args.next(),
+                );
                 telemetry_cfg.trace_kernels =
                     Some(rustymetal::lora::telemetry::TelemetryCliConfig::parse_trace_path("dpo-train", raw)?);
             }
             "--trace-kernels-steps" => {
-                let raw = inline_val.take().map(str::to_string).or_else(|| args.next());
+                let raw = rustymetal::lora::telemetry::TelemetryCliConfig::take_cli_value(
+                    inline_val.take(),
+                    || args.next(),
+                );
                 telemetry_cfg.trace_kernels_steps =
                     Some(rustymetal::lora::telemetry::TelemetryCliConfig::parse_trace_steps("dpo-train", raw)?);
             }

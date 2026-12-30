@@ -3,6 +3,7 @@
 use super::*;
 use crate::json;
 use crate::lora::checkpoint::SaveReason;
+use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -80,6 +81,138 @@ fn path_overlap_detects_symlinks_hardlinks_nested_and_yield_sentinel() {
     assert!(validate_diagnostic_paths("lora-train", Some(&inside_yield), None, &reserved).is_err());
     assert!(validate_diagnostic_paths("lora-train", None, Some(&yield_file), &reserved).is_err());
     assert!(validate_diagnostic_paths("lora-train", Some(&sibling), None, &reserved).is_ok());
+}
+
+fn minimal_split_gguf_header(split_count: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"GGUF");
+    bytes.extend_from_slice(&3u32.to_le_bytes()); // version 3
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // tensor_count = 0
+    bytes.extend_from_slice(&1u64.to_le_bytes()); // metadata_kv_count = 1
+    let key = b"split.count";
+    bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(key);
+    bytes.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+    bytes.extend_from_slice(&split_count.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn cli_value_reader_rejects_following_option_and_preserves_explicit_paths() {
+    assert_eq!(TelemetryCliConfig::take_cli_value(None, || Some("--cpu".into())), None);
+    assert_eq!(TelemetryCliConfig::take_cli_value(None, || Some("--preflight-only".into())), None);
+    assert_eq!(TelemetryCliConfig::take_cli_value(None, || Some("-h".into())), None);
+    assert_eq!(
+        TelemetryCliConfig::take_cli_value(None, || Some("./--cpu".into())),
+        Some("./--cpu".into())
+    );
+    assert_eq!(
+        TelemetryCliConfig::take_cli_value(Some("--cpu"), || panic!("must not consume next")),
+        Some("--cpu".into())
+    );
+    assert_eq!(
+        TelemetryCliConfig::take_cli_value(Some(""), || panic!("must not consume next")),
+        Some(String::new())
+    );
+}
+
+#[test]
+fn path_overlap_catches_external_input_file_aliases_and_trailing_separators() {
+    let dir = TempDir::new("aliases");
+    let root = dir.path();
+
+    // 1. HF model dir with symlinked model.safetensors -> external blob + hardlink
+    let snap = root.join("snapshot");
+    fs::create_dir_all(&snap).unwrap();
+    let ext_blob = root.join("ext_model.safetensors");
+    let ext_hard = root.join("hard_model.safetensors");
+    fs::write(&ext_blob, b"MODEL_WEIGHTS").unwrap();
+    fs::hard_link(&ext_blob, &ext_hard).unwrap();
+    symlink(&ext_blob, snap.join("model.safetensors")).unwrap();
+    for p in [&ext_blob, &ext_hard] {
+        let e = validate_diagnostic_paths("lora-train", Some(p), None, &[snap.as_path()]).unwrap_err();
+        assert_eq!(e.to_string(), "invalid argument: lora-train: --telemetry-jsonl path overlaps a training input or output");
+        let e2 = validate_diagnostic_paths("dpo-train", None, Some(p), &[snap.as_path()]).unwrap_err();
+        assert_eq!(e2.to_string(), "invalid argument: dpo-train: --trace-kernels path overlaps a training input or output");
+    }
+
+    // 2. Indexed multi-shard HF dir with symlinked shard -> external blob + hardlink
+    let idx_snap = root.join("indexed_snapshot");
+    fs::create_dir_all(&idx_snap).unwrap();
+    let ext_s1 = root.join("ext_s1.safetensors");
+    let ext_s2 = root.join("ext_s2.safetensors");
+    let hard_s2 = root.join("hard_s2.safetensors");
+    fs::write(&ext_s1, b"S1").unwrap();
+    fs::write(&ext_s2, b"S2").unwrap();
+    fs::hard_link(&ext_s2, &hard_s2).unwrap();
+    symlink(&ext_s1, idx_snap.join("custom-00001.safetensors")).unwrap();
+    symlink(&ext_s2, idx_snap.join("custom-00002.safetensors")).unwrap();
+    fs::write(
+        idx_snap.join("model.safetensors.index.json"),
+        r#"{"weight_map":{"a":"custom-00001.safetensors","b":"custom-00002.safetensors"}}"#,
+    )
+    .unwrap();
+    for p in [&ext_s2, &hard_s2] {
+        let e = validate_diagnostic_paths("lora-train", Some(p), None, &[idx_snap.as_path()]).unwrap_err();
+        assert_eq!(e.to_string(), "invalid argument: lora-train: --telemetry-jsonl path overlaps a training input or output");
+    }
+
+    // 3. Split GGUF sibling symlinked -> external blob + hardlink
+    let gguf_dir = root.join("gguf");
+    fs::create_dir_all(&gguf_dir).unwrap();
+    let shard1 = gguf_dir.join("m-00001-of-00002.gguf");
+    let shard2_link = gguf_dir.join("m-00002-of-00002.gguf");
+    let ext_g2 = root.join("ext_g2.gguf");
+    let hard_g2 = root.join("hard_g2.gguf");
+    fs::write(&shard1, minimal_split_gguf_header(2)).unwrap();
+    fs::write(&ext_g2, b"GGUF_SHARD2").unwrap();
+    fs::hard_link(&ext_g2, &hard_g2).unwrap();
+    symlink(&ext_g2, &shard2_link).unwrap();
+    for p in [&ext_g2, &hard_g2] {
+        let e = validate_diagnostic_paths("dpo-train", Some(p), None, &[shard1.as_path()]).unwrap_err();
+        assert_eq!(e.to_string(), "invalid argument: dpo-train: --telemetry-jsonl path overlaps a training input or output");
+    }
+
+    // 4. Resume/init adapter dir with symlinked adapter_model & optimizer_state + hardlinks
+    let ckpt = root.join("ckpt");
+    fs::create_dir_all(&ckpt).unwrap();
+    let ext_ad = root.join("ext_ad.safetensors");
+    let hard_ad = root.join("hard_ad.safetensors");
+    let ext_opt = root.join("ext_opt.safetensors");
+    let hard_opt = root.join("hard_opt.safetensors");
+    fs::write(&ext_ad, b"AD").unwrap();
+    fs::hard_link(&ext_ad, &hard_ad).unwrap();
+    fs::write(&ext_opt, b"OPT").unwrap();
+    fs::hard_link(&ext_opt, &hard_opt).unwrap();
+    symlink(&ext_ad, ckpt.join(crate::lora::WEIGHTS_FILE)).unwrap();
+    symlink(&ext_opt, ckpt.join(crate::lora::OPTIMIZER_STATE_FILE)).unwrap();
+    for p in [&ext_ad, &hard_ad, &ext_opt, &hard_opt] {
+        let e = validate_diagnostic_paths("lora-train", Some(p), None, &[ckpt.as_path()]).unwrap_err();
+        assert_eq!(e.to_string(), "invalid argument: lora-train: --telemetry-jsonl path overlaps a training input or output");
+    }
+
+    // 5. Trailing directory separator on nonexistent paths refused pre-load AND at open time
+    let trailing_telem = PathBuf::from(format!("{}/nonexistent_telem/", root.display()));
+    let trailing_trace = PathBuf::from(format!("{}/nonexistent_trace/", root.display()));
+    let trailing_dot = PathBuf::from(format!("{}/nonexistent_dot/.", root.display()));
+    assert_eq!(
+        validate_diagnostic_paths("lora-train", Some(&trailing_telem), None, &[]).unwrap_err().to_string(),
+        "invalid argument: lora-train: --telemetry-jsonl must be a regular file path"
+    );
+    assert_eq!(
+        validate_diagnostic_paths("lora-train", Some(&trailing_dot), None, &[]).unwrap_err().to_string(),
+        "invalid argument: lora-train: --telemetry-jsonl must be a regular file path"
+    );
+    assert_eq!(
+        validate_diagnostic_paths("lora-train", None, Some(&trailing_trace), &[]).unwrap_err().to_string(),
+        "invalid argument: lora-train: --trace-kernels must be a regular file path"
+    );
+    assert!(TelemetryJsonlWriter::open_append_file("lora-train", &trailing_telem).is_err());
+    let hdr = KernelTraceHeader { trainer: "lora-train".into(), git_sha: "abc".into(), model: "m".into() };
+    assert!(KernelTraceFile::create_new("lora-train", &trailing_trace, &hdr).is_err());
+    assert!(!root.join("nonexistent_telem").exists());
+    assert!(!root.join("nonexistent_trace").exists());
+    assert!(!root.join("nonexistent_dot").exists());
 }
 
 #[test]

@@ -83,6 +83,20 @@ impl TelemetryCliConfig {
             || self.trace_kernels_steps.is_some()
     }
 
+    /// Read a diagnostic option's value from `--flag=VALUE` (`inline_val`) or the next
+    /// space-separated argument (`next_arg`). Rejects a space-form token starting with `'-'` so
+    /// a missing value never silently consumes a following CLI flag (`--cpu`, `--preflight-only`),
+    /// while preserving explicit paths such as `./--cpu` and `=`-form values.
+    pub fn take_cli_value(
+        inline_val: Option<&str>,
+        next_arg: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        if let Some(v) = inline_val {
+            return Some(v.to_string());
+        }
+        next_arg().filter(|v| !v.starts_with('-'))
+    }
+
     /// Validate flag syntax/value helpers for the CLI parse loop.
     pub fn parse_telemetry_path(cmd: &str, raw: Option<String>) -> Result<PathBuf> {
         match raw {
