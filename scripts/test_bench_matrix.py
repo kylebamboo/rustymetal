@@ -149,5 +149,63 @@ class Footer(unittest.TestCase):
         self.assertEqual(stdout.strip(), "ok")
 
 
+class MinimalPathSysctl(unittest.TestCase):
+    def test_sysctl_bin_falls_back_when_missing_from_path(self):
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            self.assertEqual(bm.sysctl_bin(), "/usr/sbin/sysctl")
+        with mock.patch.object(bm.shutil, "which", return_value="/custom/bin/sysctl"):
+            self.assertEqual(bm.sysctl_bin(), "/custom/bin/sysctl")
+
+    def test_swap_gb_uses_fallback_path_and_preserves_parse_error(self):
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            with mock.patch.object(
+                bm.subprocess,
+                "run",
+                return_value=SimpleNamespace(stdout="vm.swapusage: total = 2048.00M  used = 512.00M  free = 1536.00M\n"),
+            ) as run:
+                self.assertAlmostEqual(bm.swap_gb(), 0.512)
+            self.assertEqual(run.call_args.args[0], ["/usr/sbin/sysctl", "vm.swapusage"])
+
+            with mock.patch.object(
+                bm.subprocess,
+                "run",
+                return_value=SimpleNamespace(stdout="vm.swapusage: total = 4.00G  used = 1.25G  free = 2.75G\n"),
+            ):
+                self.assertAlmostEqual(bm.swap_gb(), 1.25)
+
+            with mock.patch.object(
+                bm.subprocess,
+                "run",
+                return_value=SimpleNamespace(stdout="unexpected output\n"),
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    bm.swap_gb()
+            self.assertIn("cannot parse `sysctl vm.swapusage`", str(cm.exception.code))
+
+    def test_machine_uses_sysctl_fallback_under_minimal_path(self):
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            with mock.patch.object(
+                bm.subprocess,
+                "run",
+                side_effect=[
+                    SimpleNamespace(stdout="Apple M3 Ultra\n"),
+                    SimpleNamespace(stdout="15.3\n"),
+                ],
+            ) as run:
+                info = bm.machine(commit="7ec871f0")
+        self.assertEqual(run.call_args_list[0].args[0], ("/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"))
+        self.assertEqual(info["chip"], "Apple M3 Ultra")
+        self.assertEqual(info["os"], "15.3")
+        self.assertEqual(info["rustymetal"], "7ec871f0")
+
+    def test_swap_gb_live_under_minimal_path(self):
+        if not os.path.isfile("/usr/sbin/sysctl"):
+            self.skipTest("/usr/sbin/sysctl not present on this host")
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            gb = bm.swap_gb()
+        self.assertIsInstance(gb, float)
+        self.assertGreaterEqual(gb, 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

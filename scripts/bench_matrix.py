@@ -157,8 +157,12 @@ class Batch:
         print(f"[{self.tag}] batch took {held:.0f} s (lock {'held' if self.gb > 10 else 'not needed'})", flush=True)
 
 
+def sysctl_bin():
+    return shutil.which("sysctl") or "/usr/sbin/sysctl"
+
+
 def swap_gb():
-    out = subprocess.run(["sysctl", "vm.swapusage"], capture_output=True, text=True).stdout
+    out = subprocess.run([sysctl_bin(), "vm.swapusage"], capture_output=True, text=True).stdout
     m = re.search(r"used = ([\d.]+)([MG])", out)
     if not m:
         sys.exit(f"cannot parse `sysctl vm.swapusage` ({out.strip()!r}): its format changed")
@@ -238,7 +242,7 @@ def commit_of(binary):
 
 def machine(commit=None):
     sh = lambda *c: subprocess.run(c, capture_output=True, text=True).stdout.strip()
-    return {"chip": sh("sysctl", "-n", "machdep.cpu.brand_string"), "os": sh("sw_vers", "-productVersion"),
+    return {"chip": sh(sysctl_bin(), "-n", "machdep.cpu.brand_string"), "os": sh("sw_vers", "-productVersion"),
             "date": time.strftime("%F %T"), "loadavg": os.getloadavg()[0], "rustymetal": commit or commit_of(RX)}
 
 
