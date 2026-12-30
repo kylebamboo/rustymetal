@@ -303,7 +303,7 @@ fn q3k_odd_expert_stride_exact_parity_through_eviction_and_reload() {
     assert_eq!(spec.arena_qs_expert_bytes, 330);
 
     let mut raw = vec![0; EXPERTS * N * 110];
-    for (i, block) in raw.chunks_exact_mut(110).enumerate() {
+    for (i, block) in raw.as_chunks_mut::<110>().0.iter_mut().enumerate() {
         let expert = i / N;
         block[0] = expert as u8;
         block[32] = 0x05; // low quant bits are 1 at k=0 and k=32.
@@ -315,7 +315,7 @@ fn q3k_odd_expert_stride_exact_parity_through_eviction_and_reload() {
     }
     let file = TmpBin::write("q3k-odd-expert-stride", &raw);
     let mut input = vec![0.0_f32; 4 * K];
-    for (lane, x) in input.chunks_exact_mut(K).enumerate() {
+    for (lane, x) in input.as_chunks_mut::<K>().0.iter_mut().enumerate() {
         x[(lane / 2) * 32] = 1.0;
     }
     let cpu_input = Array::from_slice(&input, &[2, 2, K], Device::Cpu).unwrap();
