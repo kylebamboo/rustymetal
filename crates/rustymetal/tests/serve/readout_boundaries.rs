@@ -89,6 +89,7 @@ impl Engine {
                 },
                 split_reasoning: false,
                 max_new: 8,
+                loop_guard: None,
                 params: Default::default(),
                 custom_dry_breakers: false,
                 seed: 1,
