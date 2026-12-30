@@ -21,6 +21,7 @@ fn check_close(got: &[f32], want: &[f32], abs_tol: f32, rel_tol: f32, label: &st
 
 mod attention;
 mod crossover;
+mod flash_q8_d512;
 mod fp4_qmv;
 mod iq1;
 mod kernels;
