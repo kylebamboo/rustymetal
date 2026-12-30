@@ -7,6 +7,29 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- GIF87a/89a animation support for local `rustymetal embed --video-frames` and HTTP
+  `POST /v1/embeddings` (`/embeddings`, plus `POST /api/embed` on standalone bidirectional
+  encoder servers) `video_frames` across decoder, encoder, and router servers
+  (`crates/rustymetal/src/video/gif.rs`, `src/video.rs`, `src/video/file.rs`,
+  `src/serve/embed_parse.rs`, `src/vision/media_frames.rs`, `examples/embed.rs`):
+  - Two reachable image descriptors select the strict GIF animation decoder (single-frame GIFs
+    stay on the still-image path; standalone GIFs continue to use frame zero). Validates the
+    entire container and LZW stream before raster allocation under bounded caps (`<= 16 MiB`
+    encoded, `<= 4 MiB` per frame, `<= 32` frames, `<= 2048` px/edge, `<= 2,097,152` px/canvas,
+    `<= 8,388,608` total pixels, `<= 1024` blocks, `<= 131,072` sub-blocks, and `<= 64 MiB`
+    live preparation memory including canvas and disposal-3 snapshot).
+  - Composites full RGB8 logical-screen canvases in file order with transparency, interlacing,
+    and disposal methods 0–3 (ignoring delays and loop counts), keys animation frames via
+    `sha256(b"rmx-gif-anim-frame-v1\0" || file_sha256 || (i as u32).to_le_bytes())`, requires
+    `data:image/gif;base64,...` as the sole entry in its HTTP `video_frames` part (and as the
+    sole `--video-frames` entry on CLI), shares the process-wide `256 MiB` `VideoPrepLease` pool
+    (`HTTP 429 rate_limit_error` + `Retry-After: 1` when full), and matches ordered lossless PNG
+    canvases at `0 ULP` in Exact mode including cold replay.
+    [CLI reference](docs/CLI_REFERENCE.md#rustymetal-embed) ·
+    [Serving reference](docs/SERVE_REFERENCE.md#multimodal-embeddings) ·
+    [Vision notes](docs/VISION.md) ·
+    [Audio/multimodal contract](docs/FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2)
+
 - Fast-tier dense paged KV for text-only Nemotron-H and Nemotron-H-MoE with full-causal NoPE
   attention (`crates/rustymetal/src/kvcache/pool/geom.rs`, `src/nemotron_h/paged_forward.rs`,
   `src/serve/paged.rs`):
@@ -98,6 +121,19 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   [Mapped weights](docs/MAPPED_WEIGHTS.md)
 
 ### Fixed
+
+- `daemon start` (`up`) and `daemon restart` now refuse `--video-frames` / `--video-frames=...`
+  after `--` with exit `2` (`unknown flag --video-frames`) before loading `config.json` or
+  creating the daemon state directory, and `daemon start --help` points to
+  `rustymetal embed --video-frames PATH` (`crates/rustymetal/src/bin/cli/daemon.rs`,
+  `src/bin/cli/daemon/state_json.rs`).
+  [Daemon CLI](docs/CLI_REFERENCE.md#96-rustymetal-daemon-up-down)
+
+- Synced `--kv-sparse-delta` CLI help defaults to `off` in `generate`, `serve`, and `bench`,
+  and published the approved Gemma 4 26B-A4B `Q4_0` 128K sparse sealed KV benchmark to the
+  leaderboard `/llms.txt` and `/llms-full.txt` feeds alongside the `v0.5.3` telemetry badge
+  (`crates/rustymetal/examples/{generate,serve}/cli.rs`, `src/bin/cli/bench.rs`,
+  `site/leaderboard/{lb_server.py,web/index.html}`).
 
 - Eliminated register spill in `t1_tq4_sealed_decode_d128_f32_kvbf16_shared_dense`
   (`crates/kernels/src/msl/fast/flash_decode_sealed_tq4_t1.metal`,

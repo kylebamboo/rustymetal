@@ -117,7 +117,7 @@ only, and leaves `GET /lora-adapters` empty for that model. Decoder `GET /props`
 
 Routed Chat Completions, Responses, Messages, and embedding requests use the selected model's
 attached projectors and context limit. Routed `/v1/embeddings` (`/embeddings`) supports
-bounded single-stream MJPEG AVI in `video_frames` under the process-wide 256 MiB video
+bounded single-stream MJPEG AVI and animated GIF in `video_frames` under the process-wide 256 MiB video
 preparation pool; routed non-embedding routes (including `/api/embed` and `/api/embeddings`)
 resolve the target model and apply embeddings-only generation refusals first, then refuse
 structured encoded video inputs with the video-specific HTTP 400 in the route's native error
