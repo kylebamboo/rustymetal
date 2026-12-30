@@ -319,3 +319,9 @@ impl StreamedPleStore {
         self.pool.cancel_and_drain();
     }
 }
+
+pub(crate) const MAX_RESIDENT_PLE_BYTES: u64 = 8 << 30;
+
+pub(crate) fn resident_ple_error(bytes: u64) -> crate::Error {
+    crate::Error::Unsupported(format!("wsp: Qwen4 PLE ({bytes} B) requires StreamedPleStore (--offload engram)"))
+}

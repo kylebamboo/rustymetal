@@ -98,7 +98,7 @@ fn router_load_keeps_slots_kv_t1_and_attention_from_admission_snapshot() -> Resu
     // The fixture's 16-wide heads cannot build a Q8 draft cache (minimum group width is 32).
     let mut target_only = cfg.clone();
     target_only.draft_path = None;
-    let loaded = load_model_bundle(&target_only, snapshot.clone(), None, false, Arc::new(|| {}), None, None, None)?;
+    let loaded = load_model_bundle(&target_only, snapshot.clone(), None, false, Arc::new(|| {}), None, None, None, None)?;
     assert!(loaded.sched.watcher().is_none());
     assert_eq!(loaded.sched.slot_snapshots().len(), 2);
     assert_eq!(loaded.kv_config.quant, Some(KvQuant::Q8));
@@ -107,11 +107,11 @@ fn router_load_keeps_slots_kv_t1_and_attention_from_admission_snapshot() -> Resu
 
     let watcher = DisconnectWatcher::new().ok_or_else(|| Error::Io("missing test disconnect watcher".into()))?;
     let watched = load_model_bundle(
-        &target_only, snapshot.clone(), None, false, Arc::new(|| {}), Some(Arc::clone(&watcher)), None, None)?;
+        &target_only, snapshot.clone(), None, false, Arc::new(|| {}), Some(Arc::clone(&watcher)), None, None, None)?;
     assert!(watched.sched.watcher().is_some_and(|actual| Arc::ptr_eq(&watcher, &actual)));
 
     cfg.serve.kv_config = f16;
-    let loaded = load_model_bundle(&cfg, snapshot, None, false, Arc::new(|| {}), None, None, None)?;
+    let loaded = load_model_bundle(&cfg, snapshot, None, false, Arc::new(|| {}), None, None, None, None)?;
     assert_eq!(loaded.draft.as_ref().map(|draft| draft.attn_impl), Some(crate::AttnImpl::Flash));
     Ok(())
 }
@@ -378,7 +378,7 @@ fn gemma4_paged_router_accounts_effective_prefill_chunk() -> Result<()> {
             .ok_or_else(|| Error::Internal("missing Gemma4 paged estimate".into()))?;
         assert_eq!(est_total, est_weights.saturating_add(pre_kv), "estimate_model_bytes KV mismatch (chunk={chunk})");
 
-        let bundle = load_model_bundle(&entry, tune, None, false, Arc::new(|| {}), None, None, None)?;
+        let bundle = load_model_bundle(&entry, tune, None, false, Arc::new(|| {}), None, None, None, None)?;
         assert_eq!(bundle.kv_config.prefill_chunk, Some(chunk));
         let loaded_kv = bundle.memory_bytes.saturating_sub(bundle.model.weight_bytes() as u64);
         let want_loaded_kv = (PagedKvPool::estimate_bucketed_bytes_for_model(&bundle.model, nb, block_size, &bundle.kv_config) as u64)
@@ -400,7 +400,7 @@ fn gemma4_paged_router_accounts_effective_prefill_chunk() -> Result<()> {
             est_weights.saturating_add(pre_kv),
             "programmatic KvQuant::Auto on F32 Gemma4 must reserve BF16 dense, not F32 (chunk={chunk})"
         );
-        let bundle_auto = load_model_bundle(&entry_auto, tune_auto, None, false, Arc::new(|| {}), None, None, None)?;
+        let bundle_auto = load_model_bundle(&entry_auto, tune_auto, None, false, Arc::new(|| {}), None, None, None, None)?;
         assert_eq!(bundle_auto.kv_config.quant, None, "loaded Gemma4 paged Auto must resolve to dense None");
         let loaded_auto_kv = bundle_auto.memory_bytes.saturating_sub(bundle_auto.model.weight_bytes() as u64);
         assert_eq!(loaded_auto_kv, pre_kv, "Auto pre-load estimate must equal loaded bundle KV bytes (chunk={chunk})");
@@ -527,7 +527,7 @@ fn nemotron_h_paged_reservation_matches_loaded_chunk_and_detached_state() -> Res
         assert!(pre_load > previous);
         previous = pre_load;
 
-        let bundle = load_model_bundle(&entry, tune, None, false, Arc::new(|| {}), None, None, None)?;
+        let bundle = load_model_bundle(&entry, tune, None, false, Arc::new(|| {}), None, None, None, None)?;
         assert_eq!(bundle.kv_config.prefill_chunk, Some(chunk));
         let model = &bundle.model;
         let loaded_kv = bundle.memory_bytes - model.weight_bytes() as u64;
@@ -568,7 +568,7 @@ fn nemotron_h_paged_reservation_matches_loaded_chunk_and_detached_state() -> Res
     let code_pre = estimate_path_paged_kv_bytes_checked(&path, ctx, slots, &kv, false, 64, Some(32))?
         .ok_or_else(|| Error::Internal("missing Nemotron-H code profile estimate".into()))?;
     assert_eq!(code_reserved, estimate_path_weight_bytes(&path)? + code_pre);
-    let code_bundle = load_model_bundle(&code_entry, code_tune, None, false, Arc::new(|| {}), None, None, None)?;
+    let code_bundle = load_model_bundle(&code_entry, code_tune, None, false, Arc::new(|| {}), None, None, None, None)?;
     assert_eq!(code_bundle.memory_bytes - code_bundle.model.weight_bytes() as u64, code_pre);
     assert!(estimate_path_paged_kv_bytes_checked(&path, usize::MAX, slots, &kv, false, ctx, None).is_err());
     Ok(())
@@ -631,7 +631,7 @@ fn gguf_disabled_mtp_open_admission_agree() -> Result<()> {
         let bytes = inv.effective_resident_bytes(false, skip);
         assert_eq!(prepared.placement.metal_weight_bytes, bytes);
         assert_eq!(prepared.placement.load.skip_mtp, skip);
-        let g = Gguf::open_planned(&prepared.header, cfg.device, prepared.placement)?;
+        let g = Gguf::open_planned(&prepared.header, cfg.device, &prepared.placement)?;
         match g.raw_bytes("blk.1.norm.weight") {
             Err(Error::Unsupported(s)) if skip => assert!(s.starts_with("cannot read skipped byte range [")),
             Ok(bytes) if !skip => assert_eq!(bytes, [0; 128]),

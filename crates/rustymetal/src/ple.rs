@@ -15,6 +15,7 @@ mod ple_overlay;
 use crate::filemap::{FileImage, PleSource};
 use crate::gguf::GgmlType;
 use crate::offload::OffloadWeightFormat;
+pub(crate) use crate::ple_store::{MAX_RESIDENT_PLE_BYTES, resident_ple_error};
 use crate::ple_store::{PleTensorDescriptor, RowKey, StreamedPleStore, hash_ple_shard_header};
 use crate::{Array, Device, Dtype, Error, Result};
 use kernels::metal::ReadOnlyMap;

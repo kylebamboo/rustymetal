@@ -99,12 +99,12 @@ fn live_tune_verifies_inline_mtp_with_full_and_pruned_draft_heads() -> rustymeta
 }
 
 #[path = "../../../../../tests/serve/qwen4_mtp_fixture.rs"]
-mod qwen4_fixture;
+pub(crate) mod qwen4_fixture;
 
 #[test]
 fn live_tune_batches_qwen4_mtp_and_rolls_back_each_slot_independently() -> rustymetal::Result<()> {
     let path = tmp_path::TmpPath::new("rustymetal-tune-qwen4-mtp", "model.gguf");
-    qwen4_fixture::write_qwen4_mtp_gguf(&path);
+    qwen4_fixture::write_qwen4_mtp_gguf(&path)?;
     let model = rustymetal::gguf::Gguf::open(&path, Device::Cpu)?.load_model()?;
     assert!(model.supports_batch_decode());
     assert!(matches!(model.mtp_head(), Some(rustymetal::mtp::MtpHeadRef::Qwen4(_))));

@@ -237,3 +237,43 @@ fn offload_embed_models_config_and_daemon_parity() {
             > 0
     );
 }
+
+#[test]
+fn router_host_embed_refuses_before_binding() {
+    let td = TmpPath::dir("router-host-embed-refusal", "models");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let path = td.join("models.json");
+    let tied = td.join("tied.gguf");
+    let alias = td.join("alias.gguf");
+    let fp8 = td.join("fp8.gguf");
+    write_header_only(&tied, "tied", false, false, GgmlType::BF16);
+    write_header_only(&alias, "alias", true, true, GgmlType::BF16);
+    write_header_only(&fp8, "fp8", true, false, GgmlType::F8_E4M3);
+    for (model, diagnostic) in [
+        (tied, "--offload-embed requires untied GGUF embeddings (separate output.weight)"),
+        (alias, "--offload-embed requires untied GGUF embeddings (separate output.weight)"),
+        (fp8, "--offload-embed is unavailable for this model or embedding type"),
+        (td.join("model.safetensors"), "--offload-embed requires a GGUF decoder model"),
+    ] {
+        fs::write(&path, format!(
+            r#"{{"models":[{{"path":{},"offload_embed":true,"preload":true}}]}}"#,
+            json::Json::String(model.display().to_string()).to_json(),
+        )).unwrap();
+        check_refusal(cli(&["serve", "--models-config", path.to_str().unwrap(), "--host", "127.0.0.1", "--port", &port]), diagnostic);
+    }
+}
+
+#[test]
+fn models_config_refuses_host_embed_with_fuse_and_disabled_mtp_modifiers() {
+    for (config, expected) in [
+        (r#"{"models":[{"path":"absent.gguf","offload_embed":true,"fuse_adapter":"also-absent"}]}"#,
+            "--offload-embed cannot be combined with --fuse-adapter"),
+        (r#"{"models":[{"path":"absent.gguf","mtp_draft_k":0,"mtp_draft_p_min":0.1}]}"#,
+            "--mtp-p-min requires --mtp K > 0"),
+        (r#"{"defaults":{"mtp_draft_p_min":0.1},"models":[{"path":"absent.gguf","mtp_draft_k":0}]}"#,
+            "--mtp-p-min requires --mtp K > 0"),
+    ] {
+        assert!(matches!(rustymetal::serve::config::parse_router_config_json(config), Err(rustymetal::Error::InvalidArgument(msg)) if msg == expected));
+    }
+}

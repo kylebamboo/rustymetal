@@ -46,7 +46,7 @@ fn llama4_paged_estimate_parity_and_o1_oversized_guards() -> Result<()> {
         .ok_or_else(|| Error::Internal("missing Llama 4 paged estimate".into()))?;
     assert_eq!(est_total, est_weights.saturating_add(pre_kv));
 
-    let bundle = load_model_bundle(&entry, tune, None, false, Arc::new(|| {}), None, None, None)?;
+    let bundle = load_model_bundle(&entry, tune, None, false, Arc::new(|| {}), None, None, None, None)?;
     let loaded_kv = bundle.memory_bytes.saturating_sub(bundle.model.weight_bytes() as u64);
     let want_loaded_kv = (PagedKvPool::estimate_bucketed_bytes_for_model(&bundle.model, nb, block_size, &bundle.kv_config) as u64)
         .saturating_add(paged_raw_bytes_for_ctx(&bundle.model, &bundle.kv_config, ctx, slots, None) as u64);
@@ -60,7 +60,7 @@ fn llama4_paged_estimate_parity_and_o1_oversized_guards() -> Result<()> {
     entry_auto.serve.kv_config.quant = Some(KvQuant::Auto);
     let (est_auto_total, tune_auto) = estimate_model_bytes(&entry_auto, None)?;
     assert_eq!(est_auto_total, est_weights.saturating_add(pre_kv));
-    let bundle_auto = load_model_bundle(&entry_auto, tune_auto, None, false, Arc::new(|| {}), None, None, None)?;
+    let bundle_auto = load_model_bundle(&entry_auto, tune_auto, None, false, Arc::new(|| {}), None, None, None, None)?;
     assert_eq!(bundle_auto.kv_config.quant, None);
     assert_eq!(bundle_auto.memory_bytes.saturating_sub(bundle_auto.model.weight_bytes() as u64), pre_kv);
 
@@ -77,7 +77,7 @@ fn llama4_paged_estimate_parity_and_o1_oversized_guards() -> Result<()> {
     let pre_kv_cap = estimate_path_paged_kv_bytes_checked(&p_l4_bigc, 256, 1, &kv_cap, false, 256, None)?
         .ok_or_else(|| Error::Internal("missing ctx-capped Llama 4 estimate".into()))?;
     assert_eq!(est_cap_total, estimate_path_weight_bytes(&p_l4_bigc)?.saturating_add(pre_kv_cap));
-    let bundle_cap = load_model_bundle(&entry_cap, tune_cap, None, false, Arc::new(|| {}), None, None, None)?;
+    let bundle_cap = load_model_bundle(&entry_cap, tune_cap, None, false, Arc::new(|| {}), None, None, None, None)?;
     assert_eq!(bundle_cap.memory_bytes.saturating_sub(bundle_cap.model.weight_bytes() as u64), pre_kv_cap);
     assert!(
         PagedPoolGeometry::irope_slot_bytes_for_ctx(&bundle_cap.model, &bundle_cap.kv_config, Some(256))
@@ -131,7 +131,7 @@ fn llama4_paged_estimate_parity_and_o1_oversized_guards() -> Result<()> {
     )?
     .ok_or_else(|| Error::Internal("missing C=0 Exact estimate".into()))?;
     assert_eq!(est_c0_ex, w_c0.saturating_add(pre_c0_ex));
-    let bundle_c0_ex = load_model_bundle(&entry_c0_exact, tune_c0_ex, None, false, Arc::new(|| {}), None, None, None)?;
+    let bundle_c0_ex = load_model_bundle(&entry_c0_exact, tune_c0_ex, None, false, Arc::new(|| {}), None, None, None, None)?;
     let loaded_c0_ex = bundle_c0_ex.memory_bytes.saturating_sub(bundle_c0_ex.model.weight_bytes() as u64);
     assert_eq!(loaded_c0_ex, pre_c0_ex, "C=0 Exact header vs loaded KV parity");
 
@@ -145,7 +145,7 @@ fn llama4_paged_estimate_parity_and_o1_oversized_guards() -> Result<()> {
     )?
     .ok_or_else(|| Error::Internal("missing C=0 Flash estimate".into()))?;
     assert_eq!(est_c0_fl, w_c0.saturating_add(pre_c0_fl));
-    let bundle_c0_fl = load_model_bundle(&entry_c0_flash, tune_c0_fl, None, false, Arc::new(|| {}), None, None, None)?;
+    let bundle_c0_fl = load_model_bundle(&entry_c0_flash, tune_c0_fl, None, false, Arc::new(|| {}), None, None, None, None)?;
     assert_eq!(bundle_c0_fl.model.attn_impl, AttnImpl::Flash);
     let loaded_c0_fl = bundle_c0_fl.memory_bytes.saturating_sub(bundle_c0_fl.model.weight_bytes() as u64);
     assert_eq!(loaded_c0_fl, pre_c0_fl, "C=0 explicit Flash header vs loaded KV parity");
@@ -182,7 +182,7 @@ fn llama4_paged_estimate_parity_and_o1_oversized_guards() -> Result<()> {
         .ok_or_else(|| Error::Internal("missing BF16 native estimate".into()))?;
         assert!(pre_f32 > pre_bf16, "{tag}: f32_residual=true ({pre_f32}) must exceed f32_residual=false ({pre_bf16})");
         assert_eq!(est_bf, estimate_path_weight_bytes(&p_bf)?.saturating_add(pre_f32));
-        let b_bf = load_model_bundle(&e_bf, tune_bf, None, false, Arc::new(|| {}), None, None, None)?;
+        let b_bf = load_model_bundle(&e_bf, tune_bf, None, false, Arc::new(|| {}), None, None, None, None)?;
         assert_eq!(b_bf.model.activation_dtype(), crate::Dtype::F32);
         let loaded_bf = b_bf.memory_bytes.saturating_sub(b_bf.model.weight_bytes() as u64);
         assert_eq!(loaded_bf, pre_f32, "{tag}: header vs loaded KV parity under f32_residual=true");
@@ -358,7 +358,7 @@ fn llama4_paged_gpu_offload_resident_vs_streamed_ledger() -> Result<()> {
                               want_rung: OffloadRung|
      -> Result<u64> {
         let (w_adm, adm_opt) = plan_llama4_paged_offload(path, h, Device::Gpu, f32_res, off, cache, &facts, cap)?;
-        let res = plan_and_build_gguf_offload(g_ref, mc_ref, f32_res, false, off, 0, false, Some(cache), cap)?;
+        let res = plan_and_build_gguf_offload(g_ref, mc_ref, f32_res, false, off, 0, false, Some(cache), cap, None)?;
         let adm = adm_opt.ok_or_else(|| Error::Internal(format!("{tag}: missing admission offload plan")))?;
         assert_eq!(adm.rung, want_rung, "{tag}: admission rung mismatch");
         assert_eq!(res.report.rung, want_rung, "{tag}: planner rung mismatch");
@@ -393,10 +393,10 @@ fn llama4_paged_gpu_offload_resident_vs_streamed_ledger() -> Result<()> {
         "host-cap-9m-vs-user-1024m", &p_moe, &hdr, &g, &mc, false, &off_auto_big, Some(tight_budget), OffloadRung::HybridMoePool,
     )?;
     assert!(w_host_cap > spine && w_host_cap < resident_total && w_host_cap + cache <= tight_budget);
-    let res_no_cap = plan_and_build_gguf_offload(&g, &mc, false, false, &off_auto_big, 0, false, Some(cache), None)?;
+    let res_no_cap = plan_and_build_gguf_offload(&g, &mc, false, false, &off_auto_big, 0, false, Some(cache), None, None)?;
     assert_eq!(res_no_cap.report.rung, OffloadRung::AllResident, "control: without effective cap override user 1024M picks AllResident");
     let off_auto_tight = OffloadOptions { mode: OffloadMode::Auto, mem_budget_mib: Some(9), ..Default::default() };
-    let res_unshared = plan_and_build_gguf_offload(&g, &mc, false, false, &off_auto_tight, 0, false, None, Some(tight_budget))?;
+    let res_unshared = plan_and_build_gguf_offload(&g, &mc, false, false, &off_auto_tight, 0, false, None, Some(tight_budget), None)?;
     assert_eq!(res_unshared.report.rung, OffloadRung::AllResident, "control: without shared kv_reserve planner picks AllResident");
 
     // 3. Mixed F32-embedding + BF16-expert (`f32_residual = false`): metadata scanner counts 4 B/weight
@@ -427,7 +427,7 @@ fn llama4_paged_gpu_offload_resident_vs_streamed_ledger() -> Result<()> {
     assert!(paged_bb > 0, "paged Llama 4 backbone must preserve spine bytes");
     assert_eq!(generic_bb, 0, "non-paged generic backbone must preserve original saturating_sub(total_moe_bytes)");
     let res_nonpaged_mix = plan_and_build_gguf_offload(
-        &g_mix, &mc_mix, false, false, &off_auto_big, 0, false, None, Some(tight_budget),
+        &g_mix, &mc_mix, false, false, &off_auto_big, 0, false, None, Some(tight_budget), None,
     )?;
     assert_eq!(
         res_nonpaged_mix.report.rung,
@@ -438,14 +438,14 @@ fn llama4_paged_gpu_offload_resident_vs_streamed_ledger() -> Result<()> {
     // 4. Ultra-tight Auto, Moe (ok & tight error), Layer (OptA vs OptB), and missing split sibling errors.
     let off_auto_tiny = OffloadOptions { mode: OffloadMode::Auto, mem_budget_mib: Some(5), ..Default::default() };
     assert!(llama4_paged_planned_weight_bytes(&p_moe, &hdr, Device::Gpu, false, &off_auto_tiny, cache, &facts, Some(5 << 20)).is_err());
-    assert!(plan_and_build_gguf_offload(&g, &mc, false, false, &off_auto_tiny, 0, false, Some(cache), Some(5 << 20)).is_err());
+    assert!(plan_and_build_gguf_offload(&g, &mc, false, false, &off_auto_tiny, 0, false, Some(cache), Some(5 << 20), None).is_err());
 
     let off_moe_ok = OffloadOptions { mode: OffloadMode::Moe, pin_moe_layers: vec![0], mem_budget_mib: Some(1024), ..Default::default() };
     let w_moe = assert_plan_parity("moe-ok", &p_moe, &hdr, &g, &mc, false, &off_moe_ok, Some(1 << 30), OffloadRung::HybridMoePool)?;
     assert!(w_moe > spine);
     let off_moe_tight = OffloadOptions { mode: OffloadMode::Moe, pin_moe_layers: vec![0], mem_budget_mib: Some(5), ..Default::default() };
     assert!(llama4_paged_planned_weight_bytes(&p_moe, &hdr, Device::Gpu, false, &off_moe_tight, cache, &facts, Some(5 << 20)).is_err());
-    assert!(plan_and_build_gguf_offload(&g, &mc, false, false, &off_moe_tight, 0, false, Some(cache), Some(5 << 20)).is_err());
+    assert!(plan_and_build_gguf_offload(&g, &mc, false, false, &off_moe_tight, 0, false, Some(cache), Some(5 << 20), None).is_err());
 
     let off_layer_big = OffloadOptions { mode: OffloadMode::Layer, mem_budget_mib: Some(1024), ..Default::default() };
     let w_opta = assert_plan_parity("layer-opta", &p_moe, &hdr, &g, &mc, false, &off_layer_big, Some(1 << 30), OffloadRung::SequentialLayerDoubleBuffer)?;

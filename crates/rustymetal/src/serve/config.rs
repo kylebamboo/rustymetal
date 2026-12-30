@@ -11,6 +11,7 @@ use json_io::{parse_model_mem_budget, opt_bool, opt_f32, opt_str, opt_u64, opt_u
 use std::path::{Path, PathBuf};
 
 pub use super::paged::validate_paged_kv_config;
+pub use json_io::validate_mtp_p_min;
 
 /// Serving choices supplied explicitly by the command line or models config.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -169,6 +170,13 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
             Error::InvalidArgument(format!("models[{idx}] is missing required string \"path\""))
         })?;
         let p = PathBuf::from(&path_str);
+        if let Some(fuse_path) = opt_str(item, "fuse_adapter")? {
+            if fuse_path.is_empty() {
+                return Err(Error::InvalidArgument(format!("models[{idx}]: \"fuse_adapter\" must not be empty")));
+            }
+            entry.serve.fuse_adapter = Some(PathBuf::from(fuse_path));
+            entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::SPEC_K);
+        }
         crate::offload::cli::validate_embed_cli(&entry.offload, !crate::filemap::map_weight_files(), cpu, entry.serve.fuse_adapter.is_some())
             .map_err(|msg| Error::InvalidArgument(msg.into()))?;
         if entry.serve.loop_guard.is_some() && crate::encoder::is_encoder_path(&p) {
@@ -194,13 +202,12 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
             entry.serve.mtp_model = Some(PathBuf::from(mtp_path));
             entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::SPEC_K);
         }
-        if let Some(fuse_path) = opt_str(item, "fuse_adapter")? {
-            if fuse_path.is_empty() {
-                return Err(Error::InvalidArgument(format!("models[{idx}]: \"fuse_adapter\" must not be empty")));
-            }
-            entry.serve.fuse_adapter = Some(PathBuf::from(fuse_path));
-            entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::SPEC_K);
-        }
+        let mtp_p_min_set = |obj: &Json| obj.get("mtp_draft_p_min").is_some_and(|v| !v.is_null());
+        validate_mtp_p_min(
+            entry.serve.mtp_draft_k,
+            mtp_p_min_set(item) || root.get("defaults").is_some_and(mtp_p_min_set),
+        )
+        .map_err(|msg| Error::InvalidArgument(msg.into()))?;
         if entry.mmproj.is_empty() {
             if own_limits {
                 return Err(Error::InvalidArgument(format!("models[{idx}]: image_min_tokens / image_max_tokens need \"mmproj\"")));

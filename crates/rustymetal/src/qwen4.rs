@@ -243,17 +243,11 @@ impl Clone for Qwen4Extra {
     }
 }
 
-pub(crate) const MAX_RESIDENT_PLE_BYTES: u64 = 8 << 30;
-
-pub(crate) fn resident_ple_error(bytes: u64) -> Error {
-    Error::Unsupported(format!("wsp: Qwen4 PLE ({bytes} B) requires StreamedPleStore (--offload engram)"))
-}
-
 pub(crate) fn check_ple_residency(q4: &Qwen4Extra) -> Result<()> {
     if let Some(table) = &q4.ple_table {
         let bytes = table.mapped_bytes().saturating_add(table.host_owned_bytes()) as u64;
-        if bytes > MAX_RESIDENT_PLE_BYTES {
-            return Err(resident_ple_error(bytes));
+        if bytes > crate::ple::MAX_RESIDENT_PLE_BYTES {
+            return Err(crate::ple::resident_ple_error(bytes));
         }
     }
     Ok(())

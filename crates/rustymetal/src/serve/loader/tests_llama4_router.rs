@@ -65,7 +65,7 @@ fn llama4_paged_router_preload_and_dynamic_load_shared_cap() -> Result<()> {
         plan_9m.total_bytes
     );
     // Direct bundle load with the shared reserve must pick HybridMoePool and report exact planned accounting.
-    let b_9m = load_model_bundle(&moe_entry, plan_9m.tune.clone(), None, false, Arc::new(|| {}), None, Some(res_9m), plan_9m.gguf.clone())?;
+    let b_9m = load_model_bundle(&moe_entry, plan_9m.tune.clone(), None, false, Arc::new(|| {}), None, Some(res_9m), plan_9m.gguf.clone(), None)?;
     let (rung_9m, off_9m) = b_9m.model.moe_offload_info();
     assert_eq!(rung_9m, OffloadRung::HybridMoePool, "9 MiB router cap must allocate HybridMoePool");
     assert!(off_9m > 0, "9 MiB HybridMoePool must offload at least one MoE layer");

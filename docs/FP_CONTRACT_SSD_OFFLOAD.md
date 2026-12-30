@@ -30,11 +30,14 @@ cache, which detects apply-and-restore cycles between the samples (§12.1).
 
 An untied GGUF can place `token_embd.weight` in host memory while keeping its separate output
 projection resident. In Exact mode this gather matches the resident embedding bit for bit on CPU
-and Metal. F16 and BF16 rows keep the stored halfwords unless the residual stream is F32. Widened
-float and quantized rows use the existing reference decoder, including the scale from the selected
-NVFP4 source row. F32 rows preserve the resident F32 input semantics. Token order, repeated ids and
-output dtype are independent of gather size and worker count. An empty gather has shape `[0, cols]`.
-An out-of-vocabulary id is an invalid argument.
+and Metal. Raw F32, F16 and BF16 copies preserve the stored bits, including NaN payloads, signed
+zero, infinity and signed subnormals. With F32 residuals, F16/BF16 rows widen exactly, preserving
+zero and subnormal signs and producing the canonical F32 NaN as specified by the
+[dtype contract](FP_CONTRACT.md). Quantized rows use the [GGUF decoder](fp-contract/quant.md).
+For NVFP4 the decoder rounds the product of the UE4M3 block scale and the selected source row's
+F32 scale before multiplying by the decoded E2M1 value. Token order, repeated ids and output dtype
+are independent of gather size and worker count. An empty gather has shape `[0, cols]`. An
+out-of-vocabulary id is an invalid argument.
 
 When bundled MTP is disabled before open, its tensor ranges are excluded from device weight
 windows and prefetch. The decoder trunk uses the same weights and arithmetic as a resident load

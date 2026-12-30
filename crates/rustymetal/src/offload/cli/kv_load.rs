@@ -240,10 +240,14 @@ fn resolve_kv_impl(
             )?
         }
     };
-    let notice = format!(
+    let notice = auto_kv_notice(command, quant, ctx, slots, total);
+    Ok((KvCacheConfig { quant, ..none }, Some(notice)))
+}
+
+pub(crate) fn auto_kv_notice(command: &str, quant: Option<KvQuant>, ctx: usize, slots: usize, total: u64) -> String {
+    format!(
         "{command}: --kv-quant auto resolved to {} (ctx={ctx}, slots={slots}, kv_est={:.2} MiB)",
         kv_quant_name(quant),
         total as f64 / (1u64 << 20) as f64
-    );
-    Ok((KvCacheConfig { quant, ..none }, Some(notice)))
+    )
 }

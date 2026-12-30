@@ -56,6 +56,7 @@ mod hybrid;
 mod inkling2;
 mod minicpm5;
 mod model;
+pub(crate) use model::check_ple_placement;
 mod moe;
 mod names;
 mod muse;

@@ -669,7 +669,7 @@ pub fn with_interrupt_shutdown<T: Send>(
 // while exposing its shutdown handle to the CLI's signal watcher.
 #[doc(hidden)]
 pub fn serve_spilling_router(
-    cfg: super::RouterConfig, models: Vec<super::ModelEntryConfig>,
+    cfg: super::RouterConfig, models: Vec<super::ModelEntryConfig>, headers: super::RouterEmbedHeaders,
     ready: std::sync::mpsc::Sender<super::RouterShutdownHandle>,
 ) -> Result<(super::RouterShutdownHandle, Result<()>)> {
     super::router::check_unique_aliases(&models)?;
@@ -682,5 +682,5 @@ pub fn serve_spilling_router(
         "rustymetal serve (router) listening on http://{local} (models={}, memory_budget={:.2} GiB, auto_load={})",
         models.len(), cfg.resolved_memory_budget() as f64 / (1u64 << 30) as f64, cfg.auto_load,
     );
-    super::serve_router_with_listener(listener, cfg, models, Some(ready))
+    super::router_serve::serve_router_with_checked_listener(listener, cfg, models, Some(ready), headers)
 }

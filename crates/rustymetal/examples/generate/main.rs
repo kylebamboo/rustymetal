@@ -143,10 +143,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (tuned_spec, mut applied_knobs) = tune.as_ref().and_then(|t| t.serve_knobs.as_ref()).map_or(
         (false, Vec::new()), |knobs| apply_generate_tuned_spec(&mut parsed, knobs),
     );
-    let default_mtp = parsed.mtp_draft_k.is_none();
-    if default_mtp && let Some(inv) = &inventory {
-        parsed.mtp_draft_k = Some(inv.arch_caps.default_mtp_k);
-    }
     let skip_mtp = parsed.mtp_draft_k.is_none_or(|k| k == 0) || !inline_mtp_legal(&parsed)
         || parsed.mtp_model.is_some();
 
@@ -163,16 +159,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     let (tok, mut model, core_fds) = if let Some(header) = &header {
         let load = rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp };
-        let placement = header.placement_with_mtp(device, load, &parsed.offload, None, None, default_mtp)?;
+        let placement = header.placement(device, load, &parsed.offload, None, None)?;
         if placement.load.skip_mtp && parsed.mtp_model.is_none() {
             parsed.mtp_draft_k = Some(0);
         }
-        let g = rustymetal::gguf::Gguf::open_planned(header, device, placement)?;
+        let g = rustymetal::gguf::Gguf::open_planned(header, device, &placement)?;
         g.check_arch()?;
         let gguf_fds = (g.shard_paths().count() as u64).max(1).saturating_add(extra_fds);
         (
             Tokenizer::from_gguf(&g)?,
-            g.load_planned_model(placement, &parsed.offload)?,
+            g.load_planned_model(&placement, &parsed.offload)?,
             gguf_fds,
         )
     } else {
@@ -243,9 +239,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     };
     let unified = resolve_unified_profile_in(None, dir, &model, Some(&tok), profile_mode, trigger)?;
     let _thresholds = if let Some((profile, summary)) = unified {
-        if tuned_spec {
-            parsed.mtp_draft_k = None;
-        }
         let mask = parsed.explicit_tune_overrides;
         if !parsed.low_mem
             && !mask.contains(ExplicitServeOverrides::PREFILL_CHUNK)
@@ -273,6 +266,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             block_tq4,
             mask.contains(ExplicitServeOverrides::TQ4_BOUNDARIES),
         );
+        if tuned_spec && (model.mtp_head().is_some() || parsed.mtp_draft_k == Some(0)) {
+            eprintln!("generate: applied cached spec_k={}", parsed.mtp_draft_k.unwrap_or(0));
+        }
         eprintln!("{}", summary.format(&profile));
         rustymetal::T1ThresholdsGuard::new(profile.t1_thresholds)?
     } else {

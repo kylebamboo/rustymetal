@@ -92,6 +92,23 @@ impl NemoChonkAdmission {
     }
 }
 
+/// Reserve contiguous GGUF KV from the header, using the router's sizing rules.
+#[doc(hidden)]
+pub fn gguf_contiguous_kv_reserve(
+    header: &crate::gguf::GgufHeaderPlan, inventory: &ModelByteInventory, cfg: &super::ServeConfig,
+) -> Option<u64> {
+    if cfg.embeddings_only {
+        return Some(0);
+    }
+    // Keep NemoChonk's model-aware scratch and speculative-step reserve in the GGUF planner.
+    if inventory.model_arch == "nemochonk" {
+        return None;
+    }
+    Some(super::loader::contiguous_kv_bytes(
+        header.path(), Some(header), Some(inventory), cfg, cfg.slots.max(1), &cfg.kv_config,
+    ))
+}
+
 /// Check the standalone Nemotron-H paged working set before opening model weight mappings.
 #[doc(hidden)]
 pub fn precheck_nemotron_paged(

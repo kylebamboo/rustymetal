@@ -3,7 +3,7 @@
 //! off when the (synthetic, mostly rejected) drafts fail and re-probes after
 //! `MTP_REPROBE_INTERVAL` undrafted tokens, while every output equals serving without MTP.
 
-use rustymetal::gguf::{ArrayValue, Gguf, Header, Value};
+use rustymetal::gguf::{Gguf, Header};
 use rustymetal::json;
 use rustymetal::serve::{ServeConfig, ShutdownHandle, SpecConfig, serve_with_listener};
 use rustymetal::tokenizer::Tokenizer;
@@ -18,29 +18,11 @@ use crate::tmp_path::TmpPath;
 mod fixture;
 use fixture::{Rng, V, write_qwen4_mtp_gguf};
 
-fn byte_char(b: u8) -> char {
-    let direct = |c: u8| (33..=126).contains(&c) || (161..=172).contains(&c) || c >= 174;
-    if direct(b) { b as char } else { char::from_u32(256 + (0..b).filter(|&p| !direct(p)).count() as u32).unwrap() }
-}
-
 pub(super) fn tokenizer() -> Tokenizer {
-    let mut tokens: Vec<String> = (0u8..=255).map(|b| byte_char(b).to_string()).collect();
-    let mut types = vec![1i32; 256];
-    for sp in ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|endoftext|>", "<pad>", "<extra0>", "<extra1>"] {
-        tokens.push(sp.into());
-        types.push(3);
-    }
     let h = Header {
         version: 3,
         alignment: 32,
-        metadata: vec![
-            ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
-            ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
-            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
-            ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(types))),
-            ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
-            ("tokenizer.ggml.eos_token_id".into(), Value::U32(257)),
-        ],
+        metadata: fixture::tokenizer_metadata(),
         tensors: vec![],
         data_start: 32,
     };
@@ -50,7 +32,7 @@ pub(super) fn tokenizer() -> Tokenizer {
 /// A fresh fixture per test (bind the guard: dropping it deletes the file).
 pub(super) fn model_file() -> TmpPath {
     let p = TmpPath::new("rustymetal-serve-qwen4-mtp", "model.gguf");
-    write_qwen4_mtp_gguf(&p);
+    write_qwen4_mtp_gguf(&p).unwrap();
     p
 }
 

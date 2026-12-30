@@ -157,10 +157,11 @@ pub fn validate_absent_ple_split(first_missing_1based: usize, split_count: usize
     validate_absent_ple_split_names(first_missing_1based, split_count, split_total, found_tensors, names)
 }
 
-pub(crate) fn read_ple_override_names(
-    opts: &OffloadOptions,
-) -> Result<BTreeMap<u16, (String, bool)>> {
+type PleOverrideNames = BTreeMap<u16, (String, bool)>;
+
+pub(crate) fn read_ple_override_names(opts: &OffloadOptions) -> Result<(PleOverrideNames, u64)> {
     let mut names = BTreeMap::new();
+    let mut bytes = BTreeMap::new();
     for path in opts.ple_shards() {
         let g = open_override_header(path, "--ple")?;
         let mut found = false;
@@ -168,6 +169,7 @@ pub(crate) fn read_ple_override_names(
             if let Some((id, scale)) = table_id_for_kind(&tensor.name, true) {
                 found = true;
                 names.insert(id, (tensor.name.clone(), g.info(&scale).is_some()));
+                bytes.insert(id, tensor.nbytes as u64);
             }
         }
         if !found {
@@ -177,7 +179,7 @@ pub(crate) fn read_ple_override_names(
             )));
         }
     }
-    Ok(names)
+    Ok((names, bytes.into_values().fold(0, u64::saturating_add)))
 }
 
 pub(crate) fn validate_absent_ple_split_names<'a>(

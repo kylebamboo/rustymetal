@@ -219,7 +219,7 @@ impl Gguf {
         act: Dtype,
         f32_residual: bool,
         ple_overrides: &std::collections::BTreeMap<u16, crate::ple_store::PleTensorDescriptor>,
-        stream_ple: bool,
+        engram_cache_bytes: u64,
         free_ram_bytes: u64,
     ) -> Result<Qwen4Extra> {
         if mtp_layers > 1 {
@@ -336,14 +336,14 @@ impl Gguf {
                         desc.cols, desc.rows, pc.head_dim
                     )));
                 }
-                let large = desc.table_bytes() > crate::qwen4::MAX_RESIDENT_PLE_BYTES;
-                if stream_ple || large {
+                let large = desc.table_bytes() > crate::ple_store::MAX_RESIDENT_PLE_BYTES;
+                if engram_cache_bytes > 0 || large {
                     let ple_dt = if f32_residual { Dtype::F32 } else { act };
                     let decoded_bytes = (desc.rows as u64)
                         .saturating_mul(desc.cols as u64)
                         .saturating_mul(ple_dt.size() as u64);
                     let cap = usize::try_from(
-                        decoded_bytes.min(crate::ple_store::DEFAULT_PLE_CACHE_BYTES as u64),
+                        decoded_bytes.min(engram_cache_bytes),
                     )
                     .unwrap_or(crate::ple_store::DEFAULT_PLE_CACHE_BYTES);
                     Some(PleTable::from_streamed_descriptor_with_nocache(desc, cap, ple_dt, free_ram_bytes, large)?)

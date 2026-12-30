@@ -26,8 +26,34 @@ impl RouterShutdownHandle {
     }
 }
 
+/// Forced GGUF embeddings checked before binding the router listener.
+#[doc(hidden)]
+pub type RouterEmbedHeaders = std::collections::HashMap<String, crate::gguf::GgufHeaderPlan>;
+
+#[doc(hidden)]
+pub fn precheck_router_embed(models: &[ModelEntryConfig]) -> Result<RouterEmbedHeaders> {
+    let mut headers = RouterEmbedHeaders::new();
+    for entry in models.iter().filter(|entry| entry.offload.offload_embed) {
+        crate::offload::cli::validate_embed_cli(
+            &entry.offload, !crate::filemap::map_weight_files(), entry.device == crate::Device::Cpu, entry.serve.fuse_adapter.is_some(),
+        ).map_err(|msg| Error::InvalidArgument(msg.into()))?;
+        let path = entry.path.as_deref().ok_or_else(|| Error::InvalidArgument(crate::gguf::EMBED_REQUIRES_GGUF.into()))?;
+        let header = crate::gguf::GgufHeaderPlan::read(path, &entry.offload)?;
+        if entry.preload {
+            headers.insert(entry.alias.clone(), header);
+        }
+    }
+    Ok(headers)
+}
+
 /// Bind `cfg.host:cfg.port` and run the multi-model router until shutdown.
 pub fn serve_router_blocking(cfg: RouterConfig, models: Vec<ModelEntryConfig>) -> Result<()> {
+    let headers = precheck_router_embed(&models)?;
+    serve_router_blocking_checked(cfg, models, headers)
+}
+
+#[doc(hidden)]
+pub fn serve_router_blocking_checked(cfg: RouterConfig, models: Vec<ModelEntryConfig>, headers: RouterEmbedHeaders) -> Result<()> {
     router::check_unique_aliases(&models)?;
     cfg.validate()?;
     models.iter().try_for_each(ModelEntryConfig::validate_loop_guard_startup)?;
@@ -41,7 +67,7 @@ pub fn serve_router_blocking(cfg: RouterConfig, models: Vec<ModelEntryConfig>) -
         cfg.resolved_memory_budget() as f64 / (1u64 << 30) as f64,
         cfg.auto_load,
     );
-    let (_handle, res) = serve_router_with_listener(listener, cfg, models, None)?;
+    let (_handle, res) = serve_router_with_checked_listener(listener, cfg, models, None, headers)?;
     res
 }
 
@@ -52,6 +78,14 @@ pub fn serve_router_with_listener(
     cfg: RouterConfig,
     models: Vec<ModelEntryConfig>,
     on_ready: Option<mpsc::Sender<RouterShutdownHandle>>,
+) -> Result<(RouterShutdownHandle, Result<()>)> {
+    let headers = precheck_router_embed(&models)?;
+    serve_router_with_checked_listener(listener, cfg, models, on_ready, headers)
+}
+
+pub(super) fn serve_router_with_checked_listener(
+    listener: TcpListener, cfg: RouterConfig, models: Vec<ModelEntryConfig>,
+    on_ready: Option<mpsc::Sender<RouterShutdownHandle>>, mut headers: RouterEmbedHeaders,
 ) -> Result<(RouterShutdownHandle, Result<()>)> {
     router::check_unique_aliases(&models)?;
     cfg.validate()?;
@@ -65,13 +99,9 @@ pub fn serve_router_with_listener(
             continue;
         }
         let avail = router.memory_budget_bytes.saturating_sub(used);
-        let plan = loader::estimate_model_bytes_for_router_budget(
-            &h.cfg,
-            profile_path.as_deref(),
-            Some(router.memory_budget_bytes),
-            used,
-            router.host_limit_override(),
-        )?;
+        let checked = headers.remove(h.alias());
+        let prepared = loader::prepare_model_admission_with_header(&h.cfg, profile_path.as_deref(), checked)?;
+        let plan = prepared.for_budget(Some(router.memory_budget_bytes), used, router.host_limit_override())?;
         if used > router.memory_budget_bytes || !plan.fits(avail) {
             let eff_budget = plan.effective_limit(avail);
             return Err(Error::InvalidArgument(format!(
@@ -81,16 +111,14 @@ pub fn serve_router_with_listener(
                 eff_budget as f64 / (1u64 << 30) as f64,
             )));
         }
-        let bundle = loader::load_model_bundle(
-            &h.cfg,
-            plan.tune,
-            router.cfg.api_key.clone(),
-            router.cfg.metrics,
-            router.wake_hook(),
-            router.watcher(),
-            plan.load_reserve,
-            plan.gguf,
-        )?;
+        let cap = plan.effective_limit(avail);
+        let bundle = loader::load_admitted_model_bundle(&h.cfg, plan, &router)?;
+        if bundle.model.host_only_embed_owned_bytes() != 0 && bundle.memory_bytes > cap {
+            return Err(Error::InvalidArgument(format!(
+                "preload model {:?} requires {} bytes with owned host embedding, exceeding admission budget {cap} bytes",
+                h.alias(), bundle.memory_bytes,
+            )));
+        }
         used = used.saturating_add(bundle.memory_bytes);
         initial.push((h.alias().to_string(), bundle));
     }

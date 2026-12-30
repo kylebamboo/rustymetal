@@ -554,6 +554,14 @@ pub(super) fn run_router(cfg: rustymetal::serve::RouterConfig, models: Vec<rusty
         }
         Err(err) => return Err(err),
     }
+    let headers = match rustymetal::serve::precheck_router_embed(&models) {
+        Ok(headers) => headers,
+        Err(rustymetal::Error::InvalidArgument(message)) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+        Err(err) => return Err(err),
+    };
     match rustymetal::serve::admission::precheck_router_muse_paged_preload(&cfg, &models) {
         Ok(()) => {}
         Err(
@@ -574,11 +582,11 @@ pub(super) fn run_router(cfg: rustymetal::serve::RouterConfig, models: Vec<rusty
     let result = if models.iter().any(|m| m.serve.persist.kv_spill.enabled()) {
         rustymetal::gguf_write::install_interrupt_handler();
         with_interrupt_shutdown(
-            |ready| serve_spilling_router(cfg, models, ready),
+            |ready| serve_spilling_router(cfg, models, headers, ready),
             rustymetal::serve::RouterShutdownHandle::shutdown,
         ).and_then(|(_, result)| result)
     } else {
-        rustymetal::serve::serve_router_blocking(cfg, models)
+        rustymetal::serve::serve_router_blocking_checked(cfg, models, headers)
     };
     match result {
         Err(e) if sidecar => {

@@ -57,20 +57,20 @@ fn daemon_offload_embed_metadata_name_and_refused_restart_preserve_state() {
     );
     fs::write(state.join("serve.pid"), &pid_text).unwrap();
     fs::write(state.join("serve.json"), &json_text).unwrap();
-    let daemon = |dry| {
+    let daemon = |dry, extra: &[&str]| {
         let mut cmd = Command::new(bin());
         cmd.args(["daemon", "restart", name, "--models-dir"])
             .arg(&td.0);
         if dry {
             cmd.args(["--dry-run", "--json"]);
         }
-        cmd.args(["--", "--offload-embed", "--exact"])
+        cmd.args(["--", "--exact"]).args(extra)
             .env("XDG_STATE_HOME", &xdg)
             .env("XDG_CONFIG_HOME", td.0.join("cfg"))
             .output()
             .unwrap()
     };
-    let dry = daemon(true);
+    let dry = daemon(true, &["--offload-embed"]);
     assert!(dry.status.success(), "{:?}", dry.stderr);
     assert_eq!(
         json::parse_bytes(&dry.stdout)
@@ -79,23 +79,18 @@ fn daemon_offload_embed_metadata_name_and_refused_restart_preserve_state() {
             .and_then(Json::as_str),
         Some(name)
     );
-    let refused = daemon(false);
-    assert_eq!(refused.status.code(), Some(2));
-    assert_eq!(
-        String::from_utf8_lossy(&refused.stderr).trim(),
-        "--offload-embed requires untied GGUF embeddings (separate output.weight)"
-    );
-    assert!(live.0.try_wait().unwrap().is_none());
-    assert_eq!(
-        kernels::metal::host::pid_rusage(pid).unwrap().start_abstime,
-        start
-    );
-    assert_eq!(
-        fs::read_to_string(state.join("serve.pid")).unwrap(),
-        pid_text
-    );
-    assert_eq!(
-        fs::read_to_string(state.join("serve.json")).unwrap(),
-        json_text
-    );
+    for (extra, diagnostic) in [
+        (&["--offload-embed"][..], "--offload-embed requires untied GGUF embeddings (separate output.weight)"),
+        (&["--mtp=0", "--mtp-p-min", "0.1"][..], "--mtp-p-min requires --mtp K > 0"),
+        (&["--mtp", "0", "--mtp-p-min", "0.1"][..], "--mtp-p-min requires --mtp K > 0"),
+        (&["--no-mtp", "--mtp-p-min", "0.1"][..], "--mtp-p-min requires --mtp K > 0"),
+    ] {
+        let refused = daemon(false, extra);
+        assert_eq!(refused.status.code(), Some(2), "{extra:?}");
+        assert_eq!(String::from_utf8_lossy(&refused.stderr).trim(), diagnostic);
+        assert!(live.0.try_wait().unwrap().is_none());
+        assert_eq!(kernels::metal::host::pid_rusage(pid).unwrap().start_abstime, start);
+        assert_eq!(fs::read_to_string(state.join("serve.pid")).unwrap(), pid_text);
+        assert_eq!(fs::read_to_string(state.join("serve.json")).unwrap(), json_text);
+    }
 }

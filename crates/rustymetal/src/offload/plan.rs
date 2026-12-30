@@ -237,29 +237,23 @@ pub fn plan_auto_offload(
         return Ok(OffloadPlan::AllResident);
     }
 
-    let fixed = if should_auto_offload_embed(total_all, 0, m.untied_embed_bytes, usable) {
-        if total_all.saturating_sub(m.untied_embed_bytes) <= usable {
-            return Ok(OffloadPlan::HostEmbedTable);
-        }
-        fixed.saturating_sub(m.untied_embed_bytes)
-    } else {
-        fixed
-    };
-
     let engram_cache = m.engram_table_bytes.min(MAX_ENGRAM_ROW_CACHE_BYTES);
-    let fixed_plus_moe = fixed
-        .checked_add(total_moe)
-        .ok_or(OffloadPlanError::InvalidLayerGeometry {
-            max_layer_bytes: m.max_layer_bytes,
-        })?;
-    if m.engram_table_bytes > 0 && fixed_plus_moe < usable {
-        let cache = engram_cache.min(usable - fixed_plus_moe);
-        if cache >= APPLE_VM_PAGE_BYTES || cache == m.engram_table_bytes {
-            return Ok(OffloadPlan::StreamEngramOnly {
-                engram_row_cache_bytes: cache,
-            });
-        }
+    let stream_engram = |fixed: u64| {
+        let available = usable.saturating_sub(fixed.saturating_add(total_moe));
+        let cache = engram_cache.min(available);
+        (m.engram_table_bytes > 0 && (cache >= APPLE_VM_PAGE_BYTES || cache == m.engram_table_bytes))
+            .then_some(OffloadPlan::StreamEngramOnly { engram_row_cache_bytes: cache })
+    };
+    if let Some(plan) = stream_engram(fixed) {
+        return Ok(plan);
     }
+    if should_auto_offload_embed(total_all, 0, m.untied_embed_bytes, usable)
+        && total_all.saturating_sub(m.untied_embed_bytes) <= usable
+    {
+        return Ok(OffloadPlan::HostEmbedTable);
+    }
+    // Hybrid and sequential plans keep the full backbone. The GGUF caller can
+    // place the embedding first and supplies a reduced backbone in that case.
     let fixed_plus_engram = fixed
         .checked_add(engram_cache)
         .ok_or(OffloadPlanError::InvalidLayerGeometry {

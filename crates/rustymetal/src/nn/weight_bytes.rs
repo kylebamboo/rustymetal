@@ -106,7 +106,7 @@ impl LlamaModel {
                 add(a);
             }
         }
-        owned = owned.saturating_add(self.host_only_ple_owned_bytes());
+        owned = owned.saturating_add(self.host_only_ple_owned_bytes()).saturating_add(self.host_only_embed_owned_bytes());
         (owned, mapped)
     }
 }

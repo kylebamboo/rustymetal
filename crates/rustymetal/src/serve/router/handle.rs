@@ -171,6 +171,16 @@ impl ModelHandle {
         ticket
     }
 
+    pub(super) fn resize_loading_reservation(&self, ticket: u64, bytes: u64) -> bool {
+        let Ok(mut state) = self.lifecycle.lock() else { return false };
+        if state.attach_ticket != ticket || !matches!(state.state, ModelState::Loading { .. }) {
+            return false;
+        }
+        state.reserved_bytes = bytes;
+        self.memory_bytes.store(bytes, Ordering::Relaxed);
+        true
+    }
+
     /// `Loading` -> `Ready`, but only for the load that holds `ticket` and only while it is still
     /// `Loading`: an attach that arrives after its loader gave up (timeout, shutdown) is refused,
     /// so it can neither override `Unhealthy` nor re-reserve released memory.

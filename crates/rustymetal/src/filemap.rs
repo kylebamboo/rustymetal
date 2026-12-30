@@ -22,6 +22,11 @@ thread_local! {
     static WEIGHT_FILE_MAPPINGS_CREATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FORCE_PREPARED_MMAP_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Test probe for file mappings created on the calling thread, including ones already dropped.
 #[doc(hidden)]
 pub fn weight_file_mappings_created() -> u64 {
@@ -247,6 +252,10 @@ impl FileImage {
         };
         if !map_weight_files() {
             return read(file, false);
+        }
+        #[cfg(test)]
+        if FORCE_PREPARED_MMAP_FALLBACK.get() {
+            return read(file, true);
         }
         let ro = match ReadOnlyMap::map_file(file) {
             Ok(ro) if !should_fallback_mapped_page(cfg!(target_os = "macos"), ro.page_size()) => ro,

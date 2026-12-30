@@ -248,3 +248,56 @@ fn cli_unified_profile_calibrate_hit_recalibrate_and_override_across_generate_se
     assert!(err_s.lines().any(|l| l.starts_with("profile: hit ")), "expected serve hit line: {err_s}");
     assert!(err_s.contains("slots=1"), "explicit --slots 1 must win: {err_s}");
 }
+
+use crate::cli::tune::runner::tests::qwen4_fixture as qwen4_mtp_fixture;
+
+#[test]
+fn generate_carries_unified_mtp_depth_to_decode_and_applies_zero_with_explicit_tq4() {
+    use rustymetal::preflight::autotune::{
+        CheckpointProfileIdentity, TunedServeKnobs, UnifiedProfile, UnifiedProfileMode,
+        UnifiedProfileStore, compute_checkpoint_fingerprint,
+    };
+    use rustymetal::{Device, ExecMode};
+    let root = TmpPath::dir("unified-generate-mtp", "workspace");
+    let model = root.join("model.gguf");
+    let cache = root.join("cache");
+    qwen4_mtp_fixture::write_qwen4_mtp_gguf(&model).unwrap();
+
+    let run = |opts: &[&str]| {
+        isolated_cmd(&root, &cache).arg("generate").args(opts).arg(&model).args(["hello", "12"])
+            .output().unwrap()
+    };
+    let default = run(&[]);
+    let stderr = String::from_utf8_lossy(&default.stderr);
+    assert!(default.status.success(), "{stderr}");
+    assert!(!stderr.contains("accepted "), "{stderr}");
+
+    let identity = CheckpointProfileIdentity::current(&rustymetal::preflight::probe());
+    let fingerprint = compute_checkpoint_fingerprint(&model, &identity).unwrap();
+    let store = UnifiedProfileStore::new(cache.join("rustymetal/profiles"), fingerprint, identity);
+    let save = |depth| {
+        UnifiedProfileStore::resolve(
+            UnifiedProfileMode { device: Device::Gpu, exec_mode: ExecMode::Fast, no_tune_profile: false, recalibrate: true },
+            || Ok(store.clone()),
+            || Ok(UnifiedProfile {
+                serve_knobs: TunedServeKnobs { spec_k: Some(depth), ..Default::default() },
+                ..Default::default()
+            }),
+        ).unwrap();
+    };
+    save(2);
+    let cached = run(&[]);
+    let stderr = String::from_utf8_lossy(&cached.stderr);
+    assert!(cached.status.success(), "{stderr}");
+    assert!(stderr.contains("generate: applied cached spec_k=2"), "{stderr}");
+    assert!(stderr.contains("MTP accepted "), "{stderr}");
+
+    save(0);
+    let cached_zero = run(&["--kv-quant", "tq4"]);
+    let stderr = String::from_utf8_lossy(&cached_zero.stderr);
+    assert!(stderr.contains("generate: applied cached spec_k=0"), "{stderr}");
+    assert!(!stderr.contains("MTP accepted "), "{stderr}");
+    if !cached_zero.status.success() {
+        assert!(stderr.contains("does not support sliding-window or quantised KV cache modes"), "{stderr}");
+    }
+}

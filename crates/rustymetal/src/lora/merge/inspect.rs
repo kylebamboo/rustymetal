@@ -133,7 +133,10 @@ pub fn estimate_memory_for(
     let qwen4_ple = model.qwen4.as_ref().and_then(|q| q.ple_table.as_ref()).map_or(0, |p| {
         p.mapped_bytes().saturating_add(p.host_owned_bytes()) as u64
     });
-    let base_weight_bytes = (model.base_weight_bytes() as u64).saturating_sub(host_ple).saturating_add(qwen4_ple);
+    let base_weight_bytes = (model.base_weight_bytes() as u64)
+        .saturating_sub(host_ple)
+        .saturating_sub(model.host_only_embed_owned_bytes() as u64)
+        .saturating_add(qwen4_ple);
     let n = total as u64;
     let s = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
     let tokens = s(shape.batch).saturating_mul(s(shape.seq_len));

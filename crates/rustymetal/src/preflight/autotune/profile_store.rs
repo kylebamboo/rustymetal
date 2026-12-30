@@ -30,6 +30,12 @@ pub struct UnifiedProfile {
     pub calibrated_ms: u64,
 }
 
+impl UnifiedProfile {
+    pub(crate) fn rejects_sealed_kv(&self) -> bool {
+        self.kv_probe_mean_kl.is_some() && self.serve_knobs.kv_quant == Some(KvChoice::F16)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct UnifiedProfileMode {
     pub exec_mode: ExecMode,

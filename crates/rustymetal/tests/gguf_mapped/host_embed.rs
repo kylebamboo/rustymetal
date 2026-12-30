@@ -48,11 +48,16 @@ fn q4(name: &str, rows: usize) -> T {
     tensor(name, GgmlType::Q4_K, WIDTH, rows, block.repeat(rows))
 }
 
-fn lexicon(ty: GgmlType, vocab: usize) -> Vec<T> {
+const SPECIAL_ROW: usize = 5;
+const F16_SPECIAL: [u16; 8] = [0x7d23, 0xfeab, 0, 0x8000, 0x7c00, 0xfc00, 1, 0x8001];
+const BF16_SPECIAL: [u16; 8] = [0x7fa3, 0xffe5, 0, 0x8000, 0x7f80, 0xff80, 1, 0x8001];
+const F32_SPECIAL: [u32; 8] = [0x7fa12345, 0xffc54321, 0, 0x80000000, 0x7f800000, 0xff800000, 1, 0x80000001];
+
+fn lexicon(ty: GgmlType, vocab: usize, special: bool) -> Vec<T> {
     let vals: Vec<f32> = (0..vocab * WIDTH)
         .map(|n| ((n * 11 % 79) as f32 - 39.0) / 256.0)
         .collect();
-    let raw = match ty {
+    let mut raw: Vec<u8> = match ty {
         GgmlType::F32 => vals.iter().flat_map(|&v| v.to_le_bytes()).collect(),
         GgmlType::F16 => vals
             .iter()
@@ -64,6 +69,23 @@ fn lexicon(ty: GgmlType, vocab: usize) -> Vec<T> {
             .collect(),
         _ => rustymetal::gguf_quantize::encode(ty, &vals, WIDTH, 1, None).unwrap(),
     };
+    let inject = |raw: &mut [u8], stride: usize, sample: Vec<u8>| {
+        if special && vocab > SPECIAL_ROW {
+            let lo = SPECIAL_ROW * stride;
+            raw[lo..lo + sample.len()].copy_from_slice(&sample);
+        }
+    };
+    match ty {
+        GgmlType::F16 => inject(&mut raw, WIDTH * 2, F16_SPECIAL.into_iter().flat_map(u16::to_le_bytes).collect()),
+        GgmlType::BF16 => inject(&mut raw, WIDTH * 2, BF16_SPECIAL.into_iter().flat_map(u16::to_le_bytes).collect()),
+        GgmlType::F32 => inject(&mut raw, WIDTH * 4, F32_SPECIAL.into_iter().flat_map(u32::to_le_bytes).collect()),
+        GgmlType::NVFP4 if special && vocab > SPECIAL_ROW => {
+            let lo = SPECIAL_ROW * (WIDTH / 64 * 36);
+            raw[lo] = 0x3b;
+            raw[lo + 4] = raw[lo + 4] & 0xf0 | 3;
+        }
+        _ => {}
+    }
     let mut tables = vec![tensor("token_embd.weight", ty, WIDTH, vocab, raw)];
     if ty == GgmlType::NVFP4 {
         tables.push(T {
@@ -71,16 +93,19 @@ fn lexicon(ty: GgmlType, vocab: usize) -> Vec<T> {
             ty: GgmlType::F32,
             dims: vec![vocab as u64],
             data: (0..vocab)
-                .flat_map(|i| (0.25 + i as f32 / 32.0).to_le_bytes())
+                .flat_map(|i| {
+                    if special && i == SPECIAL_ROW { 0x3dcc_cccdu32.to_le_bytes() }
+                    else { (0.25 + i as f32 / 32.0).to_le_bytes() }
+                })
                 .collect(),
         });
     }
     tables
 }
 
-fn fixture(dir: &TmpPath, ty: GgmlType, vocab: usize, mtp: bool, split: bool) -> PathBuf {
+fn fixture(dir: &TmpPath, ty: GgmlType, vocab: usize, mtp: bool, split: bool, special: bool) -> PathBuf {
     let mut md = tags(vocab, mtp);
-    let mut tensors = lexicon(ty, vocab);
+    let mut tensors = lexicon(ty, vocab, special);
     for name in [
         "attn_q",
         "attn_k",
@@ -160,7 +185,7 @@ fn gguf_host_embed_and_mtp_fence_reclaim_windows_with_bit_exact_logits() -> Resu
     };
     for split in [false, true] {
         let dir = TmpPath::dir("host-embed-fence", "weights");
-        let path = fixture(&dir, GgmlType::BF16, 8192, true, split);
+        let path = fixture(&dir, GgmlType::BF16, 8192, true, split, false);
         let plan = GgufHeaderPlan::read(&path, &force_host())?;
         let now = Instant::now();
         let _ = GgufHeaderPlan::read(&path, &force_host())?;
@@ -252,7 +277,7 @@ fn host_embed_gather_exact_bits_across_formats_and_batch_sizes() -> Result<()> {
         GgmlType::NVFP4,
     ] {
         let dir = TmpPath::dir("host-embed-gather", "weights");
-        let path = fixture(&dir, ty, 32, false, false);
+        let path = fixture(&dir, ty, 32, false, false, true);
         for device in [Device::Cpu, Device::Gpu] {
             for f32_residual in [false, true] {
                 let load = GgufLoadOptions {
@@ -276,6 +301,26 @@ fn host_embed_gather_exact_bits_across_formats_and_batch_sizes() -> Result<()> {
                         want.to_bits()?,
                         "{ty:?} {device:?} T={n} f32_residual={f32_residual}"
                     );
+                }
+                let special = host.embed.forward(&[SPECIAL_ROW as u32], device)?.to_bits()?;
+                let expected = match (ty, f32_residual) {
+                    (GgmlType::F16, false) => Some(F16_SPECIAL.map(u32::from)),
+                    (GgmlType::BF16, false) => Some(BF16_SPECIAL.map(u32::from)),
+                    (GgmlType::F16, true) => Some([
+                        0x7fc00000, 0x7fc00000, 0, 0x80000000, 0x7f800000, 0xff800000, 0x33800000, 0xb3800000,
+                    ]),
+                    (GgmlType::BF16, true) => Some([
+                        0x7fc00000, 0x7fc00000, 0, 0x80000000, 0x7f800000, 0xff800000, 0x00010000, 0x80010000,
+                    ]),
+                    (GgmlType::F32, _) => Some(F32_SPECIAL),
+                    (GgmlType::NVFP4, _) => {
+                        assert_eq!(special[0], 0x3e533334, "{device:?}, f32_residual={f32_residual}");
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(expected) = expected {
+                    assert_eq!(&special[..expected.len()], &expected, "{ty:?} {device:?}, f32_residual={f32_residual}");
                 }
                 assert_eq!(rustymetal::weight_file_mappings_created(), before);
                 assert!(
@@ -302,7 +347,7 @@ fn gguf_open_barriers_keep_owned_embed_and_skip_reads() -> Result<()> {
     let _restore = MapRestore(rustymetal::map_weight_files());
     rustymetal::set_map_weight_files(false);
     let dir = TmpPath::dir("host-embed-owned", "weights");
-    let path = fixture(&dir, GgmlType::BF16, 32, true, true);
+    let path = fixture(&dir, GgmlType::BF16, 32, true, true, false);
     let load = GgufLoadOptions {
         skip_mtp: true,
         f32_residual: false,
@@ -355,7 +400,7 @@ fn gguf_host_embed_fence_drops_real_qwen4_inline_head() -> Result<()> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let path = tmp("qwen4-host-embed.gguf");
-    qwen4_mtp_fixture::write_qwen4_mtp_gguf(&path);
+    qwen4_mtp_fixture::write_qwen4_mtp_gguf(&path)?;
     // The optional shared gate populates a process-wide fused-router cache.
     // Keep this fixture isolated from the suite's zero-live-node checks.
     let bytes = {
@@ -405,7 +450,7 @@ fn host_embed_edit_paths_fail_closed() -> Result<()> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let dir = TmpPath::dir("host-embed-edit", "weights");
-    let path = fixture(&dir, GgmlType::BF16, 32, false, false);
+    let path = fixture(&dir, GgmlType::BF16, 32, false, false, false);
     let load = GgufLoadOptions {
         skip_mtp: true,
         f32_residual: false,

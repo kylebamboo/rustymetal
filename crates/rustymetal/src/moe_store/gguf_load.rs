@@ -24,6 +24,7 @@ pub(crate) struct ResolvedGgufOffload {
     pub report: OffloadReport,
     pub moe_store: Option<Arc<MoeOffloadStore>>,
     pub free_ram_bytes: u64,
+    pub engram_cache_bytes: u64,
     #[cfg_attr(not(test), allow(dead_code))]
     pub plan: Option<PartitionedMoePlan>,
 }
@@ -35,10 +36,42 @@ pub(crate) struct PlannedMoeOffload {
     pub rung: OffloadRung,
     pub enable_nocache: bool,
     pub budget_mib: u64,
-    pub engram_mib: u64,
+    pub engram_cache_bytes: u64,
     pub total_moe_layers: usize,
     pub total_moe_bytes: u64,
     pub partition: Option<PartitionedMoePlan>,
+    pub ple_table_bytes: u64,
+    free_ram_bytes: u64,
+}
+
+pub(crate) enum MoePlanningError {
+    Model(Error),
+    Partition(MoeStoreError),
+}
+
+impl MoePlanningError {
+    pub(crate) fn is_partition_budget_failure(&self) -> bool {
+        matches!(self, Self::Partition(
+            MoeStoreError::PinnedLayersExceedBudget { .. } | MoeStoreError::InsufficientPoolBudget { .. }
+        ))
+    }
+}
+
+impl From<Error> for MoePlanningError {
+    fn from(error: Error) -> Self { Self::Model(error) }
+}
+
+impl From<MoeStoreError> for MoePlanningError {
+    fn from(error: MoeStoreError) -> Self { Self::Partition(error) }
+}
+
+impl From<MoePlanningError> for Error {
+    fn from(error: MoePlanningError) -> Self {
+        match error {
+            MoePlanningError::Model(error) => error,
+            MoePlanningError::Partition(error) => error.into(),
+        }
+    }
 }
 
 fn mib_to_bytes(mib: u64) -> Result<u64> {
@@ -65,7 +98,7 @@ pub(crate) fn plan_gguf_moe_offload_meta(
     mem_probe: &crate::preflight::OffloadMemory,
     budget_override_bytes: Option<u64>,
     caps: PoolHardwareCaps,
-) -> Result<PlannedMoeOffload> {
+) -> std::result::Result<PlannedMoeOffload, MoePlanningError> {
     let free_ram_bytes = mem_probe.free_ram_bytes.unwrap_or(u64::MAX);
     let valid_ids: Vec<u16> = layers.iter().map(|l| l.phys_layer).collect();
     for &pin_id in &offload.pin_moe_layers {
@@ -78,7 +111,7 @@ pub(crate) fn plan_gguf_moe_offload_meta(
         return Err(Error::Unsupported(format!(
             "offload: --offload {} requires packed 3-D MoE expert tensors (ffn_*_exps.weight); this model has none",
             offload.mode.as_str()
-        )));
+        )).into());
     }
     let total_moe_bytes: u64 = layers.iter().filter_map(MoeLayerMetaDesc::layer_arena_bytes).sum();
     let max_layer_bytes: u64 = layers.iter().filter_map(MoeLayerMetaDesc::aligned_bank_bytes).max().unwrap_or(0);
@@ -104,8 +137,8 @@ pub(crate) fn plan_gguf_moe_offload_meta(
         bytes_per_expert: max_bpe,
         max_layer_bytes: max_layer_bytes.max(fixed_backbone_bytes.min(1 << 20)),
     };
-    let def_engram = if has_ple_or_engram { (crate::ple_store::DEFAULT_PLE_CACHE_BYTES >> 20) as u64 } else { 0 };
-    let (rung, enable_nocache, auto_res, engram_mib) = match offload.mode {
+    let def_engram = if has_ple_or_engram { crate::ple_store::DEFAULT_PLE_CACHE_BYTES as u64 } else { 0 };
+    let (rung, enable_nocache, auto_res, engram_cache_bytes) = match offload.mode {
         OffloadMode::None => (OffloadRung::AllResident, false, total_moe_layers, 0),
         OffloadMode::Engram => (OffloadRung::StreamEngramOnly, false, total_moe_layers, def_engram),
         OffloadMode::Auto if device == crate::Device::Cpu || (!has_ple_or_engram && total_moe_layers == 0) => {
@@ -120,13 +153,18 @@ pub(crate) fn plan_gguf_moe_offload_meta(
                 },
                 None => PreflightMemoryLimits::from_preflight(mem_probe, offload.mem_budget_mib, 0)?,
             };
-            match plan_auto_offload(&footprint, &limits)? {
+            match plan_auto_offload(&footprint, &limits).map_err(Error::from)? {
+                OffloadPlan::AllResident | OffloadPlan::HostEmbedTable
+                    if has_ple_or_engram && ple_table_bytes > crate::ple_store::MAX_RESIDENT_PLE_BYTES =>
+                {
+                    (OffloadRung::StreamEngramOnly, false, total_moe_layers, def_engram)
+                }
                 OffloadPlan::AllResident | OffloadPlan::HostEmbedTable => (OffloadRung::AllResident, false, total_moe_layers, 0),
                 OffloadPlan::StreamEngramOnly { engram_row_cache_bytes } => {
-                    (OffloadRung::StreamEngramOnly, false, total_moe_layers, engram_row_cache_bytes >> 20)
+                    (OffloadRung::StreamEngramOnly, false, total_moe_layers, engram_row_cache_bytes)
                 }
                 OffloadPlan::HybridMoePool { engram_row_cache_bytes, resident_moe_layers, enable_f_nocache, .. } => {
-                    (OffloadRung::HybridMoePool, enable_f_nocache, resident_moe_layers, engram_row_cache_bytes >> 20)
+                    (OffloadRung::HybridMoePool, enable_f_nocache, resident_moe_layers, engram_row_cache_bytes)
                 }
                 OffloadPlan::SequentialLayerDoubleBuffer { .. } => (OffloadRung::SequentialLayerDoubleBuffer, true, 0, def_engram),
             }
@@ -142,18 +180,19 @@ pub(crate) fn plan_gguf_moe_offload_meta(
             rung,
             enable_nocache,
             budget_mib,
-            engram_mib,
+            engram_cache_bytes,
             total_moe_layers,
             total_moe_bytes,
             partition: None,
+            ple_table_bytes,
+            free_ram_bytes,
         });
     }
     if total_moe_layers == 0 {
         return Err(Error::Unsupported(format!(
             "offload: planned {rung} requires packed 3-D MoE expert tensors (ffn_*_exps.weight); this model has none"
-        )));
+        )).into());
     }
-    let engram_bytes = mib_to_bytes(engram_mib)?;
     // NemoChonk deducts resident trunk + inline `blk.40` MTP (`fixed_backbone_bytes`) + true
     // `kv_est.peak_bytes` (12-13.5 KiB/tok + Tq<=64 DSA scratch + GDP-3 state) + `T=4`
     // `KvSpecSteps` + `PrefillStagingRing` bounce reserve BEFORE sizing `pool_budget`.
@@ -165,7 +204,7 @@ pub(crate) fn plan_gguf_moe_offload_meta(
     let remaining = budget_bytes
         .saturating_sub(fixed_backbone_bytes)
         .saturating_sub(kv_and_scratch_bytes)
-        .saturating_sub(engram_bytes)
+        .saturating_sub(engram_cache_bytes)
         .saturating_sub(spec_steps_bytes)
         .saturating_sub(prefill_staging_reserve);
     let moe_budget = if offload.moe_cache_mib > 0 {
@@ -180,7 +219,7 @@ pub(crate) fn plan_gguf_moe_offload_meta(
     };
     let plan = if rung == OffloadRung::SequentialLayerDoubleBuffer {
         if max_layer_bytes == 0 {
-            return Err(Error::InvalidArgument("offload: invalid layer geometry (max_layer_bytes=0)".into()));
+            return Err(Error::InvalidArgument("offload: invalid layer geometry (max_layer_bytes=0)".into()).into());
         }
         let off: Vec<u16> = layers.iter().map(|l| l.phys_layer).collect();
         PartitionedMoePlan {
@@ -199,16 +238,18 @@ pub(crate) fn plan_gguf_moe_offload_meta(
         partition_meta_layers(layers, auto_res, &offload.pin_moe_layers, moe_budget, caps)?
     };
     if offload.mode == OffloadMode::Moe && plan.offloaded_layers.is_empty() && total_moe_layers > 0 {
-        return Err(Error::InvalidArgument("offload: --offload moe requires at least one unpinned MoE layer".into()));
+        return Err(Error::InvalidArgument("offload: --offload moe requires at least one unpinned MoE layer".into()).into());
     }
     Ok(PlannedMoeOffload {
         rung,
         enable_nocache,
         budget_mib,
-        engram_mib,
+        engram_cache_bytes,
         total_moe_layers,
         total_moe_bytes,
         partition: Some(plan),
+        ple_table_bytes,
+        free_ram_bytes,
     })
 }
 
@@ -256,34 +297,28 @@ pub(crate) fn plan_and_build_gguf_offload(
     has_ple_or_engram: bool,
     kv_reserve_bytes: Option<u64>,
     budget_override_bytes: Option<u64>,
+    admitted: Option<&PlannedMoeOffload>,
 ) -> Result<ResolvedGgufOffload> {
-    let facts = if g.device() == crate::Device::Cpu { crate::preflight::probe_cpu() } else { crate::preflight::probe() };
-    let mem_probe = crate::preflight::offload_memory(&facts);
-    let free_ram_bytes = mem_probe.free_ram_bytes.unwrap_or(u64::MAX);
     let layers0 = scan_moe_layers(g, mc, f32_residual, false)?;
-    let metas: Vec<MoeLayerMetaDesc> = layers0.iter().map(PhysicalMoeLayerDesc::meta_desc).collect();
-    let is_paged_llama4 = kv_reserve_bytes.is_some() && mc.arch == Arch::Llama4;
-    let fixed_backbone_bytes = compute_fixed_backbone_bytes(g, mc, &metas, skip_mtp, is_paged_llama4);
-    let (kv_and_scratch_bytes, spec_steps_bytes) = gguf_runtime_reserve(g, mc, skip_mtp, kv_reserve_bytes);
-    let caps = PoolHardwareCaps {
-        max_buffer_length: crate::context().map_or(usize::MAX / 2, |c| c.device.max_buffer_length()),
-        ..PoolHardwareCaps::default()
+    let local_plan;
+    let planned = if let Some(plan) = admitted {
+        plan
+    } else {
+        let facts = planning_facts(g.device());
+        let mem_probe = crate::preflight::offload_memory(&facts);
+        let metas: Vec<_> = layers0.iter().map(PhysicalMoeLayerDesc::meta_desc).collect();
+        let is_paged_llama4 = kv_reserve_bytes.is_some() && mc.arch == Arch::Llama4;
+        let fixed_backbone_bytes = compute_fixed_backbone_bytes(g, mc, &metas, skip_mtp, is_paged_llama4);
+        let (kv_and_scratch_bytes, spec_steps_bytes) = gguf_runtime_reserve(g, mc, skip_mtp, kv_reserve_bytes);
+        local_plan = plan_gguf_moe_offload_meta(
+            &metas, g.device(), offload, fixed_backbone_bytes, kv_and_scratch_bytes, spec_steps_bytes,
+            ple_table_bytes, has_ple_or_engram, mc.nemochonk.is_some(), &mem_probe, budget_override_bytes,
+            pool_hardware_caps(g.device()),
+        )?;
+        &local_plan
     };
-    let planned = plan_gguf_moe_offload_meta(
-        &metas,
-        g.device(),
-        offload,
-        fixed_backbone_bytes,
-        kv_and_scratch_bytes,
-        spec_steps_bytes,
-        ple_table_bytes,
-        has_ple_or_engram,
-        mc.nemochonk.is_some(),
-        &mem_probe,
-        budget_override_bytes,
-        caps,
-    )?;
-    let Some(plan) = planned.partition else {
+    let free_ram_bytes = planned.free_ram_bytes;
+    let Some(plan) = &planned.partition else {
         return Ok(ResolvedGgufOffload {
             report: OffloadReport {
                 rung: planned.rung,
@@ -291,15 +326,16 @@ pub(crate) fn plan_and_build_gguf_offload(
                 resident_moe_layers: planned.total_moe_layers,
                 total_moe_layers: planned.total_moe_layers,
                 moe_cache_mib: 0,
-                engram_cache_mib: planned.engram_mib,
+                engram_cache_mib: planned.engram_cache_bytes >> 20,
             },
             moe_store: None,
             free_ram_bytes,
+            engram_cache_bytes: planned.engram_cache_bytes,
             plan: None,
         });
     };
     let layers = if planned.enable_nocache { scan_moe_layers(g, mc, f32_residual, true)? } else { layers0 };
-    let store = MoeOffloadStore::new(planned.rung, layers, &plan, g.device())?;
+    let store = MoeOffloadStore::new(planned.rung, layers, plan, g.device())?;
     let res_n = plan.resident_layers.len();
     let cache_mib = if planned.rung == OffloadRung::HybridMoePool {
         plan.total_pool_bytes >> 20
@@ -313,16 +349,27 @@ pub(crate) fn plan_and_build_gguf_offload(
             resident_moe_layers: res_n,
             total_moe_layers: planned.total_moe_layers,
             moe_cache_mib: cache_mib,
-            engram_cache_mib: planned.engram_mib,
+            engram_cache_mib: planned.engram_cache_bytes >> 20,
         },
         moe_store: Some(store),
         free_ram_bytes,
-        plan: Some(plan),
+        engram_cache_bytes: planned.engram_cache_bytes,
+        plan: Some(plan.clone()),
     })
 }
 
-pub(crate) fn planning_facts(device: crate::Device) -> crate::preflight::Facts {
+pub(crate) type PlanningFacts = crate::preflight::Facts;
+
+pub(crate) fn planning_facts(device: crate::Device) -> PlanningFacts {
     if device == crate::Device::Cpu { crate::preflight::probe_cpu() } else { crate::preflight::probe() }
+}
+
+pub(crate) fn pool_hardware_caps(device: Device) -> PoolHardwareCaps {
+    let mut caps = PoolHardwareCaps::default();
+    if device == Device::Gpu && let Ok(gpu) = kernels::metal::Device::system_default() {
+        caps.max_buffer_length = gpu.max_buffer_length();
+    }
+    caps
 }
 
 pub(crate) use crate::preflight::tensor_repacked_bytes as resident_tensor_bytes;
@@ -331,16 +378,16 @@ pub(crate) use crate::preflight::tensor_repacked_bytes as resident_tensor_bytes;
 pub(crate) fn gguf_open_placement(
     directory: &crate::gguf::GgufHeaderPlan, device: Device, load: GgufLoadOptions, offload: &OffloadOptions,
     kv_reserve_bytes: Option<u64>, budget_override_bytes: Option<u64>, facts: &crate::preflight::Facts,
-) -> Result<(GgufPlacement, OffloadRung)> {
+) -> std::result::Result<(GgufPlacement, OffloadRung), MoePlanningError> {
     let mut placement = GgufPlacement {
         load, offload_embed: offload.offload_embed, metal_weight_bytes: 0,
-        kv_reserve_bytes, budget_override_bytes,
+        kv_reserve_bytes, budget_override_bytes, moe: None,
     };
     let embed_bytes = directory.untied_embed_bytes();
     let g = directory.metadata_view(device);
     let mc = match g.model_config() {
         Ok(mc) => mc,
-        Err(e) if offload.offload_embed || directory.has_bundled_mtp() => return Err(e),
+        Err(e) if offload.offload_embed || directory.has_bundled_mtp() => return Err(e.into()),
         Err(_) => {
             // Some callers inspect a GGUF before checking its decoder architecture.
             placement.metal_weight_bytes = directory.header().tensors.iter().fold(0u64, |a, t| a.saturating_add(t.nbytes as u64));
@@ -348,13 +395,14 @@ pub(crate) fn gguf_open_placement(
         }
     };
     if offload.mode == OffloadMode::Moe && !mc.has_moe_layers() {
-        return Err(Error::InvalidArgument("offload: --offload moe requires a MoE model; this model has no MoE layers".into()));
+        return Err(Error::InvalidArgument("offload: --offload moe requires a MoE model; this model has no MoE layers".into()).into());
     }
     let metas = crate::moe_store::gguf_scan::scan_header_moe_meta(&g, &mc, load.f32_residual)?;
     let mem = crate::preflight::offload_memory(facts);
     let (kv, spec_steps) = gguf_runtime_reserve(&g, &mc, load.skip_mtp, kv_reserve_bytes);
-    let ple_bytes = directory.header().tensors.iter().filter(|t| crate::ple_store::is_ple_table_tensor_name(&t.name))
-        .fold(0u64, |acc, t| acc.saturating_add(t.nbytes as u64));
+    let ple_bytes = directory.ple_table_bytes();
+    let has_ple = mc.qwen4.as_ref().is_some_and(|q| q.ple.is_some());
+    crate::gguf::check_ple_placement(device, offload, has_ple, ple_bytes)?;
     let paged_llama = kv_reserve_bytes.is_some() && mc.arch == Arch::Llama4;
     let mut fixed = compute_fixed_backbone_bytes(&g, &mc, &metas, load.skip_mtp, paged_llama);
     if placement.offload_embed { fixed = fixed.saturating_sub(embed_bytes); }
@@ -363,15 +411,16 @@ pub(crate) fn gguf_open_placement(
         .or(mem.usable_budget_bytes);
     if !placement.offload_embed && device == Device::Gpu && offload.mode == OffloadMode::Auto
         && cap.is_some_and(|cap| crate::offload::plan::should_auto_offload_embed(
-            fixed.saturating_add(moe_bytes).saturating_add(ple_bytes), kv.saturating_add(spec_steps), embed_bytes, cap,
+            fixed.saturating_add(moe_bytes).saturating_add(ple_bytes.min(crate::offload::MAX_ENGRAM_ROW_CACHE_BYTES)),
+            kv.saturating_add(spec_steps), embed_bytes, cap,
         ))
     {
         placement.offload_embed = true;
         fixed = fixed.saturating_sub(embed_bytes);
     }
     let plan = plan_gguf_moe_offload_meta(
-        &metas, device, offload, fixed, kv, spec_steps, ple_bytes, ple_bytes != 0,
-        mc.nemochonk.is_some(), &mem, budget_override_bytes, PoolHardwareCaps::default(),
+        &metas, device, offload, fixed, kv, spec_steps, ple_bytes, has_ple,
+        mc.nemochonk.is_some(), &mem, budget_override_bytes, pool_hardware_caps(device),
     )?;
     placement.metal_weight_bytes = fixed.saturating_add(match &plan.partition {
         None => moe_bytes,
@@ -383,7 +432,10 @@ pub(crate) fn gguf_open_placement(
             p.resident_bytes.saturating_add(p.total_pool_bytes.max(staging))
         }
     });
-    Ok((placement, plan.rung))
+    placement.metal_weight_bytes = placement.metal_weight_bytes.saturating_add(plan.engram_cache_bytes);
+    let rung = plan.rung;
+    placement.moe = Some(Arc::new(plan));
+    Ok((placement, rung))
 }
 
 pub(crate) fn gguf_runtime_reserve(g: &Gguf, mc: &ModelConfig, skip_mtp: bool, kv_reserve_bytes: Option<u64>) -> (u64, u64) {

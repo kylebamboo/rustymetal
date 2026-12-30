@@ -16,7 +16,7 @@ pub(super) fn apply_generate_tuned_spec(
     if args
         .explicit_tune_overrides
         .contains(ExplicitServeOverrides::SPEC_K)
-        || args.kv.quant.is_some_and(|quant| quant.is_tq4())
+        || (knobs.spec_k != Some(0) && args.kv.quant.is_some_and(|quant| quant.is_tq4()))
     {
         return (false, applied);
     }

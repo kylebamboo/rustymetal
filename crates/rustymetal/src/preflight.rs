@@ -611,7 +611,7 @@ pub fn estimate_weight_split(path: &Path, map_files: bool) -> Result<(u64, u64)>
 
 /// Device weight bytes and owned host table bytes for a planned GGUF open.
 pub(crate) fn planned_gguf_weight_split(
-    plan: &crate::gguf::GgufHeaderPlan, placement: crate::gguf::GgufPlacement, map_files: bool,
+    plan: &crate::gguf::GgufHeaderPlan, placement: &crate::gguf::GgufPlacement, map_files: bool,
 ) -> (u64, u64) {
     let owned_host = if map_files { 0 } else {
         plan.header().tensors.iter()

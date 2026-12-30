@@ -177,3 +177,12 @@ pub(super) fn parse_lora_specs(arr: &[crate::json::Json]) -> crate::Result<Vec<s
     }
     Ok(specs)
 }
+
+/// Refuse a probability threshold when bundled speculation is explicitly disabled.
+#[doc(hidden)]
+pub fn validate_mtp_p_min(depth: Option<usize>, threshold_set: bool) -> std::result::Result<(), &'static str> {
+    if depth == Some(0) && threshold_set {
+        return Err("--mtp-p-min requires --mtp K > 0");
+    }
+    Ok(())
+}

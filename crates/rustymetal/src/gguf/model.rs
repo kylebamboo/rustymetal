@@ -11,6 +11,20 @@ use std::collections::HashMap;
 
 use super::config::*;
 
+pub(crate) fn inline_ple_table_bytes<'a>(tensors: impl Iterator<Item = &'a super::TensorInfo>) -> u64 {
+    tensors.filter(|t| crate::ple_store::is_ple_table_tensor_name(&t.name))
+        .fold(0, |bytes, t| bytes.saturating_add(t.nbytes as u64))
+}
+
+pub(crate) fn check_ple_placement(device: Device, offload: &OffloadOptions, has_ple: bool, bytes: u64) -> Result<()> {
+    if has_ple && bytes > crate::ple_store::MAX_RESIDENT_PLE_BYTES
+        && (offload.mode == OffloadMode::None || !crate::filemap::map_weight_files() || device == Device::Cpu)
+    {
+        return Err(crate::ple_store::resident_ple_error(bytes));
+    }
+    Ok(())
+}
+
 impl Gguf {
     pub(crate) fn nemochonk_kv_estimate(
         &self, device: crate::Device, prompt: usize, context: usize,
@@ -109,6 +123,17 @@ impl Gguf {
         kv_reserve_bytes: Option<u64>,
         budget_override_bytes: Option<u64>,
     ) -> Result<LlamaModel> {
+        self.load_model_with_placement(opts, offload, kv_reserve_bytes, budget_override_bytes, None)
+    }
+
+    pub(super) fn load_model_with_placement(
+        &self,
+        opts: GgufLoadOptions,
+        offload: &OffloadOptions,
+        kv_reserve_bytes: Option<u64>,
+        budget_override_bytes: Option<u64>,
+        planned: Option<&crate::moe_store::gguf_load::PlannedMoeOffload>,
+    ) -> Result<LlamaModel> {
         if self.mtp_skipped && !opts.skip_mtp {
             return Err(Error::InvalidArgument(
                 "gguf: cannot load MTP weights from a Gguf opened with skip_mtp=true (reopen without skip_mtp)".into(),
@@ -147,25 +172,12 @@ impl Gguf {
         let ple_table_bytes: u64 = if !ple_overrides.is_empty() {
             ple_overrides.values().fold(0u64, |a, d| a.saturating_add(d.table_bytes()))
         } else {
-            self.tensors()
-                .iter()
-                .filter(|t| crate::ple_store::is_ple_table_tensor_name(&t.name))
-                .fold(0u64, |a, t| a.saturating_add(t.nbytes as u64))
+            inline_ple_table_bytes(self.tensors().iter())
         };
-        let forced_offload;
-        let offload = if has_ple_or_engram && ple_table_bytes > crate::qwen4::MAX_RESIDENT_PLE_BYTES {
-            if offload.mode == OffloadMode::None || !crate::filemap::map_weight_files() || self.device == Device::Cpu {
-                return Err(crate::qwen4::resident_ple_error(ple_table_bytes));
-            }
-            if offload.mode == OffloadMode::Auto {
-                forced_offload = OffloadOptions { mode: OffloadMode::Engram, ..offload.clone() };
-                &forced_offload
-            } else {
-                offload
-            }
-        } else {
-            offload
-        };
+        check_ple_placement(self.device, offload, has_ple_or_engram, ple_table_bytes)?;
+        if planned.is_some_and(|p| p.ple_table_bytes != ple_table_bytes) {
+            return Err(Error::Format("offload: PLE table sizes changed after placement".into()));
+        }
         if !crate::filemap::map_weight_files() && offload.mode.requires_streaming() {
             return Err(Error::InvalidArgument(format!("--no-mmap cannot be combined with --offload {}", offload.mode.as_str())));
         }
@@ -182,6 +194,7 @@ impl Gguf {
             has_ple_or_engram,
             kv_reserve_bytes,
             budget_override_bytes,
+            planned,
         )?;
         let planned_rung = resolved.report.rung;
         let free_ram_bytes = resolved.free_ram_bytes;
@@ -237,7 +250,7 @@ impl Gguf {
         } else if mc.arch.is_lfm2() {
             self.load_lfm2_model(&mc, opts, moe_store.as_ref(), host_embed)?
         } else {
-            self.load_standard_model(mc, opts, moe_store.as_ref(), ple_overrides, planned_rung, free_ram_bytes, llama_divisors, host_embed)?
+            self.load_standard_model(mc, opts, moe_store.as_ref(), ple_overrides, resolved.engram_cache_bytes, free_ram_bytes, llama_divisors, host_embed)?
         };
         model.sampling_arch = self
             .get("general.architecture")
@@ -264,7 +277,7 @@ impl Gguf {
         opts: GgufLoadOptions,
         moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
         ple_overrides: std::collections::BTreeMap<u16, crate::ple_store::PleTensorDescriptor>,
-        planned_rung: OffloadRung,
+        engram_cache_bytes: u64,
         free_ram_bytes: u64,
         llama_divisors: Option<Vec<f32>>,
         host_embed: Option<crate::gguf::HostEmbedTable>,
@@ -462,12 +475,7 @@ impl Gguf {
                     act,
                     opts.f32_residual,
                     &ple_overrides,
-                    matches!(
-                        planned_rung,
-                        OffloadRung::StreamEngramOnly
-                            | OffloadRung::HybridMoePool
-                            | OffloadRung::SequentialLayerDoubleBuffer
-                    ),
+                    engram_cache_bytes,
                     free_ram_bytes,
                 )?;
                 let unit = Array::scalar(1.0, self.device)?.try_broadcast_to(&[c.hidden_size])?.try_contiguous()?;

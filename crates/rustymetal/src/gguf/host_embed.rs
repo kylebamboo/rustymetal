@@ -88,6 +88,9 @@ impl HostEmbedTable {
     }
 
     pub(crate) fn forward(&self, tokens: &[u32], f32_out: bool, device: Device) -> Result<Array> {
+        if let Some(&token) = tokens.iter().find(|&&token| token as usize >= self.rows) {
+            return Err(Error::InvalidArgument(format!("token id {token} >= vocabulary size {}", self.rows)));
+        }
         let count = tokens
             .len()
             .checked_mul(self.cols)
@@ -98,11 +101,13 @@ impl HostEmbedTable {
         if tokens.len() >= 2
             && let PleSource::Mapped(map, start) = &self.source
         {
+            let page = map.page_size();
             let mut pages = tokens
                 .iter()
                 .map(|&token| {
                     let lo = *start + token as usize * self.row_bytes;
-                    (lo / map.page_size() * map.page_size(), lo + self.row_bytes)
+                    let hi = (lo + self.row_bytes).div_ceil(page).saturating_mul(page);
+                    (lo / page * page, hi)
                 })
                 .collect::<Vec<_>>();
             pages.sort_unstable();

@@ -58,6 +58,8 @@ mod responses;
 pub mod router;
 pub use router::{DrainReason, ModelEntryConfig, ModelHandle, ModelState, PreloadedModel, Router, RouterConfig, StepHook};
 mod router_serve;
+#[doc(hidden)]
+pub use router_serve::{RouterEmbedHeaders, precheck_router_embed, serve_router_blocking_checked};
 pub use router_serve::{RouterShutdownHandle, serve_router_blocking, serve_router_preloaded, serve_router_with_listener};
 pub mod sampling;
 pub use sampling::{

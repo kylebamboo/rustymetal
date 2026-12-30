@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
+use crate::preflight::autotune::KvChoice;
 use crate::nn::{Config, LlamaModel, Weights};
 use crate::serve::config::{check_models_config_cli_flags, parse_router_config_json};
 use std::collections::HashMap;

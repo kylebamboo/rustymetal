@@ -7,6 +7,7 @@ mod kv_est;
 use admission::{estimate_model_bytes, estimate_model_bytes_for_budget};
 pub(crate) use admission::{
     RouterAdmissionPlan, RouterGgufLoad, RouterPagedLoadReserve, estimate_model_bytes_for_router_budget, prepare_model_admission,
+    prepare_model_admission_with_header,
 };
 
 use super::engine::SharedScheduler;
@@ -79,6 +80,7 @@ fn mmproj_bytes_budget(has_media: bool, mmproj: &[std::path::PathBuf]) -> Result
     Ok(file.saturating_add((crate::vision::DEFAULT_MEDIA_BUDGET as u64).saturating_mul(modalities)))
 }
 
+pub(super) use kv_est::contiguous_kv_bytes;
 use kv_est::{array_sum, gemma4_gguf_kv_elems, gemma4_safetensors_kv_elems_per_token};
 
 /// Exact per-token K + V byte estimate for a uniform GQA layer stack (accounting for `34 B / 64 dims`
@@ -268,8 +270,32 @@ impl ModelEntryConfig {
 }
 
 /// Load a model + tokenizer (+ optional draft model) from disk and construct its [`LoadedBundle`].
+pub(super) fn load_admitted_model_bundle(
+    cfg: &ModelEntryConfig,
+    plan: RouterAdmissionPlan,
+    router: &Arc<super::Router>,
+) -> Result<LoadedBundle> {
+    let mut bundle = load_model_bundle(
+        cfg, plan.tune, router.cfg.api_key.clone(), router.cfg.metrics,
+        router.wake_hook(), router.watcher(), plan.load_reserve, plan.gguf, plan.auto_kv,
+    )?;
+    if let Some(selected) = plan.auto_kv {
+        if bundle.kv_config.quant != selected.quant {
+            return Err(Error::Unsupported("serve: loaded model cannot use the admitted Auto KV mode".into()));
+        }
+        let slots = bundle.serve_config.slots;
+        let bytes = (selected.bytes / selected.slots.max(1) as u64).saturating_mul(slots as u64);
+        eprintln!("{}", crate::offload::cli::auto_kv_notice("serve", selected.quant, bundle.serve_config.ctx_size, slots, bytes));
+    }
+    let extra = plan.load_reserve.map_or(0, |r| r.owned_embed_delta(&bundle.model));
+    if plan.auto_kv.is_some() || extra > 0 {
+        bundle.memory_bytes = plan.total_bytes.saturating_add(extra);
+    }
+    Ok(bundle)
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn load_model_bundle(
+fn load_model_bundle(
     cfg: &ModelEntryConfig,
     tune: AppliedServeTuneEntry,
     api_key: Option<String>,
@@ -278,6 +304,7 @@ pub(crate) fn load_model_bundle(
     watcher: Option<Arc<DisconnectWatcher>>,
     load_reserve: Option<RouterPagedLoadReserve>,
     gguf_load: Option<RouterGgufLoad>,
+    auto_kv: Option<admission::AdmittedAutoKv>,
 ) -> Result<LoadedBundle> {
     cfg.validate_draft_startup()?;
     cfg.validate_loop_passes_startup()?;
@@ -365,6 +392,9 @@ pub(crate) fn load_model_bundle(
     )? {
         eprintln!("{notice}");
     }
+    if let Some(selected) = auto_kv {
+        resolved.serve.bind_admitted_auto_kv(selected.quant, selected.slots, selected.chunk)?;
+    }
     let _thresholds = crate::T1ThresholdsGuard::new(resolved.serve.t1_thresholds)?;
     if auto_sidecar {
         resolved.serve.draft_head = resolved.draft_path.take();
@@ -412,14 +442,14 @@ fn load_one(
         .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
     if is_gguf {
         let g = if let Some(plan) = gguf_load {
-            crate::gguf::Gguf::open_planned(&plan.header, device, plan.placement)?
+            crate::gguf::Gguf::open_planned(&plan.header, device, &plan.placement)?
         } else {
             crate::gguf::Gguf::open_with_options(path, device, load, offload, kv_reserve_bytes, budget_override_bytes)?
         };
         g.check_arch()?;
         let tok = Tokenizer::from_gguf(&g)?;
         let m = if let Some(plan) = gguf_load {
-            g.load_planned_model(plan.placement, offload)?
+            g.load_planned_model(&plan.placement, offload)?
         } else {
             g.load_model_with_offload_and_kv_reserve(load, offload, kv_reserve_bytes, budget_override_bytes)?
         };
@@ -703,6 +733,8 @@ fn build_loaded_bundle_with_wsp(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_host_embed;
 #[cfg(test)]
 mod tests_llama4;
 #[cfg(test)]

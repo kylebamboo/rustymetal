@@ -335,8 +335,7 @@ pub(super) fn prepare_single_gguf(
     let depth = rustymetal::serve::profile::preopen_mtp_depth(cfg, &tune, explicit.draft_model, inline_blocked);
     let load = rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp: depth == Some(0) };
     let reserve = paged.map(|r| r.kv_bytes).or_else(|| {
-        inventory.as_ref().map(|v| v.f16_kv_bytes_per_token
-            .saturating_mul(cfg.ctx_size as u64).saturating_mul(cfg.slots.max(1) as u64))
+        inventory.as_ref().and_then(|inv| rustymetal::serve::admission::gguf_contiguous_kv_reserve(header, inv, cfg))
     });
     let placement = header.placement_with_mtp(device, load, offload, reserve, paged.and_then(|r| r.budget_bytes), depth.is_none())?;
     if cfg.mtp_model.is_none() {
@@ -360,12 +359,12 @@ pub(super) fn load_single_model(
     est_core_fds: u64,
 ) -> rustymetal::Result<(rustymetal::tokenizer::Tokenizer, rustymetal::nn::LlamaModel, u64)> {
     if let Some((header, placement)) = planned {
-        let g = rustymetal::gguf::Gguf::open_planned(header, device, placement)?;
+        let g = rustymetal::gguf::Gguf::open_planned(header, device, &placement)?;
         g.check_arch()?;
         let gguf_fds = (g.shard_paths().count() as u64).max(1).saturating_add(extra_fds);
         Ok((
             rustymetal::tokenizer::Tokenizer::from_gguf(&g)?,
-            g.load_planned_model(placement, offload)?,
+            g.load_planned_model(&placement, offload)?,
             gguf_fds,
         ))
     } else {

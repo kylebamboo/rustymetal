@@ -602,17 +602,10 @@ impl Router {
         drop(_guard);
 
         // 4. Load model off the GPU coordinator thread, then hand off for EngineState attachment.
-        let wake = self.wake_hook();
-        let bundle = match super::loader::load_model_bundle(
-            &target.cfg,
-            plan.tune,
-            self.cfg.api_key.clone(),
-            self.cfg.metrics,
-            wake,
-            self.watcher(),
-            plan.load_reserve,
-            plan.gguf,
-        ) {
+        let admitted_bytes = plan.total_bytes;
+        let effective_cap = plan.effective_limit(self.memory_budget_bytes);
+        let shared_limit = plan.shared_limit.unwrap_or(self.memory_budget_bytes);
+        let bundle = match super::loader::load_admitted_model_bundle(&target.cfg, plan, self) {
             Ok(b) => b,
             Err(e) => {
                 target.cancel_attach(ticket, format!("load failed: {e}"));
@@ -620,6 +613,24 @@ impl Router {
             }
         };
         let actual_bytes = bundle.memory_bytes;
+        if actual_bytes > admitted_bytes && bundle.model.host_only_embed_owned_bytes() != 0 {
+            let guard = self.admission_lock.lock().map_err(|_| {
+                let why = "router admission lock poisoned";
+                target.cancel_attach(ticket, why.into());
+                (500, "server_error", why.into())
+            })?;
+            let others = self.memory_used_bytes().saturating_sub(admitted_bytes);
+            let cap = effective_cap.min(shared_limit.saturating_sub(others));
+            if actual_bytes > cap {
+                let why = format!("model {alias:?} requires {actual_bytes} bytes with owned host embedding, exceeding admission budget {cap} bytes");
+                target.cancel_attach(ticket, why.clone());
+                return Err((507, "insufficient_memory", why));
+            }
+            if !target.resize_loading_reservation(ticket, actual_bytes) {
+                return Err((503, "server_error", format!("load for model {alias:?} was cancelled")));
+            }
+            drop(guard);
+        }
         let (tx, rx) = mpsc::channel();
         self.push_ctrl(ControlCmd::AttachLoaded {
             alias: alias.to_string(),

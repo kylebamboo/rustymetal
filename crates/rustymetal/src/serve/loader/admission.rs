@@ -1,19 +1,25 @@
 //! Header-only reservation for router admission.
 
-use super::{estimate_path_kv_bytes, estimate_path_kv_bytes_with_header, estimate_path_weight_bytes, mmproj_bytes_budget};
-use crate::kvcache::KvCacheConfig;
-use crate::preflight::autotune::{AppliedServeTuneEntry, KvChoice, ModelByteInventory, resolve_checkpoint_tune_profile_with_inventory, solve_auto_kv};
+use super::{estimate_path_kv_bytes, estimate_path_weight_bytes, mmproj_bytes_budget};
+use crate::kvcache::{KvCacheConfig, KvQuant};
+use crate::preflight::autotune::{AppliedServeTuneEntry, KvChoice, ModelByteInventory, auto_kv_prefers_dense, resolve_checkpoint_tune_profile_with_inventory};
 use crate::serve::router::ModelEntryConfig;
 use crate::{Error, Result};
 use std::path::Path;
 
-/// Per-entry Llama 4 paged KV + effective-cap offload reservation handed from router admission
-/// to `load_model_bundle` -> `Gguf::load_model_with_offload_and_kv_reserve`.
+/// GGUF weight and KV reservation from header placement, including planned owned embedding bytes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RouterPagedLoadReserve {
     pub(crate) kv_bytes: u64,
     pub(crate) budget_bytes: Option<u64>,
     pub(crate) planned_weight_bytes: u64,
+    pub(crate) planned_embed_host_bytes: u64,
+}
+
+impl RouterPagedLoadReserve {
+    pub(super) fn owned_embed_delta(&self, model: &crate::nn::LlamaModel) -> u64 {
+        (model.host_only_embed_owned_bytes() as u64).saturating_sub(self.planned_embed_host_bytes)
+    }
 }
 
 /// Header-only router admission plan for a model entry against an optional available budget.
@@ -22,7 +28,18 @@ pub(crate) struct RouterAdmissionPlan {
     pub(crate) total_bytes: u64,
     pub(crate) tune: AppliedServeTuneEntry,
     pub(crate) load_reserve: Option<RouterPagedLoadReserve>,
+    pub(crate) cap: Option<u64>,
+    pub(crate) shared_limit: Option<u64>,
+    pub(super) auto_kv: Option<AdmittedAutoKv>,
     pub(crate) gguf: Option<RouterGgufLoad>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AdmittedAutoKv {
+    pub(super) quant: Option<KvQuant>,
+    pub(super) bytes: u64,
+    pub(super) slots: usize,
+    pub(super) chunk: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -32,12 +49,9 @@ pub(crate) struct RouterGgufLoad {
 }
 
 impl RouterAdmissionPlan {
-    /// Effective per-entry headroom cap: the tighter of router headroom `avail` and any
-    /// host-bounded Llama 4 paged allocation cap (`load_reserve.budget_bytes`).
+    /// Limit this entry by its per-model cap and the remaining router and usable host budgets.
     pub(crate) fn effective_limit(&self, avail: u64) -> u64 {
-        self.load_reserve
-            .and_then(|r| r.budget_bytes)
-            .map_or(avail, |cap| cap.min(avail))
+        self.cap.map_or(avail, |cap| cap.min(avail))
     }
 
     /// Whether `self.total_bytes` fits within the effective per-entry headroom cap.
@@ -87,18 +101,28 @@ pub(crate) fn estimate_model_bytes_for_router_budget(
 /// Budget-independent inputs reused for each potential router eviction.
 pub(crate) struct PreparedRouterAdmission<'a> {
     cfg: &'a ModelEntryConfig,
+    facts: crate::moe_store::gguf_load::PlanningFacts,
     tune: AppliedServeTuneEntry,
     gguf: Option<crate::gguf::GgufHeaderPlan>,
     load: crate::gguf::GgufLoadOptions,
     default_mtp: bool,
     weight_bytes: u64,
     kv_bytes: u64,
+    auto_kv: Option<AutoKvReservation>,
     checked_total: bool,
 }
 
 pub(crate) fn prepare_model_admission<'a>(
     cfg: &'a ModelEntryConfig,
     profile_path: Option<&Path>,
+) -> Result<PreparedRouterAdmission<'a>> {
+    prepare_model_admission_with_header(cfg, profile_path, None)
+}
+
+pub(crate) fn prepare_model_admission_with_header<'a>(
+    cfg: &'a ModelEntryConfig,
+    profile_path: Option<&Path>,
+    checked: Option<crate::gguf::GgufHeaderPlan>,
 ) -> Result<PreparedRouterAdmission<'a>> {
     let Some(path) = cfg.path.as_deref() else {
         return Err(Error::InvalidArgument(format!(
@@ -108,7 +132,9 @@ pub(crate) fn prepare_model_admission<'a>(
     };
     crate::serve::fuse_adapter::precheck_entry_fuse(cfg, path)?;
     cfg.validate_paged_kv_startup()?;
-    let gguf = if crate::gguf::is_gguf(path) && (cfg.estimated_bytes_override.is_none() || cfg.offload.offload_embed) {
+    let gguf = if checked.is_some() {
+        checked
+    } else if crate::gguf::is_gguf(path) && (cfg.estimated_bytes_override.is_none() || cfg.offload.offload_embed) {
         Some(crate::gguf::GgufHeaderPlan::read(path, &cfg.offload)?)
     } else if cfg.offload.offload_embed {
         return Err(Error::InvalidArgument(crate::gguf::EMBED_REQUIRES_GGUF.into()));
@@ -120,25 +146,35 @@ pub(crate) fn prepare_model_admission<'a>(
         profile_path, path, cfg.serve.profile, cfg.exec_mode,
         cfg.device == crate::Device::Cpu, cfg.serve.no_tune_profile, inventory.as_ref(),
     );
+    let facts = crate::moe_store::gguf_load::planning_facts(cfg.device);
     if let Some(ov) = cfg.estimated_bytes_override {
         return Ok(PreparedRouterAdmission {
-            cfg, tune, gguf: None, load: crate::gguf::GgufLoadOptions::default(), default_mtp: false,
-            weight_bytes: ov, kv_bytes: 0, checked_total: false,
+            cfg, facts, tune, gguf: None, load: crate::gguf::GgufLoadOptions::default(), default_mtp: false,
+            weight_bytes: ov, kv_bytes: 0, auto_kv: None, checked_total: false,
         });
     }
-    if cfg.serve.mtp_draft_k.is_none() && !cfg.serve.paged_kv && !cfg.serve.embeddings_only {
-        crate::serve::profile::unified::apply_preopen_gguf_profile(
-            gguf.as_ref(), crate::preflight::autotune::UnifiedProfileMode {
+    let contiguous = !cfg.serve.paged_kv && !cfg.serve.embeddings_only;
+    let cached_mtp = contiguous && cfg.serve.mtp_draft_k.is_none() && gguf.as_ref().is_some_and(|h| h.has_bundled_mtp());
+    let cached_auto_kv = contiguous && cfg.serve.kv_config.quant == Some(KvQuant::Auto);
+    let unified = if cached_mtp || cached_auto_kv {
+        crate::serve::profile::unified::read_preopen_profile(
+            path, gguf.as_ref(), crate::preflight::autotune::UnifiedProfileMode {
                 exec_mode: cfg.exec_mode, device: cfg.device,
                 no_tune_profile: cfg.serve.no_tune_profile, recalibrate: cfg.serve.recalibrate || cfg.serve.autotune,
-            }, &mut tune,
-        );
+            }, &facts,
+        )
+    } else {
+        None
+    };
+    if cached_mtp && let Some(k) = unified.as_ref().and_then(|p| p.serve_knobs.spec_k) {
+        tune.serve_knobs.get_or_insert_with(Default::default).spec_k = Some(k);
     }
     let depth = crate::serve::profile::preopen_mtp_depth(&cfg.serve, &tune, cfg.draft_path.is_some(), false);
     let load = crate::gguf::GgufLoadOptions { f32_residual: cfg.f32_residual, skip_mtp: depth == Some(0) };
     let mut planned = cfg.serve.clone();
     if !planned.explicit_tune_overrides.contains(crate::serve::config::ExplicitServeOverrides::PREFILL_CHUNK)
-        && let Some(chunk) = tune.serve_knobs.as_ref().and_then(|k| k.prefill_chunk)
+        && let Some(chunk) = unified.as_ref().and_then(|p| p.serve_knobs.prefill_chunk)
+            .or_else(|| tune.serve_knobs.as_ref().and_then(|k| k.prefill_chunk))
     {
         planned.prefill_chunk = planned.prefill_chunk.max(chunk);
         planned.kv_config.prefill_chunk = planned.kv_config.prefill_chunk.map(|n| n.max(chunk));
@@ -165,6 +201,7 @@ pub(crate) fn prepare_model_admission<'a>(
         (Some(header), Some(inv)) => crate::serve::admission::NemoChonkAdmission::from_plan(header, inv, cfg.device, &planned, load)?,
         _ => None,
     };
+    let mut auto_kv = None;
     let kv_bytes = if cfg.serve.embeddings_only || crate::encoder::is_encoder_path(path) {
         0
     } else if cfg.serve.paged_kv {
@@ -172,27 +209,28 @@ pub(crate) fn prepare_model_admission<'a>(
     } else {
         // Reserve for either the requested defaults or an applicable cached increase.
         // Keep the larger estimate when a tuned reduction depends on load-time capabilities.
-        let (slots, kv_config) = tune_reservation(cfg, &tune);
+        let (mut slots, kv_config) = tune_reservation(cfg, &tune);
+        if !cfg.serve.explicit_tune_overrides.contains(crate::serve::config::ExplicitServeOverrides::SLOTS)
+            && let Some(tuned) = unified.as_ref().and_then(|p| p.serve_knobs.slots)
+        {
+            slots = slots.max(tuned);
+        }
         let mut total = if let Some(plan) = nemo {
             eprintln!("{}", plan.ledger(slots));
             plan.runtime_bytes(slots)
-        } else if kv_config.quant == Some(crate::kvcache::KvQuant::Auto) {
+        } else if kv_config.quant == Some(KvQuant::Auto) {
             let inv = inventory.clone().map_or_else(|| ModelByteInventory::from_path(path), Ok)?;
-            let facts = if cfg.device == crate::Device::Cpu { crate::preflight::probe_cpu() } else { crate::preflight::probe() };
-            let candidates = inv.auto_kv_candidates(cfg.serve.ctx_size, cfg.serve.prefill_chunk);
-            if kv_config.store_dtype == Some(crate::Dtype::F32) {
-                candidates[0].saturating_mul(2).saturating_mul(slots as u64)
-            } else if kv_config.window.is_some() {
-                candidates[0].saturating_mul(slots as u64)
-            } else {
-                solve_auto_kv(&inv, &facts, cfg.serve.ctx_size, slots, candidates, crate::alloc::max_cached_bytes() as u64)?.1
+            let mut auto = AutoKvReservation::new(inv, slots, &planned, kv_config, path, gguf.as_ref());
+            if unified.as_ref().is_some_and(|p| p.rejects_sealed_kv()) {
+                auto.sealed = None;
             }
-        } else if let Some((k, v)) = kv_config.quant.and_then(crate::kvcache::KvQuant::sealed_widths) {
-            inventory.clone().map_or_else(|| ModelByteInventory::from_path(path), Ok)?
-                .sealed_kv_residency_bytes(cfg.serve.ctx_size, cfg.serve.prefill_chunk, k as u64 + v as u64)
-                .saturating_mul(slots as u64)
+            auto_kv = Some(auto);
+            0
+        } else if inventory.is_none() && kv_config.quant.is_some_and(KvQuant::is_sealed) {
+            let inv = ModelByteInventory::from_path(path)?;
+            super::contiguous_kv_bytes(path, gguf.as_ref(), Some(&inv), &planned, slots, &kv_config)
         } else {
-            estimate_path_kv_bytes_with_header(path, cfg.serve.ctx_size, slots, &kv_config, gguf.as_ref().map(|h| h.header()))
+            super::contiguous_kv_bytes(path, gguf.as_ref(), inventory.as_ref(), &planned, slots, &kv_config)
         };
         if sidecar.is_some() {
             total = total.saturating_add((4 << 20) * slots as u64);
@@ -210,9 +248,54 @@ pub(crate) fn prepare_model_admission<'a>(
         crate::serve::paged::is_muse_paged_header(path)
     };
     Ok(PreparedRouterAdmission {
-        cfg, tune, gguf, load, default_mtp: depth.is_none(), kv_bytes, checked_total,
+        cfg, facts, tune, gguf, load, default_mtp: depth.is_none(), kv_bytes, auto_kv, checked_total,
         weight_bytes: weight_bytes.saturating_add(extra_weight_bytes),
     })
+}
+
+struct AutoKvReservation {
+    inventory: ModelByteInventory,
+    slots: usize,
+    chunk: usize,
+    dense: u64,
+    sealed: Option<[(KvQuant, u64); 2]>,
+}
+
+impl AutoKvReservation {
+    fn new(
+        inventory: ModelByteInventory, slots: usize, cfg: &crate::serve::ServeConfig,
+        kv: KvCacheConfig, path: &Path, gguf: Option<&crate::gguf::GgufHeaderPlan>,
+    ) -> Self {
+        use crate::preflight::autotune::KvQuantCap;
+        let chunk = kv.prefill_chunk.unwrap_or(cfg.prefill_chunk);
+        let dense = if kv.window.is_some() {
+            super::contiguous_kv_bytes(path, gguf, Some(&inventory), cfg, slots, &KvCacheConfig { quant: None, ..kv })
+        } else {
+            let [dense, ..] = inventory.auto_kv_candidates(cfg.ctx_size, chunk);
+            let element_multiplier = if kv.store_dtype == Some(crate::Dtype::F32) { 2 } else { 1 };
+            dense.saturating_mul(element_multiplier).saturating_mul(slots as u64)
+        };
+        let caps = &inventory.arch_caps;
+        let sealed = (matches!(caps.kv_quant_cap, KvQuantCap::SealedTq4 { .. })
+            && !inventory.is_mla && kv.window.is_none()
+            && kv.store_dtype != Some(crate::Dtype::F32)
+            && (caps.swa_window.is_none() || caps.swa_layer_count != 0))
+            .then(|| {
+                let topology = crate::kvcache::topology::GlobalKvBudget {
+                    global_kv_layers: caps.global_layer_count,
+                    global_kv_heads: caps.global_layer_count.saturating_mul(caps.min_kv_heads),
+                    global_kv_dims: caps.global_layer_count.saturating_mul(caps.min_kv_heads).saturating_mul(caps.max_head_dim),
+                };
+                if topology.is_narrow_bottleneck() || caps.swa_layer_count != 0 {
+                    let bytes = inventory.sealed_kv_residency_bytes(cfg.ctx_size, chunk, 8).saturating_mul(slots as u64);
+                    [(KvQuant::SealedTq4, bytes); 2]
+                } else {
+                    let [_, medium, small] = inventory.auto_kv_candidates(cfg.ctx_size, chunk);
+                    [(KvQuant::TqK4V2, medium.saturating_mul(slots as u64)), (KvQuant::TqK3V2, small.saturating_mul(slots as u64))]
+                }
+            });
+        Self { inventory, slots, chunk, dense, sealed }
+    }
 }
 
 impl PreparedRouterAdmission<'_> {
@@ -220,18 +303,60 @@ impl PreparedRouterAdmission<'_> {
         &self, router_budget_bytes: Option<u64>, used_bytes: u64, host_limit_override: Option<u64>,
     ) -> Result<RouterAdmissionPlan> {
         let cfg = self.cfg;
-        let kv_bytes = self.kv_bytes;
+        let host = host_limit_override.or_else(|| {
+            crate::serve::slots::usable_memory(self.facts.physical_memory, self.facts.effective_wired_limit())
+        });
+        let shared_limit = router_budget_bytes.into_iter().chain(host).min();
+        let cap = shared_limit.map(|n| n.saturating_sub(used_bytes))
+            .into_iter().chain(cfg.offload.mem_budget_mib.and_then(|m| m.checked_mul(1 << 20))).min();
+        let place = |kv_bytes, auto_kv| {
+            self.place(kv_bytes, cap, auto_kv).map(|mut plan| {
+                plan.shared_limit = shared_limit;
+                plan
+            })
+        };
+        let Some(auto) = &self.auto_kv else {
+            return Ok(place(self.kv_bytes, None)?);
+        };
+        let dense_kv = self.kv_bytes.saturating_add(auto.dense);
+        let dense = place(dense_kv, Some(AdmittedAutoKv { quant: None, bytes: auto.dense, slots: auto.slots, chunk: auto.chunk }));
+        let Some(sealed) = auto.sealed else {
+            return Ok(dense?);
+        };
+        let avail = cap.unwrap_or(u64::MAX);
+        if let Ok(plan) = &dense {
+            let weights_and_extra = plan.total_bytes.saturating_sub(auto.dense);
+            let pool = avail.saturating_sub(weights_and_extra);
+            if plan.fits(avail) && auto_kv_prefers_dense(&auto.inventory, cfg.serve.ctx_size, auto.slots, auto.dense, pool) {
+                return Ok(dense?);
+            }
+        } else if dense.as_ref().is_err_and(|e| !e.is_partition_budget_failure()) {
+            return Ok(dense?);
+        }
+        for (quant, bytes) in sealed {
+            let selected = AdmittedAutoKv { quant: Some(quant), bytes, slots: auto.slots, chunk: auto.chunk };
+            match place(self.kv_bytes.saturating_add(bytes), Some(selected)) {
+                Ok(plan) if plan.fits(avail) => return Ok(plan),
+                Err(e) if !e.is_partition_budget_failure() => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(dense?)
+    }
+
+    fn place(
+        &self, kv_bytes: u64, cap: Option<u64>, auto_kv: Option<AdmittedAutoKv>,
+    ) -> std::result::Result<RouterAdmissionPlan, crate::moe_store::gguf_load::MoePlanningError> {
+        let cfg = self.cfg;
         let (weight_bytes, load_reserve, gguf) = if let Some(header) = &self.gguf {
-            let facts = if cfg.device == crate::Device::Cpu { crate::preflight::probe_cpu() } else { crate::preflight::probe() };
-            let host = host_limit_override
-                .or_else(|| crate::serve::slots::usable_memory(facts.physical_memory, facts.effective_wired_limit()));
-            let cap = router_budget_bytes.into_iter().chain(host).min()
-                .map(|n| n.saturating_sub(used_bytes))
-                .into_iter().chain(cfg.offload.mem_budget_mib.and_then(|m| m.checked_mul(1 << 20))).min();
-            let placement = header.placement_with_mtp(cfg.device, self.load, &cfg.offload, Some(kv_bytes), cap, self.default_mtp)?;
-            let (metal, host) = crate::preflight::planned_gguf_weight_split(header, placement, crate::filemap::map_weight_files());
+            let map = crate::filemap::map_weight_files();
+            let placement = header.placement_with_mtp_for_facts(
+                cfg.device, self.load, &cfg.offload, Some(kv_bytes), cap.map(|n| n.saturating_sub(self.weight_bytes)), self.default_mtp, &self.facts,
+            )?;
+            let (metal, host) = crate::preflight::planned_gguf_weight_split(header, &placement, map);
             let weights = metal.saturating_add(host);
-            let reserve = RouterPagedLoadReserve { kv_bytes, budget_bytes: cap, planned_weight_bytes: weights };
+            let planned_embed_host_bytes = if !map && placement.offload_embed { header.embed_file_bytes() } else { 0 };
+            let reserve = RouterPagedLoadReserve { kv_bytes, budget_bytes: cap, planned_weight_bytes: weights, planned_embed_host_bytes };
             (weights, Some(reserve), Some(RouterGgufLoad { header: header.clone(), placement }))
         } else {
             (0, None, None)
@@ -244,7 +369,7 @@ impl PreparedRouterAdmission<'_> {
         } else {
             weight_bytes.saturating_add(kv_bytes)
         };
-        Ok(RouterAdmissionPlan { total_bytes, tune: self.tune.clone(), load_reserve, gguf })
+        Ok(RouterAdmissionPlan { total_bytes, tune: self.tune.clone(), load_reserve, gguf, cap, shared_limit: None, auto_kv })
     }
 }
 

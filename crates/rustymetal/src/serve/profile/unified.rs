@@ -16,7 +16,7 @@ use crate::preflight::autotune::calibrate::{
     calibrate_checkpoint, probe_schedules,
 };
 use crate::preflight::autotune::{
-    AppliedServeTuneEntry, CheckpointProfileIdentity, KvChoice, ProfileSummary, TunedServeKnobs,
+    AppliedServeTuneEntry, CheckpointProfileIdentity, ProfileSummary, TunedServeKnobs,
     UnifiedProfile, UnifiedProfileKnobs, UnifiedProfileMode, UnifiedProfileStore,
     apply_unified_profile_overrides, compute_checkpoint_fingerprint,
 };
@@ -283,16 +283,28 @@ pub fn apply_preopen_gguf_profile(
     legacy: &mut AppliedServeTuneEntry,
 ) {
     let Some(header) = header.filter(|h| mode.enabled() && !mode.recalibrate && h.has_bundled_mtp()) else { return };
-    let Some(dir) = UnifiedProfileStore::default_dir().filter(|dir| dir.is_dir()) else { return };
-    let facts = crate::preflight::probe();
-    let identity = CheckpointProfileIdentity::current(&facts);
-    let Ok(fingerprint) = crate::preflight::autotune::fingerprint_from_gguf_plan(header, &identity) else { return };
-    let store = UnifiedProfileStore::new(dir, fingerprint, identity);
-    if let Ok(Some((profile, ()))) = store.load_with_topology(mode, || ())
-        && let Some(k) = profile.serve_knobs.spec_k
+    if let Some(k) = read_preopen_profile(header.path(), Some(header), mode, &crate::preflight::probe())
+        .and_then(|profile| profile.serve_knobs.spec_k)
     {
         legacy.serve_knobs.get_or_insert_with(TunedServeKnobs::default).spec_k = Some(k);
     }
+}
+
+pub(crate) fn read_preopen_profile(
+    path: &Path, header: Option<&crate::gguf::GgufHeaderPlan>,
+    mode: UnifiedProfileMode, facts: &crate::preflight::Facts,
+) -> Option<UnifiedProfile> {
+    if !mode.enabled() || mode.recalibrate {
+        return None;
+    }
+    let dir = UnifiedProfileStore::default_dir().filter(|dir| dir.is_dir())?;
+    let identity = CheckpointProfileIdentity::current(facts);
+    let fingerprint = match header {
+        Some(header) => crate::preflight::autotune::fingerprint_from_gguf_plan(header, &identity),
+        None => compute_checkpoint_fingerprint(path, &identity),
+    }.ok()?;
+    let store = UnifiedProfileStore::new(dir, fingerprint, identity);
+    store.load_with_topology(mode, || ()).ok().flatten().map(|(profile, ())| profile)
 }
 
 /// Apply a resolved [`UnifiedProfile`] onto single-model or router `serve` configuration using
@@ -331,8 +343,7 @@ pub fn apply_unified_profile_to_serve(
     let explicit_kv_quant = if kv_quant_explicit {
         if cfg.kv_config.quant == Some(KvQuant::Auto)
             && !explicit.low_mem
-            && profile.kv_probe_mean_kl.is_some()
-            && profile.serve_knobs.kv_quant == Some(KvChoice::F16)
+            && profile.rejects_sealed_kv()
         {
             // Empirical KL probe rejected sealed TQ4 for this checkpoint: keep `--kv-quant auto` dense.
             Some(None)
@@ -574,8 +585,7 @@ pub fn apply_unified_profile_to_kv_and_attn(
     let explicit_kv_quant = if kv_quant_explicit || low_mem {
         if kv.quant == Some(KvQuant::Auto)
             && !low_mem
-            && profile.kv_probe_mean_kl.is_some()
-            && profile.serve_knobs.kv_quant == Some(KvChoice::F16)
+            && profile.rejects_sealed_kv()
         {
             Some(None)
         } else if kv.quant == Some(KvQuant::Tq4)

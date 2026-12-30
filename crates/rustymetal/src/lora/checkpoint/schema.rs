@@ -351,6 +351,9 @@ pub fn model_arch_fingerprint(model: &LlamaModel) -> String {
 /// Deterministic content SHA-256 for in-memory models (useful in library tests without on-disk
 /// model files; CLI runs always use [`crate::dpo::ref_cache::model_and_tokenizer_sha256`]).
 pub fn in_memory_model_sha256(model: &LlamaModel) -> Result<(String, String)> {
+    if model.embed.is_host_offloaded() {
+        return Err(Error::Unsupported("LoRA base-model identity does not support host-offloaded token embeddings".into()));
+    }
     let mut h = Sha256::new();
     h.update_len_prefixed(b"rustymetal.lora-trainer.in-memory-model.v1");
     h.update_len_prefixed(model_arch_fingerprint(model).as_bytes());

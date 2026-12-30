@@ -3,6 +3,8 @@
 
 use crate::gguf::{Header, Value};
 use crate::json::Json;
+use crate::kvcache::KvCacheConfig;
+use std::path::Path;
 use crate::nn::is_gemma4_hf_config;
 
 pub(super) fn gemma4_safetensors_kv_elems_per_token(root: &Json) -> Option<u64> {
@@ -152,4 +154,60 @@ pub(super) fn array_sum(a: &crate::gguf::ArrayValue) -> Option<u64> {
         _ => return None,
     };
     Some(s)
+}
+
+pub(in crate::serve) fn contiguous_kv_bytes(
+    path: &Path, header: Option<&crate::gguf::GgufHeaderPlan>,
+    inventory: Option<&crate::preflight::autotune::ModelByteInventory>,
+    cfg: &crate::serve::ServeConfig, slots: usize, kv: &KvCacheConfig,
+) -> u64 {
+    use crate::kvcache::KvQuant;
+    use crate::preflight::autotune::{KvChoice, KvQuantCap};
+    let ctx = cfg.ctx_size;
+    let chunk = kv.prefill_chunk.unwrap_or(cfg.prefill_chunk);
+    let Some(inv) = inventory else {
+        return super::estimate_path_kv_bytes_with_header(path, ctx, slots, kv, header.map(|h| h.header()));
+    };
+    let quant = match kv.quant {
+        Some(KvQuant::Auto) => None,
+        Some(KvQuant::Tq4) if kv.window.is_none() && kv.store_dtype != Some(crate::Dtype::F32)
+            && matches!(inv.arch_caps.kv_quant_cap, KvQuantCap::SealedTq4 { .. }) => Some(KvQuant::SealedTq4),
+        q => q,
+    };
+    let ctx = kv.window.map_or(ctx, |w| ctx.min(w.saturating_add(kv.sinks)));
+    if let Some((k, v)) = quant.and_then(KvQuant::sealed_widths) {
+        return inv.sealed_kv_residency_bytes(ctx, chunk, k as u64 + v as u64).saturating_mul(slots as u64);
+    }
+    if quant.is_none() && inv.arch_caps.swa_storage_is_ring {
+        let bytes = inv.kv_residency_bytes(ctx, slots, KvChoice::F16, chunk);
+        return if kv.store_dtype == Some(crate::Dtype::F32) { bytes.saturating_mul(2) } else { bytes };
+    }
+    let bytes = super::estimate_path_kv_bytes_with_header(path, ctx, slots, kv, header.map(|h| h.header()));
+    if inv.arch_caps.swa_storage_is_ring && inv.swa_f16_kv_bpt > 0 {
+        // Quantized caches retain the SWA ring's shorter backing. Derive its share from
+        // the header's dense geometry, using the same backing ratios as the tuner.
+        let dense_flat = inv.f16_kv_bytes_per_token.saturating_mul(ctx as u64).saturating_mul(slots as u64);
+        let dense_ring = inv.kv_residency_bytes(ctx, slots, KvChoice::F16, chunk);
+        if dense_ring < dense_flat {
+            return (u128::from(bytes) * u128::from(dense_ring) / u128::from(dense_flat)) as u64;
+        }
+    }
+    bytes
+}
+
+impl crate::serve::ServeConfig {
+    pub(super) fn bind_admitted_auto_kv(&mut self, quant: Option<crate::kvcache::KvQuant>, slots: usize, chunk: usize) -> crate::Result<()> {
+        if self.explicit_tune_overrides.contains(crate::serve::config::ExplicitServeOverrides::KV_QUANT)
+            && self.kv_config.quant.is_none() && quant.is_some()
+        {
+            return Err(crate::Error::Unsupported(
+                "serve: calibration rejected the admitted sealed KV mode; reload to admit dense KV".into(),
+            ));
+        }
+        self.kv_config.quant = quant;
+        self.slots = self.slots.min(slots);
+        self.prefill_chunk = self.prefill_chunk.min(chunk);
+        self.kv_config.prefill_chunk = self.kv_config.prefill_chunk.map(|n| n.min(chunk));
+        Ok(())
+    }
 }

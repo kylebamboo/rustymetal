@@ -581,4 +581,4 @@ pub fn probe_host_facts() -> Facts {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

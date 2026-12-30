@@ -65,6 +65,9 @@ pub const MAX_UNDO_SLICE_BYTES: usize = 8 * 1024 * 1024 * 1024;
 /// with at least one float target tensor. Refuses adapters, steering hooks, `--f32-residual`,
 /// all-quantized models, and unsupported architectures.
 pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
+    if model.embed.is_host_offloaded() {
+        return Err(Error::Unsupported("WSP weight editing is not supported with host-offloaded token embeddings".into()));
+    }
     if model.adapter.is_some() {
         return Err(Error::Unsupported(
             "WSP weight editing is not supported while a LoRA/IA3 adapter is attached".into(),

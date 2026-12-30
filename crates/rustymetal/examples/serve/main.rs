@@ -12,7 +12,7 @@ use cli::{HELP, default_alias, has_modules_to_save};
 use encoder::{EncoderFlags, LoadingResponder, run_encoder_serve};
 use rustymetal::nn::LlamaModel;
 use rustymetal::preflight::autotune::parse_byte_size;
-use rustymetal::serve::config::ExplicitServeOverrides;
+use rustymetal::serve::config::{ExplicitServeOverrides, validate_mtp_p_min};
 use rustymetal::serve::profile::{ExplicitServeFlags, unified::apply_serve_unified_or_legacy};
 use rustymetal::serve::{
     LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile,
@@ -443,8 +443,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         draft_path.is_some(), explicit.low_mem, !mmproj.is_empty(), tq4_protect_explicit,
     );
     cli::validate_sidecar_flags(&mut cfg, draft_path.is_some(), &seen_flags);
-    if cfg.mtp_draft_k == Some(0) && seen_flags.iter().any(|f| f == "--mtp-p-min") {
-        eprintln!("--mtp-p-min requires --mtp K > 0");
+    if let Err(msg) = validate_mtp_p_min(cfg.mtp_draft_k, seen_flags.iter().any(|f| f == "--mtp-p-min")) {
+        eprintln!("{msg}");
         usage();
     }
     if cfg.mtp_draft_k.is_some_and(|k| k > 0) && draft_path.is_some() {

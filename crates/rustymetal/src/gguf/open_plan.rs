@@ -2,7 +2,7 @@
 
 use super::{Arch, Gguf, GgufLoadOptions, Header, TensorInfo, Value, header_usize, parse, split};
 use crate::filemap::{FileImage, OpenBarrier, format_err, open_file_nonblocking};
-use crate::moe_store::gguf_load::{gguf_open_placement, planning_facts, resident_tensor_bytes};
+use crate::moe_store::gguf_load::{PlanningFacts, gguf_open_placement, planning_facts, resident_tensor_bytes};
 use crate::offload::{OffloadOptions, OffloadRung, OffloadWeightFormat};
 use crate::{Device, Error, Result};
 use std::collections::HashMap;
@@ -27,7 +27,7 @@ pub(crate) fn is_mtp_tensor(name: &str, physical_layers: usize, block_count: usi
             .is_some_and(|block| (physical_layers..block_count).contains(&block))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum EmbedEligibility {
     Untied,
     Tied,
@@ -121,6 +121,8 @@ impl GgufPrimaryHeader {
 #[derive(Debug)]
 struct Directory {
     header: Header,
+    embed_eligibility: EmbedEligibility,
+    external_ple_bytes: Option<u64>,
     shards: Vec<Shard>,
     tensor_shard: Vec<usize>,
     physical_layers: usize,
@@ -132,7 +134,7 @@ struct Directory {
 #[doc(hidden)]
 pub struct GgufHeaderPlan(Arc<Directory>);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct GgufPlacement {
     pub load: GgufLoadOptions,
@@ -140,6 +142,7 @@ pub struct GgufPlacement {
     pub metal_weight_bytes: u64,
     pub(crate) kv_reserve_bytes: Option<u64>,
     pub(crate) budget_override_bytes: Option<u64>,
+    pub(crate) moe: Option<Arc<crate::moe_store::gguf_load::PlannedMoeOffload>>,
 }
 
 fn embed_eligibility(primary: &Header, shards: &[(Header, Metadata, PathBuf)]) -> EmbedEligibility {
@@ -208,11 +211,12 @@ impl GgufHeaderPlan {
         if count > split::MAX_PRECHECK_SPLIT_SHARDS {
             return Err(format_err(path, "GGUF split.count exceeds 1024"));
         }
-        let external_ple = count > 1 && !offload.ple_shards().is_empty();
-        let overrides = if external_ple {
-            Some(crate::ple_store::read_ple_override_names(offload)?)
+        let external_ple = !offload.ple_shards().is_empty();
+        let (overrides, external_ple_bytes) = if external_ple {
+            let (names, bytes) = crate::ple_store::read_ple_override_names(offload)?;
+            (Some(names), Some(bytes))
         } else {
-            None
+            (None, None)
         };
         let mut headers = vec![(primary, metadata, path.to_owned())];
         let mut missing = None;
@@ -316,6 +320,8 @@ impl GgufHeaderPlan {
         }
         Ok(Self(Arc::new(Directory {
             header,
+            embed_eligibility: eligibility,
+            external_ple_bytes,
             shards,
             tensor_shard,
             physical_layers,
@@ -325,6 +331,10 @@ impl GgufHeaderPlan {
 
     pub fn header(&self) -> &Header {
         &self.0.header
+    }
+
+    pub(crate) fn ple_table_bytes(&self) -> u64 {
+        self.0.external_ple_bytes.unwrap_or_else(|| super::model::inline_ple_table_bytes(self.header().tensors.iter()))
     }
 
     pub fn path(&self) -> &Path {
@@ -370,11 +380,15 @@ impl GgufHeaderPlan {
         }
     }
 
+    pub(crate) fn embed_file_bytes(&self) -> u64 {
+        self.header().tensors.iter().find(|t| t.name == EMBED_NAME).map_or(0, |t| t.nbytes as u64)
+    }
+
     pub(crate) fn is_mtp(&self, name: &str) -> bool {
         is_mtp_tensor(name, self.0.physical_layers, self.0.block_count)
     }
 
-    fn gguf(&self, device: Device, placement: GgufPlacement, images: Vec<FileImage>) -> Gguf {
+    fn gguf(&self, device: Device, placement: &GgufPlacement, images: Vec<FileImage>) -> Gguf {
         let header = self.header().clone();
         let by_key = header
             .metadata
@@ -411,11 +425,11 @@ impl GgufHeaderPlan {
     pub(crate) fn open(
         &self,
         device: Device,
-        placement: GgufPlacement,
+        placement: &GgufPlacement,
         max: usize,
     ) -> Result<Gguf> {
-        if placement.offload_embed && self.untied_embed_bytes() == 0 {
-            return Err(Error::InvalidArgument(UNAVAILABLE.into()));
+        if placement.offload_embed {
+            self.0.embed_eligibility.check()?;
         }
         let mut images = Vec::with_capacity(self.0.shards.len());
         for shard in &self.0.shards {
@@ -483,14 +497,14 @@ impl Gguf {
             kv_reserve_bytes,
             budget_override_bytes,
         )?;
-        Self::open_planned(&plan, device, placement)
+        Self::open_planned(&plan, device, &placement)
     }
 
     #[doc(hidden)]
     pub fn open_planned(
         plan: &GgufHeaderPlan,
         device: Device,
-        placement: GgufPlacement,
+        placement: &GgufPlacement,
     ) -> Result<Self> {
         let max = crate::context()?.device.max_buffer_length();
         plan.open(device, placement, max)
@@ -500,14 +514,15 @@ impl Gguf {
     #[doc(hidden)]
     pub fn load_planned_model(
         &self,
-        placement: GgufPlacement,
+        placement: &GgufPlacement,
         offload: &OffloadOptions,
     ) -> Result<crate::nn::LlamaModel> {
-        self.load_model_with_offload_and_kv_reserve(
+        self.load_model_with_placement(
             placement.load,
             offload,
             placement.kv_reserve_bytes,
             placement.budget_override_bytes,
+            placement.moe.as_deref(),
         )
     }
 
@@ -536,8 +551,9 @@ impl GgufHeaderPlan {
             metal_weight_bytes: 0,
             kv_reserve_bytes: None,
             budget_override_bytes: None,
+            moe: None,
         };
-        self.gguf(device, placement, Vec::new())
+        self.gguf(device, &placement, Vec::new())
     }
 
     /// Resolve placement from headers and the working-set budget before building file windows.
@@ -564,42 +580,42 @@ impl GgufHeaderPlan {
     pub fn placement_with_mtp(
         &self,
         device: Device,
-        mut load: GgufLoadOptions,
+        load: GgufLoadOptions,
         offload: &OffloadOptions,
         kv_reserve_bytes: Option<u64>,
         budget_override_bytes: Option<u64>,
         default_mtp: bool,
     ) -> Result<GgufPlacement> {
-        let facts = planning_facts(device);
-        let first = gguf_open_placement(
-            self,
-            device,
-            load,
-            offload,
-            kv_reserve_bytes,
-            budget_override_bytes,
-            &facts,
-        );
+        self.placement_with_mtp_for_facts(device, load, offload, kv_reserve_bytes, budget_override_bytes, default_mtp, &planning_facts(device))
+            .map_err(Into::into)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn placement_with_mtp_for_facts(
+        &self,
+        device: Device,
+        mut load: GgufLoadOptions,
+        offload: &OffloadOptions,
+        kv_reserve_bytes: Option<u64>,
+        budget_override_bytes: Option<u64>,
+        default_mtp: bool,
+        facts: &PlanningFacts,
+    ) -> std::result::Result<GgufPlacement, crate::moe_store::gguf_load::MoePlanningError> {
         let can_latch = default_mtp && !load.skip_mtp && self.has_bundled_mtp();
-        if can_latch
-            && first.as_ref().is_ok_and(|(_, rung)| {
-                matches!(
-                    rung,
-                    OffloadRung::HybridMoePool | OffloadRung::SequentialLayerDoubleBuffer
-                )
-            })
-        {
+        if can_latch && matches!(offload.mode, crate::offload::OffloadMode::Moe | crate::offload::OffloadMode::Layer) {
             load.skip_mtp = true;
-            return gguf_open_placement(
-                self,
-                device,
-                load,
-                offload,
-                kv_reserve_bytes,
-                budget_override_bytes,
-                &facts,
-            )
-            .map(|(placement, _)| placement);
+        }
+        let place = |load| gguf_open_placement(
+            self, device, load, offload, kv_reserve_bytes, budget_override_bytes, facts,
+        );
+        let first = place(load);
+        let retry = match &first {
+            Ok((_, rung)) => matches!(rung, OffloadRung::HybridMoePool | OffloadRung::SequentialLayerDoubleBuffer),
+            Err(error) => error.is_partition_budget_failure(),
+        };
+        if can_latch && !load.skip_mtp && offload.mode == crate::offload::OffloadMode::Auto && retry {
+            load.skip_mtp = true;
+            return place(load).map(|(placement, _)| placement);
         }
         first.map(|(placement, _)| placement)
     }

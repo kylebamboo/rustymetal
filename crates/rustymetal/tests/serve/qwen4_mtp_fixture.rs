@@ -22,9 +22,31 @@ impl Rng {
     }
 }
 
+fn byte_char(b: u8) -> char {
+    let direct = |c: u8| (33..=126).contains(&c) || (161..=172).contains(&c) || c >= 174;
+    if direct(b) { b as char } else { char::from_u32(256 + (0..b).filter(|&p| !direct(p)).count() as u32).unwrap_or(char::REPLACEMENT_CHARACTER) }
+}
+
+pub fn tokenizer_metadata() -> Vec<(String, Value)> {
+    let mut tokens: Vec<String> = (0u8..=255).map(|b| byte_char(b).to_string()).collect();
+    let mut types = vec![1i32; 256];
+    for sp in ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|endoftext|>", "<pad>", "<extra0>", "<extra1>"] {
+        tokens.push(sp.into());
+        types.push(3);
+    }
+    vec![
+            ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+            ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
+            ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(types))),
+            ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
+            ("tokenizer.ggml.eos_token_id".into(), Value::U32(257)),
+        ]
+}
+
 /// A 4-layer `qwen4exp` (3 Gated DeltaNet + 1 QSA attention layer, MoE, PLE, 4-stream
 /// hyper-connections) with one MTP block, vocabulary [`V`]; the output head favours `a..z`.
-pub fn write_qwen4_mtp_gguf(path: &Path) {
+pub fn write_qwen4_mtp_gguf(path: &Path) -> rustymetal::Result<()> {
     let (d, layers, mtp) = (64usize, 4usize, 1usize);
     let (h, hkv, hd, rotary) = (4usize, 2usize, 32usize, 16usize);
     let (hk, hv, dk, dv, kc) = (2usize, 4usize, 32usize, 32usize, 4usize);
@@ -41,7 +63,7 @@ pub fn write_qwen4_mtp_gguf(path: &Path) {
             GgmlType::F32 => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
             GgmlType::F16 => v.iter().flat_map(|&x| (reference::dtype::Dtype::F16.store(x) as u16).to_le_bytes()).collect(),
             GgmlType::BF16 => v.iter().flat_map(|&x| (reference::dtype::Dtype::BF16.store(x) as u16).to_le_bytes()).collect(),
-            t => rustymetal::gguf_quantize::encode(t, &v, *shape.last().unwrap(), 1, None).unwrap(),
+            t => rustymetal::gguf_quantize::encode(t, &v, shape[shape.len() - 1], 1, None).unwrap_or_else(|e| panic!("{e}")),
         };
         ts.push((name, ty, shape.iter().rev().copied().collect(), data));
     };
@@ -112,7 +134,7 @@ pub fn write_qwen4_mtp_gguf(path: &Path) {
     }
     let u = |x: usize| Value::U32(x as u32);
     let k = |s: &str| format!("qwen4exp.{s}");
-    let md: Vec<(String, Value)> = vec![
+    let mut md: Vec<(String, Value)> = vec![
         ("general.architecture".into(), Value::String("qwen4exp".into())),
         (k("block_count"), u(layers + mtp)),
         (k("nextn_predict_layers"), u(mtp)),
@@ -153,10 +175,13 @@ pub fn write_qwen4_mtp_gguf(path: &Path) {
         (k("ple.head_offsets"), Value::Array(ArrayValue::U64(vec![0, 64]))),
         (k("ple.head_vocab_sizes"), Value::Array(ArrayValue::U64(vec![64, 64]))),
     ];
+    md.extend(tokenizer_metadata());
     let specs = ts.iter().map(|(n, ty, dims, _)| TensorSpec { name: n.clone(), ty: *ty, dims: dims.clone() }).collect();
-    let mut w = GgufWriter::new(std::io::BufWriter::new(std::fs::File::create(path).unwrap()), &md, specs).unwrap();
+    let file = std::fs::File::create(path).map_err(|e| rustymetal::Error::Io(e.to_string()))?;
+    let mut w = GgufWriter::new(std::io::BufWriter::new(file), &md, specs)?;
     for (_, _, _, data) in &ts {
-        w.write_tensor(data).unwrap();
+        w.write_tensor(data)?;
     }
-    w.finish().unwrap();
+    w.finish()?;
+    Ok(())
 }

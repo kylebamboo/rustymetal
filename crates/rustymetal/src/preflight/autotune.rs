@@ -688,11 +688,14 @@ fn auto_kv_pool_and_dense_ok(
         // The smallest dense allocation can exceed this budget while sealed storage still fits.
         Err(_) => knob_pool_budget(facts, inv.resident_weight_bytes.saturating_add(extra_resident_bytes))?.1,
     };
+    Ok((pool, auto_kv_prefers_dense(inv, ctx, slots, dense_total, pool)))
+}
+
+pub(crate) fn auto_kv_prefers_dense(inv: &ModelByteInventory, ctx: usize, slots: usize, dense_total: u64, pool: u64) -> bool {
     let f16_step = inv.kv_decode_step_bytes(ctx, slots, KvChoice::F16);
     let base_step = inv.step_weight_read_bytes(slots, false);
-    let dense_ok = u128::from(dense_total) * 4 < u128::from(pool) * 3
-        && u128::from(f16_step) * 20 < u128::from(base_step) * 3;
-    Ok((pool, dense_ok))
+    u128::from(dense_total) * 4 < u128::from(pool) * 3
+        && u128::from(f16_step) * 20 < u128::from(base_step) * 3
 }
 
 /// Apply the sealed policy at the requested endpoint using runtime plane estimates,
