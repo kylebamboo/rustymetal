@@ -497,26 +497,14 @@ fn t1_gguf_q40_large_n_schedule_zero_ulp_vs_nr2_sg2_and_qmv_add() {
 }
 
 #[test]
-fn t1_q40_bucketed_act_has_zero_lane_register_spills() -> rustymetal::Result<()> {
-    let ctx = Context::new()?;
-    let lib = ctx.compile_domain_for("t1_moe_gguf_bucket_qmv_act_q4_0_f32")?;
-    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
-        let name = format!("t1_moe_gguf_bucket_qmv_act_q4_0_{}", dt.name());
-        let func = lib.function(&name)?;
-        let flags = ctx.device.compute_pipeline_spill_flags(&func)?;
-        assert!(!flags.register_spill, "{name}: kernelRegisterSpill must be 0");
-        let pso = ctx.device.new_compute_pipeline(&func)?;
-        assert_eq!(pso.static_threadgroup_memory_length(), 0, "{name}: static SRAM");
-    }
-    Ok(())
-}
-
-#[test]
 fn t1_q40_bucketed_act_decodes_both_nibbles_exactly_at_large_scale() {
     let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _thresholds = T1ThresholdsGuard::new(T1Thresholds::DEFAULT).unwrap();
+    let _thresholds = T1ThresholdsGuard::new(T1Thresholds {
+        t1_moe_mm_min_rows: 16,
+        ..T1Thresholds::DEFAULT
+    }).unwrap();
     check_q40_bucketed_act_nibbles(96, 0);
-    // Lane 0 must visit block 32 on its second iteration, for both singleton and multi-row buckets.
+    // Lanes 0 and 1 visit the two halves of block 32 on their third iteration in both paths.
     check_q40_bucketed_act_nibbles(1056, 32);
 }
 

@@ -151,12 +151,13 @@ path.
 
 `t1_moe_gguf_bucket_qmv_act_q4_0_*` serves the dual-bucket tail for SwiGLU and GeGLU
 (`0 < len < m_cross`) and the single-bucket QMV path for OAI SwiGLU. Each simdgroup lane
-walks 32-element verbatim Q4_0 blocks at indices `lane`, `lane + 32`, and so on. Within each
-block it visits the four packed words in order, accumulating the low-nibble quartet at
-`32 * block + 4 * word` before the high-nibble quartet at `32 * block + 4 * word + 16`.
-Each nibble is centered by subtracting 8 and multiplied by the block's half scale in
-FP32 before the `dot` with the FP32 activation quartet. The per-lane FP32 gate and up
-accumulators are reduced with `simd_sum`.
+walks 16-element segments at indices `lane`, `lane + 32`, and so on in both the one-row
+and multi-row paths. Segments `2 * block` and `2 * block + 1` read the low and high
+nibbles of the same 32-element verbatim block, respectively. Within each segment the
+four packed words contribute consecutive activation quartets in ascending order. The
+block's half scale is widened to FP32, and each weight is formed with
+`fma(f32(code), scale, -8.0f * scale)` before the FP32 `dot`. The per-lane FP32 gate
+and up accumulators are reduced with `simd_sum`.
 
 Lane 0 applies the fused epilogue to the FP32 sums and converts the output once with
 `t1_from_f32<T>`. SwiGLU uses `fast::exp` with the `g >= -80.0f` guard. GeGLU uses the

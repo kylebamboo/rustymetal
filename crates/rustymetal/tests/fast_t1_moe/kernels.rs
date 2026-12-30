@@ -297,11 +297,38 @@ fn t1_flash_decode_q8_rejects_non_float_q_and_causal_u32_overflow() {
     check_close(&boundary, &unmasked, 1e-6, 1e-6, "T1 Q8 FlashDecode at the T1 endpoint limit");
 }
 
+#[test]
+fn t1_bucketed_act_epilogue_has_zero_lane_register_spills() -> rustymetal::Result<()> {
+    let ctx = ::kernels::Context::new()?;
+    let names = [
+        "t1_moe_gguf_bucket_qmv_act_iq2_xs_f16",
+        "t1_moe_gguf_bucket_qmv_act_iq3_s_f16",
+        "t1_moe_gguf_bucket_qmv_act_iq3_xxs_f16",
+        "t1_moe_gguf_bucket_qmv_act_ptq1_0_f32",
+        "t1_moe_gguf_bucket_qmv_act_q2_0_f32",
+    ];
+    let lib = ctx.compile_domain_for(names[0])?;
+    for name in names {
+        let func = lib.function(name)?;
+        let flags = ctx.device.compute_pipeline_spill_flags(&func)?;
+        assert!(!flags.register_spill, "{name}: kernelRegisterSpill must be 0");
+        let pso = ctx.device.new_compute_pipeline(&func)?;
+        assert_eq!(pso.static_threadgroup_memory_length(), 0, "{name}: static SRAM");
+    }
+    Ok(())
+}
+
 /// Sparse-batch bucketed T1 MoE GGUF QMV (`rows = 128` across `E = 64` experts, `33 <= 128 <= E*4`):
 /// verifies `t1_moe_gguf_bucket_qmv_act` (SwiGLU + GeGLU) and `t1_moe_gguf_bucket_qmv` (`down`)
 /// match T2 Exact across GGUF formats and produce `NaN` on out-of-bounds expert indices.
 #[test]
 fn t1_moe_gguf_bucket_qmv_and_act_match_t2_exact() {
+    use rustymetal::{T1Thresholds, T1ThresholdsGuard};
+
+    let _thresholds = T1ThresholdsGuard::new(T1Thresholds {
+        t1_moe_mm_min_rows: 16,
+        ..T1Thresholds::DEFAULT
+    }).unwrap();
     let (e, t, kk, n, k) = (64usize, 16usize, 8usize, 64usize, 256usize);
     let x_f32: Vec<f32> = (0..t * kk * k).map(|i| ((i as f32) * 0.053).cos() * 0.25).collect();
     let idx_u32: Vec<u32> = (0..t * kk)

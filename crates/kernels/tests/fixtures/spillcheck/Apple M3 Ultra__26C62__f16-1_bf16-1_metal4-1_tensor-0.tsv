@@ -1,9 +1,9 @@
 # spillcheck-v1
-# sha=aa7272ebd3eabebd7351b657241e7b4788d22cff
+# sha=f579a6e1b54f14944c4bf2ea593704bc8578360c
 # gpu=Apple M3 Ultra
 # os_build=26C62
 # caps=f16-1_bf16-1_metal4-1_tensor-0
-# raw_logs=target/spillcheck-make-check/raw-f579a6e1-1.log target/spillcheck-make-check/raw-f579a6e1-2.log sorted_sha256=cbbc098d16b50e5d6836f72f0524185f19318ca7f9653f4c42f8b7450afe4003; mapped-q80 tree=0c7d79b474b88a8a257fb5ab65a8c6a63ceb2617 target-dev-2/mapped-q80-spillcheck/0c7d79b474b88a8a257fb5ab65a8c6a63ceb2617/raw-1.log target-dev-2/mapped-q80-spillcheck/0c7d79b474b88a8a257fb5ab65a8c6a63ceb2617/raw-2.log sorted_sha256=d68795b1afb1ed21e240e382a195814013b10d31853e5948b6091b9897294769; sealed-decode base=13c4dbbc target-dev/sealed-spillcheck/raw-1.log target-dev/sealed-spillcheck/raw-2.log sorted_sha256=a70b7a4cf7fb74d272a3079d9e4e1a95ac539c4fdfc8d5c7012bded49a5cbe76; target/spillcheck-q40-moe-bucket-spill-cleanup/candidate-default.log sha256=98a376fa955c407b0f8c587ec32e44d109da9ceee6b57403aab3a7a697b0aa78; target/spillcheck-q40-moe-bucket-spill-cleanup/candidate-include-gemm.log sha256=94bea265ac71252255050cb1e73795e51bdaf8b38623b6b2a919a06a89eef301; target/spillcheck-q40-moe-bucket-spill-cleanup/base-include-gemm.log sha256=41a71324724455f5f1fbaac104278fb69591724649c8390d1997f4ef2ff15680; source_tree=aa7272ebd3eabebd7351b657241e7b4788d22cff base=fced23cdcc920cb6105864b65994540589f4b164 RUSTYMETAL_NO_PIPELINE_CACHE=1
+# raw_logs=target/spillcheck-make-check/raw-f579a6e1-1.log target/spillcheck-make-check/raw-f579a6e1-2.log sorted_sha256=cbbc098d16b50e5d6836f72f0524185f19318ca7f9653f4c42f8b7450afe4003; mapped-q80 tree=0c7d79b474b88a8a257fb5ab65a8c6a63ceb2617 target-dev-2/mapped-q80-spillcheck/0c7d79b474b88a8a257fb5ab65a8c6a63ceb2617/raw-1.log target-dev-2/mapped-q80-spillcheck/0c7d79b474b88a8a257fb5ab65a8c6a63ceb2617/raw-2.log sorted_sha256=d68795b1afb1ed21e240e382a195814013b10d31853e5948b6091b9897294769; sealed-decode base=13c4dbbc target-dev/sealed-spillcheck/raw-1.log target-dev/sealed-spillcheck/raw-2.log sorted_sha256=a70b7a4cf7fb74d272a3079d9e4e1a95ac539c4fdfc8d5c7012bded49a5cbe76; q40-moe-bucket-spill-cleanup epilogue-only base=169891ee4d73c645b066c5a8652ca607526666db shader_blob=2e56da562315d6f0dc62b3c96ebbd6b9089c5693 target/spillcheck-q40-moe-bucket-spill-cleanup/round-4/raw-1.log target/spillcheck-q40-moe-bucket-spill-cleanup/round-4/raw-2.log sorted_sha256=7533e9da3c62ede94483d3b4e03c11ca9e001195b3e71446fe1703703d5d6020 RUSTYMETAL_NO_PIPELINE_CACHE=1
 t1_attn_add_rms_norm_bf16_bf16	0x10
 t1_attn_add_rms_norm_bf16_f32	0x10
 t1_attn_add_rms_norm_f16_f16	0x10
@@ -631,9 +631,9 @@ t1_moe_gguf_bucket_qmv_act_q2_k_f32	0x11
 t1_moe_gguf_bucket_qmv_act_q3_k_bf16	0x11
 t1_moe_gguf_bucket_qmv_act_q3_k_f16	0x11
 t1_moe_gguf_bucket_qmv_act_q3_k_f32	0x11
-t1_moe_gguf_bucket_qmv_act_q4_0_bf16	0x10
-t1_moe_gguf_bucket_qmv_act_q4_0_f16	0x10
-t1_moe_gguf_bucket_qmv_act_q4_0_f32	0x10
+t1_moe_gguf_bucket_qmv_act_q4_0_bf16	0x11
+t1_moe_gguf_bucket_qmv_act_q4_0_f16	0x11
+t1_moe_gguf_bucket_qmv_act_q4_0_f32	0x11
 t1_moe_gguf_bucket_qmv_act_q4_1_bf16	0x11
 t1_moe_gguf_bucket_qmv_act_q4_1_f16	0x11
 t1_moe_gguf_bucket_qmv_act_q4_1_f32	0x11

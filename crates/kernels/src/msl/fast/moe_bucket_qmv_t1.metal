@@ -187,15 +187,6 @@ struct T1BucketActRem1<T, T1GgufQ5K> {
     }
 };
 
-// Center each nibble before multiplying by the scale or activation.
-template <bool HIGH>
-static inline float4 t1_bucket_q40_deq(uint w, half scale) {
-    if (HIGH) {
-        return fma(float4(as_type<uchar4>(w & 0xf0f0f0f0u)), 0.0625f, -8.0f) * float(scale);
-    }
-    return (float4(as_type<uchar4>(w & 0x0f0f0f0fu)) - 8.0f) * float(scale);
-}
-
 template <typename T, typename F>
 struct T1BucketActMulti {
     static inline __attribute__((always_inline)) void run(
@@ -244,89 +235,6 @@ struct T1BucketActMulti {
                 }
             }
         }
-    }
-};
-
-template <typename T>
-static inline float4 t1_bucket_q40_load_x(device const T* X, long xr, uint ko, long stride, bool aligned) {
-    device const T* p = X + xr + long(ko) * stride;
-    if (aligned) return float4(*reinterpret_cast<device const vec<T, 4>*>(p));
-    return float4(t1_to_f32(p[0]), t1_to_f32(p[stride]), // lint: allow-scalar-cast (unaligned or strided input)
-                  t1_to_f32(p[2l * stride]), t1_to_f32(p[3l * stride]));
-}
-template <typename T>
-struct T1BucketActMulti<T, T1GgufQ4_0> {
-    template <bool SINGLE, bool HIGH>
-    static inline __attribute__((always_inline)) void accumulate(
-        device const T* X, uint ko, long x_cs, long4 xr, bool4 aligned, bool has_r2, bool has_r3,
-        uint wg, uint wu, uint wg1, uint wu1, half sg, half su, half sg1, half su1, bool has_c1,
-        thread float4& gate, thread float4& up, thread float4& gate1, thread float4& up1
-    ) {
-        const float4 dg = t1_bucket_q40_deq<HIGH>(wg, sg), du = t1_bucket_q40_deq<HIGH>(wu, su);
-        const float4 dg1 = t1_bucket_q40_deq<HIGH>(wg1, sg1), du1 = t1_bucket_q40_deq<HIGH>(wu1, su1);
-        const uint count = SINGLE ? 1u : (has_r3 ? 4u : (has_r2 ? 3u : 2u));
-        // Keep a single activation quartet live as the packed word is reused across rows.
-        #pragma clang loop unroll(disable)
-        for (uint r = 0u; r < count; ++r) {
-            const float4 xv = t1_bucket_q40_load_x(X, xr[r], ko, x_cs, aligned[r]);
-            gate[r] += dot(xv, dg);
-            up[r] += dot(xv, du);
-            if (has_c1) { gate1[r] += dot(xv, dg1); up1[r] += dot(xv, du1); }
-        }
-    }
-
-    template <bool SINGLE = false>
-    static inline __attribute__((always_inline)) void run(
-        device const T* X, device const uint* G_QS, device const uint*,
-        device const uint* U_QS, device const uint*,
-        ulong wrow0, ulong, bool has_c1, uint,
-        constant T1MoeGatherParams& P, long xr0, long xr1, long xr2, long xr3,
-        bool al0, bool al1, bool al2, bool al3, bool has_r2, bool has_r3, bool, uint lane,
-        thread float4& g0, thread float4& u0, thread float4& g1, thread float4& u1
-    ) {
-        const long4 xr = long4(xr0, xr1, xr2, xr3);
-        const bool4 aligned = bool4(al0, al1, al2, al3);
-        const uint nb = P.k >> 5;
-        const ulong row_w = 9ul * ulong(nb);
-        device const ushort* g0p = (device const ushort*)G_QS + wrow0 * row_w;
-        device const ushort* u0p = (device const ushort*)U_QS + wrow0 * row_w;
-        device const ushort* g1p = g0p + row_w;
-        device const ushort* u1p = u0p + row_w;
-        for (uint blk = lane; blk < nb; blk += 32u) {
-            const ulong bo = ulong(blk) * 9ul;
-            const uint k0 = blk << 5;
-            const half sg0 = as_type<half>(g0p[bo]), su0 = as_type<half>(u0p[bo]);
-            const half sg1 = has_c1 ? as_type<half>(g1p[bo]) : 0.0h;
-            const half su1 = has_c1 ? as_type<half>(u1p[bo]) : 0.0h;
-            #pragma clang loop unroll(disable)
-            for (uint j = 0u; j < 4u; ++j) {
-                const ulong qo = bo + 1ul + ulong(j << 1);
-                const uint wg0 = t1_q6k_u32(g0p + qo), wu0 = t1_q6k_u32(u0p + qo);
-                const uint wg1 = has_c1 ? t1_q6k_u32(g1p + qo) : 0u;
-                const uint wu1 = has_c1 ? t1_q6k_u32(u1p + qo) : 0u;
-                const uint ko = k0 + (j << 2);
-                accumulate<SINGLE, false>(X, ko, P.x_cs, xr, aligned, has_r2, has_r3,
-                                          wg0, wu0, wg1, wu1, sg0, su0, sg1, su1, has_c1, g0, u0, g1, u1);
-                accumulate<SINGLE, true>(X, ko + 16u, P.x_cs, xr, aligned, has_r2, has_r3,
-                                         wg0, wu0, wg1, wu1, sg0, su0, sg1, su1, has_c1, g0, u0, g1, u1);
-            }
-        }
-    }
-};
-
-template <typename T>
-struct T1BucketActRem1<T, T1GgufQ4_0> {
-    static inline __attribute__((always_inline)) float4 run(
-        device const T* X, device const uint* G_QS, device const uint* G_MT,
-        device const uint* U_QS, device const uint* U_MT,
-        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs,
-        constant T1MoeGatherParams& P, long xr0, bool al0, bool contig, uint lane
-    ) {
-        float4 g0(0.0f), u0(0.0f), g1(0.0f), u1(0.0f);
-        T1BucketActMulti<T, T1GgufQ4_0>::template run<true>(
-            X, G_QS, G_MT, U_QS, U_MT, wrow0, wrow1, has_c1, n_segs, P,
-            xr0, 0l, 0l, 0l, al0, false, false, false, false, false, contig, lane, g0, u0, g1, u1);
-        return float4(g0.x, g1.x, u0.x, u1.x);
     }
 };
 
