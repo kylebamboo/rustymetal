@@ -173,6 +173,50 @@ pub(crate) enum MemKind {
     Mapped,
 }
 
+/// Validate a runtime VM page size returned by [`sys::vm_page_size`].
+fn validated_vm_page_size(page_size: Option<usize>) -> Result<usize> {
+    match page_size {
+        Some(p) if p.is_power_of_two() && p >= 4096 => Ok(p),
+        other => Err(Error::Unsupported(format!("unsupported VM page size {other:?}"))),
+    }
+}
+
+/// Validate and page-round `[offset, offset + bytes)` against `file_len` and `page_size`.
+/// Returns `(page, offset, rounded_len)`. When `require_metal_page` is true (macOS Metal no-copy),
+/// strictly requires `page == PAGE_SIZE` (`16 KiB`).
+fn plan_file_map_range(
+    file_len: usize,
+    offset: u64,
+    bytes: usize,
+    page_size: Option<usize>,
+    require_metal_page: bool,
+) -> Result<(usize, usize, usize)> {
+    if bytes == 0 {
+        return Err(Error::InvalidArgument("cannot map an empty range".into()));
+    }
+    let page = validated_vm_page_size(page_size)?;
+    if require_metal_page && page != PAGE_SIZE {
+        return Err(Error::Unsupported(format!("VM page size {:?} != {PAGE_SIZE}", Some(page))));
+    }
+    let offset = usize::try_from(offset)
+        .map_err(|_| Error::Unsupported("map offset does not fit the address space".into()))?;
+    if !offset.is_multiple_of(page) {
+        return Err(Error::InvalidArgument(format!("map offset {offset} is not a multiple of {page}")));
+    }
+    let file_pages = file_len
+        .div_ceil(page)
+        .checked_mul(page)
+        .ok_or(Error::Allocation { bytes: file_len })?;
+    let len = bytes.div_ceil(page).checked_mul(page).ok_or(Error::Allocation { bytes })?;
+    let end = offset.checked_add(len).ok_or(Error::Allocation { bytes: len })?;
+    if end > file_pages {
+        return Err(Error::InvalidArgument(format!(
+            "map range [{offset}, {end}) extends past the file ({file_pages} page-rounded bytes)"
+        )));
+    }
+    Ok((page, offset, len))
+}
+
 impl HostMem {
     /// Allocate at least `bytes` (rounded up to [`PAGE_SIZE`]), zero-initialised.
     /// The memory is anonymous and zero-filled by the kernel, PAGE_SIZE-aligned on any VM page
@@ -221,34 +265,30 @@ impl HostMem {
     }
 
     /// Map `[offset, offset + bytes)` of `file` privately (copy-on-write), as one page-aligned
-    /// window. `offset` is a multiple of [`PAGE_SIZE`]; `bytes` is rounded up to a multiple of
-    /// [`PAGE_SIZE`], and that rounded range must lie inside the file's last page. Bytes past
-    /// `bytes` and still inside the rounded length are the file's following bytes, or zero when
-    /// they fall in the file's last page. The same lifetime contract as [`HostMem::map_file`].
+    /// window. On macOS, strictly enforces the `16 KiB` [`PAGE_SIZE`] Metal no-copy contract;
+    /// on Linux, aligns to runtime [`sys::vm_page_size`] (`4 KiB` / `16 KiB` / `64 KiB`).
+    /// `offset` must be a multiple of that page size and `bytes` rounded up to that page size
+    /// must lie inside the file's last page. The same lifetime contract as [`HostMem::map_file`].
     pub fn map_file_range(file: &std::fs::File, offset: u64, bytes: usize) -> Result<Self> {
-        if bytes == 0 {
-            return Err(Error::InvalidArgument("cannot map an empty range".into()));
-        }
-        let offset = usize::try_from(offset).map_err(|_| Error::Unsupported("map offset does not fit the address space".into()))?;
-        if !offset.is_multiple_of(PAGE_SIZE) {
-            return Err(Error::InvalidArgument(format!("map offset {offset} is not a multiple of {PAGE_SIZE}")));
-        }
-        if sys::vm_page_size() != Some(PAGE_SIZE) {
-            return Err(Error::Unsupported(format!("VM page size {:?} != {PAGE_SIZE}", sys::vm_page_size())));
-        }
+        Self::map_file_range_with_page(file, offset, bytes, sys::vm_page_size(), cfg!(target_os = "macos"))
+    }
+
+    fn map_file_range_with_page(
+        file: &std::fs::File,
+        offset: u64,
+        bytes: usize,
+        page_size: Option<usize>,
+        require_metal_page: bool,
+    ) -> Result<Self> {
         let file_len = file.metadata().map_err(|e| Error::Io(format!("stat: {e}")))?.len();
-        let file_len = usize::try_from(file_len).map_err(|_| Error::Unsupported("file larger than the address space".into()))?;
-        let file_pages = file_len.div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE).ok_or(Error::Allocation { bytes: file_len })?;
-        let len = bytes.div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE).ok_or(Error::Allocation { bytes })?;
-        let end = offset.checked_add(len).ok_or(Error::Allocation { bytes: len })?;
-        if end > file_pages {
-            return Err(Error::InvalidArgument(format!("map range [{offset}, {end}) extends past the file ({file_pages} page-rounded bytes)")));
-        }
+        let file_len = usize::try_from(file_len)
+            .map_err(|_| Error::Unsupported("file larger than the address space".into()))?;
+        let (page, offset, len) = plan_file_map_range(file_len, offset, bytes, page_size, require_metal_page)?;
         let off = i64::try_from(offset).map_err(|_| Error::Unsupported("map offset does not fit in off_t".into()))?;
         let ptr = sys::map_private(file, len, off)?;
-        if !(ptr as usize).is_multiple_of(PAGE_SIZE) {
+        if !(ptr as usize).is_multiple_of(page) {
             sys::unmap(ptr, len);
-            return Err(Error::Internal(format!("file mapping at {ptr:p} is not {PAGE_SIZE}-aligned")));
+            return Err(Error::Internal(format!("file mapping at {ptr:p} is not {page}-aligned")));
         }
         HOSTMEM_LIVE.fetch_add(1, Ordering::Relaxed);
         HOSTMEM_MAPPED_LIVE.fetch_add(1, Ordering::Relaxed);
@@ -343,6 +383,7 @@ pub struct ReadOnlyMap {
     ptr: *const u8,
     map_len: usize,
     file_len: usize,
+    page_size: usize,
     /// The mapped file, kept open to map ranges again in [`ReadOnlyMap::release`].
     file: std::fs::File,
     /// Bytes requested by [`ReadOnlyMap::release`] calls that remapped their range.
@@ -350,21 +391,24 @@ pub struct ReadOnlyMap {
 }
 
 impl ReadOnlyMap {
-    /// Map `file` read-only (`PROT_READ, MAP_PRIVATE`). Shares clean unified OS page-cache pages
-    /// with [`HostMem::map_file`] at zero physical RAM overhead.
+    /// Map `file` read-only (`PROT_READ, MAP_PRIVATE`), aligned to runtime [`sys::vm_page_size`].
+    /// Shares clean unified OS page-cache pages with [`HostMem::map_file`] at zero physical RAM overhead.
     pub fn map_file(file: &std::fs::File) -> Result<Self> {
         let file_len = file.metadata().map_err(|e| Error::Io(format!("stat: {e}")))?.len();
         let file_len = usize::try_from(file_len).map_err(|_| Error::Unsupported("file larger than the address space".into()))?;
         if file_len == 0 {
             return Err(Error::InvalidArgument("cannot map an empty file".into()));
         }
-        if sys::vm_page_size() != Some(PAGE_SIZE) {
-            return Err(Error::Unsupported(format!("VM page size {:?} != {PAGE_SIZE}", sys::vm_page_size())));
-        }
-        let map_len = file_len.div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE).ok_or(Error::Allocation { bytes: file_len })?;
+        let page = validated_vm_page_size(sys::vm_page_size())?;
+        let map_len = file_len.div_ceil(page).checked_mul(page).ok_or(Error::Allocation { bytes: file_len })?;
         let file = file.try_clone().map_err(|e| Error::Io(format!("dup: {e}")))?;
         let ptr = sys::map_readonly(&file, map_len)?;
-        Ok(Self { ptr, map_len, file_len, file, released: AtomicUsize::new(0) })
+        Ok(Self { ptr, map_len, file_len, page_size: page, file, released: AtomicUsize::new(0) })
+    }
+
+    /// Runtime OS VM page size used to align this read-only mapping.
+    pub fn page_size(&self) -> usize {
+        self.page_size
     }
 
     /// Exact `[0..file_len]` byte view of the mapped file.
@@ -376,7 +420,7 @@ impl ReadOnlyMap {
 
     /// Issue an asynchronous `MADV_WILLNEED` kernel page-in hint on `[byte_offset, +byte_len)`.
     pub fn advise_willneed(&self, byte_offset: usize, byte_len: usize) {
-        sys::advise_willneed(self.ptr, self.map_len, byte_offset, byte_len);
+        sys::advise_willneed(self.ptr, self.map_len, self.page_size, byte_offset, byte_len);
     }
 
     /// Drop this process's resident pages of `[byte_offset, +byte_len)` (whole pages, rounded
@@ -385,7 +429,7 @@ impl ReadOnlyMap {
     /// Only the resident set shrinks; the page cache itself is the kernel's to trim. Advisory:
     /// a failure leaves the pages resident.
     pub fn release(&self, byte_offset: usize, byte_len: usize) {
-        if sys::release_readonly(self.ptr, self.map_len, &self.file, byte_offset, byte_len) > 0 {
+        if sys::release_readonly(self.ptr, self.map_len, self.page_size, &self.file, byte_offset, byte_len) > 0 {
             self.released.fetch_add(byte_len, Ordering::Relaxed);
         }
     }
@@ -399,6 +443,50 @@ impl ReadOnlyMap {
 impl Drop for ReadOnlyMap {
     fn drop(&mut self) {
         sys::unmap(self.ptr as *mut u8, self.map_len);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod page_size_tests {
+    use super::*;
+
+    #[test]
+    fn plan_file_map_range_parameterizes_4k_16k_64k_and_preserves_metal_16k_guard() {
+        // Non-Metal (Linux): 4 KiB, 16 KiB, and 64 KiB pages are all accepted.
+        assert_eq!(plan_file_map_range(5000, 0, 5000, Some(4096), false).unwrap(), (4096, 0, 8192));
+        assert_eq!(plan_file_map_range(12_000, 4096, 4096, Some(4096), false).unwrap(), (4096, 4096, 4096));
+        assert_eq!(plan_file_map_range(20_000, 0, 20_000, Some(16_384), false).unwrap(), (16_384, 0, 32_768));
+        assert_eq!(plan_file_map_range(100_000, 65_536, 1000, Some(65_536), false).unwrap(), (65_536, 65_536, 65_536));
+
+        // Unaligned offsets and past-EOF ranges fail closed at each page size.
+        assert!(matches!(
+            plan_file_map_range(16_384, 4096, 4096, Some(65_536), false),
+            Err(Error::InvalidArgument(m)) if m.contains("not a multiple of 65536")
+        ));
+        assert!(matches!(
+            plan_file_map_range(5000, 0, 9000, Some(4096), false),
+            Err(Error::InvalidArgument(m)) if m.contains("extends past the file")
+        ));
+
+        // Invalid or unknown VM page sizes fail closed with Unsupported.
+        for bad in [None, Some(0), Some(1024), Some(2048), Some(3000), Some(6000)] {
+            assert!(matches!(
+                plan_file_map_range(16_384, 0, 4096, bad, false),
+                Err(Error::Unsupported(_))
+            ));
+        }
+
+        // macOS Metal no-copy guard strictly requires 16 KiB (`PAGE_SIZE`).
+        assert_eq!(plan_file_map_range(20_000, 0, 20_000, Some(PAGE_SIZE), true).unwrap(), (PAGE_SIZE, 0, 2 * PAGE_SIZE));
+        assert!(matches!(
+            plan_file_map_range(20_000, 0, 4096, Some(4096), true),
+            Err(Error::Unsupported(m)) if m.contains("!= 16384")
+        ));
+        assert!(matches!(
+            plan_file_map_range(100_000, 0, 65_536, Some(65_536), true),
+            Err(Error::Unsupported(m)) if m.contains("!= 16384")
+        ));
     }
 }
 

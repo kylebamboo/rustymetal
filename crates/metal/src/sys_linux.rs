@@ -29,6 +29,8 @@ unsafe extern "C" {
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
     fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+    fn fstatfs(fd: c_int, buf: *mut StatFs) -> c_int;
+    fn getrlimit(resource: c_int, rlp: *mut RLimit) -> c_int;
     fn epoll_create1(flags: c_int) -> c_int;
     fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut EpollEvent) -> c_int;
     fn epoll_wait(epfd: c_int, events: *mut EpollEvent, maxevents: c_int, timeout: c_int) -> c_int;
@@ -170,6 +172,82 @@ const MADV_WILLNEED: c_int = 3;
 const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 const SC_PAGESIZE: c_int = 30;
 const SC_PHYS_PAGES: c_int = 85;
+
+/// Linux `<linux/magic.h>` magic number for `tmpfs`.
+pub const TMPFS_MAGIC: u64 = 0x0102_1994;
+/// Linux `<linux/magic.h>` magic number for `ramfs`.
+pub const RAMFS_MAGIC: u64 = 0x8584_58f6;
+
+/// glibc `<sys/statfs.h>` `struct statfs` on 64-bit Linux (`x86_64` & `aarch64`): 120 bytes.
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct StatFs {
+    f_type: c_long,
+    f_bsize: c_long,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_fsid: [i32; 2],
+    f_namelen: c_long,
+    f_frsize: c_long,
+    f_flags: c_long,
+    f_spare: [c_long; 4],
+}
+const _: () = assert!(size_of::<StatFs>() == 120);
+const _: () = assert!(align_of::<StatFs>() == 8);
+const _: () = assert!(offset_of!(StatFs, f_type) == 0);
+const _: () = assert!(offset_of!(StatFs, f_fsid) == 56);
+const _: () = assert!(offset_of!(StatFs, f_flags) == 80);
+const _: () = assert!(offset_of!(StatFs, f_spare) == 88);
+
+/// Whether a Linux `statfs::f_type` filesystem magic corresponds to RAM-backed `tmpfs`/`ramfs`.
+pub const fn is_ram_backed_magic(magic: u64) -> bool {
+    magic == TMPFS_MAGIC || magic == RAMFS_MAGIC
+}
+
+/// Query the backing filesystem magic (`statfs::f_type`) for an open file descriptor via `fstatfs`.
+pub fn fs_magic(file: &File) -> Result<u64> {
+    let mut st = StatFs::default();
+    loop {
+        // SAFETY: `file.as_raw_fd()` is an open descriptor borrowed for the call; `st` is a
+        // valid writable 120-byte glibc Linux `struct statfs`.
+        let r = unsafe { fstatfs(file.as_raw_fd(), &raw mut st) };
+        if r == 0 {
+            return Ok(st.f_type as u64);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(Error::Io(format!("fstatfs: {err}")));
+    }
+}
+
+/// Fd-based detection of RAM-backed `tmpfs` (`0x01021994`) or `ramfs` (`0x858458f6`).
+pub fn is_tmpfs_or_ramfs(file: &File) -> Result<bool> {
+    fs_magic(file).map(is_ram_backed_magic)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct RLimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+const _: () = assert!(size_of::<RLimit>() == 16);
+const _: () = assert!(align_of::<RLimit>() == 8);
+const RLIMIT_MEMLOCK: c_int = 8;
+const RLIM_INFINITY: u64 = u64::MAX;
+
+/// Soft `RLIMIT_MEMLOCK` in bytes (`None` when unlimited or unavailable).
+pub fn rlimit_memlock_bytes() -> Option<u64> {
+    let mut rl = RLimit::default();
+    // SAFETY: `rl` is a valid writable 16-byte Linux `struct rlimit`; `RLIMIT_MEMLOCK` is 8.
+    let r = unsafe { getrlimit(RLIMIT_MEMLOCK, &raw mut rl) };
+    (r == 0 && rl.rlim_cur != RLIM_INFINITY).then_some(rl.rlim_cur)
+}
 
 pub fn vm_page_size() -> Option<usize> {
     // SAFETY: `sysconf(_SC_PAGESIZE)` has no pointer arguments and returns page size or -1.
@@ -343,14 +421,13 @@ pub(crate) fn map_readonly(file: &File, len: usize) -> Result<*const u8> {
     Ok(p.cast())
 }
 
-pub(crate) fn advise_willneed(ptr: *const u8, map_len: usize, off: usize, len: usize) {
-    if len == 0 || off >= map_len {
+pub(crate) fn advise_willneed(ptr: *const u8, map_len: usize, page_size: usize, off: usize, len: usize) {
+    if len == 0 || off >= map_len || !page_size.is_power_of_two() {
         return;
     }
-    let page = crate::PAGE_SIZE;
-    let aligned_off = off & !(page - 1);
+    let aligned_off = off & !(page_size - 1);
     let end = off.saturating_add(len).min(map_len);
-    let aligned_end = end.div_ceil(page).saturating_mul(page).min(map_len);
+    let aligned_end = end.div_ceil(page_size).saturating_mul(page_size).min(map_len);
     if aligned_end <= aligned_off {
         return;
     }
@@ -359,13 +436,12 @@ pub(crate) fn advise_willneed(ptr: *const u8, map_len: usize, off: usize, len: u
     let _ = unsafe { madvise(ptr.add(aligned_off) as *mut c_void, aligned_end - aligned_off, MADV_WILLNEED) };
 }
 
-pub(crate) fn release_readonly(ptr: *const u8, map_len: usize, file: &File, off: usize, len: usize) -> usize {
-    if len == 0 || off >= map_len {
+pub(crate) fn release_readonly(ptr: *const u8, map_len: usize, page_size: usize, file: &File, off: usize, len: usize) -> usize {
+    if len == 0 || off >= map_len || !page_size.is_power_of_two() {
         return 0;
     }
-    let page = crate::PAGE_SIZE;
-    let aligned_off = off & !(page - 1);
-    let aligned_end = off.saturating_add(len).div_ceil(page).saturating_mul(page).min(map_len);
+    let aligned_off = off & !(page_size - 1);
+    let aligned_end = off.saturating_add(len).div_ceil(page_size).saturating_mul(page_size).min(map_len);
     if aligned_end <= aligned_off {
         return 0;
     }
@@ -609,5 +685,21 @@ mod tests {
         clear_interrupt();
         // SAFETY: restore default disposition.
         unsafe { signal(SIGTERM, SIG_DFL) };
+    }
+
+    #[test]
+    fn fstatfs_reports_magic_and_detects_ram_backed_fs() {
+        assert!(is_ram_backed_magic(TMPFS_MAGIC));
+        assert!(is_ram_backed_magic(RAMFS_MAGIC));
+        assert!(!is_ram_backed_magic(0));
+        assert!(!is_ram_backed_magic(0xEF53)); // EXT4_SUPER_MAGIC
+
+        let dir = crate::tmp_path::TmpPath::dir("rustymetal-fstatfs-linux", "work");
+        let p = dir.join("probe.bin");
+        std::fs::write(&p, b"abc").unwrap();
+        let f = File::open(&p).unwrap();
+        let magic = fs_magic(&f).expect("fstatfs on regular file");
+        assert_ne!(magic, 0);
+        assert_eq!(is_tmpfs_or_ramfs(&f).unwrap(), is_ram_backed_magic(magic));
     }
 }

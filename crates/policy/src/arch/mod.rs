@@ -38,7 +38,7 @@ pub const CRATE_LAYERS: &[LayerDef] = &[
 
 /// Intra-`rustymetal` module layers (`M0..M8`), verified 1:1 against `crates/rustymetal/src/lib.rs` + `bin`.
 pub const MODULE_LAYERS: &[LayerDef] = &[
-    LayerDef { id: 0, code: "M0", name: "Host & Memory Substrate", peers: PeerPolicy::Shared, members: &["alloc", "filemap", "json", "layout", "sha256"] },
+    LayerDef { id: 0, code: "M0", name: "Host & Memory Substrate", peers: PeerPolicy::Shared, members: &["alloc", "filemap", "json", "layout", "sha256", "transport"] },
     LayerDef { id: 1, code: "M1", name: "Tensor IR, GPU Ops & Scheduler", peers: PeerPolicy::Shared, members: &["array", "eval", "flash", "fuse", "gguf_quant", "linear", "mamba2", "mhc", "mla", "moe", "ple", "random", "rope"] },
     LayerDef { id: 2, code: "M2", name: "Formats, Caches, Autodiff & Codecs", peers: PeerPolicy::Shared, members: &["gguf", "gguf_write", "grad", "grad_attention", "grammar", "image", "kvcache", "moe_store", "offload", "ple_store", "safetensors", "tokenizer", "video"] },
     LayerDef { id: 3, code: "M3", name: "Shared NN Blocks & Sub-Towers", peers: PeerPolicy::Shared, members: &["audio", "mmproj", "mtp", "nn", "nn_config_checks", "vision"] },

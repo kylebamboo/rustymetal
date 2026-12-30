@@ -402,18 +402,25 @@ fn run_with_facts_contract_for_pass_warn_refuse_skip_and_preflight_only() {
 #[test]
 fn weight_multiplier_rules_for_no_mmap_and_page_size() {
     let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Valid VM page sizes: 4 KiB (Linux x86_64/aarch64), 16 KiB (Apple silicon), 64 KiB (Grace Linux).
+    assert_eq!(multiplier_for(true, Some(4096)), 1);
     assert_eq!(multiplier_for(true, Some(16384)), 1);
-    assert_eq!(multiplier_for(true, Some(4096)), 2);
+    assert_eq!(multiplier_for(true, Some(65536)), 1);
+    // Unknown or unsupported page sizes, and `--no-mmap`, retain the 2x fallback multiplier.
     assert_eq!(multiplier_for(true, None), 2);
+    assert_eq!(multiplier_for(true, Some(0)), 2);
+    assert_eq!(multiplier_for(true, Some(3000)), 2);
+    assert_eq!(multiplier_for(false, Some(4096)), 2);
     assert_eq!(multiplier_for(false, Some(16384)), 2);
+    assert_eq!(multiplier_for(false, Some(65536)), 2);
     assert_eq!(multiplier_for(false, None), 2);
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let before = rustymetal::map_weight_files();
     rustymetal::set_map_weight_files(false);
     assert_eq!(weight_multiplier(), 2, "--no-mmap doubles the resident weight estimate");
     rustymetal::set_map_weight_files(true);
-    let on_16k = weight_multiplier();
-    assert!(on_16k == 1 || on_16k == 2);
+    let on_host = weight_multiplier();
+    assert_eq!(on_host, 1, "supported host page size must report 1x weight multiplier");
     rustymetal::set_map_weight_files(before);
 }
 

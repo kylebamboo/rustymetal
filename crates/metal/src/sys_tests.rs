@@ -67,3 +67,25 @@ mod interrupt_tests {
         unsafe { signal(SIGTERM, SIG_DFL) };
     }
 }
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod transport_probe_tests {
+    use super::*;
+
+    #[test]
+    fn ram_backed_magic_and_macos_probes_are_well_formed() {
+        assert_eq!(TMPFS_MAGIC, 0x0102_1994);
+        assert_eq!(RAMFS_MAGIC, 0x8584_58f6);
+        assert!(is_ram_backed_magic(TMPFS_MAGIC));
+        assert!(is_ram_backed_magic(RAMFS_MAGIC));
+        assert!(!is_ram_backed_magic(0));
+        assert!(!is_ram_backed_magic(0xEF53));
+
+        let p = crate::tmp_path::TmpPath::new("rustymetal-sys-tmpfs", "probe.bin");
+        std::fs::write(&p, b"probe").unwrap();
+        let f = std::fs::File::open(&p).unwrap();
+        assert!(!is_tmpfs_or_ramfs(&f).unwrap());
+        // `rlimit_memlock_bytes` either returns `None` (RLIM_INFINITY) or a finite soft limit.
+        let _ = rlimit_memlock_bytes();
+    }
+}

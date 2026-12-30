@@ -85,6 +85,7 @@ pub mod spec;
 pub mod steer;
 pub mod t5;
 pub mod tokenizer;
+pub mod transport;
 pub mod video;
 pub mod vision;
 pub mod wsp;

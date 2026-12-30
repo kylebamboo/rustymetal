@@ -21,10 +21,14 @@ pub const EPERM_NOTE: &str = "preflight: note: peer-process memory scan unavaila
 
 /// One GiB in bytes (binary).
 const GIB: u64 = 1 << 30;
-/// Apple silicon page size for which no-copy/mapped weights do not need a 2x multiplier.
-const APFS_PAGE_SIZE: usize = 16 * 1024;
 /// Minimum resident set size for a non-GPU-named process to be listed as a peer hog.
 const PEER_RSS_MIN: u64 = 1 << 30;
+
+/// Whether `page_size` is a supported OS VM page size for zero-copy/file-mapped weights:
+/// `4 KiB` (Linux x86_64/aarch64), `16 KiB` (Apple silicon / 16 KiB Linux), or `64 KiB` (Grace Linux).
+pub const fn is_supported_vm_page_size(page_size: usize) -> bool {
+    matches!(page_size, 4_096 | 16_384 | 65_536)
+}
 
 /// A peer process that could be holding Metal/unified memory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -249,6 +253,52 @@ pub fn assess_with_host_only(need: &Need, host_only_bytes: u64, facts: &Facts) -
     };
     let guidance = guidance_for(level, need, facts);
     Report { level, reasons, guidance, facts: facts.clone(), need: need.clone() }
+}
+
+/// [`assess_with_host_only`] plus backend-conditional host-staging accounting (`host_staging_bytes`,
+/// from [`crate::transport::TransportTier::host_staging_bytes`]): charges `0 MiB` on `UmaCoherent` /
+/// `TmpfsDirectDma` and `3 × slab_bytes` (`64–256 MiB`) only on `StagedPinnedRing`, strictly against
+/// host RAM / reclaimable memory (never against Metal wired/VRAM).
+pub fn assess_with_staging(
+    need: &Need,
+    host_only_bytes: u64,
+    host_staging_bytes: u64,
+    facts: &Facts,
+) -> Report {
+    assess_with_host_only(need, host_only_bytes.saturating_add(host_staging_bytes), facts)
+}
+
+/// Single-copy discrete VRAM & conditional host-staging preflight gate. Refuses with
+/// `Error::Unsupported("preflight: REFUSED: ...")` when `device_weight_bytes + max_tensor_scratch_bytes`
+/// exceeds `usable_vram_bytes`, or when conditional `host_staging_bytes` exceeds `host_ram_bytes`.
+pub fn check_vram_and_staging_budget(
+    device_weight_bytes: u64,
+    max_tensor_scratch_bytes: u64,
+    usable_vram_bytes: Option<u64>,
+    host_staging_bytes: u64,
+    host_ram_bytes: Option<u64>,
+) -> Result<()> {
+    let required_vram = device_weight_bytes.saturating_add(max_tensor_scratch_bytes);
+    if let Some(usable) = usable_vram_bytes
+        && required_vram > usable
+    {
+        return Err(Error::Unsupported(format!(
+            "preflight: REFUSED: required device weights {} GiB exceed usable VRAM {} GiB",
+            gib(required_vram),
+            gib(usable),
+        )));
+    }
+    if host_staging_bytes > 0
+        && let Some(ram) = host_ram_bytes
+        && host_staging_bytes > ram
+    {
+        return Err(Error::Unsupported(format!(
+            "preflight: REFUSED: pinned host staging {} GiB exceeds host RAM {} GiB",
+            gib(host_staging_bytes),
+            gib(ram),
+        )));
+    }
+    Ok(())
 }
 
 /// Exact stderr block for a Warn/Refuse report; empty for `Pass` (zero diff for small models).
@@ -572,10 +622,10 @@ pub fn estimate_weight_bytes(path: &Path) -> Result<u64> {
     estimate_weight_bytes_with(path, crate::filemap::map_weight_files())
 }
 
-/// Weight multiplier: `1` when weights are file-mapped on a 16 KiB-page host, else `2`
-/// (`--no-mmap` reads the file into anonymous memory; other page sizes can duplicate pages).
+/// Weight multiplier: `1` when weights are file-mapped on a supported VM page size
+/// (`4 KiB`, `16 KiB`, or `64 KiB`), else `2` (`--no-mmap` or unknown/unsupported page size).
 pub fn multiplier_for(map_files: bool, page_size: Option<usize>) -> u64 {
-    if map_files && page_size == Some(APFS_PAGE_SIZE) { 1 } else { 2 }
+    if map_files && page_size.is_some_and(is_supported_vm_page_size) { 1 } else { 2 }
 }
 
 /// Current weight multiplier from the file-mapping toggle and `hw.pagesize`.

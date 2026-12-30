@@ -51,12 +51,20 @@ fn non_macos_file_map_respects_page_size_and_read_file_returns_exact_bytes() {
     std::fs::write(&p, &data).unwrap();
     let mut f = std::fs::File::open(&p).unwrap();
 
-    if sys::vm_page_size() != Some(PAGE_SIZE) {
+    if let Some(page) = sys::vm_page_size()
+        && page.is_power_of_two()
+        && page >= 4096
+    {
+        let ro = ReadOnlyMap::map_file(&f).unwrap();
+        assert_eq!(ro.page_size(), page);
+        assert_eq!(ro.as_bytes(), &data[..]);
+        let (hm, len) = HostMem::map_file(&f).unwrap();
+        assert_eq!(len, data.len());
+        assert_eq!(hm.len(), data.len().div_ceil(page) * page);
+        assert_eq!(&hm.as_slice::<u8>()[..len], &data[..]);
+    } else {
         assert!(matches!(ReadOnlyMap::map_file(&f), Err(metal::Error::Unsupported(_))));
         assert!(matches!(HostMem::map_file(&f), Err(metal::Error::Unsupported(_))));
-    } else {
-        let ro = ReadOnlyMap::map_file(&f).unwrap();
-        assert_eq!(ro.as_bytes(), &data[..]);
     }
     let (mem, len) = HostMem::read_file(&mut f, 0).unwrap();
     assert_eq!(len, data.len());

@@ -306,3 +306,26 @@ fn finish_read_zero_clone_alignment_immutability_and_drop_order() {
     assert!(ro_st.write(0, &[1u8, 2, 3, 4]).is_err());
     drop(ro_st);
 }
+
+#[test]
+fn window_planning_parameterizes_4k_16k_and_64k_vm_page_sizes() {
+    // 4 KiB Linux: a 5000 B file rounds to 8192 B (NOT 16384 B, which would extend past file_pages).
+    assert_eq!(window_cap_for(4096, 4096), 4096);
+    assert_eq!(window_cap_for(4095, 4096), 0);
+    let w4k = plan_windows_with_barriers_for(5000, usize::MAX, &[(64, 4800)], &[], 4096);
+    assert_eq!(w4k, vec![(0, 8192)]);
+
+    // 64 KiB Grace Linux: offsets and barrier holes align strictly to 64 KiB pages.
+    let p64 = 65_536usize;
+    assert_eq!(window_cap_for(2 * p64 + 100, p64), 2 * p64);
+    let w64 = plan_windows_with_barriers_for(
+        6 * p64,
+        usize::MAX,
+        &[(256, p64 - 128), (4 * p64 + 64, 5 * p64 + 128)],
+        &[(p64, 4 * p64)],
+        p64,
+    );
+    assert_eq!(w64.len(), 2, "64 KiB barrier must split windows cleanly: {w64:?}");
+    assert!(w64.iter().all(|&(off, len)| off.is_multiple_of(p64) && len.is_multiple_of(p64)));
+    assert!(w64.iter().all(|&(off, len)| off + len <= p64 || off >= 4 * p64));
+}

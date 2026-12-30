@@ -220,6 +220,9 @@ static PEAK_BYTES: AtomicIsize = AtomicIsize::new(0);
 /// The part of `LIVE_BYTES` that is weight-file mappings ([`Storage::from_mapped_file`]).
 static MAPPED_BYTES: AtomicIsize = AtomicIsize::new(0);
 static PEAK_OWNED_BYTES: AtomicIsize = AtomicIsize::new(0);
+/// Reserved host-staging bytes for `StagedPinnedRing` transports (`0` on `UmaCoherent`/`TmpfsDirectDma`).
+static HOST_STAGING_BYTES: AtomicIsize = AtomicIsize::new(0);
+static PEAK_HOST_STAGING_BYTES: AtomicIsize = AtomicIsize::new(0);
 
 fn count_bytes(delta: isize) {
     let live = LIVE_BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
@@ -295,7 +298,7 @@ pub(crate) fn bucket(bytes: usize) -> usize {
 /// GPU-visible storage for one array. Pooled buffers go back to the pool on drop;
 /// external (zero-copy) buffers are released to Metal.
 #[derive(Debug)]
-pub(crate) struct Storage {
+pub struct Storage {
     buf: Option<Buffer>,
     kind: StorageKind,
     bypass_pool: AtomicBool,
@@ -452,6 +455,16 @@ impl Storage {
         }
     }
 
+    /// Allocated storage capacity in bytes (page-rounded).
+    pub fn byte_len(&self) -> usize {
+        self.buffer().len()
+    }
+
+    /// Copy `len` raw bytes starting at byte `offset` out of this storage.
+    pub fn read_bytes(&self, offset: usize, len: usize) -> Result<Vec<u8>> {
+        self.buffer().to_vec::<u8>(offset, len)
+    }
+
     /// Stored bits of elements `[lo, hi)` for `dtype`, widened to u32 (16-bit dtypes
     /// zero-extended). Reads only that range: a storage may be a whole mapped weight file.
     pub(crate) fn read_bits_range(&self, dtype: Dtype, lo: usize, hi: usize) -> Result<Vec<u32>> {
@@ -596,11 +609,52 @@ pub fn peak_owned_bytes() -> isize {
     PEAK_OWNED_BYTES.load(Ordering::Relaxed)
 }
 
-/// Reset [`peak_buffers`], [`peak_bytes`] and [`peak_owned_bytes`] to the current live values.
+/// RAII guard charging `bytes` to [`host_staging_bytes`] while a `StagedPinnedRing` lives.
+/// `UmaCoherent` and `TmpfsDirectDma` transports hold no guard (`0` bytes charged).
+#[derive(Debug)]
+pub(crate) struct HostStagingGuard(isize);
+
+impl HostStagingGuard {
+    pub(crate) fn new(bytes: usize) -> Self {
+        let b = isize::try_from(bytes).unwrap_or(isize::MAX);
+        let live = HOST_STAGING_BYTES.fetch_add(b, Ordering::Relaxed) + b;
+        PEAK_HOST_STAGING_BYTES.fetch_max(live, Ordering::Relaxed);
+        Self(b)
+    }
+}
+
+impl Drop for HostStagingGuard {
+    fn drop(&mut self) {
+        HOST_STAGING_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// Live host-staging bytes reserved by active `StagedPinnedRing` transports (`0` on `UmaCoherent`/`TmpfsDirectDma`).
+pub fn host_staging_bytes() -> isize {
+    HOST_STAGING_BYTES.load(Ordering::Relaxed)
+}
+
+/// Highest [`host_staging_bytes`] since the last [`reset_peak`].
+pub fn peak_host_staging_bytes() -> isize {
+    PEAK_HOST_STAGING_BYTES.load(Ordering::Relaxed)
+}
+
+/// Device-resident bytes (equals [`live_bytes`] on Metal UMA; tracks device VRAM on discrete backends).
+pub fn device_vram_live_bytes() -> isize {
+    live_bytes()
+}
+
+/// Highest [`device_vram_live_bytes`] since the last [`reset_peak`].
+pub fn device_vram_peak_bytes() -> isize {
+    peak_bytes()
+}
+
+/// Reset [`peak_buffers`], [`peak_bytes`], [`peak_owned_bytes`] and [`peak_host_staging_bytes`] to current live values.
 pub fn reset_peak() {
     PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
     PEAK_BYTES.store(LIVE_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
     PEAK_OWNED_BYTES.store(owned_bytes(), Ordering::Relaxed);
+    PEAK_HOST_STAGING_BYTES.store(HOST_STAGING_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
 /// Bytes sitting in the free lists (including the resident prefill attention scratch slot).

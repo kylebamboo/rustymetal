@@ -34,6 +34,7 @@ unsafe extern "C" {
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
     fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+    fn getrlimit(resource: c_int, rlp: *mut RLimit) -> c_int;
     fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
     static mach_task_self_: u32;
@@ -210,6 +211,38 @@ const MAP_FIXED: c_int = 0x0010;
 const MAP_ANON: c_int = 0x1000;
 const MADV_WILLNEED: c_int = 3;
 const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+
+/// Linux `<linux/magic.h>` magic number for `tmpfs` (shared cross-platform constant).
+pub const TMPFS_MAGIC: u64 = 0x0102_1994;
+/// Linux `<linux/magic.h>` magic number for `ramfs` (shared cross-platform constant).
+pub const RAMFS_MAGIC: u64 = 0x8584_58f6;
+
+/// Whether a Linux `statfs::f_type` filesystem magic corresponds to RAM-backed `tmpfs`/`ramfs`.
+pub const fn is_ram_backed_magic(magic: u64) -> bool {
+    magic == TMPFS_MAGIC || magic == RAMFS_MAGIC
+}
+
+/// Fd-based Linux `tmpfs`/`ramfs` detection (always `Ok(false)` on macOS UMA).
+pub fn is_tmpfs_or_ramfs(_file: &std::fs::File) -> Result<bool> {
+    Ok(false)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct RLimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+const RLIMIT_MEMLOCK: c_int = 6;
+const RLIM_INFINITY: u64 = 0x7fff_ffff_ffff_ffff;
+
+/// Soft `RLIMIT_MEMLOCK` in bytes (`None` when unlimited or unavailable).
+pub fn rlimit_memlock_bytes() -> Option<u64> {
+    let mut rl = RLimit::default();
+    // SAFETY: `rl` is a valid writable Darwin `struct rlimit`; `RLIMIT_MEMLOCK` is 6.
+    let r = unsafe { getrlimit(RLIMIT_MEMLOCK, &raw mut rl) };
+    (r == 0 && rl.rlim_cur != RLIM_INFINITY).then_some(rl.rlim_cur)
+}
 
 /// The kernel's VM page size (`hw.pagesize`).
 pub fn vm_page_size() -> Option<usize> {
@@ -450,14 +483,13 @@ pub(crate) fn map_readonly(file: &std::fs::File, len: usize) -> Result<*const u8
 
 /// Advisory asynchronous kernel page-in hint (`madvise(..., MADV_WILLNEED)`) for `[off, off + len)`
 /// inside a live `[ptr, ptr + map_len)` mapping. Out-of-range spans are clamped safely.
-pub(crate) fn advise_willneed(ptr: *const u8, map_len: usize, off: usize, len: usize) {
-    if len == 0 || off >= map_len {
+pub(crate) fn advise_willneed(ptr: *const u8, map_len: usize, page_size: usize, off: usize, len: usize) {
+    if len == 0 || off >= map_len || !page_size.is_power_of_two() {
         return;
     }
-    let page = crate::PAGE_SIZE;
-    let aligned_off = off & !(page - 1);
+    let aligned_off = off & !(page_size - 1);
     let end = off.saturating_add(len).min(map_len);
-    let aligned_end = end.div_ceil(page).saturating_mul(page).min(map_len);
+    let aligned_end = end.div_ceil(page_size).saturating_mul(page_size).min(map_len);
     if aligned_end <= aligned_off {
         return;
     }
@@ -474,13 +506,12 @@ pub(crate) fn advise_willneed(ptr: *const u8, map_len: usize, off: usize, len: u
 /// `msync(MS_INVALIDATE)` leave a file mapping's pages resident, so a remap is the only call that
 /// does this. Returns the number of bytes remapped (0 on failure, where the kernel keeps the old
 /// mapping in place).
-pub(crate) fn release_readonly(ptr: *const u8, map_len: usize, file: &std::fs::File, off: usize, len: usize) -> usize {
-    if len == 0 || off >= map_len {
+pub(crate) fn release_readonly(ptr: *const u8, map_len: usize, page_size: usize, file: &std::fs::File, off: usize, len: usize) -> usize {
+    if len == 0 || off >= map_len || !page_size.is_power_of_two() {
         return 0;
     }
-    let page = crate::PAGE_SIZE;
-    let aligned_off = off & !(page - 1);
-    let aligned_end = off.saturating_add(len).div_ceil(page).saturating_mul(page).min(map_len);
+    let aligned_off = off & !(page_size - 1);
+    let aligned_end = off.saturating_add(len).div_ceil(page_size).saturating_mul(page_size).min(map_len);
     if aligned_end <= aligned_off {
         return 0;
     }

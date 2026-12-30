@@ -545,10 +545,26 @@ fn shared(
     }
 }
 
-/// Largest window: page multiple `<= min(max_buffer, 2 * u32::MAX)` (~8 GiB) so 1-, 2-, and 4-byte element indices fit in `u32`.
-fn window_cap(max_buffer: usize) -> usize {
+/// Active OS VM page size for file-mapping windows (`PAGE_SIZE` on macOS Metal; runtime
+/// `sys::vm_page_size()` on Linux so 4 KiB and 64 KiB pages align cleanly).
+fn mapping_page_size() -> usize {
+    #[cfg(target_os = "macos")]
+    { PAGE_SIZE }
+    #[cfg(not(target_os = "macos"))]
+    { kernels::metal::sys::vm_page_size().filter(|&p| p.is_power_of_two() && p >= 4096).unwrap_or(PAGE_SIZE) }
+}
+
+/// Largest window for `page`: page multiple `<= min(max_buffer, 2 * u32::MAX)` (~8 GiB).
+fn window_cap_for(max_buffer: usize, page: usize) -> usize {
+    if !page.is_power_of_two() || page == 0 { return 0; }
     let cap = (u32::MAX as usize).saturating_mul(2);
-    max_buffer.min(cap) / PAGE_SIZE * PAGE_SIZE
+    max_buffer.min(cap) / page * page
+}
+
+/// Largest window for the host's active mapping page size.
+#[cfg(test)]
+fn window_cap(max_buffer: usize) -> usize {
+    window_cap_for(max_buffer, mapping_page_size())
 }
 
 fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
@@ -567,13 +583,17 @@ fn plan_windows(file_len: usize, max_buffer: usize, spans: &[(usize, usize)]) ->
 }
 
 fn plan_windows_with_barriers(file_len: usize, max_buffer: usize, spans: &[(usize, usize)], barriers: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let cap = window_cap(max_buffer);
-    if cap < PAGE_SIZE || file_len == 0 {
+    plan_windows_with_barriers_for(file_len, max_buffer, spans, barriers, mapping_page_size())
+}
+
+fn plan_windows_with_barriers_for(file_len: usize, max_buffer: usize, spans: &[(usize, usize)], barriers: &[(usize, usize)], page: usize) -> Vec<(usize, usize)> {
+    let cap = window_cap_for(max_buffer, page);
+    if !page.is_power_of_two() || cap < page || file_len == 0 {
         return Vec::new();
     }
-    let Some(file_end) = file_len.div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE) else { return Vec::new() };
-    let align_down = |x: usize| x & !(PAGE_SIZE - 1);
-    let align_up = |x: usize| x.div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE);
+    let Some(file_end) = file_len.div_ceil(page).checked_mul(page) else { return Vec::new() };
+    let align_down = |x: usize| x & !(page - 1);
+    let align_up = |x: usize| x.div_ceil(page).saturating_mul(page);
     let spans: Vec<(usize, usize)> = spans.iter().copied().filter(|&(b, e)| align_up(e).saturating_sub(align_down(b)) <= cap).collect();
     if spans.is_empty() {
         return Vec::new();
