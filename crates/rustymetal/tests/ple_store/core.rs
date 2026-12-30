@@ -595,6 +595,15 @@ fn zero_tensor_metadata_only_shard1_and_absent_ple_only_split_vs_missing_real_sp
 
     assert!(Gguf::open_with_offload(&p2_1, Device::Gpu, &OffloadOptions::default()).is_err());
 
+    let mut invalid_override = OffloadOptions::default();
+    invalid_override.push_ple_shard(&*dir);
+    assert!(matches!(
+        Gguf::open_header_with_offload(&p2_1, Device::Cpu, &invalid_override),
+        Err(Error::Format(msg)) if msg == format!(
+            "--ple: {}: expected a regular GGUF file", dir.display()
+        )
+    ));
+
     let mut off_ple = OffloadOptions { mode: OffloadMode::Engram, ..Default::default() };
     off_ple.push_ple_shard(ext_ple);
     let g_ok = Gguf::open_with_offload(&p2_1, Device::Gpu, &off_ple).unwrap();

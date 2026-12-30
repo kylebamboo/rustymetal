@@ -183,12 +183,21 @@ fn external_shard_header_validation_binds_checked_table_extents() {
         resolve_external_overrides(&opts, None)
     };
 
-    refusal(resolve(&real), "--ple");
+    refusal(resolve(&real), "--ple: ");
     symlink(&real, &alias).unwrap();
-    refusal(resolve(&alias), "--ple");
+    refusal(resolve(&alias), "--ple: ");
     let nonregular = root.join("directory");
     fs::create_dir(&nonregular).unwrap();
-    refusal(resolve(&nonregular), "--ple");
+    let mut engram = OffloadOptions::default();
+    engram.push_engram_shard(&nonregular);
+    for (result, flag) in [
+        (resolve(&nonregular), "--ple"),
+        (resolve_external_overrides(&engram, None), "--engram"),
+    ] {
+        assert!(matches!(result, Err(Error::Format(msg)) if msg == format!(
+            "{flag}: {}: expected a regular GGUF file", nonregular.display()
+        )));
+    }
     for (cut, diagnostic) in [
         (5, "version: needs 4 bytes"),
         (body_end - 1, "outside the data section"),

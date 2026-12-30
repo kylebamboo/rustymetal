@@ -8,7 +8,7 @@ use crate::gguf::{ArrayValue, GgmlType, Gguf, TensorInfo, Value};
 use crate::offload::{OffloadOptions, OffloadWeightFormat};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const DEFAULT_ENGRAM_MULTIPLIERS: [u64; 9] = [
     0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb,
@@ -115,12 +115,20 @@ fn descriptor_from_gguf_with_inherited_scale(g: &Gguf, table_id: u16, tensor_nam
     Ok(PleTensorDescriptor { table_id, tensor_name: tensor_name.into(), shard_path: shard_path.to_path_buf(), data_offset: abs_off as u64, rows, cols, row_bytes, format, scale, has_scale_tensor })
 }
 
+fn open_override_header(path: &Path, flag: &str) -> Result<Gguf> {
+    Gguf::open_external_header(path).map_err(|err| match err {
+        Error::Io(message) => Error::Io(format!("{flag}: {message}")),
+        Error::Format(message) => Error::Format(format!("{flag}: {message}")),
+        other => other,
+    })
+}
+
 /// Resolve all `--ple` / `--shard` / `--engram` overrides into `BTreeMap<u16, PleTensorDescriptor>` via header-only opens.
 pub fn resolve_external_overrides(opts: &OffloadOptions, backbone: Option<&Gguf>) -> Result<BTreeMap<u16, PleTensorDescriptor>> {
     let mut map = BTreeMap::new();
     for (path, is_ple) in opts.ple_shards().into_iter().map(|p| (p, true)).chain(opts.engram_shards().into_iter().map(|p| (p, false))) {
         let flag = if is_ple { "--ple" } else { "--engram" };
-        let g = Gguf::open_external_header(path).map_err(|e| match e { Error::Io(m) => Error::Io(format!("{flag}: {m}")), other => other })?;
+        let g = open_override_header(path, flag)?;
         let mut found_any = false;
         for t in g.tensors() {
             let Some((tid, scale_name)) = table_id_for_kind(&t.name, is_ple) else { continue };
@@ -154,7 +162,7 @@ pub(crate) fn read_ple_override_names(
 ) -> Result<BTreeMap<u16, (String, bool)>> {
     let mut names = BTreeMap::new();
     for path in opts.ple_shards() {
-        let g = Gguf::open_external_header(path)?;
+        let g = open_override_header(path, "--ple")?;
         let mut found = false;
         for tensor in g.tensors() {
             if let Some((id, scale)) = table_id_for_kind(&tensor.name, true) {

@@ -258,7 +258,6 @@ fn read_directory(mut c: Cursor<'_>) -> std::result::Result<Header, String> {
         if !offset.is_multiple_of(alignment) {
             return Err(format!("{what}: offset {offset} is not a multiple of the alignment {alignment}"));
         }
-        offset.checked_add(nbytes).ok_or_else(|| format!("{what}: byte extent overflows"))?;
         if !names.insert(name.clone()) {
             return Err(format!("duplicate tensor name {name:?}"));
         }
@@ -280,7 +279,7 @@ fn read_directory(mut c: Cursor<'_>) -> std::result::Result<Header, String> {
     Ok(Header { version, alignment, data_start, metadata, tensors })
 }
 
-/// Validate a structural directory before it is admitted for weight access.
+/// Check that each tensor extent fits entirely in the data section before allowing weight access.
 pub(super) fn validate_payload(header: &mut Header, total_len: usize) -> std::result::Result<(), String> {
     let Header { tensors, data_start, .. } = header;
     if *data_start > total_len {
