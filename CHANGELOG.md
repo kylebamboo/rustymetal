@@ -7,6 +7,34 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- APNG animation support for local `rustymetal embed --video-frames` and HTTP
+  `POST /v1/embeddings` (`/embeddings`, plus `POST /api/embed` on standalone bidirectional
+  encoder servers) `video_frames` across decoder, encoder, and router servers
+  (`crates/rustymetal/src/video/apng.rs`, `src/video/apng/{inflate,raster}.rs`, `src/video.rs`,
+  `src/video/file.rs`, `src/serve/{embed_parse,media}.rs`, `src/vision/media_frames.rs`,
+  `examples/embed.rs`):
+  - A pre-IDAT `acTL` declaring at least two frames selects the strict APNG decoder; HTTP accepts
+    `data:image/png;base64,...` or `data:image/apng;base64,...` as the sole entry in its
+    `video_frames` part (and as the sole `--video-frames` entry on CLI). Explicit `image/apng`
+    requires a valid 1–32-frame APNG, while `image/png` keeps the still IDAT path in still slots
+    and for one-frame clips in frame lists (`image/apng` in image slots and `data:video/{png,apng}`
+    are refused).
+  - Validates the APNG container and every displayed frame's zlib stream without raster allocation
+    under bounded caps (`<= 16 MiB` encoded, `<= 4 MiB`/frame, `<= 32` frames, `<= 2048` px/edge,
+    `<= 2,097,152` px/canvas, `<= 8,388,608` total pixels, `<= 8192` chunks, and `<= 64 MiB` live
+    preparation memory including RGBA8 canvas and `PREVIOUS` snapshot), sharing the process-wide
+    `256 MiB` `VideoPrepLease` pool (`HTTP 429 rate_limit_error` + `Retry-After: 1` when full).
+  - Composites frame rectangles onto a transparent-black RGBA8 canvas (five PNG filters including
+    `Average` and `Paeth`, Adam7, `tRNS`, `SOURCE` and WebP integer `OVER` via `src_over`, and
+    `NONE`/`BACKGROUND`/`PREVIOUS` disposal with first-frame `PREVIOUS` acting as `BACKGROUND`),
+    emits RGB8 canvases before disposal, keys frames via
+    `sha256(b"rmx-apng-anim-frame-v1\0" || file_sha256 || (i as u32).to_le_bytes())`, and matches
+    ordered lossless PNG canvases at `0 ULP` in Exact mode including cold replay.
+    [CLI reference](docs/CLI_REFERENCE.md#rustymetal-embed) ·
+    [Serving reference](docs/SERVE_REFERENCE.md#multimodal-embeddings) ·
+    [Vision notes](docs/VISION.md) ·
+    [Audio/multimodal contract](docs/FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2)
+
 - GIF87a/89a animation support for local `rustymetal embed --video-frames` and HTTP
   `POST /v1/embeddings` (`/embeddings`, plus `POST /api/embed` on standalone bidirectional
   encoder servers) `video_frames` across decoder, encoder, and router servers
@@ -99,6 +127,21 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   [CLI reference](docs/CLI_REFERENCE.md#52-benchmark--diagnostic-tools-rustymetal-subcommand--examples)
 
 ### Changed
+
+- Bucketed Fast GGUF MoE activation epilogue spill cleanup & Q4_0 parity pinning
+  (`crates/kernels/src/msl/fast/moe_bucket_qmv_t1.metal`,
+  `crates/kernels/tests/fixtures/spillcheck/Apple M3 Ultra__26C62__f16-1_bf16-1_metal4-1_tensor-0.tsv`,
+  `crates/rustymetal/tests/fast_t1_moe/kernels.rs`,
+  `crates/rustymetal/tests/fast_t1_profiled/moe_q40_and_bucket.rs`):
+  - Moves OAI SwiGLU bias and output row-index loads into the lane-zero epilogue (`T1BucketActOai`)
+    and extracts `T1BucketActMulti`, keeping Q4_0 on the generic 16-element accumulation schedule
+    while ratcheting five Apple M3 Ultra bucketed gate/up QMV pipelines
+    (`t1_moe_gguf_bucket_qmv_act_{iq2_xs,iq3_s,iq3_xxs}_f16`, `_ptq1_0_f32`, `_q2_0_f32`) to zero
+    lane-register spills (`0x11 -> 0x10`).
+  - Pins `t1_moe_gguf_bucket_qmv_act_q4_0_*` across SwiGLU, GeGLU, and OAI SwiGLU (`0-ULP`
+    repeat/singleton/split-view invariance, T1-vs-T2 bounds, massive-activation outlier masking,
+    and GeGLU broadcast special values).
+    [MoE contract](docs/fp-contract/moe.md#fast-bucketed-q4_0-gateup-qmv)
 
 - Lagrangian dual-LRU KV spill cold-admission cap, pure admitted-cold price feedback, and
   pre-encoding full-backing guard (`crates/rustymetal/src/kvcache/tq4/paged_sealed/lru_dual.rs`,

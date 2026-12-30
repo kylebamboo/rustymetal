@@ -159,13 +159,18 @@ block's half scale is widened to FP32, and each weight is formed with
 `fma(f32(code), scale, -8.0f * scale)` before the FP32 `dot`. The per-lane FP32 gate
 and up accumulators are reduced with `simd_sum`.
 
-Lane 0 applies the fused epilogue to the FP32 sums and converts the output once with
+Lane 0 loads the OAI expert biases and output row indices (`T1BucketActOai`) in the
+epilogue, applies the fused activation to the FP32 sums, and converts the output once with
 `t1_from_f32<T>`. SwiGLU uses `fast::exp` with the `g >= -80.0f` guard. GeGLU uses the
 tanh approximation with its argument clamped to `[-15, 15]`. OAI SwiGLU adds the FP32
 widened expert biases, upper-clamps the gate, symmetrically clamps the up value, and
 applies the alpha-scaled sigmoid and the up `+ 1` in FP32. An out-of-range expert returns
 before any expert weight load and writes canonical quiet NaN (`0x7fc00000` F32, `0x7e00`
-F16, `0x7fc0` BF16).
+F16, `0x7fc0` BF16). On the checked-in Apple M3 Ultra spill baseline, moving the OAI bias
+and row loads into the lane-zero epilogue leaves `t1_moe_gguf_bucket_qmv_act_q4_0_*` at
+`0x11` on the generic 16-element schedule while ratcheting five bucketed gate/up pipelines
+(`iq2_xs_f16`, `iq3_s_f16`, `iq3_xxs_f16`, `ptq1_0_f32`, `q2_0_f32`) to zero lane-register
+spills (`0x10`).
 
 The `0-ULP` comparisons cover repeat determinism on the same GPU, the same row computed
 with `rem == 1` or `rem >= 2`, and split `[E, 2I, K]` expert views versus separate gate/up
@@ -196,9 +201,9 @@ rows per pass (`ROW_CHUNK = 2`).
 [Direct kernels](../../crates/kernels/src/msl/fast/moe_qmv_t1.metal) ·
 [Bucketed kernels](../../crates/kernels/src/msl/fast/moe_bucket_qmv_t1.metal)
 
-The checked-in Apple M3 Ultra baseline records thread-invariant register spills
-for Q8_0 bucketed gate/up QMV across all three dtypes. F32 also records a lane-register
-spill. The F16 and BF16 entries require zero lane-register spills.
+The checked-in Apple M3 Ultra baseline records thread-invariant register spills (`0x10`)
+and zero lane-register spills for Q8_0 bucketed gate/up QMV (`ROW_CHUNK = 2`) across all
+three dtypes (`f32`, `f16`, `bf16`).
 
 ### Fast `mm16` and fused `mm16_act` prefill (T1-only)
 
@@ -218,7 +223,7 @@ spill. The F16 and BF16 entries require zero lane-register spills.
     With `simdgroup_f16_f32`, it routes through the zero-sync dual-bucket partitioner below
     (`t1_moe_gguf_bucket_qmv_act` for cold experts `0 < m_exp < m_cross`, `t1_m5_moe_fp4_mm32_act` or
     `t1_moe_gguf_mm16_act` for heavy experts `m_exp >= m_cross`); without `simdgroup_f16_f32`, it uses single-bucket
-    `moe_bucket` with `t1_moe_gguf_bucket_qmv_act` (`Q5_K`, `IQ1_S`/`IQ1_M`, and `TQ1_0`/`TQ2_0` cap bucketed gate/up QMV at
+    `moe_bucket` with `t1_moe_gguf_bucket_qmv_act` (`Q8_0`, `Q5_K`, `IQ1_S`/`IQ1_M`, and `TQ1_0`/`TQ2_0` cap bucketed gate/up QMV at
     `ROW_CHUNK = 2` in `moe_bucket_qmv_t1.metal` for zero lane-register spills).
   - `Prim::FastGatherGgufMatmul` (and `Prim::FastGatherGgufClampedRelu2` with `k % 32 == 0`) emits `bm = 16` for
     `rows <= E * 32` (sharing one `bm = 16` partition/bucket scratch with `FastGatherGgufAct`), `bm = 32` for
