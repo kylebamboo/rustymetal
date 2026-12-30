@@ -104,10 +104,7 @@ pub(crate) fn test_namespaces() -> [PrefixNamespace; 5] {
     let lora = LoraBank::default();
     let adapter = crate::lora::LoraAdapter::from_lowrank_layers(&model, layers);
     lora.install(
-        vec![LoadedLora {
-            path: "test".into(),
-            adapter: std::sync::Arc::new(adapter),
-        }],
+        vec![LoadedLora::new("test".into(), std::sync::Arc::new(adapter))],
         vec![0.5],
     )
     .unwrap();

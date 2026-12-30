@@ -39,7 +39,7 @@ fn slot(model: &LlamaModel, id: usize, lora: SlotLora) -> EngineSlot {
         id, cache: model.new_cache().into(), mtp_state: None, mtp_last_hc: None, draft: None,
         cached_tokens: Vec::new(), system_anchor: None, shared_anchor: None,
         body_anchor: None, prompt_anchor: None, last_used: 0, active: None,
-        shifted_keep: None, lora, cache_gen: 0,
+        shifted_keep: None, lora, ns: Default::default(), cache_gen: 0,
         rewind_ring: SlotRewindRing::new(id, RewindRingConfig::default()),
     }
 }

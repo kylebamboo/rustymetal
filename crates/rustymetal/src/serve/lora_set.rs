@@ -176,7 +176,7 @@ pub(crate) struct LoadedLora {
 }
 
 impl LoadedLora {
-    fn new(path: String, adapter: Arc<LoraAdapter>) -> Self {
+    pub(super) fn new(path: String, adapter: Arc<LoraAdapter>) -> Self {
         let supports_dense_decode_bank = adapter.supports_dense_decode_bank();
         Self { path, adapter, supports_dense_decode_bank }
     }
