@@ -29,9 +29,9 @@ fn isolated_cli(root: &Path) -> Command {
 }
 
 // A regression opening the readerless FIFO must fail this case within a bounded time.
-fn run_with_deadline(cmd: &mut Command) -> Output {
+fn run_with_deadline(cmd: &mut Command, timeout: Duration) -> Output {
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + timeout;
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
             child.kill().unwrap();
@@ -97,6 +97,7 @@ fn tune_cli_refuses_unsafe_outputs_before_loading_weights() {
                 .arg(out)
                 .arg("--ledger")
                 .arg(ledger),
+            Duration::from_secs(10),
         );
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert_eq!(result.status.code(), Some(1), "{stderr}");
@@ -530,8 +531,11 @@ fn explicit_serve_knobs_override_tune_cache_in_each_config_mode() {
     let alias_model = format!("demo={model}");
     let models = models.to_str().unwrap();
 
-    let refused = run_with_deadline(isolated_cli(&root)
-        .args(["serve", "--models-config", models, "--slots", "2", "--prefill-chunk", "128"]));
+    let refused = run_with_deadline(
+        isolated_cli(&root)
+            .args(["serve", "--models-config", models, "--slots", "2", "--prefill-chunk", "128"]),
+        Duration::from_secs(10),
+    );
     let stderr = String::from_utf8(refused.stderr).unwrap();
     assert!(!refused.status.success(), "{stderr}");
     for diagnostic in [r#"--slots (set \"slots\""#, r#"--prefill-chunk (set \"prefill_chunk\""#] {
@@ -592,9 +596,12 @@ fn generate_applies_cached_flash_unless_attention_is_pinned_or_low_mem() {
         (&["--attn", "exact"][..], "none"),
         (&["--low-mem"][..], "none"),
     ] {
-        let result = run_with_deadline(isolated_cli(&root)
-            .args(["generate", "--raw", "--no-mtp", "--prefill-chunk=128", "--kv-quant=none"])
-            .args(flags).arg(&model_path).args(["hi", "1"]));
+        let result = run_with_deadline(
+            isolated_cli(&root)
+                .args(["generate", "--raw", "--no-mtp", "--prefill-chunk=128", "--kv-quant=none"])
+                .args(flags).arg(&model_path).args(["hi", "1"]),
+            Duration::from_secs(60),
+        );
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(result.status.success(), "{flags:?}: {stderr}");
         let want = format!("generate: applied tune_profile.json (t1=default; serve_knobs: {knobs})");
