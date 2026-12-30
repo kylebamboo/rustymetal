@@ -1,6 +1,127 @@
 use super::*;
 
 #[test]
+fn t1_flash_decode_q8_d512_reflection() {
+    let ctx = ::kernels::Context::new().unwrap();
+    let lib = ctx.compile_domain_for("t1_attn_flash_decode_q8_d512_bf16").unwrap();
+    let mut spilling = Vec::new();
+    for dtype in ["bf16", "f16", "f32"] {
+        let name = format!("t1_attn_flash_decode_q8_d512_{dtype}");
+        let func = lib.function(&name).unwrap();
+        let flags = ctx.device.compute_pipeline_spill_flags(&func).unwrap();
+        let pso = ctx.device.new_compute_pipeline(&func).unwrap();
+        let sram = pso.static_threadgroup_memory_length();
+        let max_threads = pso.max_total_threads_per_threadgroup();
+        let width = pso.thread_execution_width();
+        let bits = u8::from(flags.register_spill) | (u8::from(flags.thread_invariant_register_spill) << 4);
+        println!("{name}: {bits:#04x}, {flags:?}, SRAM={sram}, max_threads={max_threads}, width={width}");
+        if flags.register_spill {
+            spilling.push(name.clone());
+        }
+        assert!(sram <= 16_384, "{name}: static SRAM exceeds 16384 bytes");
+        assert!(max_threads >= 128, "{name}: requires 128 threads per threadgroup");
+        assert_eq!(width, 32, "{name}: requires 32 lanes per simdgroup");
+    }
+    assert!(spilling.is_empty(), "attention decode: ordinary register spill remains in {spilling:?}");
+}
+
+fn flash_q8_padded(
+    shape: [usize; 3], dtype: Dtype, start: usize, seed: usize, poison_last: bool,
+) -> rustymetal::Result<Array> {
+    use reference::fp::{f32_to_bf16, f32_to_f16};
+    use rustymetal::kvcache::KvQuant;
+
+    let [b, hkv, tk] = shape;
+    let cap = tk + 4;
+    let words = KvQuant::Q8.row_words(512, dtype);
+    let mut packed = vec![0u32; b * hkv * cap * words];
+    for (i, row) in packed.chunks_exact_mut(words).enumerate() {
+        for (j, w) in row[..128].iter_mut().enumerate() {
+            *w = u32::from_le_bytes(std::array::from_fn(|byte| ((i * 31 + seed + j * 17 + byte * 59) % 251) as u8));
+        }
+        for g in 0..8 {
+            let scale = if poison_last && i % cap == start + tk - 1 { f32::NAN } else { (1 + (i + g) % 3) as f32 / 512.0 };
+            let bias = (g as f32 - 4.0) / 16.0;
+            match dtype {
+                Dtype::F32 => {
+                    row[128 + 2 * g] = scale.to_bits();
+                    row[129 + 2 * g] = bias.to_bits();
+                }
+                Dtype::F16 => row[128 + g] = u32::from(f32_to_f16(scale)) | (u32::from(f32_to_f16(bias)) << 16),
+                Dtype::BF16 => row[128 + g] = u32::from(f32_to_bf16(scale)) | (u32::from(f32_to_bf16(bias)) << 16),
+                _ => unreachable!(),
+            }
+        }
+    }
+    Array::from_indices(&packed, &[b, hkv, cap, words], Device::Gpu)?.try_slice(2, start, start + tk)
+}
+
+#[test]
+fn t1_flash_decode_q8_d512_boundary_matrix() -> rustymetal::Result<()> {
+    use rustymetal::kvcache::KvQuant;
+    use rustymetal::{T1Thresholds, T1ThresholdsGuard};
+
+    assert_eq!(KvQuant::Q8.affine_params(), Some((8, 64)));
+    let _thresholds = T1ThresholdsGuard::new(T1Thresholds::DEFAULT).unwrap();
+    for (dt, tol, nan) in [
+        (Dtype::F32, 3e-3, 0x7fc0_0000),
+        (Dtype::F16, 6e-3, 0x7e00),
+        (Dtype::BF16, 2e-2, 0x7fc0),
+    ] {
+        // 16 query rows split at Tk=32 and 17 rows split at Tk=128. Tk=33
+        // and Tk=127 also exercise split tails that do not fill a simdgroup wave.
+        for (b, h, hkv, tq, tk) in [
+            (1, 4, 1, 4, 31), (1, 4, 1, 4, 32), (1, 4, 1, 4, 33), (1, 4, 1, 4, 127),
+            (2, 2, 2, 1, 33), (2, 4, 1, 15, 128), (1, 17, 1, 1, 127), (1, 17, 1, 1, 128),
+        ] {
+            let n = b * h * tq * 512;
+            let qv: Vec<f32> = (0..=n).map(|i| ((i * 131 % 251) as f32 - 125.0) / 256.0).collect();
+            let q = Array::from_slice(&qv, &[n + 1], Device::Gpu).unwrap().try_astype(dt).unwrap()
+                .try_slice(0, 1, n + 1).unwrap().try_reshape(&[b, h, tq, 512]).unwrap();
+            let k = flash_q8_padded([b, hkv, tk], dt, 1, 7, false)?;
+            let v = flash_q8_padded([b, hkv, tk], dt, 3, 19, false)?;
+            assert_eq!((q.offset(), k.offset(), v.offset()), (1, k.shape()[3], 3 * k.shape()[3]));
+            assert_eq!(k.strides()[1] as usize, (tk + 4) * k.shape()[3]);
+            let kd = Array::try_kv_dequantize(&k, 512, KvQuant::Q8, dt).unwrap();
+            let vd = Array::try_kv_dequantize(&v, 512, KvQuant::Q8, dt).unwrap();
+            let causal = |window| AttnMask::Causal { offset: (tk - tq) as u32, window };
+            for mask in [AttnMask::None, causal(0), causal(1), causal(35), AttnMask::Causal { offset: tk as u32 + 1, window: 1 }] {
+                let run = || Array::try_fast_flash_attention_q8(&q, &k, &v, 0.0625, mask).unwrap();
+                let got = run();
+                let bits = got.to_bits().unwrap();
+                let label = format!("D512 {dt:?} B={b} H={h} Hkv={hkv} Tq={tq} Tk={tk} {mask:?}");
+                assert_eq!(bits, run().to_bits().unwrap(), "{label}: repeated decode differs");
+                if matches!(mask, AttnMask::Causal { offset, .. } if offset > tk as u32) {
+                    assert!(bits.iter().all(|&x| x == nan), "{label}: expected canonical NaNs");
+                } else {
+                    let exact = Array::try_attention(&q, &kd, &vd, 0.0625, mask).unwrap();
+                    check_close(&got.to_vec().unwrap(), &exact.to_vec().unwrap(), tol, tol, &label);
+                }
+            }
+            // The final key is visible only to the last query. Lower query rows
+            // must retain every clean output bit with NaN metadata in K or V.
+            let clean = Array::try_fast_flash_attention_q8(&q, &k, &v, 0.0625, causal(0)).unwrap().to_bits().unwrap();
+            let bad_k = flash_q8_padded([b, hkv, tk], dt, 1, 7, true)?;
+            let bad_v = flash_q8_padded([b, hkv, tk], dt, 3, 19, true)?;
+            for (keys, values) in [(&bad_k, &v), (&k, &bad_v)] {
+                let full = Array::try_fast_flash_attention_q8(&q, keys, values, 0.0625, causal(0)).unwrap();
+                let bits = full.to_bits().unwrap();
+                let floats = full.to_vec().unwrap();
+                for (i, row) in bits.as_chunks::<512>().0.iter().enumerate() {
+                    let start = i * 512;
+                    if i % tq == tq - 1 {
+                        assert!(floats[start..start + 512].iter().all(|x| x.is_nan()), "{dt:?}, Tk={tk}: visible NaN");
+                    } else {
+                        assert_eq!(row, &clean[start..start + 512], "{dt:?}, Tk={tk}: masked NaN");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn t1_gguf_qmv_and_moe_qmv_act_match_t2_exact() {
     let (e, n, k, slots) = (4usize, 71usize, 256usize, 2usize);
     let w_f32: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.123).sin() * 0.6).collect();
@@ -141,6 +262,7 @@ fn t1_flash_decode_dense_and_q8_kv_match_exact() {
 
         for (dt, abs_tol, rel_tol) in [
             (Dtype::F32, 3e-3, 3e-3),
+            (Dtype::F16, 6e-3, 6e-3),
             (Dtype::BF16, 2e-2, 2e-2),
         ] {
             let k = Array::from_slice(&k_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(dt).unwrap();
@@ -230,6 +352,15 @@ fn t1_flash_decode_q8_rejects_non_float_q_and_causal_u32_overflow() {
     // 2. Causal u32 overflow: offset = u32::MAX (tq = 1) and offset = u32::MAX - 1 (tq = 2).
     let q1_vals: Vec<f32> = (0..b * h * d).map(|i| ((i as f32) * 0.037).sin() * 0.5).collect();
     let q1 = Array::from_slice(&q1_vals, &[b, h, 1, d], Device::Gpu).unwrap();
+    let expected_words = KvQuant::Q8.row_words(d, Dtype::F32);
+    let short_k = k_q8.try_slice(3, 0, expected_words - 1).unwrap();
+    let short_v = v_q8.try_slice(3, 0, expected_words - 1).unwrap();
+    assert!(matches!(Array::try_fast_flash_attention_q8(&q1, &short_k, &short_v, scale, AttnMask::None),
+        Err(Error::InvalidArgument(msg)) if msg == format!("fast Q8 flash decode row_words {} != expected {expected_words}", expected_words - 1)));
+    let q16 = Array::from_slice(&vec![0.0; b * h * 16 * d], &[b, h, 16, d], Device::Gpu).unwrap();
+    assert!(matches!(Array::try_fast_flash_attention_q8(&q16, &k_q8, &v_q8, scale, AttnMask::None),
+        Err(Error::InvalidArgument(msg)) if msg == "fast Q8 flash decode requires Tq <= 15"));
+
     let err_max = Array::try_fast_flash_attention_q8(
         &q1,
         &k_q8,
@@ -240,7 +371,7 @@ fn t1_flash_decode_q8_rejects_non_float_q_and_causal_u32_overflow() {
     .unwrap_err();
     match err_max {
         Error::InvalidArgument(msg) => {
-            assert!(msg.contains("exceeds 2^32-1"), "unexpected overflow error (tq=1): {msg}");
+            assert_eq!(msg, format!("fast Q8 flash decode mask offset {} + Tq 1 exceeds 2^32-1", u32::MAX));
         }
         other => panic!("expected Error::InvalidArgument for offset=u32::MAX, got {other:?}"),
     }

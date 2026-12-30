@@ -1,14 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // example
 //! GPU time of one attention call, default (exact) vs opt-in flash, at decode and prefill
 //! shapes. Variants interleaved in every repetition (the GPU may be shared): min / median.
-//! `cargo run --release -p rustymetal --example bench_flash -- [heads] [kv-heads] [reps] [--depth=8192,32768] [--d=128] [--tq=4] [--flash-only] [--fast] [--f32]`
+//! `cargo run --release -p rustymetal --example bench_flash -- [heads] [kv-heads] [reps] [--depth=8192,32768] [--d=128] [--tq=4] [--flash-only] [--fast] [--q8] [--f32]`
 //! `--depth`: instead of the default shapes, a 2048-token prefill chunk (Tq 2048) at each cache
 //! depth (Tk = depth + 2048, causal offset = depth), as a chunked long-context prefill runs it.
 //! `BENCH_HASH=1`: also print a hash of each shape's flash output bits (a reschedule must keep it).
 use reference::rng::Rng;
+use rustymetal::kvcache::KvQuant;
 use rustymetal::{Array, AttnMask, Device, Dtype, alloc::gpu_seconds};
 
-const USAGE: &str = "usage: bench_flash [heads=32] [kv-heads=8] [reps=50] [--depth=8192,32768] [--d=128] [--tq=N] [--dtype=f32|bf16|f16] [--kv-dtype=f32|bf16|f16|all] [--flash-only] [--fast] [--f32] [-h|--help]";
+const USAGE: &str = "usage: bench_flash [heads=32] [kv-heads=8] [reps=50] [--depth=8192,32768] [--d=128] [--tq=N] [--dtype=f32|bf16|f16] [--kv-dtype=f32|bf16|f16|all] [--flash-only] [--fast] [--q8] [--f32] [-h|--help]";
 
 fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
@@ -37,7 +38,8 @@ fn main() {
     }
     let (h, hkv, reps) = (args.first().copied().unwrap_or(32), args.get(1).copied().unwrap_or(8), args.get(2).copied().unwrap_or(50));
     let fast = all.iter().any(|a| a == "--fast"); // the Fast-tier T1 kernels (Prim::FastFlashAttention)
-    let flash_label = if fast { "fast_flash" } else { "flash" };
+    let q8 = all.iter().any(|a| a == "--q8");
+    let flash_label = if q8 { "fast_flash_q8" } else if fast { "fast_flash" } else { "flash" };
     let flash_only = all.iter().any(|a| a == "--flash-only");
     let dt = match all.iter().find_map(|a| a.strip_prefix("--dtype=")) {
         Some("f32") => Dtype::F32,
@@ -67,6 +69,12 @@ fn main() {
         },
     };
     let d: usize = all.iter().find_map(|a| a.strip_prefix("--d=")).map_or(128, |x| x.parse().unwrap_or_else(|_| panic!("--d= takes the head dim, got {x:?}")));
+    if q8 {
+        assert!(fast && flash_only, "--q8 requires --fast --flash-only");
+        assert!(kv_dtypes == [dt], "--q8 requires matching Q and KV input dtypes");
+        assert!(matches!(d, 64 | 128 | 256 | 512), "--q8 requires --d=64, 128, 256, or 512");
+        assert!(shapes.iter().all(|&(tq, _)| tq <= 15), "--q8 requires Tq <= 15 (set --tq)");
+    }
     for kv_dt in kv_dtypes {
         let mut r = Rng::new(1);
         println!("H {h}, Hkv {hkv}, D {d}, Q {dt:?}, KV {kv_dt:?}; GPU microseconds (min / median over {reps})");
@@ -77,10 +85,24 @@ fn main() {
                 Array::from_slice(&v, s, Device::Gpu).unwrap().astype(target_dt).contiguous()
             };
             let (q, k, v) = (mk(&[1, h, tq, d], dt), mk(&[1, hkv, tk, d], kv_dt), mk(&[1, hkv, tk, d], kv_dt));
-            rustymetal::eval(&[&q, &k, &v]).unwrap();
+            let (fast_k, fast_v) = if q8 {
+                (k.try_kv_quantize(KvQuant::Q8).unwrap(), v.try_kv_quantize(KvQuant::Q8).unwrap())
+            } else {
+                (k.clone(), v.clone())
+            };
+            rustymetal::eval(&[&q, &fast_k, &fast_v]).unwrap();
             let mask = AttnMask::Causal { offset: (tk - tq) as u32, window: 0 };
             let scale = 1.0 / (d as f32).sqrt();
-            let runs: [&dyn Fn() -> Array; 2] = [&|| Array::attention(&q, &k, &v, scale, mask), &|| if fast { Array::try_fast_flash_attention(&q, &k, &v, scale, mask).unwrap() } else { Array::flash_attention(&q, &k, &v, scale, mask) }];
+            let flash = || {
+                if q8 {
+                    Array::try_fast_flash_attention_q8(&q, &fast_k, &fast_v, scale, mask).unwrap()
+                } else if fast {
+                    Array::try_fast_flash_attention(&q, &fast_k, &fast_v, scale, mask).unwrap()
+                } else {
+                    Array::flash_attention(&q, &fast_k, &fast_v, scale, mask)
+                }
+            };
+            let runs: [&dyn Fn() -> Array; 2] = [&|| Array::attention(&q, &k, &v, scale, mask), &flash];
             let mut t = [vec![], vec![]];
             for rep in 0..reps + 2 {
                 for (i, run) in runs.iter().enumerate() {
@@ -111,6 +133,9 @@ fn main() {
             let pairs = (0..tq).map(|i| (tk - tq + i + 1) as f64).sum::<f64>() * h as f64;
             let tflops = |v: &[f64]| v.first().map_or(0.0, |&us| 4.0 * d as f64 * pairs / (us * 1e-6) / 1e12);
             println!("Tq {tq:5} Tk {tk:6}: exact {}   {flash_label} {}   ({:.2} / {:.2} TFLOP/s at min)", s(&mut t[0]), s(&mut t[1]), tflops(&t[0]), tflops(&t[1]));
+            if q8 && !t[1].is_empty() {
+                println!("Tq {tq:5} Tk {tk:6}: {flash_label} p95 {:.1} us", t[1][(95 * t[1].len()).div_ceil(100) - 1]);
+            }
         }
     }
 }
