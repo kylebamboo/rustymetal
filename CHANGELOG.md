@@ -7,6 +7,42 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- M0 backend-agnostic weight transport substrate (`rustymetal::transport`, zero `unsafe`,
+  registered in `M0` in `crates/policy/src/arch/mod.rs`; `crates/rustymetal/src/transport.rs`,
+  `src/transport/backends.rs`, `src/alloc.rs`, `src/preflight.rs`, `crates/metal/src/{sys,sys_linux}.rs`):
+  - Adds `WeightTransport`, `WeightShard` (`OsWeightShard` with non-blocking open and fd-based
+    `fstatfs` `TMPFS_MAGIC`/`RAMFS_MAGIC` detection on Linux), `TransportCapabilities::probe`
+    (including `rlimit_memlock_bytes`), `TransportPolicy`, `TransportTier`, `resolve_tier`,
+    `create_transport`, `FutureTensor` (`FutureWeight`) and `TransferTicket` (both draining pending
+    transfers synchronously on drop before freeing `Storage` or slab leases), and
+    `CollectiveWeightBroadcaster` (`validate_world_topology` bounding local collectives to `1..=8`
+    GPUs and refusing multi-node RDMA/Mooncake with `Error::Unsupported`).
+  - Implements `UmaCoherentTransport` (`0 B` staging), `TmpfsDirectDmaTransport` (`0 B` staging,
+    RAII registration accounting, and clean downgrade to `StagedPinnedRingTransport` on registration
+    failure unless `TmpfsStrict`), and `StagedPinnedRingTransport` (`64–256 MiB` 3-slot pinned ring,
+    default `192 MiB` or `96 MiB` when host RAM `< 32 GiB`, outward `4 KiB` alignment slicing, and
+    `Condvar` slot backpressure).
+  - Exposes `alloc::{host_staging_bytes, peak_host_staging_bytes, device_vram_live_bytes,
+    device_vram_peak_bytes}`, public `alloc::Storage` (`byte_len`, `read_bytes`),
+    `preflight::assess_with_staging`, and `preflight::check_vram_and_staging_budget`.
+    [Mapped weights & transport](docs/MAPPED_WEIGHTS.md#weight-transport-substrate-rustymetaltransport)
+- Pure host-side `rustymetal::serve::loop_guard` core and stream/parser hooks (library substrate,
+  not yet wired to `serve` CLI/HTTP flags; `crates/rustymetal/src/serve/loop_guard.rs`,
+  `loop_guard/{cycle,tool_dedup}.rs`, `serve/stream.rs`, `serve/stream/text.rs`,
+  `serve/tools/parser.rs`):
+  - Adds `LoopGuardConfig`, `LoopGuardState`, `GuardPhase`, `LoopGuardTrigger` (`header_tag` /
+    `LOOP_GUARD_HEADER = "X-RustyMetal-LoopGuard"`), `EffortLevel`, `thought_ceiling` (precedence:
+    explicit `budget_tokens` > effort table > `floor(max_new * close_ratio)` reserve cap; dormant
+    when `max_new < 32`; grammar-engaged safety suppression), and `resolve_protocol_tokens` across
+    all 6 `ThoughtProtocol` variants (`XmlThink`, `BracketThink`, `GemmaChannel`, `MuseAtem`,
+    `Harmony`, `Inkling2`).
+  - Adds fixed-memory (`4 KiB`) SplitMix64 polynomial rolling suffix-hash `CycleDetector` (`512`
+    tokens + `256` prefix hashes, periods `1..=64` with exact `u32` slice verification) and
+    `ToolCallDedupTracker` (`canonical_tool_call_hash` with `rmx-tool-ast-v1\0`,
+    `tool_output_hash` with `rmx-tool-out-v1\0`, bounded `HISTORY_HASH_CAP = 256` stateful-polling
+    cross-turn dedup).
+  - Adds `TokenStreamDecoder::is_in_thought_channel`, `ThinkSplitter::is_in_thought`, and
+    `ToolStreamParser::pop_last_call` hooks.
 - Vision projector residency policies, idle eviction, materialized header-based projector accounting,
   and vision residency telemetry in `rustymetal serve`
   (`crates/metal/src/lib.rs`, `crates/rustymetal/examples/serve/{args,cli,encoder,main}.rs`,
@@ -42,6 +78,15 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
     [Router](docs/SERVE_ROUTER.md#telemetry) ·
     [Vision notes](docs/VISION.md#54-prompt--prefix-cache-persistence-and-request-limits) ·
     [Audio/multimodal contract](docs/FP_CONTRACT_AUDIO_MULTIMODAL.md)
+
+### Changed
+
+- Dynamic OS VM page-size support across `crates/metal` (`ReadOnlyMap::map_file`,
+  `ReadOnlyMap::page_size`, `HostMem::map_file_range`, `advise_willneed`, `release_readonly`),
+  `filemap::FileImage`, and `preflight::{is_supported_vm_page_size, multiplier_for}`: accepts
+  runtime `4 KiB`, `16 KiB`, and `64 KiB` VM page sizes on Linux while preserving the strict
+  `16 KiB` (`PAGE_SIZE`) Metal no-copy contract and clean unmapped fallback on macOS.
+  [Mapped weights](docs/MAPPED_WEIGHTS.md) · [Training preflight](docs/lora.md#training-memory-preflight)
 
 ## [0.5.4] - 2026-12-30
 

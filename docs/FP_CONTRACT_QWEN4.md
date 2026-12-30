@@ -183,7 +183,8 @@ Parameters on the designated recurrent layer `il` (`ple.layers = [il]`): `N = pl
      (`reference::dtype::Dtype::store`), and uploaded as `ple_emb` (`[B, T, H_ple * D_ple]`).
    - The table's byte range is validated (`offset + table_bytes <= file_len`) before it is mapped or read.
      With `--no-mmap` (`set_map_weight_files(false)`) or when the read-only map is unavailable
-     (`Error::Unsupported`, e.g. not a 16-KiB-VM), only `table_bytes` are seek-read into an owned buffer
+     (`Error::Unsupported`, e.g. unknown or unsupported `< 4 KiB` / non-power-of-two VM page size;
+     `ReadOnlyMap::map_file` aligns to runtime `sys::vm_page_size()`), only `table_bytes` are seek-read into an owned buffer
      with stored offset 0 — never the whole shard; the gathered rows are bit-identical to the mapped
      table's. Under `--prefetch`, `Gguf::prefetch_weights` skips all `per_layer_token_embd.*` ranges (the table's
      residency is the `RAM >= 3x` warmup gate's call) and advises only the shard's non-PLE spans around

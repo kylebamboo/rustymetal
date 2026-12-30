@@ -365,7 +365,8 @@ save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtyp
 (`rustymetal::preflight`) and refuse a run that cannot fit, before it swaps or is OOM-killed:
 
 - **Phase A** (before weights load): `preflight::estimate_weight_bytes(path)` ×
-  `preflight::weight_multiplier()` (2 when the weights are not mapped or the page size is not 16 KiB)
+  `preflight::weight_multiplier()` (`1` when weights are file-mapped on a supported VM page size of
+  `4 KiB`, `16 KiB`, or `64 KiB`; else `2`)
   + `alloc::max_cached_bytes()`. With `--preflight-only` the report prints and the run exits
   without loading the model (`--out` may be omitted).
 - **Phase B** (after the model loads, `lora::estimate_memory_for(&model, &cfg, checkpoint_every,

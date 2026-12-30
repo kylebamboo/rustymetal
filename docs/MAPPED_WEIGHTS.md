@@ -71,6 +71,8 @@ under the same Fast `mm16_act` schedule. [Fast MoE prefill contract](fp-contract
 |---|---|
 | `alloc::owned_bytes()` | buffers this process owns: repacked or copied weights, KV, activations |
 | `alloc::mapped_bytes()` | the mapped weight windows (page-rounded; together the whole file, aside from a leading hole that holds no tensor; a shared boundary page is counted in both windows), part of `live_bytes()` |
+| `alloc::host_staging_bytes()`, `alloc::peak_host_staging_bytes()` | reserved host-staging bytes for active `StagedPinnedRing` transports (`0` on `UmaCoherent` and `TmpfsDirectDma`; `3 × slab_bytes` while the ring lives; peak reset by `alloc::reset_peak()`) |
+| `alloc::device_vram_live_bytes()`, `alloc::device_vram_peak_bytes()` | device-resident bytes (`live_bytes()` / `peak_bytes()` on Metal UMA; tracks device VRAM on discrete backends) |
 | `LlamaModel::weight_bytes_split()` | `(owned, mapped)` weight bytes of one model; `weight_bytes()` is their sum |
 
 `weight_bytes()` counts, for a mapped file, the bytes of the tensors the model views (deduplicated by storage and
@@ -166,10 +168,11 @@ checkpoints carry the same kind of host-only table (`embed_tokens_per_layer.weig
   background warmup stream the shard into the page cache; the same gate is the sole authority for the
   table's residency, which is why `Gguf::prefetch_weights` leaves the table's bytes out of its hints.
 - **Read once under `--no-mmap`.** With `set_map_weight_files(false)` — or on a host whose read-only map is
-  not available (`Error::Unsupported`, e.g. not a 16-KiB-VM) — only the table's own bytes are read into an
-  owned buffer: the stored offset is 0 and the shard's leading and trailing data is never touched. No file
-  access happens after load, so `--no-mmap` removes the `SIGBUS` exposure of the PLE table on a removable
-  volume too, at the price of the table in anonymous memory.
+  not available (`Error::Unsupported`, e.g. unknown or unsupported `< 4 KiB` / non-power-of-two VM page size;
+  `ReadOnlyMap::map_file` aligns to runtime `sys::vm_page_size()` on `4 KiB`, `16 KiB`, and `64 KiB` hosts) — only
+  the table's own bytes are read into an owned buffer: the stored offset is 0 and the shard's leading and trailing
+  data is never touched. No file access happens after load, so `--no-mmap` removes the `SIGBUS` exposure of the PLE
+  table on a removable volume too, at the price of the table in anonymous memory.
 
 ## Streaming the PLE / Engram tables from NVMe (`--offload`)
 
@@ -199,12 +202,15 @@ edit session captures them. [WSP CLI](CLI_WSP.md#7-cli-rustymetal-wsp-cache-prel
 - The mapping is `MAP_PRIVATE`: a write by the process would land in an anonymous copy-on-write page and never reach
   the file. The loaders and kernels never write to a weight (verified by `tests/gguf_mapped/mapped_q4k.rs`, which hashes the file
   before and after a load and two forward passes). The read-only view the loaders parse from is `PROT_READ`.
-- When `mmap` is unavailable (VM page size other than 16 KiB) and a file fits within `max_buffer_length`, `filemap::finish_read`
-  hardware write-protects the anonymous `HostMem` with `mprotect(PROT_READ)` (`HostMem::protect_read_only`) and shares one
-  `Arc<HostMem>` zero-copy between host reads (`ReadOnlyBytes::AlignedHost`) and Metal (`Device::new_buffer_no_copy_shared` /
-  `StorageKind::SharedHostReadOnly`, counted in `owned_bytes()`) instead of cloning the file bytes. `Buffer::write`,
-  `Buffer::read_exact_from_file_at`, `Storage::write`, `Storage::read_exact_from_file_at`, in-place donation/projection-fusion
-  guards, and WSP exclusivity/detachment checks enforce immutability across both `Mapped` and `SharedHostReadOnly`
+- When `mmap` is unavailable (on macOS, any VM page size other than `16 KiB`, because Metal no-copy strictly
+  requires `PAGE_SIZE`; on Linux, `HostMem::map_file_range` and `filemap` align windows to runtime
+  `sys::vm_page_size()` for `4 KiB`, `16 KiB`, and `64 KiB` hosts and fall back only on `Error::Unsupported`) and a
+  file fits within `max_buffer_length`, `filemap::finish_read` hardware write-protects the anonymous `HostMem` with
+  `mprotect(PROT_READ)` (`HostMem::protect_read_only`) and shares one `Arc<HostMem>` zero-copy between host reads
+  (`ReadOnlyBytes::AlignedHost`) and Metal (`Device::new_buffer_no_copy_shared` / `StorageKind::SharedHostReadOnly`,
+  counted in `owned_bytes()`) instead of cloning the file bytes. `Buffer::write`, `Buffer::read_exact_from_file_at`,
+  `Storage::write`, `Storage::read_exact_from_file_at`, in-place donation/projection-fusion guards, and WSP
+  exclusivity/detachment checks enforce immutability across both `Mapped` and `SharedHostReadOnly`
   (`Storage::is_immutable_backing()`, `Array::is_immutable_weight()`).
 - **A file that is truncated, deleted from a volume that goes away, or overwritten in place while a model is loaded
   breaks the model.** Truncation or an unplugged volume raises `SIGBUS` in the first thread that touches a missing page
@@ -219,6 +225,29 @@ edit session captures them. [WSP CLI](CLI_WSP.md#7-cli-rustymetal-wsp-cache-prel
   file): a model over half the memory cannot load this way.
 - Memory is never wired (`mlock` is not used): mapped weights can be paged out and read again under pressure, which is
   the designed behaviour; a model larger than the available memory is slow, not refused.
+
+## Weight transport substrate (`rustymetal::transport`)
+
+`rustymetal::transport` (`crates/rustymetal/src/transport.rs`, `transport/backends.rs`, zero `unsafe`, registered in
+`M0`) provides the backend-agnostic `WeightTransport` library substrate (not yet wired to CLI flags) across three tiers
+selected by `resolve_tier(policy, caps, shard_is_ram_backed)`:
+
+- **Path 1 (`UmaCoherentTransport` / `TransportTier::UmaCoherent`):** Apple Silicon `16 KiB` no-copy UMA (`0 B` host
+  staging).
+- **Path 2 (`TmpfsDirectDmaTransport` / `TransportTier::TmpfsDirectDma`):** fd-based `fstatfs` `tmpfs`/`ramfs`
+  (`TMPFS_MAGIC` / `RAMFS_MAGIC`) detection with `0 B` host staging and automatic fallback to
+  `StagedPinnedRingTransport` on registration failure unless `TransportPolicy::TmpfsStrict` is selected.
+- **Path 3 (`StagedPinnedRingTransport` / `TransportTier::StagedPinnedRing`):** bounded `64–256 MiB` triple-buffered
+  host staging ring (`RING_SLOTS = 3`, default `192 MiB`, or `96 MiB` when host RAM `< 32 GiB`, capped by
+  `RLIMIT_MEMLOCK` and `25%` of host RAM) with outward `4 KiB` alignment slicing, `Condvar` slot backpressure, and RAII
+  `alloc::host_staging_bytes()` accounting.
+
+`FutureTensor` (alias `FutureWeight`) and `TransferTicket` synchronously drain any pending transfer on drop before
+releasing destination `Storage` or ring slab leases. `CollectiveWeightBroadcaster` and `validate_world_topology` bound
+local single-node collectives to `1..=8` GPUs and refuse multi-node RDMA/Mooncake with `Error::Unsupported`.
+`preflight::assess_with_staging` charges `TransportTier::host_staging_bytes()` strictly against host RAM / reclaimable
+memory (never Metal wired/VRAM), and `preflight::check_vram_and_staging_budget` enforces single-copy discrete VRAM and
+conditional host-staging limits.
 
 ## Measurements
 
