@@ -151,6 +151,7 @@ fn sampled_generation_lora_and_exec_mode_match_the_rust_api() {
         next_example_idx: 3,
         dataset_len: 1,
         schedule: LrSchedule::new(LrScheduleKind::Constant, 5e-2, 0.0, 0, 5).unwrap(),
+        train_plan: None,
     };
     tr.save_checkpoint(&m2s_dir, &tr_model, &meta).unwrap();
     assert!(m2s_dir.join(OPTIMIZER_STATE_FILE).is_file());

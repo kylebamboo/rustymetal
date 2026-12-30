@@ -6,10 +6,13 @@ use super::profile_key::TRAIN_PROFILE_SCHEMA_VERSION;
 use crate::json::{self, Json};
 use crate::preflight::{Level, gt_frac};
 use crate::{Error, Result};
-use kernels::metal::sys::{ERRNO_ELOOP, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
-use std::fs::{DirBuilder, File, OpenOptions};
+use kernels::metal::sys::fs::{
+    OpenNofollowOptions, create_dir_private, file_id, is_nofollow_err,
+    open_dir_nofollow as sys_open_dir_nofollow, open_nofollow, path_file_id_nofollow,
+    rename_replacing, sync_dir_file,
+};
+use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -243,28 +246,22 @@ pub fn revalidate_cached_profile(
     Ok(())
 }
 
-fn same_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
-}
-
 fn open_dir_nofollow(dir: &Path) -> std::result::Result<File, String> {
     let md = std::fs::symlink_metadata(dir).map_err(|e| format!("dir stat failed: {e}"))?;
     if md.file_type().is_symlink() || !md.is_dir() {
         return Err("cache directory is not a real directory".into());
     }
-    let fd = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_DIRECTORY)
-        .open(dir)
-        .map_err(|e| {
-            if e.raw_os_error() == Some(ERRNO_ELOOP) {
-                "cache directory is a symlink".into()
-            } else {
-                format!("dir open failed: {e}")
-            }
-        })?;
+    let path_id = path_file_id_nofollow(dir).map_err(|e| format!("dir stat failed: {e}"))?;
+    let fd = sys_open_dir_nofollow(dir).map_err(|e| {
+        if is_nofollow_err(&e) {
+            "cache directory is a symlink".into()
+        } else {
+            format!("dir open failed: {e}")
+        }
+    })?;
     let fmd = fd.metadata().map_err(|e| format!("dir fstat failed: {e}"))?;
-    if !fmd.is_dir() || !same_identity(&md, &fmd) {
+    let fd_id = file_id(&fd).map_err(|e| format!("dir fstat failed: {e}"))?;
+    if !fmd.is_dir() || fd_id != path_id {
         return Err("cache directory identity changed".into());
     }
     Ok(fd)
@@ -288,11 +285,7 @@ fn ensure_private_dir(dir: &Path) -> Result<File> {
             Err(e) => return Err(Error::Io(format!("{}: {e}", ancestor.display()))),
         }
     }
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
+    create_dir_private(dir, true).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
     open_dir_nofollow(dir).map_err(|msg| Error::InvalidArgument(format!("{}: {msg}", dir.display())))
 }
 
@@ -320,14 +313,10 @@ pub fn read_train_profile(dir: &Path, key_hex: &str) -> std::result::Result<Opti
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("stat failed: {e}")),
     }
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&path)
-    {
+    let file = match open_nofollow(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.raw_os_error() == Some(ERRNO_ELOOP) => {
+        Err(e) if is_nofollow_err(&e) => {
             return Err("cached profile is a symlink".into());
         }
         Err(e) => return Err(format!("open failed: {e}")),
@@ -358,8 +347,14 @@ struct TempProfileGuard {
 
 impl TempProfileGuard {
     fn still_ours(&self) -> bool {
-        match (self.file.metadata(), std::fs::symlink_metadata(&self.path)) {
-            (Ok(open), Ok(disk)) => same_identity(&open, &disk),
+        match (
+            file_id(&self.file),
+            path_file_id_nofollow(&self.path),
+            std::fs::symlink_metadata(&self.path),
+        ) {
+            (Ok(open_id), Ok(disk_id), Ok(lmd)) => {
+                !lmd.file_type().is_symlink() && lmd.is_file() && open_id == disk_id
+            }
             _ => false,
         }
     }
@@ -392,9 +387,7 @@ where
     F: FnOnce(&Path) -> Result<()>,
 {
     let dir_fd = ensure_private_dir(dir)?;
-    let dir_md = dir_fd
-        .metadata()
-        .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
+    let dir_id = file_id(&dir_fd).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
     let target = train_profile_path(dir, &profile.profile_key);
     if let Ok(md) = std::fs::symlink_metadata(&target)
         && (md.file_type().is_symlink() || !md.is_file())
@@ -410,11 +403,11 @@ where
     for _ in 0..64 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(".train-{}-{pid}-{seq}.tmp", &profile.profile_key[..12]));
-        match OpenOptions::new()
+        match OpenNofollowOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .nonblock(true)
             .open(&tmp)
         {
             Ok(file) => {
@@ -450,10 +443,9 @@ where
     // Re-verify parent directory identity, temp file identity, and target file safety.
     let cur_dir_fd = open_dir_nofollow(dir)
         .map_err(|msg| Error::InvalidArgument(format!("{}: {msg}", dir.display())))?;
-    let cur_dir_md = cur_dir_fd
-        .metadata()
-        .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
-    if !same_identity(&dir_md, &cur_dir_md) {
+    let cur_dir_id =
+        file_id(&cur_dir_fd).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
+    if dir_id != cur_dir_id {
         return Err(Error::Io(format!(
             "{}: cache directory replaced pre-commit",
             dir.display()
@@ -475,11 +467,8 @@ where
         )));
     }
 
-    std::fs::rename(&guard.path, &target)
-        .map_err(|e| Error::Io(format!("{} -> {}: {e}", guard.path.display(), target.display())))?;
+    rename_replacing(&guard.path, &target)?;
     guard.committed = true;
-    cur_dir_fd
-        .sync_all()
-        .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
+    sync_dir_file(&cur_dir_fd).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
     Ok(target)
 }

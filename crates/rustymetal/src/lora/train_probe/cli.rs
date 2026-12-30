@@ -18,10 +18,8 @@ use super::headers::{TrainHeaderTopology, inspect_train_header};
 use crate::preflight::autotune::parse_byte_size;
 use crate::preflight::{Facts, Need, estimate_weight_bytes, run_with_facts, weight_multiplier};
 use crate::{Error, Result};
-use kernels::metal::sys::{O_NOFOLLOW, O_NONBLOCK};
-use std::fs::OpenOptions;
+use kernels::metal::sys::fs::open_nofollow;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// Parsed Slice T3 training-plan & Mode-A autotune CLI flags.
@@ -314,11 +312,7 @@ fn read_bounded_regular_optional(path: &Path, cap: usize) -> Option<Vec<u8>> {
     if md.file_type().is_symlink() || !md.is_file() || md.len() > cap as u64 {
         return None;
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(path)
-        .ok()?;
+    let file = open_nofollow(path).ok()?;
     let fmd = file.metadata().ok()?;
     if !fmd.is_file() || fmd.len() > cap as u64 {
         return None;

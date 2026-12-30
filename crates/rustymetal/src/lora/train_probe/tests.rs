@@ -13,7 +13,6 @@ use super::selection::{
 };
 use crate::lora::checkpoint::write_atomic_file_checked;
 use crate::preflight::{Facts, Level, Need};
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -447,10 +446,14 @@ fn profile_atomic_io_and_live_revalidation() {
     };
     let path = write_train_profile_atomic(&cache_dir, &prof).unwrap();
     assert_eq!(path, train_profile_path(&cache_dir, &k1));
-    let dir_mode = std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777;
-    let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(dir_mode, 0o700);
-    assert_eq!(file_mode, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+    }
     let loaded = read_train_profile(&cache_dir, &k1).unwrap().unwrap();
     assert_eq!(loaded, prof);
 
@@ -475,10 +478,13 @@ fn profile_atomic_io_and_live_revalidation() {
     std::fs::write(&big_path, vec![b' '; TRAIN_PROFILE_MAX_BYTES + 1]).unwrap();
     assert!(read_train_profile(&cache_dir, &big_key).is_err());
 
-    let sym_key = "c".repeat(64);
-    let sym_path = train_profile_path(&cache_dir, &sym_key);
-    std::os::unix::fs::symlink(&path, &sym_path).unwrap();
-    assert!(read_train_profile(&cache_dir, &sym_key).is_err());
+    #[cfg(unix)]
+    {
+        let sym_key = "c".repeat(64);
+        let sym_path = train_profile_path(&cache_dir, &sym_key);
+        std::os::unix::fs::symlink(&path, &sym_path).unwrap();
+        assert!(read_train_profile(&cache_dir, &sym_key).is_err());
+    }
 
     // 6. Live headroom revalidation: pass + every invalidation edge.
     let facts = sample_facts(10, 16);
@@ -541,9 +547,12 @@ fn profile_atomic_io_and_live_revalidation() {
         std::fs::read_to_string(meta_dir.join("dpo_ref_meta.json")).unwrap(),
         "{\"pi_ref\":\"base\"}\n"
     );
-    let sym_meta = meta_dir.join("symlink_meta.json");
-    std::os::unix::fs::symlink(meta_dir.join("dpo_ref_meta.json"), &sym_meta).unwrap();
-    assert!(write_atomic_file_checked(&meta_dir, "symlink_meta.json", b"{}").is_err());
+    #[cfg(unix)]
+    {
+        let sym_meta = meta_dir.join("symlink_meta.json");
+        std::os::unix::fs::symlink(meta_dir.join("dpo_ref_meta.json"), &sym_meta).unwrap();
+        assert!(write_atomic_file_checked(&meta_dir, "symlink_meta.json", b"{}").is_err());
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -30,6 +30,7 @@ fn save_fixture(dir: &Path) -> (LlamaModel, LoraTrainer, TrainerCheckpointMeta, 
         next_example_idx: 0,
         dataset_len: 1,
         schedule: LrSchedule::new(LrScheduleKind::Constant, 0.001, 0.0, 0, 2).unwrap(),
+        train_plan: None,
     };
     LoraAdapter::new(
         &model,

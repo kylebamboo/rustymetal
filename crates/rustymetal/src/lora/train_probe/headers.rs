@@ -14,10 +14,9 @@ use crate::lora::TrainingMemorySpec;
 use crate::nn::SelectiveLayerGeometry;
 use crate::sha256::Sha256;
 use crate::{Error, Result};
-use kernels::metal::sys::{O_NOFOLLOW, O_NONBLOCK};
-use std::fs::{File, OpenOptions};
+use kernels::metal::sys::fs::{open_nofollow, read_exact_at};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
 const MAX_META_JSON_BYTES: usize = 16 << 20;
@@ -439,10 +438,7 @@ fn open_regular_nonblock(path: &Path) -> Result<File> {
     if md.file_type().is_symlink() || !md.is_file() {
         return Err(Error::InvalidArgument(format!("{} is not a regular file", path.display())));
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(path)
+    let file = open_nofollow(path)
         .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     let fmd = file.metadata().map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     if !fmd.is_file() {
@@ -481,7 +477,7 @@ fn hash_file_prefix_and_4k_samples(
                 h.update_u64_le(off);
                 h.update_u64_le(take as u64);
                 let mut sbuf = vec![0u8; take];
-                file.read_exact_at(&mut sbuf, off)
+                read_exact_at(file, &mut sbuf, off)
                     .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
                 h.update(&sbuf);
             }
