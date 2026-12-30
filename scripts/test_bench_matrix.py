@@ -142,6 +142,12 @@ class Footer(unittest.TestCase):
         self.assertNotIn("peak memory footprint", msg)
         self.assertNotIn("maximum resident set size", msg)
 
+    def test_timed_allows_static_cold_swap_above_30gb(self):
+        cmd = [sys.executable, "-c", "import time; time.sleep(0.05); print('ok')"]
+        with mock.patch.object(bm, "swap_gb", return_value=32.1):
+            stdout, _ = bm.timed(cmd)
+        self.assertEqual(stdout.strip(), "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

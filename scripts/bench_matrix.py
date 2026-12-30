@@ -181,8 +181,11 @@ def error_text(stderr):
 
 def timed(cmd):
     """Run under /usr/bin/time -l (in its own process group); return stdout and the peak memory
-    footprint in GB. A run that pushes swap above 30 GB (a model too big for the free memory) is
+    footprint in GB. A run that pushes swap above `max(30 GB, baseline + 16 GB)` (a model too big
+    for the free memory, without false-killing runs on hosts with pre-existing cold idle swap) is
     killed, and so is the whole group when this script is interrupted or exits."""
+    start_swap = swap_gb()
+    swap_limit = max(30.0, start_swap + 16.0)
     p = subprocess.Popen(["/usr/bin/time", "-l"] + cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          start_new_session=True)
     out = []
@@ -191,10 +194,10 @@ def timed(cmd):
     try:
         while t.is_alive():
             t.join(10)
-            if t.is_alive() and swap_gb() > 30:
+            if t.is_alive() and swap_gb() > swap_limit:
                 kill_group(p)
                 t.join()
-                sys.exit(f"{cmd[0]} killed: swap above 30 GB")
+                sys.exit(f"{cmd[0]} killed: swap above {swap_limit:.0f} GB (start {start_swap:.1f} GB)")
     finally:
         if p.poll() is None:
             kill_group(p)
