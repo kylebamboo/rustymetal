@@ -4,7 +4,8 @@
 #![deny(unsafe_code)]
 
 use super::layout::{
-    ComponentPoolKey, ComponentSpec, MAX_MOE_BUCKET_SLOTS, MoeTopologyKind, PhysicalMoeLayerDesc,
+    ComponentPoolKey, ComponentSpec, MAX_MOE_BUCKET_SLOTS, MoeLayerMetaDesc, MoeTopologyKind,
+    PhysicalMoeLayerDesc,
 };
 use super::MoeStoreError;
 use crate::offload::APPLE_VM_PAGE_BYTES;
@@ -42,12 +43,12 @@ fn pool_hard_cap(spec: ComponentSpec, max_useful: usize, caps: PoolHardwareCaps)
     Ok(max_useful.min(caps.max_buffer_length / mp).min(caps.max_elements / me).min(caps.max_experts).min(MAX_MOE_BUCKET_SLOTS))
 }
 
-fn group_stats(offloaded: &[&PhysicalMoeLayerDesc]) -> Result<BTreeMap<ComponentPoolKey, (ComponentSpec, usize, usize)>, MoeStoreError> {
+fn group_stats(offloaded: &[&MoeLayerMetaDesc]) -> Result<BTreeMap<ComponentPoolKey, (ComponentSpec, usize, usize)>, MoeStoreError> {
     let mut g: BTreeMap<ComponentPoolKey, (ComponentSpec, usize, usize)> = BTreeMap::new();
     for d in offloaded {
         let mut layer_mult: BTreeMap<ComponentPoolKey, (ComponentSpec, usize)> = BTreeMap::new();
-        for c in &d.components {
-            let e = layer_mult.entry(c.spec.pool_key()).or_insert((c.spec, 0));
+        for &spec in &d.components {
+            let e = layer_mult.entry(spec.pool_key()).or_insert((spec, 0));
             e.1 += 1;
         }
         for (key, (spec, mult)) in layer_mult {
@@ -61,7 +62,7 @@ fn group_stats(offloaded: &[&PhysicalMoeLayerDesc]) -> Result<BTreeMap<Component
     Ok(g)
 }
 
-fn eval_floors(offloaded: &[&PhysicalMoeLayerDesc], caps: PoolHardwareCaps) -> Result<(u64, u64, u64), MoeStoreError> {
+fn eval_floors(offloaded: &[&MoeLayerMetaDesc], caps: PoolHardwareCaps) -> Result<(u64, u64, u64), MoeStoreError> {
     let (mut min_sum, mut healthy_sum, mut cap_sum) = (0_u64, 0_u64, 0_u64);
     for (_, (spec, max_u, max_k)) in group_stats(offloaded)? {
         let cap = pool_hard_cap(spec, max_u, caps)?;
@@ -82,8 +83,8 @@ fn eval_floors(offloaded: &[&PhysicalMoeLayerDesc], caps: PoolHardwareCaps) -> R
     Ok((min_sum, healthy_sum, cap_sum))
 }
 
-fn validate_layers(layers: &[PhysicalMoeLayerDesc], caps: PoolHardwareCaps) -> Result<(BTreeMap<u16, &PhysicalMoeLayerDesc>, u64), MoeStoreError> {
-    let (mut map, mut total_all) = (BTreeMap::<u16, &PhysicalMoeLayerDesc>::new(), 0_u64);
+fn validate_layers(layers: &[MoeLayerMetaDesc], caps: PoolHardwareCaps) -> Result<(BTreeMap<u16, &MoeLayerMetaDesc>, u64), MoeStoreError> {
+    let (mut map, mut total_all) = (BTreeMap::<u16, &MoeLayerMetaDesc>::new(), 0_u64);
     for l in layers {
         if map.insert(l.phys_layer, l).is_some() { return Err(MoeStoreError::DuplicateLayerId { phys_layer: l.phys_layer }); }
         let want = match l.topology {
@@ -95,7 +96,7 @@ fn validate_layers(layers: &[PhysicalMoeLayerDesc], caps: PoolHardwareCaps) -> R
             return Err(MoeStoreError::InvalidExpertGeometry { phys_layer: l.phys_layer });
         }
         for (idx, c) in l.components.iter().enumerate() {
-            if !c.spec.validate() { return Err(MoeStoreError::InvalidComponentSpec { phys_layer: l.phys_layer, comp_idx: idx }); }
+            if !c.validate() { return Err(MoeStoreError::InvalidComponentSpec { phys_layer: l.phys_layer, comp_idx: idx }); }
         }
         total_all = total_all.checked_add(l.layer_arena_bytes().ok_or(MoeStoreError::ArithmeticOverflow)?).ok_or(MoeStoreError::ArithmeticOverflow)?;
     }
@@ -116,17 +117,25 @@ pub fn partition_moe_layers(
     layers: &[PhysicalMoeLayerDesc], auto_resident_cap: usize, pinned_layers: &[u16],
     total_moe_budget_bytes: u64, caps: PoolHardwareCaps,
 ) -> Result<PartitionedMoePlan, MoeStoreError> {
+    let metas: Vec<MoeLayerMetaDesc> = layers.iter().map(PhysicalMoeLayerDesc::meta_desc).collect();
+    partition_meta_layers(&metas, auto_resident_cap, pinned_layers, total_moe_budget_bytes, caps)
+}
+
+pub(crate) fn partition_meta_layers(
+    layers: &[MoeLayerMetaDesc], auto_resident_cap: usize, pinned_layers: &[u16],
+    total_moe_budget_bytes: u64, caps: PoolHardwareCaps,
+) -> Result<PartitionedMoePlan, MoeStoreError> {
     partition_inner(layers, auto_resident_cap, pinned_layers, total_moe_budget_bytes, caps, false)
 }
 
-pub(crate) fn partition_moe_layers_forced(
-    layers: &[PhysicalMoeLayerDesc], pinned_layers: &[u16], total_moe_budget_bytes: u64, caps: PoolHardwareCaps,
+pub(crate) fn partition_meta_layers_forced(
+    layers: &[MoeLayerMetaDesc], pinned_layers: &[u16], total_moe_budget_bytes: u64, caps: PoolHardwareCaps,
 ) -> Result<PartitionedMoePlan, MoeStoreError> {
     partition_inner(layers, pinned_layers.len(), pinned_layers, total_moe_budget_bytes, caps, true)
 }
 
 fn partition_inner(
-    layers: &[PhysicalMoeLayerDesc], auto_resident_cap: usize, pinned_layers: &[u16],
+    layers: &[MoeLayerMetaDesc], auto_resident_cap: usize, pinned_layers: &[u16],
     total_moe_budget_bytes: u64, caps: PoolHardwareCaps, force_offload_unpinned: bool,
 ) -> Result<PartitionedMoePlan, MoeStoreError> {
     let (layer_map, total_all) = validate_layers(layers, caps)?;
@@ -145,7 +154,7 @@ fn partition_inner(
     if !force_offload_unpinned && total_all <= total_moe_budget_bytes {
         return Ok(all_resident_plan(valid_ids.into_iter().collect(), total_all));
     }
-    let mut non_pinned: Vec<&PhysicalMoeLayerDesc> = layers.iter().filter(|l| !resident_layers.contains(&l.phys_layer)).collect();
+    let mut non_pinned: Vec<&MoeLayerMetaDesc> = layers.iter().filter(|l| !resident_layers.contains(&l.phys_layer)).collect();
     if force_offload_unpinned && non_pinned.is_empty() {
         return Ok(all_resident_plan(resident_layers, resident_bytes));
     }

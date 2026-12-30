@@ -4,15 +4,17 @@
 pub(crate) mod batch;
 mod estimate;
 mod muse;
+mod estimate_llama4;
 pub(crate) mod radix;
 pub(crate) mod spill;
 pub(crate) mod step;
 
 #[cfg(test)]
 pub(crate) use self::estimate::estimate_path_paged_kv_bytes;
-pub(crate) use self::estimate::estimate_path_paged_kv_bytes_checked;
+pub(crate) use self::estimate::{estimate_path_paged_kv_bytes_checked, estimate_path_paged_kv_bytes_with_mode};
 pub(crate) use self::muse::{estimate_path_paged_kv_bytes_muse_checked, is_muse_paged_header};
 pub use self::estimate::{resolve_path_paged_kv_auto, validate_and_resolve_path_paged_kv_gemma4, validate_path_paged_kv_gemma4, validate_path_paged_kv_nemotron_h};
+pub use self::estimate_llama4::{validate_and_resolve_path_paged_kv_llama4, validate_path_paged_kv_llama4};
 pub use self::muse::{validate_and_resolve_path_paged_kv_muse, validate_path_paged_kv_muse, validate_path_paged_kv_muse_with};
 use self::radix::PagedRadixCache;
 use super::ServeConfig;
@@ -39,95 +41,21 @@ impl From<KvCache> for SlotKv {
 }
 
 impl SlotKv {
-    pub(in crate::serve) fn is_paged(&self) -> bool {
-        matches!(self, Self::Paged(_))
-    }
-
-    pub(in crate::serve) fn len(&self) -> usize {
-        match self {
-            Self::Contiguous(c) => c.len(),
-            Self::Paged(s) => s.len(),
-        }
-    }
-
-    pub(in crate::serve) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub(in crate::serve) fn has_recurrent_state(&self) -> bool {
-        match self {
-            Self::Contiguous(c) => c.has_recurrent_state(),
-            Self::Paged(s) => s.has_recurrent_state(),
-        }
-    }
-
-    pub(in crate::serve) fn as_contiguous(&self) -> Option<&KvCache> {
-        match self {
-            Self::Contiguous(c) => Some(c),
-            Self::Paged(_) => None,
-        }
-    }
-
-    pub(in crate::serve) fn as_contiguous_mut(&mut self) -> Option<&mut KvCache> {
-        match self {
-            Self::Contiguous(c) => Some(c),
-            Self::Paged(_) => None,
-        }
-    }
-
-    pub(in crate::serve) fn as_paged(&self) -> Option<&PagedSeq> {
-        match self {
-            Self::Paged(s) => Some(s),
-            Self::Contiguous(_) => None,
-        }
-    }
-
-    pub(in crate::serve) fn reusable_prefix(&self, len: usize) -> usize {
-        self.as_paged().map_or(len, |seq| seq.reusable_prefix(len))
-    }
-
-    pub(in crate::serve) fn as_paged_mut(&mut self) -> Option<&mut PagedSeq> {
-        match self {
-            Self::Paged(s) => Some(s),
-            Self::Contiguous(_) => None,
-        }
-    }
-
-    pub(in crate::serve) fn require_contiguous(&self) -> Result<&KvCache> {
-        self.as_contiguous()
-            .ok_or_else(|| Error::Internal("expected contiguous KvCache on paged slot".into()))
-    }
-
-    pub(in crate::serve) fn require_contiguous_mut(&mut self) -> Result<&mut KvCache> {
-        self.as_contiguous_mut()
-            .ok_or_else(|| Error::Internal("expected contiguous KvCache on paged slot".into()))
-    }
-
-    pub(in crate::serve) fn require_paged_mut(&mut self) -> Result<&mut PagedSeq> {
-        self.as_paged_mut()
-            .ok_or_else(|| Error::Internal("expected PagedSeq on contiguous slot".into()))
-    }
-
-    pub(in crate::serve) fn config_chunk(&self) -> Option<usize> {
-        match self {
-            Self::Contiguous(c) => c.config().chunk(),
-            Self::Paged(_) => None,
-        }
-    }
-
-    pub(in crate::serve) fn is_windowed(&self) -> bool {
-        match self {
-            Self::Contiguous(c) => c.config().window.is_some(),
-            Self::Paged(_) => false,
-        }
-    }
-
-    pub(in crate::serve) fn is_quantised(&self) -> bool {
-        match self {
-            Self::Contiguous(c) => c.config().quant.is_some(),
-            Self::Paged(_) => false,
-        }
-    }
+    pub(in crate::serve) fn is_paged(&self) -> bool { matches!(self, Self::Paged(_)) }
+    pub(in crate::serve) fn len(&self) -> usize { match self { Self::Contiguous(c) => c.len(), Self::Paged(s) => s.len() } }
+    pub(in crate::serve) fn is_empty(&self) -> bool { self.len() == 0 }
+    pub(in crate::serve) fn has_recurrent_state(&self) -> bool { match self { Self::Contiguous(c) => c.has_recurrent_state(), Self::Paged(s) => s.has_recurrent_state() } }
+    pub(in crate::serve) fn as_contiguous(&self) -> Option<&KvCache> { match self { Self::Contiguous(c) => Some(c), Self::Paged(_) => None } }
+    pub(in crate::serve) fn as_contiguous_mut(&mut self) -> Option<&mut KvCache> { match self { Self::Contiguous(c) => Some(c), Self::Paged(_) => None } }
+    pub(in crate::serve) fn as_paged(&self) -> Option<&PagedSeq> { match self { Self::Paged(s) => Some(s), Self::Contiguous(_) => None } }
+    pub(in crate::serve) fn reusable_prefix(&self, len: usize) -> usize { self.as_paged().map_or(len, |seq| seq.reusable_prefix(len)) }
+    pub(in crate::serve) fn as_paged_mut(&mut self) -> Option<&mut PagedSeq> { match self { Self::Paged(s) => Some(s), Self::Contiguous(_) => None } }
+    pub(in crate::serve) fn require_contiguous(&self) -> Result<&KvCache> { self.as_contiguous().ok_or_else(|| Error::Internal("expected contiguous KvCache on paged slot".into())) }
+    pub(in crate::serve) fn require_contiguous_mut(&mut self) -> Result<&mut KvCache> { self.as_contiguous_mut().ok_or_else(|| Error::Internal("expected contiguous KvCache on paged slot".into())) }
+    pub(in crate::serve) fn require_paged_mut(&mut self) -> Result<&mut PagedSeq> { self.as_paged_mut().ok_or_else(|| Error::Internal("expected PagedSeq on contiguous slot".into())) }
+    pub(in crate::serve) fn config_chunk(&self) -> Option<usize> { match self { Self::Contiguous(c) => c.config().chunk(), Self::Paged(_) => None } }
+    pub(in crate::serve) fn is_windowed(&self) -> bool { match self { Self::Contiguous(c) => c.config().window.is_some(), Self::Paged(_) => false } }
+    pub(in crate::serve) fn is_quantised(&self) -> bool { match self { Self::Contiguous(c) => c.config().quant.is_some(), Self::Paged(_) => false } }
 }
 
 /// Mutable paged KV pool + CoW [`PagedRadixCache`] owned by `EngineState` when `--paged-kv` is on.
@@ -147,8 +75,9 @@ impl PagedEngineState {
     }
 
     /// Construct the paged engine state for `model` after validating eligibility and usable memory.
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         model: &LlamaModel,
         kv_cfg: KvCacheConfig,
         num_slots: usize,
@@ -156,6 +85,7 @@ impl PagedEngineState {
         test_blocks_override: Option<usize>,
         radix_cap_override: Option<usize>,
         kv_spill: &super::spill_arena::KvSpillConfig,
+        usable_override: Option<u64>,
     ) -> Result<Self> {
         let sealed = kv_cfg.quant.is_some_and(KvQuant::is_sealed);
         let block = if sealed { paged_sealed::PAGE_TOKENS } else { KV_BLOCK_SIZE };
@@ -167,9 +97,9 @@ impl PagedEngineState {
         kv_cfg.check_activation(model.activation_dtype())?;
         kv_spill.validate(true, sealed && model.exec_mode == ExecMode::Fast && model.device == Device::Gpu)?;
         let raw = muse::muse_paged_raw_bytes_checked(model, &kv_cfg, ctx_size, num_slots, radix_cap_override)?
-            .unwrap_or_else(|| paged_raw_bytes(model, &kv_cfg, num_slots, radix_cap_override));
+            .unwrap_or_else(|| paged_raw_bytes_for_ctx(model, &kv_cfg, ctx_size, num_slots, radix_cap_override));
         let resident = paged_resident_weight_bytes(model, model.weight_bytes() as u64);
-        check_paged_pool_budget(model, &kv_cfg, num_blocks, resident.saturating_add(raw as u64), None)?;
+        check_paged_pool_budget(model, &kv_cfg, num_blocks, resident.saturating_add(raw as u64), usable_override)?;
         let pool = PagedKvPool::for_model(model, num_blocks, block, &kv_cfg)?;
         let spill = if kv_spill.enabled() {
             let rt = super::spill_arena::PagedSpillRuntime::new(num_slots, pool.layers(), kv_spill.clone())?;
@@ -214,10 +144,12 @@ pub fn paged_slot_geometry(ctx: usize, quant: Option<KvQuant>) -> (usize, usize)
 }
 
 /// Resident weight bytes for paged pool budgeting, including streamed GPU expert arenas
-/// allocated outside `model.weight_bytes()` on Nemotron-H MoE models.
+/// allocated outside `model.weight_bytes()` on Nemotron-H and Llama 4 MoE models.
 #[doc(hidden)]
 pub fn paged_resident_weight_bytes(model: &LlamaModel, weight_bytes: u64) -> u64 {
-    if model.arch_id() == crate::nn::ArchId::NemotronH && model.device == crate::Device::Gpu {
+    if matches!(model.arch_id(), crate::nn::ArchId::NemotronH | crate::nn::ArchId::Llama4)
+        && model.device == crate::Device::Gpu
+    {
         let owned = crate::alloc::owned_bytes().max(0) as u64;
         let mapped = crate::alloc::mapped_view_bytes().max(0) as u64;
         weight_bytes.max(owned.saturating_add(mapped))
@@ -226,13 +158,19 @@ pub fn paged_resident_weight_bytes(model: &LlamaModel, weight_bytes: u64) -> u64
     }
 }
 
-/// Raw sinks, active tails, sparse forests, per-slot/radix recurrent states, and bounded SWA rings.
+/// Raw sinks, active tails, sparse forests, per-slot/radix recurrent states, SWA rings, and
+/// open Llama 4 iRoPE chunks reserved outside the paged KV block pool (uncapped).
 pub fn paged_raw_bytes(model: &LlamaModel, kv: &KvCacheConfig, slots: usize, radix_cap: Option<usize>) -> usize {
-    paged_raw_bytes_for_ctx(model, kv, model.max_position_embeddings.unwrap_or(0), slots, radix_cap)
+    paged_raw_bytes_inner(model, kv, None, slots, radix_cap)
 }
 
-/// Like [`paged_raw_bytes`], sizing exact full-context global scratch for the configured `ctx_size`.
+/// Like [`paged_raw_bytes`], sizing Muse exact global scratch and capping Llama 4 local iRoPE
+/// chunks/workspace for the configured `ctx_size`.
 pub fn paged_raw_bytes_for_ctx(model: &LlamaModel, kv: &KvCacheConfig, ctx_size: usize, slots: usize, radix_cap: Option<usize>) -> usize {
+    paged_raw_bytes_inner(model, kv, (ctx_size > 0).then_some(ctx_size), slots, radix_cap)
+}
+
+fn paged_raw_bytes_inner(model: &LlamaModel, kv: &KvCacheConfig, ctx_size: Option<usize>, slots: usize, radix_cap: Option<usize>) -> usize {
     let radix = radix_cap.unwrap_or_else(|| slots.saturating_mul(6).clamp(6, 16));
     let (layers, hkv, head_dim) = PagedPoolGeometry::estimate_dims(model);
     let sealed_raw = if kv.quant.is_some_and(KvQuant::is_sealed) {
@@ -241,9 +179,16 @@ pub fn paged_raw_bytes_for_ctx(model: &LlamaModel, kv: &KvCacheConfig, ctx_size:
     if let Some(nh) = &model.nemotron_h && nh.is_mamba_stack() {
         return nh.paged_mamba_bytes(kv.prefill_chunk.unwrap_or_default().max(1)).and_then(|m| m.budget(slots, radix)).unwrap_or(usize::MAX);
     }
-    if model.muse.is_some() { return muse::muse_paged_raw_bytes_checked(model, kv, ctx_size, slots, radix_cap).ok().flatten().unwrap_or(usize::MAX); }
-    let per_slot_extra = PagedPoolGeometry::recurrent_slot_bytes(model).saturating_add(PagedPoolGeometry::swa_slot_bytes(model, kv));
-    sealed_raw.saturating_add(per_slot_extra.saturating_mul(slots.saturating_add(radix)))
+    if model.muse.is_some() {
+        let muse_ctx = ctx_size.unwrap_or_else(|| model.max_position_embeddings.unwrap_or(0));
+        return muse::muse_paged_raw_bytes_checked(model, kv, muse_ctx, slots, radix_cap).ok().flatten().unwrap_or(usize::MAX);
+    }
+    let per_slot_extra = PagedPoolGeometry::recurrent_slot_bytes(model)
+        .saturating_add(PagedPoolGeometry::swa_slot_bytes(model, kv))
+        .saturating_add(PagedPoolGeometry::irope_slot_bytes_for_ctx(model, kv, ctx_size));
+    let extra = per_slot_extra.saturating_mul(slots.saturating_add(radix));
+    let local_scratch = PagedPoolGeometry::llama4_local_scratch_bytes_for_ctx(model, kv, slots, ctx_size);
+    sealed_raw.saturating_add(extra).saturating_add(local_scratch)
 }
 
 /// Validate `--paged-kv` CLI / `models.json` flag interactions (pre-load, exit `2` in CLI).
@@ -321,31 +266,18 @@ fn validate_paged_kv_global_flags(
     Ok(())
 }
 
-/// Model-aware Gemma 4 paged-KV precheck that runs BEFORE contiguous `SingleSlotOnly` and
-/// BEFORE generic [`validate_paged_kv_config`] / `paged_sealed::validate_mode`, matching
-/// [`validate_path_paged_kv_gemma4`] precedence:
-/// 1. Gemma 4 PLE / KV-sharing (`E2B` / `E4B`)
-/// 2. 2-bit value quantisation (`tq-k4v2`/`tq-k3v2`) on shared `K=V` global layers
-/// 3. Explicit non-dense / sparse global KV (`Auto` resolves to dense on Gemma 4).
-pub(crate) fn precheck_loaded_paged_kv_model(
-    model: &LlamaModel,
-    cfg: &ServeConfig,
-) -> Result<KvCacheConfig> {
-    if !cfg.paged_kv {
-        return Ok(cfg.kv_config);
-    }
+/// Model-aware Muse-Glimmer / Llama 4 / Gemma 4 paged-KV precheck that runs BEFORE contiguous
+/// `SingleSlotOnly` and BEFORE generic [`validate_paged_kv_config`] / `paged_sealed::validate_mode`,
+/// matching pre-load precedence (including `--kv-quant auto -> dense` normalization).
+pub(crate) fn precheck_loaded_paged_kv_model(model: &LlamaModel, cfg: &ServeConfig) -> Result<KvCacheConfig> {
+    if !cfg.paged_kv { return Ok(cfg.kv_config); }
     if let Some(kv) = muse::precheck_loaded_muse_paged_kv(model, cfg)? { return Ok(kv); }
+    if let Some(kv) = estimate_llama4::precheck_loaded_llama4(model, cfg)? { return Ok(kv); }
     let Some(g4) = &model.gemma4 else { return Ok(cfg.kv_config); };
     let shared_k_eq_v = crate::kvcache::KvModelTopology::from_model(model).has_shared_k_eq_v_global();
-    estimate::check_gemma4_paged_kv_rules(
-        g4.config.has_ple_or_kv_sharing(),
-        shared_k_eq_v,
-        &cfg.kv_config,
-    )?;
+    estimate::check_gemma4_paged_kv_rules(g4.config.has_ple_or_kv_sharing(), shared_k_eq_v, &cfg.kv_config)?;
     let mut kv = cfg.kv_config;
-    if kv.quant == Some(KvQuant::Auto) {
-        kv.quant = None;
-    }
+    if kv.quant == Some(KvQuant::Auto) { kv.quant = None; }
     Ok(kv)
 }
 

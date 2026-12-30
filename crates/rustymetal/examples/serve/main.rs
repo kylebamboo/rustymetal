@@ -421,7 +421,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         cfg.kv_config.dyadic_sparse = Some(sparse.with_delta_mode(delta));
     }
     args::validate_paged_kv_startup_cli(
-        &mut cfg, model_opt.as_deref(), &multi_models, attn, f32_residual, cpu, exact_t2,
+        &mut cfg, model_opt.as_deref(), &multi_models, attn, cpu, exact_t2, f32_residual,
         draft_path.is_some(), explicit.low_mem, !mmproj.is_empty(), tq4_protect_explicit,
     );
     cli::validate_sidecar_flags(&mut cfg, draft_path.is_some(), &seen_flags);
@@ -488,9 +488,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             e.matmul_impl = matmul;
             e.f32_residual = f32_residual;
             e.mmproj = model_mmproj.into_iter().map(Into::into).collect();
-            args::validate_path_paged_kv_cli(
-                Path::new(&path_str), &mut e.serve, exec_mode, attn, f32_residual, false, false, !e.mmproj.is_empty(),
-            );
+            args::validate_path_paged_kv_cli(Path::new(&path_str), &mut e.serve, attn, exec_mode, f32_residual, false, false, !e.mmproj.is_empty());
             cli::validate_paged_kv_cli(&e.serve, Some(e.attn_impl), cpu, exact_t2, false, false, !e.mmproj.is_empty());
             cli::validate_kv_flags(&e.serve, tq4_protect_explicit, cpu || exact_t2);
             e.allow_mmproj_mismatch = allow_mmproj_mismatch;
@@ -543,10 +541,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
     let device = if cpu { Device::Cpu } else { Device::Gpu };
-    args::precheck_paged_admission(path, device, &cfg, exact_t2, attn, f32_residual, &offload, explicit.slots_auto)?;
-
-    // Bind immediately and serve `503 Loading model` through weight load and warmup.
-    // This matches reference-server readiness probing and avoids ECONNREFUSED.
+    let kv_res = args::precheck_paged_admission_cli(path, device, cpu || exact_t2, attn, f32_residual, &cfg, &offload, explicit.slots_auto)?;
+    // Bind immediately and serve `503 Loading model` through load and warmup.
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|e| Error::Io(format!("cannot bind {bind_addr}: {e}")))?;
@@ -597,7 +593,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     args::precheck_resident_nemochonk(
         path, device, &cfg, rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp }, &offload, explicit,
     )?;
-    let (tok, mut model, core_fds) = args::load_single_model(path, device, f32_residual, skip_mtp, &offload, extra_fds, est_core_fds)?;
+    let (tok, mut model, core_fds) = args::load_single_model(path, device, f32_residual, skip_mtp, &offload, kv_res, extra_fds, est_core_fds)?;
     cli::apply_loop_passes_cli(&mut model, cfg.loop_passes);
     if let Some(ref mp) = cfg.mtp_model {
         rustymetal::nemochonk::mtp_sidecar::attach_mtp_sidecar(&mut model, mp)?;

@@ -1,5 +1,6 @@
 //! Reference-counted physical block allocator and RAII [`PagedSeq`] for [`super::PagedKvPool`].
 
+use super::pool::irope::{IropeChunkSlot, irope_check_fork, irope_check_truncate};
 use super::pool::swa::{ERR_SWA_FORK, SwaRingSlot, swa_check_rewind};
 use super::tq4::paged_sealed::{self, seal_tx::RawLayer};
 use crate::linear::LinearState;
@@ -152,6 +153,7 @@ pub struct PagedSeq {
     pub(crate) linear: Option<Vec<Option<LinearState>>>,
     pub(crate) swa: Option<Vec<SwaRingSlot>>,
     pub(crate) swa_ring_highwater: usize,
+    pub(crate) irope: Option<Vec<IropeChunkSlot>>,
 }
 
 /// Backwards-compatible alias for [`PagedSeq`].
@@ -197,6 +199,7 @@ impl PagedSeq {
             linear: None,
             swa: None,
             swa_ring_highwater: 0,
+            irope: None,
         }
     }
 
@@ -232,6 +235,16 @@ impl PagedSeq {
         self.swa.as_deref().unwrap_or(&[])
     }
 
+    /// True when this sequence owns per-slot disjoint chunked iRoPE storage (`Llama4`).
+    pub fn has_irope_chunks(&self) -> bool {
+        self.irope.is_some()
+    }
+
+    /// Read-only access to the committed iRoPE open-chunk slots (empty on non-iRoPE sequences).
+    pub fn irope_chunks(&self) -> &[IropeChunkSlot] {
+        self.irope.as_deref().unwrap_or(&[])
+    }
+
     /// Oldest logical end position potentially written into the SWA rings (tracks wraparound
     /// across rewinds and failed writes, matching `KvCache::ring_end`).
     pub fn swa_ring_end(&self) -> usize {
@@ -258,6 +271,11 @@ impl PagedSeq {
         {
             return 0;
         }
+        if let Some(irope) = &self.irope
+            && (n > self.len || irope_check_truncate(irope, self.len, n).is_err())
+        {
+            return 0;
+        }
         if self.raw.is_some() && n > reference::tq4::SINK_ROWS {
             let page = paged_sealed::complete(n);
             if page < paged_sealed::complete(self.len) {
@@ -268,10 +286,20 @@ impl PagedSeq {
     }
 
     /// Longest prefix `<= n` reusable via cross-slot `PagedRadixCache` fork: both recurrent and
-    /// SWA sequences require an exact anchor (`n == self.len`; arbitrary-prefix SWA forks refused).
+    /// SWA sequences require an exact anchor (`n == self.len`; arbitrary-prefix SWA forks refused),
+    /// while chunked iRoPE sequences admit exact anchors and exact chunk seams (`n % C == 0`).
     pub(crate) fn reusable_radix_prefix(&self, n: usize) -> usize {
         if self.has_swa_rings() {
             return if n == self.len { n } else { 0 };
+        }
+        if let Some(irope) = &self.irope {
+            return if n <= self.len
+                && (n == self.len || (n > 0 && irope_check_fork(irope, self.len, n).is_ok()))
+            {
+                n
+            } else {
+                0
+            };
         }
         self.reusable_prefix(n)
     }
@@ -306,6 +334,9 @@ impl PagedSeq {
                 return Err(Error::Unsupported(ERR_SWA_FORK.into()));
             }
         }
+        if let Some(irope) = &self.irope {
+            irope_check_fork(irope, self.len, n)?;
+        }
         if self.reusable_prefix(n) != n {
             return Err(Error::Unsupported(paged_sealed::ERR_REPLAY.into()));
         }
@@ -339,6 +370,19 @@ impl PagedSeq {
             }
         });
         let swa_ring_highwater = if n == 0 || !self.has_swa_rings() { 0 } else { self.swa_ring_end() };
+        let irope = self.irope.as_ref().map(|slots| {
+            slots
+                .iter()
+                .map(|s| {
+                    let c = s.chunk_size;
+                    if n == 0 || (c > 0 && n.is_multiple_of(c)) {
+                        IropeChunkSlot { chunk_start: n, k: None, v: None, ..s.clone() }
+                    } else {
+                        s.clone()
+                    }
+                })
+                .collect()
+        });
         Ok(PagedSeq {
             alloc: Arc::clone(&self.alloc),
             blocks: retained,
@@ -351,6 +395,7 @@ impl PagedSeq {
                 .map(|lin| if n == 0 { vec![None; lin.len()] } else { lin.clone() }),
             swa,
             swa_ring_highwater,
+            irope,
         })
     }
 
@@ -368,6 +413,9 @@ impl PagedSeq {
         }
         if let Some(swa) = &self.swa {
             swa_check_rewind(swa, self.len, self.swa_ring_end(), new_len)?;
+        }
+        if let Some(irope) = &self.irope {
+            irope_check_truncate(irope, self.len, new_len)?;
         }
         if self.reusable_prefix(new_len) != new_len {
             return Err(Error::Unsupported(paged_sealed::ERR_REPLAY.into()));
@@ -406,6 +454,14 @@ impl PagedSeq {
                 self.swa_ring_highwater = 0;
             } else {
                 self.swa_ring_highwater = prev_ring_end;
+            }
+        }
+        if let Some(irope) = &mut self.irope {
+            for slot in irope {
+                let c = slot.chunk_size;
+                if new_len == 0 || (c > 0 && new_len.is_multiple_of(c)) {
+                    slot.clear(new_len);
+                }
             }
         }
         match first_err {

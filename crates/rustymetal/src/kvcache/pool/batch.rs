@@ -3,6 +3,7 @@
 use super::super::pool_alloc::lock_alloc;
 use super::super::{KvPlane, u32_of};
 use super::{BlockAllocator, PagedKvPool, PagedSeq, PagedSeqView};
+use super::irope::{IropeBatchState, IropeChunkSlot};
 use super::paged_sealed::{self, seal_tx::{RawLayer, SealedPool}};
 use super::swa::{SwaBatchState, SwaRingSlot};
 use crate::linear::LinearState;
@@ -58,30 +59,34 @@ pub struct PagedBatchWriteTx<'a> {
     pending_linear: Vec<Option<Vec<Option<LinearState>>>>,
     staged_linear: Vec<Vec<bool>>,
     swa: SwaBatchState,
+    irope: IropeBatchState,
     written_layers: Vec<bool>,
     committed: bool,
 }
 
 impl<'a> PagedBatchWriteTx<'a> {
     /// Read-only access to the underlying [`PagedKvPool`] during the transaction.
-    pub fn pool(&self) -> &PagedKvPool {
-        self.pool
-    }
-
+    pub fn pool(&self) -> &PagedKvPool { self.pool }
     /// Read-only access to `slot`'s committed pre-step recurrent state at `model_layer`.
     pub(crate) fn linear_state(&self, slot: usize, model_layer: usize) -> Option<&LinearState> {
         self.seqs.get(slot).and_then(|s| s.linear_state(model_layer))
     }
-
     /// Read-only access to `slot`'s committed pre-step SWA ring at `swa_idx` and `ring_end`.
     pub(crate) fn swa_slot(&self, slot: usize, swa_idx: usize) -> Option<(&SwaRingSlot, usize)> {
         let seq = self.seqs.get(slot)?;
         Some((seq.swa.as_ref()?.get(swa_idx)?, seq.swa_ring_end()))
     }
-
     /// Stage updated SWA ring buffers `(k, v)` for `(slot, swa_idx)` to commit atomically.
     pub(crate) fn set_swa_layer(&mut self, slot: usize, swa_idx: usize, k: Array, v: Array) -> Result<()> {
         self.swa.set_layer(slot, swa_idx, k, v)
+    }
+    /// Read-only access to `slot`'s committed pre-step iRoPE open chunk at `irope_idx`.
+    pub(crate) fn irope_slot(&self, slot: usize, irope_idx: usize) -> Option<&IropeChunkSlot> {
+        self.seqs.get(slot)?.irope.as_ref()?.get(irope_idx)
+    }
+    /// Stage updated iRoPE open chunk `(chunk_start, k, v)` for `(slot, irope_idx)`.
+    pub(crate) fn set_irope_layer(&mut self, slot: usize, irope_idx: usize, chunk_start: usize, k: Option<Array>, v: Option<Array>) -> Result<()> {
+        self.irope.set_layer(slot, irope_idx, chunk_start, k, v)
     }
 
     /// Stage an updated recurrent [`LinearState`] for `(slot, model_layer)` to commit atomically
@@ -118,10 +123,8 @@ impl<'a> PagedBatchWriteTx<'a> {
         self.slots.get(slot).map(|s| PagedSeqView { blocks: &s.target_blocks, len: s.start_pos + s.t })
     }
 
-    /// Linearly write all `B` slots' `(k, v)` into layer `layer`'s pending pool planes, then
-    /// attend all `B` slots' queries strictly against the final post-write planes (`p_final`):
-    /// batches all `Tq == 1` slots into one paged attention call and dispatches `Tq > 1` slots
-    /// individually, restoring original slot order (`0..B`).
+    /// Linearly write all `B` slots' `(k, v)` into `layer`'s pending pool planes, then attend
+    /// strictly against `p_final` (batching `Tq == 1` slots, dispatching `Tq > 1` individually).
     pub fn write_and_attend_layer(
         &mut self, layer: usize, slot_qkv: &[SlotQkv<'_>], scale: f32, attn: AttnImpl, exec_mode: ExecMode,
     ) -> Result<Vec<Array>> {
@@ -130,6 +133,13 @@ impl<'a> PagedBatchWriteTx<'a> {
 
     /// Dense paged write+attend preserving Exact masked future non-finite propagation on `m_s > 1`.
     pub(crate) fn write_and_attend_layer_exact_full_causal(
+        &mut self, layer: usize, slot_qkv: &[SlotQkv<'_>], scale: f32, attn: AttnImpl, exec_mode: ExecMode,
+    ) -> Result<Vec<Array>> {
+        self.write_and_attend_inner(layer, slot_qkv, None, scale, attn, exec_mode, None, None, true)
+    }
+
+    /// Alias for Llama 4 dense multi-token Exact global gather (`Tq == 1`, `Flash`, `Fast` stay paged).
+    pub(crate) fn write_and_attend_layer_exact_gather(
         &mut self, layer: usize, slot_qkv: &[SlotQkv<'_>], scale: f32, attn: AttnImpl, exec_mode: ExecMode,
     ) -> Result<Vec<Array>> {
         self.write_and_attend_inner(layer, slot_qkv, None, scale, attn, exec_mode, None, None, true)
@@ -285,30 +295,13 @@ impl<'a> PagedBatchWriteTx<'a> {
 
         // Chain writes linearly: pool[l] -> copy_block* -> write(0) -> ... -> write(B-1) = p_final.
         for (qkv, plan) in slot_qkv.iter().zip(&self.slots) {
-            let k_dt = if qkv.k.dtype() != self.pool.dtype {
-                qkv.k.try_astype(self.pool.dtype)?
-            } else {
-                qkv.k.clone()
-            };
-            let v_dt = if qkv.v.dtype() != self.pool.dtype {
-                qkv.v.try_astype(self.pool.dtype)?
-            } else {
-                qkv.v.clone()
-            };
-            let bids = plan
-                .write_block_ids
-                .as_ref()
+            let k_dt = if qkv.k.dtype() != self.pool.dtype { qkv.k.try_astype(self.pool.dtype)? } else { qkv.k.clone() };
+            let v_dt = if qkv.v.dtype() != self.pool.dtype { qkv.v.try_astype(self.pool.dtype)? } else { qkv.v.clone() };
+            let bids = plan.write_block_ids.as_ref()
                 .ok_or_else(|| Error::Internal("PagedBatchWriteTx: missing block_ids for non-empty append".into()))?;
             let (next_k, next_v) = super::super::tq4::paged_write_layer_planes(
-                layer,
-                &self.pending_k[layer],
-                &self.pending_v[layer],
-                &k_dt,
-                &v_dt,
-                bids,
-                self.pool.block_size,
-                plan.start_pos,
-                self.pool.quant,
+                layer, &self.pending_k[layer], &self.pending_v[layer],
+                &k_dt, &v_dt, bids, self.pool.block_size, plan.start_pos, self.pool.quant,
             )?;
             self.pending_k[layer] = next_k;
             self.pending_v[layer] = next_v;
@@ -359,7 +352,7 @@ impl<'a> PagedBatchWriteTx<'a> {
             }
         }
         for s in prefill_slots {
-            let o_s = if exact_full_causal_prefill && exec_mode == ExecMode::Exact && attn == AttnImpl::Exact {
+            let o_s = if exact_full_causal_prefill && exec_mode == ExecMode::Exact && attn == AttnImpl::Exact && self.pool.quant.is_none() {
                 self.pool.attend_dense_exact_causal_slot(
                     &self.pending_k[layer], &self.pending_v[layer], post_views[s], slot_qkv[s].q, scale, offsets[s],
                 )?
@@ -413,17 +406,14 @@ impl<'a> PagedBatchWriteTx<'a> {
                 "PagedBatchWriteTx: recurrent sequence cannot commit without recurrent pool geometry".into(),
             ));
         }
-        let mut plan_ts = Vec::new();
-        let mut plan_spans = Vec::new();
-        if self.pool.geom.has_swa() {
-            plan_ts = self.slots.iter().map(|s| s.t).collect();
-            plan_spans = self.slots.iter().map(|s| (s.start_pos, s.t)).collect();
-            self.swa.check_staged(&self.pool.geom, &self.seqs, &plan_ts)?;
-        } else if self.slots.iter().zip(&self.seqs).any(|(plan, seq)| plan.t > 0 && seq.has_swa_rings()) {
-            return Err(Error::Unsupported(
-                "PagedBatchWriteTx: SWA sequence cannot commit without SWA pool geometry".into(),
-            ));
-        }
+        let plan_ts: Vec<usize> = self.slots.iter().map(|s| s.t).collect();
+        let plan_spans: Vec<(usize, usize)> = if self.pool.geom.has_swa() {
+            self.slots.iter().map(|s| (s.start_pos, s.t)).collect()
+        } else {
+            Vec::new()
+        };
+        self.swa.check_staged(&self.pool.geom, &self.seqs, &plan_ts)?;
+        self.irope.check_staged(&self.pool.geom, &self.seqs, &plan_ts)?;
         if let Some(sealed) = &self.pending_sealed {
             let orig = self.pool.sealed.as_ref().ok_or_else(|| Error::Internal("missing committed sealed pool".into()))?;
             for (base, pending) in orig.arrays().zip(sealed.arrays()) {
@@ -451,9 +441,6 @@ impl<'a> PagedBatchWriteTx<'a> {
                     return Err(Error::InvalidArgument(don_err.into()));
                 }
             }
-            for block in blocks {
-                crate::eval(&block.iter().collect::<Vec<_>>())?;
-            }
             let mut refs: Vec<&Array> = Vec::with_capacity(roots.len() + self.pool.layers * 4);
             refs.extend_from_slice(roots);
             for l in 0..self.pool.layers {
@@ -464,9 +451,20 @@ impl<'a> PagedBatchWriteTx<'a> {
                 for st in slot.iter().flatten() { refs.push(&st.conv); refs.push(&st.s); }
             }
             if self.pool.geom.has_swa() {
+                for block in blocks {
+                    let b_refs: Vec<&Array> = block.iter().collect();
+                    crate::eval(&b_refs)?;
+                }
                 self.swa.push_eval_refs(&mut refs);
                 self.swa.eval_with_donation(&mut self.seqs, &plan_spans, &refs)?;
+            } else if self.pool.geom.has_irope() {
+                self.irope.push_eval_refs(&mut refs);
+                self.irope.eval_with_donation(&mut self.seqs, &plan_ts, blocks, &refs)?;
             } else {
+                for block in blocks {
+                    let b_refs: Vec<&Array> = block.iter().collect();
+                    crate::eval(&b_refs)?;
+                }
                 crate::eval(&refs)?;
             }
         } else {
@@ -485,9 +483,8 @@ impl<'a> PagedBatchWriteTx<'a> {
         for ((seq, lin), plan) in self.seqs.iter_mut().zip(self.pending_linear.drain(..)).zip(&self.slots) {
             if plan.t > 0 && lin.is_some() { seq.linear = lin; }
         }
-        if self.pool.geom.has_swa() {
-            self.swa.commit(&mut self.seqs, &plan_ts);
-        }
+        if self.pool.geom.has_swa() { self.swa.commit(&mut self.seqs, &plan_ts); }
+        if self.pool.geom.has_irope() { self.irope.commit(&mut self.seqs, &plan_ts); }
         for (seq, plan) in self.seqs.iter_mut().zip(self.slots.iter_mut()) {
             seq.blocks = std::mem::take(&mut plan.target_blocks);
             seq.len = plan.start_pos + plan.t;
@@ -571,9 +568,10 @@ impl PagedKvPool {
                 ));
             }
             if self.geom.has_swa() && seq.swa.as_ref().is_none_or(|v| v.len() != self.geom.swa_specs.len()) {
-                return Err(Error::InvalidArgument(
-                    "PagedKvPool: SWA sequence missing matching SWA ring slots".into(),
-                ));
+                return Err(Error::InvalidArgument("PagedKvPool: SWA sequence missing matching SWA ring slots".into()));
+            }
+            if self.geom.has_irope() && seq.irope.as_ref().is_none_or(|v| v.len() != self.geom.irope_specs.len()) {
+                return Err(Error::InvalidArgument("PagedKvPool: iRoPE sequence missing matching iRoPE chunk slots".into()));
             }
             let off = seq.len;
             if seq.blocks_for_len(off) > seq.blocks.len() {
@@ -737,10 +735,11 @@ impl PagedKvPool {
         let staged_len = if self.geom.has_recurrent { self.geom.total_layers() } else { 0 };
         let staged_linear = vec![vec![false; staged_len]; seqs.len()];
         let swa = SwaBatchState::new(&self.geom, seqs);
+        let irope = IropeBatchState::new(&self.geom, seqs);
         let seq_refs: Vec<&'a mut PagedSeq> = seqs.iter_mut().map(|s| &mut **s).collect();
         Ok(PagedBatchWriteTx {
             pool: self, seqs: seq_refs, slots, cow_new, new_tail, pending_k, pending_v,
-            pending_sealed, pending_raw, pending_linear, staged_linear, swa,
+            pending_sealed, pending_raw, pending_linear, staged_linear, swa, irope,
             written_layers: vec![false; layers], committed: false,
         })
     }

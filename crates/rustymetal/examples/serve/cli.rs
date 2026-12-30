@@ -97,8 +97,9 @@ advanced / research options:
   --paged-kv                       Block-paged KV scheduler (--attn auto|exact|flash, head_dim <= 512 for flash; dense, tq4, or tq-k8v4;
                                    Gemma 4 non-PLE and Muse-Glimmer text-only are dense-only on global layers (--kv-quant auto -> none;
                                    Muse-Glimmer requires >= 1 global NoPE layer and non-dynamic RoPE) with per-slot SWA rings sized to
-                                   W + prefill_chunk, 64-row aligned, 1024 default when unset). Fast GPU also supports tq-k4v2, tq-k3v2,
-                                   and sealed --kv-sparse-top-k
+                                   W + prefill_chunk, 64-row aligned, 1024 default when unset; Llama 4 GGUF is dense-only on global NoPE layers
+                                   (--kv-quant auto -> none, per-slot open iRoPE chunks <= min(C, ctx), --attn flash refused when C > 0).
+                                   Fast GPU also supports tq-k4v2, tq-k3v2, and sealed --kv-sparse-top-k
   --kv-spill-dir DIR               NVMe spill slab directory for tiered paged sealed KV (requires --paged-kv + sealed KV)
   --kv-gpu-pages N                 GPU-resident sealed page cap per layer >= 1 (requires --paged-kv + sealed KV)
   --kv-spill-kappa N               Target cold page-ins per layer per step >= 1 (default: 2)

@@ -62,17 +62,31 @@ pub fn serve_router_with_listener(
         if !h.cfg.preload {
             continue;
         }
-        let (est, tune) = loader::estimate_model_bytes(&h.cfg, profile_path.as_deref())?;
-        if used.saturating_add(est) > router.memory_budget_bytes {
+        let avail = router.memory_budget_bytes.saturating_sub(used);
+        let plan = loader::estimate_model_bytes_for_router_budget(
+            &h.cfg,
+            profile_path.as_deref(),
+            Some(router.memory_budget_bytes),
+            used,
+            router.host_limit_override(),
+        )?;
+        if used > router.memory_budget_bytes || !plan.fits(avail) {
+            let eff_budget = plan.effective_limit(avail);
             return Err(Error::InvalidArgument(format!(
                 "preload model {:?} ({:.2} GiB) exceeds router memory budget ({:.2} GiB)",
                 h.alias(),
-                est as f64 / (1u64 << 30) as f64,
-                router.memory_budget_bytes as f64 / (1u64 << 30) as f64,
+                plan.total_bytes as f64 / (1u64 << 30) as f64,
+                eff_budget as f64 / (1u64 << 30) as f64,
             )));
         }
         let bundle = loader::load_model_bundle(
-            &h.cfg, tune, router.cfg.api_key.clone(), router.cfg.metrics, router.wake_hook(), router.watcher(),
+            &h.cfg,
+            plan.tune,
+            router.cfg.api_key.clone(),
+            router.cfg.metrics,
+            router.wake_hook(),
+            router.watcher(),
+            plan.load_reserve,
         )?;
         used = used.saturating_add(bundle.memory_bytes);
         initial.push((h.alias().to_string(), bundle));

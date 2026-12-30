@@ -13,7 +13,7 @@ pub mod dispatch_arch;
 pub mod eval_node;
 pub mod format_ops;
 pub(crate) mod gguf_load;
-mod gguf_scan;
+pub(crate) mod gguf_scan;
 pub mod layout;
 mod loader;
 pub mod lookahead;

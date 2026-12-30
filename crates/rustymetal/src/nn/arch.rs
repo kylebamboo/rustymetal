@@ -171,7 +171,7 @@ impl ArchId {
             honors_kv_reserve: !matches!(self, Self::Qwen4 | Self::NemoChonk | Self::DeepSeek41),
             supports_shared_kv_trunk: matches!(self, Self::Standard | Self::MiniCpm5),
             supports_context_shift: matches!(self, Self::Standard | Self::MiniCpm5 | Self::Nanbeige),
-            supports_paged_kv: matches!(self, Self::Standard | Self::MiniCpm5 | Self::Qwen35Hybrid | Self::Lfm2 | Self::Gemma4 | Self::NemotronH | Self::MuseGlimmer),
+            supports_paged_kv: matches!(self, Self::Standard | Self::MiniCpm5 | Self::Llama4 | Self::Qwen35Hybrid | Self::Lfm2 | Self::Gemma4 | Self::NemotronH | Self::MuseGlimmer),
             forces_f32_residual: nh,
         };
         let ffn = FfnAxis {

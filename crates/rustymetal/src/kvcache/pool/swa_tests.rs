@@ -18,6 +18,8 @@ fn make_swa_test_pool(dev: Device) -> Result<PagedKvPool> {
         recurrent_layers: Vec::new(),
         swa_specs: vec![spec],
         layer_to_swa: vec![Some(0), None],
+        irope_specs: Vec::new(),
+        layer_to_irope: vec![None, None],
     };
     Ok(pool)
 }

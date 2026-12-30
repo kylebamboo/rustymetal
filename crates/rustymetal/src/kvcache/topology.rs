@@ -18,8 +18,10 @@ pub enum KvSpanKind {
     RecurrentState,
     /// Stateless feed-forward layer (zero KV rows).
     Stateless,
-    /// Bounded causal sliding-window (or disjoint local chunk) attention of width `W` tokens.
+    /// Bounded causal sliding-window attention of width `W` tokens.
     SlidingWindow(usize),
+    /// Disjoint chunked local iRoPE attention of chunk width `C` tokens (Llama 4).
+    ChunkedIrope(usize),
     /// Unbounded causal full-context global attention.
     FullGlobal,
 }
@@ -64,7 +66,7 @@ impl KvLayerTopology {
     pub const fn bypasses_sparse_routing(self, top_k: usize, sinks: usize, tail: usize) -> bool {
         match self.span {
             KvSpanKind::RecurrentState | KvSpanKind::Stateless => true,
-            KvSpanKind::SlidingWindow(w) => {
+            KvSpanKind::SlidingWindow(w) | KvSpanKind::ChunkedIrope(w) => {
                 (w / SEALED_BLOCK_ROWS) <= top_k.saturating_add(sinks).saturating_add(tail)
             }
             KvSpanKind::FullGlobal => self.has_trained_indexer,
@@ -379,7 +381,7 @@ fn derive_layers(model: &LlamaModel) -> Vec<KvLayerTopology> {
             && l4.config.attn_chunk_size > 0
             && !l4_is_nope
         {
-            KvSpanKind::SlidingWindow(l4.config.attn_chunk_size)
+            KvSpanKind::ChunkedIrope(l4.config.attn_chunk_size)
         } else if let Some(w) = model.config.sliding_window.filter(|&w| w > 0) {
             KvSpanKind::SlidingWindow(w)
         } else {

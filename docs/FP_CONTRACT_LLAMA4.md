@@ -55,6 +55,39 @@ divided by `f64(rope_freqs[j])` before computing `tables_from_inv_freq`.
    `Q[.., r, :] = Q[.., r, :] * temp(p)`.
 3. Standard full causal mask `0 <= j <= p`.
 
+### 1.4 Paged KV (`serve --paged-kv`, `forward_batch_tokens_paged`)
+1. **Admitted modes:** Dense unquantised global KV only (`--kv-quant auto` resolves to dense `None`;
+   explicit quantised/sealed/sparse KV is refused) under `ExecMode::Exact` (CPU & GPU) and
+   `ExecMode::Fast` (GPU). `AttnImpl::Flash` is admitted iff `C_swa == 0` (`C_swa > 0` refuses
+   `AttnImpl::Flash` with `"Llama 4 chunked iRoPE does not support AttnImpl::Flash"`).
+   `Scaling::Dynamic` RoPE and schedules with zero global NoPE layers are refused.
+2. **Matched segmentation for 0-ULP parity:** Exact paged (`Exact` CPU/GPU, and `Flash` when
+   `C_swa == 0`) matches contiguous `LlamaModel::forward` at **0-ULP (`to_bits()`)** under matched
+   per-slot call segmentation (same token spans per call; contiguous `forward` may otherwise split
+   on `cache.forward_chunk()`).
+3. **Global/pooled layers (`PagedKvPool`):** Global NoPE layers (`N_glo = L / S_step`, or all layers
+   when `C_swa == 0`) live in `PagedKvPool`. Single-token slots (`m_s == 1`) attend via
+   `Prim::KvAttentionPaged` (zero masked rows, 0-ULP identical to contiguous Exact). Under
+   `ExecMode::Exact && AttnImpl::Exact`, multi-token slots (`m_s > 1`) write to the staged pool planes
+   and lazily gather `[1, Hkv, need, D]` in `store_dt` before calling `AttnImpl::Exact.attend` with
+   `AttnMask::Causal { offset, window: 0 }`, preserving exact masked-row `+Inf`/`NaN` FMA semantics
+   against contiguous `AttnImpl::Exact` (`C_swa == 0` `Flash` and `ExecMode::Fast` stay on paged
+   kernels).
+4. **Chunked local iRoPE layers (`C_swa > 0`, `PagedSeq::irope`):** Each slot retains only its
+   currently open partial chunk `[chunk_start .. len)` (`<= C_swa` rows, dropping to `None` / `0 B`
+   at `len == 0` and every exact chunk seam `len % C_swa == 0`, with fresh chunks allocated into
+   independent storage). New `K`/`V` are cast to `store_dt` first. Under `ExecMode::Fast` on GPU
+   when Tier T1 Flash is eligible (`use_t1`), `Array::try_fast_flash_attention` consumes `K`/`V`
+   directly in `store_dt` (avoiding widening casts for both `need <= C_swa` and `need > C_swa`).
+   On the `Exact` / non-T1 (`!use_t1`) branch, `need <= C_swa` keeps mixed-store `(Q: act_dt,
+   K/V: store_dt)` operands through `AttnImpl::Exact`, whereas `need > C_swa` widens each piece via
+   `store::widened(&ks, act_dt)` before attending and joins disjoint chunk outputs in query order
+   (matching §1.2 and `llama4.rs:361-386`).
+5. **Per-slot NoPE temperature elision:** In ragged batches, each slot independently computes its
+   `f32` temperature vector and casts once to `act_dt` iff `S_step > 0 && floor_scale > 0 && off + m >= floor_scale`.
+   Slots with `off + m < floor_scale` skip the multiply completely (no `* 1.0`), preserving exact
+   raw bits (including signed zeros) even when sibling slots in the same batch are past the floor.
+
 ---
 
 ## 2. Sigmoid Pre-Input MoE Routing & Ungated Shared Expert

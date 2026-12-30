@@ -19,11 +19,20 @@
 mod attend;
 mod batch;
 pub(crate) mod geom;
+pub(crate) mod geom_llama4;
+pub(crate) mod irope;
 pub(crate) mod swa;
 pub use batch::{PagedBatchWriteTx, SlotQkv};
 pub(crate) use batch::PagedSpillRouteLayer;
 pub use geom::{PagedPoolGeometry, SwaLayerSpec, paged_swa_ring_rows};
-pub(crate) use geom::{ERR_GEMMA4_DENSE_ONLY, ERR_GEMMA4_PLE_OR_KV_SHARING, check_nemotron_h_paged_mode, gdn_recurrent_bytes, shortconv_recurrent_bytes, swa_ring_layer_bytes};
+pub(crate) use geom::{
+    ERR_DYNAMIC_ROPE_MUSE_LLAMA4, ERR_GEMMA4_DENSE_ONLY, ERR_GEMMA4_PLE_OR_KV_SHARING, ERR_LLAMA4_DENSE_ONLY,
+    ERR_LLAMA4_FLASH_IROPE, ERR_LLAMA4_NO_GLOBAL_NOPE, ERR_LOCAL_KV_BUDGET_OVERFLOW, check_llama4_paged_kv_model,
+    check_nemotron_h_paged_mode, gdn_recurrent_bytes, irope_chunk_layer_bytes_checked, irope_effective_rows,
+    llama4_uses_exact_global_gather, llama4_workspace_bytes_checked, shortconv_recurrent_bytes,
+    swa_ring_layer_bytes,
+};
+pub use irope::{IropeChunkSlot, IropeLayerSpec};
 pub use swa::SwaRingSlot;
 
 use super::pool_alloc::lock_alloc;
@@ -312,15 +321,11 @@ impl PagedKvPool {
     }
 
     /// True when this pool carries per-slot bounded dense SWA rings (`Gemma4`).
-    pub fn has_swa_geometry(&self) -> bool {
-        self.geom.has_swa()
-    }
-
-    /// Maximum query/append tokens a single step may pass without exceeding any SWA layer's
-    /// physical ring retention (`ring - window + 1`), or `None` for non-SWA pools.
-    pub fn max_swa_append_tokens(&self) -> Option<usize> {
-        self.geom.max_swa_append_tokens()
-    }
+    pub fn has_swa_geometry(&self) -> bool { self.geom.has_swa() }
+    /// True when this pool carries per-slot disjoint chunked iRoPE storage (`Llama4`).
+    pub fn has_irope_geometry(&self) -> bool { self.geom.has_irope() }
+    /// Maximum query/append tokens a single step may pass without exceeding any SWA layer's ring retention.
+    pub fn max_swa_append_tokens(&self) -> Option<usize> { self.geom.max_swa_append_tokens() }
 
     /// Create a new empty RAII [`PagedSeq`] bound to this pool.
     pub fn new_seq(&self) -> PagedSeq {
@@ -333,6 +338,9 @@ impl PagedKvPool {
         }
         if self.geom.has_swa() {
             seq.swa = Some(self.geom.swa_specs.iter().map(SwaRingSlot::empty).collect());
+        }
+        if self.geom.has_irope() {
+            seq.irope = Some(self.geom.irope_specs.iter().map(IropeChunkSlot::empty).collect());
         }
         seq
     }
@@ -354,33 +362,13 @@ impl PagedKvPool {
         self.sealed.as_ref().map_or(0, SealedPool::owned_bytes)
     }
 
-    pub fn block_size(&self) -> usize {
-        self.block_size
-    }
-
-    pub fn layers(&self) -> usize {
-        self.layers
-    }
-
-    pub fn hkv(&self) -> usize {
-        self.hkv
-    }
-
-    pub fn head_dim(&self) -> usize {
-        self.head_dim
-    }
-
-    pub fn dtype(&self) -> Dtype {
-        self.dtype
-    }
-
-    pub fn device(&self) -> Device {
-        self.device
-    }
-
-    pub fn num_blocks(&self) -> usize {
-        lock_alloc(&self.alloc).capacity()
-    }
+    pub fn block_size(&self) -> usize { self.block_size }
+    pub fn layers(&self) -> usize { self.layers }
+    pub fn hkv(&self) -> usize { self.hkv }
+    pub fn head_dim(&self) -> usize { self.head_dim }
+    pub fn dtype(&self) -> Dtype { self.dtype }
+    pub fn device(&self) -> Device { self.device }
+    pub fn num_blocks(&self) -> usize { lock_alloc(&self.alloc).capacity() }
 
     pub fn num_free(&self) -> usize { lock_alloc(&self.alloc).num_free() }
     pub fn block_generation(&self, block_id: u32) -> u32 { lock_alloc(&self.alloc).generation(block_id) }
@@ -483,6 +471,9 @@ impl PagedKvPool {
             return Err(Error::Unsupported(
                 "paged_kv: SWA pool writes require forward_batch_tokens_paged".into(),
             ));
+        }
+        if t > 0 && (self.geom.has_irope() || seq.has_irope_chunks()) {
+            return Err(Error::Unsupported(irope::ERR_IROPE_BEGIN_APPEND.into()));
         }
         if !Arc::ptr_eq(&seq.alloc, &self.alloc) {
             return Err(Error::InvalidArgument("PagedKvPool: sequence belongs to a different pool".into()));
@@ -739,6 +730,8 @@ impl PagedKvPool {
     }
 }
 
+#[cfg(test)]
+mod irope_tests;
 #[cfg(test)]
 mod swa_tests;
 #[cfg(test)]

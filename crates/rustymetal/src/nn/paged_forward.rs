@@ -3,9 +3,9 @@
 //! Runs `B >= 1` independent sequences (each backed by a [`PagedSeq`] in a shared
 //! [`PagedKvPool`]) through one `[1, M_tot, hidden_size]` projection/MLP pass and one
 //! `crate::eval` via [`PagedBatchWriteTx`]:
-//! - Supports `ArchId::Standard | ArchId::MiniCpm5` with `sliding_window == None`,
-//!   `layer_attn == None`, no recurrent state, no `Llama4`, no steering, no multimodal projector,
-//!   with exact attention or Fast GPU attention (dense or eligible `Tq4` / `TqK8V4`).
+//! - Supports `ArchId::Standard | ArchId::MiniCpm5 | ArchId::Qwen35Hybrid | ArchId::Lfm2 | ArchId::Gemma4 | ArchId::MuseGlimmer | ArchId::Llama4`
+//!   (non-PLE/non-KV-sharing Gemma 4, text-only Muse-Glimmer, and dense-only Llama 4 via dedicated bridges) with no
+//!   steering and no multimodal projector, under exact attention or Fast GPU attention.
 //! - Preserves `q_norm`/`k_norm`, `output_gate`, `attn_temp_scale`, and active LoRA adapters.
 //! - Dense `Exact` matches contiguous `LlamaModel::forward` / `forward_batch_tokens_selected`
 //!   at `0-ULP` (`to_bits()`) on both GPU and CPU; `Tq4`/`TqK8V4` `Exact` is `0-ULP` GPU == CPU.
@@ -106,6 +106,33 @@ impl LlamaModel {
                 self.device
             )));
         }
+        if geom.has_irope() {
+            let p_irope = &pool.geometry().irope_specs;
+            if !pool.has_irope_geometry()
+                || pool.layers() != geom.paged_layers
+                || pool.hkv() != geom.hkv
+                || pool.head_dim() != geom.head_dim
+                || p_irope.len() != geom.irope_specs.len()
+                || p_irope.iter().zip(&geom.irope_specs).any(|(p, m)| {
+                    p.model_layer != m.model_layer
+                        || p.chunk_size != m.chunk_size
+                        || p.hkv != m.hkv
+                        || p.head_dim != m.head_dim
+                })
+                || pool.geometry().layer_to_pool != geom.layer_to_pool
+                || pool.geometry().layer_to_irope != geom.layer_to_irope
+            {
+                return Err(Error::InvalidArgument(
+                    crate::kvcache::pool::irope::ERR_IROPE_WRONG_POOL.into(),
+                ));
+            }
+            return Ok(pool.geometry().clone());
+        }
+        if pool.has_irope_geometry() {
+            return Err(Error::InvalidArgument(
+                crate::kvcache::pool::irope::ERR_IROPE_WRONG_POOL.into(),
+            ));
+        }
         if pool.layers() != geom.paged_layers
             || pool.hkv() != geom.hkv
             || pool.head_dim() != geom.head_dim
@@ -204,6 +231,14 @@ impl LlamaModel {
                 };
                 return crate::muse::paged_forward::forward_batch_tokens_paged_muse(
                     self, mu, &geom, pool, seqs, slot_tokens, all_rows_per_slot,
+                );
+            }
+            ArchId::Llama4 => {
+                let Some(l4) = self.llama4.as_deref() else {
+                    return Err(Error::Internal("Llama4 model missing llama4 extra".into()));
+                };
+                return crate::llama4::forward_batch_tokens_paged_llama4(
+                    self, l4, &geom, pool, seqs, slot_tokens, all_rows_per_slot,
                 );
             }
             _ => {

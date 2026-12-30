@@ -7,8 +7,9 @@
 use super::super::topology::{KvModelTopology, KvPlaneCoupling, KvSpanKind};
 use super::super::tq4::{self, paged_sealed};
 use super::super::{KvCacheConfig, KvQuant};
+use super::irope::IropeLayerSpec;
 use crate::nn::{LlamaModel, Mixer};
-use crate::{Device, Dtype, Error, ExecMode, Result};
+use crate::{AttnImpl, Device, Dtype, Error, ExecMode, Result};
 
 /// Pinned refusal string for non-eligible recurrent architectures (e.g. pure-Mamba Nemotron-H, Qwen4).
 pub(crate) const ERR_RECURRENT_UNSUPPORTED: &str =
@@ -67,6 +68,13 @@ pub(crate) fn check_and_resolve_muse_paged_kv(model: &LlamaModel, cfg: KvCacheCo
     }
 }
 
+pub(crate) use super::geom_llama4::{
+    ERR_LLAMA4_DENSE_ONLY, ERR_LLAMA4_FLASH_IROPE, ERR_LLAMA4_NO_GLOBAL_NOPE,
+    check_llama4_paged_kv_model, irope_chunk_layer_bytes_checked, irope_effective_rows,
+    llama4_uses_exact_global_gather, llama4_workspace_bytes_checked,
+};
+pub(crate) use ERR_MUSE_LLAMA4_DYNAMIC_ROPE as ERR_DYNAMIC_ROPE_MUSE_LLAMA4;
+
 /// Physical rows of a paged-serve per-slot SWA ring: `W + prefill_chunk` rounded up to a
 /// 64-row multiple, defaulting `prefill_chunk` to `1024` when unset or `0` (independent of
 /// contiguous [`crate::kvcache::swa_ring_rows`]'s `1024`-row minimum floor).
@@ -101,6 +109,10 @@ pub struct PagedPoolGeometry {
     pub swa_specs: Vec<SwaLayerSpec>,
     /// Model-layer index -> index into [`Self::swa_specs`], or `None` for non-SWA layers.
     pub layer_to_swa: Vec<Option<usize>>,
+    /// Per-layer disjoint chunked iRoPE specs (`Llama4`).
+    pub irope_specs: Vec<IropeLayerSpec>,
+    /// Model-layer index -> index into [`Self::irope_specs`], or `None` for non-iRoPE layers.
+    pub layer_to_irope: Vec<Option<usize>>,
 }
 
 impl PagedPoolGeometry {
@@ -115,6 +127,8 @@ impl PagedPoolGeometry {
             recurrent_layers: Vec::new(),
             swa_specs: Vec::new(),
             layer_to_swa: vec![None; layers],
+            irope_specs: Vec::new(),
+            layer_to_irope: vec![None; layers],
         }
     }
 
@@ -126,6 +140,11 @@ impl PagedPoolGeometry {
     /// True when this geometry carries per-slot bounded dense SWA rings (`Gemma4`).
     pub fn has_swa(&self) -> bool {
         !self.swa_specs.is_empty()
+    }
+
+    /// True when this geometry carries per-slot disjoint chunked iRoPE storage (`Llama4`).
+    pub fn has_irope(&self) -> bool {
+        !self.irope_specs.is_empty()
     }
 
     /// Maximum query/append tokens a single forward step may pass without exceeding any SWA
@@ -149,8 +168,24 @@ impl PagedPoolGeometry {
         if unsupported_recurrent {
             return Err(Error::Unsupported(ERR_RECURRENT_UNSUPPORTED.into()));
         }
-        if model.llama4.is_some() {
-            return Err(Error::Unsupported("--paged-kv: Llama 4 decoder is not supported in paged serve yet".into()));
+        if let Some(l4) = &model.llama4 {
+            if cfg.quant.is_some() || cfg.dyadic_sparse.is_some() {
+                return Err(Error::Unsupported(ERR_LLAMA4_DENSE_ONLY.into()));
+            }
+            if l4.config.attn_chunk_size > 0 && model.attn_impl == AttnImpl::Flash {
+                return Err(Error::Unsupported(ERR_LLAMA4_FLASH_IROPE.into()));
+            }
+            if matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. }) {
+                return Err(Error::Unsupported(ERR_DYNAMIC_ROPE_MUSE_LLAMA4.into()));
+            }
+            if cfg.window.is_some() || cfg.sinks > 0 || model.config.sliding_window.is_some() {
+                return Err(Error::Unsupported("paged_kv: only full-mode non-quantised KV is supported".into()));
+            }
+            if l4.config.attn_chunk_size > 0
+                && (l4.config.no_rope_layer_step == 0 || model.layers.len() < l4.config.no_rope_layer_step)
+            {
+                return Err(Error::Unsupported(ERR_LLAMA4_NO_GLOBAL_NOPE.into()));
+            }
         }
         if let Some(g4) = &model.gemma4 {
             if g4.config.has_ple_or_kv_sharing() {
@@ -211,9 +246,11 @@ impl PagedPoolGeometry {
         let topo = KvModelTopology::from_model(model);
         let mut layer_to_pool = Vec::with_capacity(topo.layers.len());
         let mut layer_to_swa = Vec::with_capacity(topo.layers.len());
+        let mut layer_to_irope = Vec::with_capacity(topo.layers.len());
         let mut paged_layers = 0usize;
         let (mut hkv, mut head_dim) = (None, None);
         let mut swa_specs = Vec::new();
+        let mut irope_specs = Vec::new();
         for (idx, l) in topo.layers.iter().enumerate() {
             match l.span {
                 KvSpanKind::FullGlobal => {
@@ -230,11 +267,13 @@ impl PagedPoolGeometry {
                     head_dim = Some(l.head_dim);
                     layer_to_pool.push(Some(paged_layers));
                     layer_to_swa.push(None);
+                    layer_to_irope.push(None);
                     paged_layers += 1;
                 }
                 KvSpanKind::RecurrentState | KvSpanKind::Stateless => {
                     layer_to_pool.push(None);
                     layer_to_swa.push(None);
+                    layer_to_irope.push(None);
                 }
                 KvSpanKind::SlidingWindow(window) => {
                     if !(is_gemma4 || is_muse) {
@@ -247,6 +286,19 @@ impl PagedPoolGeometry {
                     layer_to_swa.push(Some(swa_specs.len()));
                     swa_specs.push(SwaLayerSpec { model_layer: idx, window, ring, hkv: l.h_kv, head_dim: l.head_dim });
                     layer_to_pool.push(None);
+                    layer_to_irope.push(None);
+                }
+                KvSpanKind::ChunkedIrope(chunk_size) => {
+                    if model.llama4.is_none() {
+                        return Err(Error::Unsupported("paged_kv: only full-mode non-quantised KV is supported".into()));
+                    }
+                    if u32::try_from(chunk_size).is_err() {
+                        return Err(Error::Unsupported("iRoPE chunk exceeds 2^32-1 rows".into()));
+                    }
+                    layer_to_irope.push(Some(irope_specs.len()));
+                    irope_specs.push(IropeLayerSpec { model_layer: idx, chunk_size, hkv: l.h_kv, head_dim: l.head_dim });
+                    layer_to_pool.push(None);
+                    layer_to_swa.push(None);
                 }
             }
         }
@@ -264,6 +316,8 @@ impl PagedPoolGeometry {
         if paged_layers == 0 {
             let msg = if is_muse {
                 ERR_MUSE_NO_GLOBAL_NOPE
+            } else if model.llama4.is_some() {
+                ERR_LLAMA4_NO_GLOBAL_NOPE
             } else if is_gemma4 {
                 "paged_kv: only full-mode non-quantised KV is supported"
             } else {
@@ -285,6 +339,8 @@ impl PagedPoolGeometry {
             recurrent_layers,
             swa_specs,
             layer_to_swa,
+            irope_specs,
+            layer_to_irope,
         })
     }
 
@@ -364,6 +420,74 @@ impl PagedPoolGeometry {
                 let l = &g4.layers[i];
                 acc.saturating_add(swa_ring_layer_bytes(1, l.num_kv_heads, ring, l.head_dim, dt))
             })
+    }
+
+    /// Stored per-slot disjoint chunked iRoPE open-chunk bytes for `model` (`0` for non-Llama 4
+    /// or `attn_chunk_size == 0`), uncapped (full `C` rows). Counts
+    /// `sum_local(2 * bucket(hkv * C * head_dim * store_dt.size()))` with checked arithmetic
+    /// (returns `usize::MAX` on overflow).
+    pub fn irope_slot_bytes(model: &LlamaModel, kv: &KvCacheConfig) -> usize {
+        Self::irope_slot_bytes_for_ctx(model, kv, None)
+    }
+
+    /// Stored per-slot disjoint chunked iRoPE open-chunk bytes for `model`, capped at the
+    /// effective context capacity `irope_rows_at(ctx.min(C), C)` when `ctx_size` is `Some(n > 0)`.
+    pub fn irope_slot_bytes_for_ctx(
+        model: &LlamaModel,
+        kv: &KvCacheConfig,
+        ctx_size: Option<usize>,
+    ) -> usize {
+        let Some(l4) = &model.llama4 else {
+            return 0;
+        };
+        let eff_c = irope_effective_rows(l4.config.attn_chunk_size, ctx_size);
+        if eff_c == 0 {
+            return 0;
+        }
+        let n_layers = model.layers.len();
+        let step = l4.config.no_rope_layer_step;
+        let n_glo = n_layers.checked_div(step).unwrap_or(0);
+        let n_irope = n_layers.saturating_sub(n_glo);
+        let store_dt = kv.store_dt(model.activation_dtype());
+        irope_chunk_layer_bytes_checked(n_irope, model.config.num_kv_heads, eff_c, model.config.head_dim, store_dt)
+            .unwrap_or(usize::MAX)
+    }
+
+    /// One-time Llama 4 iRoPE widening + active Exact attention scratch + multi-slot Exact global
+    /// gather workspace bytes (`0` for non-Llama 4), matching `serve/paged/estimate_llama4.rs`.
+    pub(crate) fn llama4_local_scratch_bytes_for_ctx(
+        model: &LlamaModel,
+        kv: &KvCacheConfig,
+        slots: usize,
+        ctx_size: Option<usize>,
+    ) -> usize {
+        let Some(l4) = &model.llama4 else {
+            return 0;
+        };
+        let c = l4.config.attn_chunk_size;
+        let act_dt = model.activation_dtype();
+        let store_dt = kv.store_dt(act_dt);
+        let n_layers = model.layers.len();
+        let n_glo = if c == 0 {
+            n_layers
+        } else {
+            n_layers.checked_div(l4.config.no_rope_layer_step).unwrap_or(0)
+        };
+        let exact_global_gather = llama4_uses_exact_global_gather(model.exec_mode, Some(model.attn_impl));
+        llama4_workspace_bytes_checked(
+            n_glo,
+            model.config.num_heads,
+            model.config.num_kv_heads,
+            c,
+            model.config.head_dim,
+            slots,
+            kv.prefill_chunk,
+            act_dt,
+            store_dt,
+            ctx_size,
+            exact_global_gather,
+        )
+        .unwrap_or(usize::MAX)
     }
 }
 

@@ -80,6 +80,8 @@ pub struct RouterConfig {
     /// Optional per-chunk prefill wall-clock budget in milliseconds, applied only while a sibling
     /// router model has decode work (`None` = off, the default).
     pub prefill_time_budget_ms: Option<u64>,
+    #[cfg(test)]
+    pub(crate) host_limit_override: Option<u64>,
 }
 
 impl Default for RouterConfig {
@@ -94,6 +96,8 @@ impl Default for RouterConfig {
             auto_load: false,
             single_model_compat: false,
             prefill_time_budget_ms: None,
+            #[cfg(test)]
+            host_limit_override: None,
         }
     }
 }
@@ -440,6 +444,17 @@ impl Router {
         }
     }
 
+    pub(crate) fn host_limit_override(&self) -> Option<u64> {
+        #[cfg(test)]
+        {
+            self.cfg.host_limit_override
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
     /// Explicitly load `alias` into memory, enforcing `memory_budget_bytes` with LRU eviction of
     /// unpinned models and refusing any load that cannot fit before allocating weights.
     pub fn load_model(self: &Arc<Self>, alias: &str) -> std::result::Result<u64, (u16, &'static str, String)> {
@@ -470,84 +485,157 @@ impl Router {
             ModelState::Unloaded => {}
         }
 
-        // 1. Pre-load header-only memory estimation (never maps/allocates weights).
+        // 1. Pre-load header-only memory estimation against currently available headroom
+        //    (never maps/allocates weights); evict unpinned LRU models only when needed,
+        //    re-planning against the exact post-eviction headroom so admission and allocation
+        //    share the same per-model cap.
         let profile_path = crate::preflight::autotune::default_tune_profile_path();
-        let (needed, tune) = super::loader::estimate_model_bytes(&target.cfg, profile_path.as_deref())
-            .map_err(|e| (400u16, "invalid_request_error", format!("estimate model {alias:?}: {e}")))?;
-        if needed > self.memory_budget_bytes {
-            return Err((
-                507,
-                "insufficient_memory",
-                format!(
-                    "model {alias:?} requires {:.2} GiB, exceeding router memory budget {:.2} GiB",
-                    needed as f64 / (1u64 << 30) as f64,
-                    self.memory_budget_bytes as f64 / (1u64 << 30) as f64,
-                ),
-            ));
-        }
-
-        // 2. Check if eviction of unpinned LRU models is required and sufficient.
-        let mut used = self.memory_used_bytes();
-        if used.saturating_add(needed) > self.memory_budget_bytes {
-            let mut candidates: Vec<Arc<ModelHandle>> = self
-                .handles()
-                .into_iter()
-                .filter(|h| {
-                    // An in-memory model (no path) could never be loaded again: never evict it.
-                    h.alias() != alias
-                        && !h.cfg.pinned
-                        && h.cfg.path.is_some()
-                        && matches!(h.state(), ModelState::Ready)
-                })
-                .collect();
-            // Prefer idle models first, then least recently active.
-            candidates.sort_by_key(|h| {
-                let busy = h
-                    .loaded()
-                    .is_some_and(|lh| lh.sched.slot_snapshots().iter().any(|s| s.is_processing));
-                (busy, h.last_active_ms())
-            });
-            let mut to_evict = Vec::new();
-            let mut projected = used;
-            for cand in candidates {
-                if projected.saturating_add(needed) <= self.memory_budget_bytes {
-                    break;
-                }
-                projected = projected.saturating_sub(cand.reserved_bytes());
-                to_evict.push(cand);
+        let map_est_err = |e: crate::Error| -> (u16, &'static str, String) {
+            let msg = e.to_string();
+            if msg.contains("offload: insufficient memory budget") {
+                (507u16, "insufficient_memory", format!("model {alias:?}: {msg}"))
+            } else {
+                (400u16, "invalid_request_error", format!("estimate model {alias:?}: {msg}"))
             }
-            if projected.saturating_add(needed) > self.memory_budget_bytes {
+        };
+        let mut used = self.memory_used_bytes();
+        let avail = self.memory_budget_bytes.saturating_sub(used);
+        let host_override = self.host_limit_override();
+        let plan = match super::loader::estimate_model_bytes_for_router_budget(
+            &target.cfg,
+            profile_path.as_deref(),
+            Some(self.memory_budget_bytes),
+            used,
+            host_override,
+        ) {
+            Ok(plan) if used <= self.memory_budget_bytes && plan.fits(avail) => plan,
+            Ok(plan) if used == 0 => {
+                let eff_budget = plan.effective_limit(avail);
                 return Err((
                     507,
                     "insufficient_memory",
                     format!(
-                        "cannot fit model {alias:?} ({:.2} GiB) within budget {:.2} GiB even after evicting all unpinned models",
-                        needed as f64 / (1u64 << 30) as f64,
-                        self.memory_budget_bytes as f64 / (1u64 << 30) as f64,
+                        "model {alias:?} requires {:.2} GiB, exceeding router memory budget {:.2} GiB",
+                        plan.total_bytes as f64 / (1u64 << 30) as f64,
+                        eff_budget as f64 / (1u64 << 30) as f64,
                     ),
                 ));
             }
-            for victim in to_evict {
-                self.unload_model_inner(&victim, DrainReason::Evict)?;
+            Err(e) if used == 0 => return Err(map_est_err(e)),
+            _ => {
+                // Verify the model can fit within the effective full budget before evicting anything.
+                let full_plan = super::loader::estimate_model_bytes_for_router_budget(
+                    &target.cfg,
+                    profile_path.as_deref(),
+                    Some(self.memory_budget_bytes),
+                    0,
+                    host_override,
+                )
+                .map_err(map_est_err)?;
+                if !full_plan.fits(self.memory_budget_bytes) {
+                    let eff_budget = full_plan.effective_limit(self.memory_budget_bytes);
+                    return Err((
+                        507,
+                        "insufficient_memory",
+                        format!(
+                            "model {alias:?} requires {:.2} GiB, exceeding router memory budget {:.2} GiB",
+                            full_plan.total_bytes as f64 / (1u64 << 30) as f64,
+                            eff_budget as f64 / (1u64 << 30) as f64,
+                        ),
+                    ));
+                }
+                let mut candidates: Vec<Arc<ModelHandle>> = self
+                    .handles()
+                    .into_iter()
+                    .filter(|h| {
+                        // An in-memory model (no path) could never be loaded again: never evict it.
+                        h.alias() != alias
+                            && !h.cfg.pinned
+                            && h.cfg.path.is_some()
+                            && matches!(h.state(), ModelState::Ready)
+                    })
+                    .collect();
+                // Prefer idle models first, then least recently active.
+                candidates.sort_by_key(|h| {
+                    let busy = h
+                        .loaded()
+                        .is_some_and(|lh| lh.sched.slot_snapshots().iter().any(|s| s.is_processing));
+                    (busy, h.last_active_ms())
+                });
+                let mut to_evict = Vec::new();
+                let mut projected = used;
+                let mut planned: Option<(u64, super::loader::RouterAdmissionPlan)> = None;
+                for cand in candidates {
+                    projected = projected.saturating_sub(cand.reserved_bytes());
+                    to_evict.push(cand);
+                    let post_avail = self.memory_budget_bytes.saturating_sub(projected);
+                    if let Ok(cand_plan) = super::loader::estimate_model_bytes_for_router_budget(
+                        &target.cfg,
+                        profile_path.as_deref(),
+                        Some(self.memory_budget_bytes),
+                        projected,
+                        host_override,
+                    ) && projected <= self.memory_budget_bytes
+                        && cand_plan.fits(post_avail)
+                    {
+                        planned = Some((projected, cand_plan));
+                        break;
+                    }
+                }
+                let Some((expected_used, mut final_plan)) = planned else {
+                    let eff_budget = full_plan.effective_limit(self.memory_budget_bytes);
+                    return Err((
+                        507,
+                        "insufficient_memory",
+                        format!(
+                            "cannot fit model {alias:?} ({:.2} GiB) within budget {:.2} GiB even after evicting all unpinned models",
+                            full_plan.total_bytes as f64 / (1u64 << 30) as f64,
+                            eff_budget as f64 / (1u64 << 30) as f64,
+                        ),
+                    ));
+                };
+                for victim in to_evict {
+                    self.unload_model_inner(&victim, DrainReason::Evict)?;
+                }
+                used = self.memory_used_bytes();
+                let post_avail = self.memory_budget_bytes.saturating_sub(used);
+                if used != expected_used && final_plan.load_reserve.is_some() {
+                    let pinned_tune = final_plan.tune;
+                    final_plan = super::loader::estimate_model_bytes_for_router_budget(
+                        &target.cfg,
+                        profile_path.as_deref(),
+                        Some(self.memory_budget_bytes),
+                        used,
+                        host_override,
+                    )
+                    .map_err(map_est_err)?;
+                    final_plan.tune = pinned_tune;
+                }
+                if used > self.memory_budget_bytes || !final_plan.fits(post_avail) {
+                    return Err((
+                        507,
+                        "insufficient_memory",
+                        format!("insufficient memory after eviction for model {alias:?}"),
+                    ));
+                }
+                final_plan
             }
-            used = self.memory_used_bytes();
-            if used.saturating_add(needed) > self.memory_budget_bytes {
-                return Err((
-                    507,
-                    "insufficient_memory",
-                    format!("insufficient memory after eviction for model {alias:?}"),
-                ));
-            }
-        }
+        };
 
         // 3. Reserve budget and transition Unloaded -> Loading.
-        let ticket = target.begin_loading(needed);
+        let ticket = target.begin_loading(plan.total_bytes);
         drop(_guard);
 
         // 4. Load model off the GPU coordinator thread, then hand off for EngineState attachment.
         let wake = self.wake_hook();
         let bundle = match super::loader::load_model_bundle(
-            &target.cfg, tune, self.cfg.api_key.clone(), self.cfg.metrics, wake, self.watcher(),
+            &target.cfg,
+            plan.tune,
+            self.cfg.api_key.clone(),
+            self.cfg.metrics,
+            wake,
+            self.watcher(),
+            plan.load_reserve,
         ) {
             Ok(b) => b,
             Err(e) => {

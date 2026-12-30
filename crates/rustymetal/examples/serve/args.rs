@@ -249,6 +249,7 @@ pub(super) fn load_single_model(
     f32_residual: bool,
     skip_mtp: bool,
     offload: &rustymetal::offload::OffloadOptions,
+    paged_reserve: Option<rustymetal::serve::admission::PagedLoadReserve>,
     extra_fds: u64,
     est_core_fds: u64,
 ) -> rustymetal::Result<(rustymetal::tokenizer::Tokenizer, rustymetal::nn::LlamaModel, u64)> {
@@ -258,9 +259,11 @@ pub(super) fn load_single_model(
         let gguf_fds = (g.shard_paths().count() as u64).max(1).saturating_add(extra_fds);
         Ok((
             rustymetal::tokenizer::Tokenizer::from_gguf(&g)?,
-            g.load_model_with_offload(
+            g.load_model_with_offload_and_kv_reserve(
                 rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp },
                 offload,
+                paged_reserve.map(|r| r.kv_bytes),
+                paged_reserve.and_then(|r| r.budget_bytes),
             )?,
             gguf_fds,
         ))
@@ -317,12 +320,13 @@ pub(super) fn apply_low_mem_defaults(
 
 #[allow(clippy::too_many_arguments)]
 pub fn validate_path_paged_kv_cli(
-    path: &std::path::Path, cfg: &mut rustymetal::serve::ServeConfig, mode: rustymetal::ExecMode,
-    explicit_attn: Option<rustymetal::AttnImpl>, f32_residual: bool,
-    has_draft: bool, low_mem: bool, has_mmproj: bool,
+    path: &std::path::Path, cfg: &mut rustymetal::serve::ServeConfig,
+    attn: Option<rustymetal::AttnImpl>, mode: rustymetal::ExecMode,
+    f32_residual: bool, has_draft: bool, low_mem: bool, has_mmproj: bool,
 ) {
     let result = rustymetal::serve::paged::validate_and_resolve_path_paged_kv_gemma4(path, cfg)
-        .and_then(|_| rustymetal::serve::paged::validate_and_resolve_path_paged_kv_muse(path, cfg, explicit_attn, f32_residual))
+        .and_then(|_| rustymetal::serve::paged::validate_and_resolve_path_paged_kv_muse(path, cfg, attn, f32_residual))
+        .and_then(|_| rustymetal::serve::paged::validate_and_resolve_path_paged_kv_llama4(path, cfg, mode, attn, f32_residual))
         .and_then(|_| rustymetal::serve::paged::validate_path_paged_kv_nemotron_h(path, cfg, mode, has_draft, low_mem, has_mmproj));
     match result {
         Ok(()) => {}
@@ -347,9 +351,9 @@ pub fn validate_paged_kv_startup_cli(
     model_opt: Option<&str>,
     multi_models: &[String],
     attn: Option<rustymetal::AttnImpl>,
-    f32_residual: bool,
     cpu: bool,
     exact_t2: bool,
+    f32_residual: bool,
     has_draft: bool,
     low_mem: bool,
     has_mmproj: bool,
@@ -358,9 +362,7 @@ pub fn validate_paged_kv_startup_cli(
     let mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
     if multi_models.is_empty() {
         if let Some(m) = model_opt {
-            validate_path_paged_kv_cli(
-                std::path::Path::new(m), cfg, mode, attn, f32_residual, has_draft, low_mem, has_mmproj,
-            );
+            validate_path_paged_kv_cli(std::path::Path::new(m), cfg, attn, mode, f32_residual, has_draft, low_mem, has_mmproj);
         }
         super::cli::validate_paged_kv_cli(cfg, attn, cpu, exact_t2, has_draft, low_mem, has_mmproj);
         super::cli::validate_kv_flags(cfg, tq4_protect_explicit, cpu || exact_t2);
@@ -369,7 +371,7 @@ pub fn validate_paged_kv_startup_cli(
             let (_, path_str, model_mmproj) = rustymetal::serve::parse_model_spec(spec);
             let mut probe = cfg.clone();
             validate_path_paged_kv_cli(
-                std::path::Path::new(&path_str), &mut probe, mode, attn, f32_residual, has_draft, low_mem,
+                std::path::Path::new(&path_str), &mut probe, attn, mode, f32_residual, has_draft, low_mem,
                 has_mmproj || !model_mmproj.is_empty(),
             );
             super::cli::validate_paged_kv_cli(
@@ -397,25 +399,19 @@ pub(super) fn load_router_config_cli(path: &std::path::Path) -> rustymetal::Resu
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn precheck_paged_admission(
+pub fn precheck_paged_admission_cli(
     path: &std::path::Path,
     device: rustymetal::Device,
-    cfg: &rustymetal::serve::ServeConfig,
-    exact_t2: bool,
-    explicit_attn: Option<rustymetal::AttnImpl>,
+    exact: bool,
+    attn: Option<rustymetal::AttnImpl>,
     f32_residual: bool,
+    cfg: &rustymetal::serve::ServeConfig,
     offload: &rustymetal::offload::OffloadOptions,
     slots_auto: bool,
-) -> rustymetal::Result<()> {
-    let exec_mode = if device == rustymetal::Device::Cpu || exact_t2 {
-        rustymetal::ExecMode::Exact
-    } else {
-        rustymetal::ExecMode::Fast
-    };
+) -> rustymetal::Result<Option<rustymetal::serve::admission::PagedLoadReserve>> {
+    let exec_mode = if exact { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
     rustymetal::serve::admission::precheck_nemotron_paged(path, device, cfg, offload, slots_auto)?;
-    if let Err(err) = rustymetal::serve::admission::precheck_muse_paged(
-        path, device, cfg, exec_mode, explicit_attn, f32_residual, offload, slots_auto,
-    ) {
+    let exit_on_cli = |err: rustymetal::Error| -> rustymetal::Error {
         match err {
             rustymetal::Error::InvalidArgument(msg)
             | rustymetal::Error::Unsupported(msg)
@@ -423,8 +419,15 @@ pub(super) fn precheck_paged_admission(
                 eprintln!("{msg}");
                 std::process::exit(2);
             }
-            other => return Err(other),
+            other => other,
         }
-    }
-    Ok(())
+    };
+    rustymetal::serve::admission::precheck_muse_paged(
+        path, device, cfg, exec_mode, attn, f32_residual, offload, slots_auto,
+    )
+    .map_err(exit_on_cli)?;
+    rustymetal::serve::admission::precheck_llama4_paged(
+        path, device, exec_mode, attn, f32_residual, cfg, offload, slots_auto,
+    )
+    .map_err(exit_on_cli)
 }

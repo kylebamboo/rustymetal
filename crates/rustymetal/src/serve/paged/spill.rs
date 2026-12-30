@@ -317,7 +317,7 @@ mod tests {
             ..KvCacheConfig::default()
         };
         let spill = crate::serve::spill_arena::KvSpillConfig { gpu_pages: Some(8), ..Default::default() };
-        let mut paged = PagedEngineState::new(&model, cfg, 1, 512, Some(8), None, &spill)?;
+        let mut paged = PagedEngineState::new(&model, cfg, 1, 512, Some(8), None, &spill, None)?;
         assert!(paged.pool.has_sparse_metadata());
         assert!(paged.pool.has_full_sealed_gpu_backing());
         paged.pool.set_full_sealed_gpu_backing_for_test(false);

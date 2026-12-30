@@ -64,6 +64,19 @@ impl Gguf {
     /// Load the decoder honoring both [`GgufLoadOptions`] and [`OffloadOptions`] (`--offload`,
     /// `--ple`/`--shard`/`--engram`, `--mem-budget-mib`, `--moe-cache-mib`).
     pub fn load_model_with_offload(&self, opts: GgufLoadOptions, offload: &OffloadOptions) -> Result<LlamaModel> {
+        self.load_model_with_offload_and_kv_reserve(opts, offload, None, None)
+    }
+
+    /// Like [`Self::load_model_with_offload`], overriding the planner's KV + scratch reservation
+    /// and optional effective memory cap (e.g. standalone/router Llama 4 `--paged-kv` admission).
+    #[doc(hidden)]
+    pub fn load_model_with_offload_and_kv_reserve(
+        &self,
+        opts: GgufLoadOptions,
+        offload: &OffloadOptions,
+        kv_reserve_bytes: Option<u64>,
+        budget_override_bytes: Option<u64>,
+    ) -> Result<LlamaModel> {
         // Hadamard-folded weights (PrismML files: `prism.hadamard.*`) read a rotated input; ignoring the rotation would
         // load a different, broken model
         self.reject_hadamard_folded_weights()?;
@@ -161,6 +174,8 @@ impl Gguf {
             ple_table_bytes,
             has_ple_or_engram,
             arch_kv_override,
+            kv_reserve_bytes,
+            budget_override_bytes,
         )?;
         let planned_rung = resolved.report.rung;
         let free_ram_bytes = resolved.free_ram_bytes;

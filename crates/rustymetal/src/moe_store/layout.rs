@@ -324,6 +324,45 @@ impl ComponentSource {
     }
 }
 
+/// Metadata-only physical MoE layer descriptor (zero `mmap` / zero `PreadFile` handles),
+/// shared between pre-load admission planning and `Gguf` offload store construction.
+#[derive(Debug, Clone)]
+pub(crate) struct MoeLayerMetaDesc {
+    pub phys_layer: u16,
+    pub visit_count_per_forward: u8,
+    pub topology: MoeTopologyKind,
+    pub num_experts: usize,
+    pub top_k: usize,
+    pub components: Vec<ComponentSpec>,
+}
+
+impl MoeLayerMetaDesc {
+    pub fn total_arena_expert_bytes(&self) -> Option<usize> {
+        self.components.iter().try_fold(0_usize, |acc, c| acc.checked_add(c.arena_total_expert_bytes()?))
+    }
+
+    pub fn layer_arena_bytes(&self) -> Option<u64> {
+        (self.num_experts as u64).checked_mul(u64::try_from(self.total_arena_expert_bytes()?).ok()?)
+    }
+
+    pub fn aligned_bank_bytes(&self) -> Option<u64> {
+        self.aligned_bank_bytes_for(self.num_experts)
+    }
+
+    pub fn aligned_bank_bytes_for(&self, num_experts: usize) -> Option<u64> {
+        let mut off = 0_usize;
+        for c in &self.components {
+            off = off.checked_next_multiple_of(METAL_BUFFER_OFFSET_ALIGN)?;
+            off = off.checked_add(num_experts.checked_mul(c.arena_qs_expert_bytes)?)?;
+            if c.arena_meta_expert_bytes > 0 {
+                off = off.checked_next_multiple_of(METAL_BUFFER_OFFSET_ALIGN)?;
+                off = off.checked_add(num_experts.checked_mul(c.arena_meta_expert_bytes)?)?;
+            }
+        }
+        u64::try_from(off).ok()
+    }
+}
+
 #[derive(Clone)]
 pub struct PhysicalMoeLayerDesc {
     pub phys_layer: u16,
@@ -335,6 +374,17 @@ pub struct PhysicalMoeLayerDesc {
 }
 
 impl PhysicalMoeLayerDesc {
+    pub(crate) fn meta_desc(&self) -> MoeLayerMetaDesc {
+        MoeLayerMetaDesc {
+            phys_layer: self.phys_layer,
+            visit_count_per_forward: self.visit_count_per_forward,
+            topology: self.topology,
+            num_experts: self.num_experts,
+            top_k: self.top_k,
+            components: self.components.iter().map(|c| c.spec).collect(),
+        }
+    }
+
     pub fn total_arena_expert_bytes(&self) -> Option<usize> {
         self.components.iter().try_fold(0_usize, |acc, c| acc.checked_add(c.spec.arena_total_expert_bytes()?))
     }

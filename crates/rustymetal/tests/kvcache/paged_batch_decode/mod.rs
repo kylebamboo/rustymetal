@@ -14,6 +14,8 @@ mod paged_gemma4;
 mod paged_hybrid_fixtures;
 mod paged_hybrid_recurrent;
 mod paged_kv_core;
+mod paged_llama4;
+mod paged_llama4_special;
 mod paged_muse;
 mod paged_muse_edge;
 mod paged_nemotron_h;

@@ -222,8 +222,10 @@ pub fn precheck_router_muse_paged_preload(
         let is_muse = m.serve.paged_kv
             && !m.serve.embeddings_only
             && m.path.as_deref().is_some_and(super::paged::is_muse_paged_header);
-        let (est, _) = match super::loader::estimate_model_bytes(m, profile_path.as_deref()) {
-            Ok(v) => v,
+        let est = match super::loader::estimate_model_bytes_for_router_budget(
+            m, profile_path.as_deref(), Some(limit), used, None,
+        ) {
+            Ok(plan) => plan.total_bytes,
             Err(err) if is_muse => return Err(err),
             Err(_) => continue,
         };
@@ -238,4 +240,197 @@ pub fn precheck_router_muse_paged_preload(
         used = total;
     }
     Ok(())
+}
+
+/// Shared KV + effective memory-cap reservation handed from pre-load Llama 4 paged admission
+/// to the GGUF offload planner (`Gguf::load_model_with_offload_and_kv_reserve`).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagedLoadReserve {
+    pub kv_bytes: u64,
+    pub budget_bytes: Option<u64>,
+}
+
+/// Planned Llama 4 GPU/CPU weight + streamed-arena bytes and shared metadata offload plan for
+/// standalone `--paged-kv` admission. Shares the exact metadata-only expert descriptors,
+/// effective memory cap, `plan_auto_offload` rung, `partition_meta_layers*`, and OptA/OptB
+/// staging selection with `moe_store::gguf_load::plan_and_build_gguf_offload`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_llama4_paged_offload(
+    path: &Path,
+    header: &crate::gguf::Header,
+    device: Device,
+    f32_residual: bool,
+    offload: &crate::offload::OffloadOptions,
+    cache: u64,
+    facts: &crate::preflight::Facts,
+    effective_limit: Option<u64>,
+) -> Result<(u64, Option<crate::moe_store::gguf_load::PlannedMoeOffload>)> {
+    use crate::moe_store::gguf_load::plan_gguf_moe_offload_meta;
+    use crate::moe_store::gguf_scan::scan_llama4_header_moe_meta;
+    use crate::moe_store::{PoolHardwareCaps, PrefillStagingMode};
+    use crate::offload::OffloadMode;
+
+    let inventory = ModelByteInventory::from_path(path)?;
+    let mtp_all = inventory.mtp_region.as_ref().map_or(0, |r| r.resident_bytes());
+    let resident_total = inventory.resident_weight_bytes.saturating_sub(mtp_all);
+    let mtp_spine = inventory
+        .mtp_region
+        .as_ref()
+        .filter(|r| r.cycles > 0)
+        .map_or(0, |r| r.resident_bytes());
+    let spine = inventory.spine_resident_bytes().saturating_sub(mtp_spine);
+
+    let metas = scan_llama4_header_moe_meta(path, header, f32_residual)?;
+    if metas.is_empty() {
+        return Ok((resident_total, None));
+    }
+    let total_moe_bytes: u64 = metas.iter().filter_map(|m| m.layer_arena_bytes()).sum();
+    let cast_resident_total = spine.saturating_add(total_moe_bytes);
+
+    if device != Device::Gpu
+        || !matches!(offload.mode, OffloadMode::Auto | OffloadMode::Moe | OffloadMode::Layer)
+    {
+        return Ok((cast_resident_total, None));
+    }
+
+    let mem_probe = crate::preflight::offload_memory(facts);
+    if offload.mode == OffloadMode::Auto
+        && effective_limit.is_none()
+        && offload.mem_budget_mib.is_none()
+        && mem_probe.usable_budget_bytes.is_none()
+    {
+        return Ok((cast_resident_total, None));
+    }
+    let caps = PoolHardwareCaps {
+        max_buffer_length: crate::context().map_or(usize::MAX / 2, |c| c.device.max_buffer_length()),
+        ..PoolHardwareCaps::default()
+    };
+    let planned = plan_gguf_moe_offload_meta(
+        &metas,
+        device,
+        offload,
+        spine,
+        cache,
+        0,
+        0,
+        false,
+        false,
+        &mem_probe,
+        effective_limit,
+        caps,
+    )?;
+    let bytes = match &planned.partition {
+        None => spine.saturating_add(planned.total_moe_bytes),
+        Some(plan) => {
+            let staging_bytes = match plan.prefill_mode {
+                PrefillStagingMode::OptATwoGpuBanks { bank_bytes } => bank_bytes.saturating_mul(3),
+                PrefillStagingMode::OptBOneBankHostBounce { bank_bytes } => bank_bytes.saturating_mul(2),
+            };
+            spine
+                .saturating_add(plan.resident_bytes)
+                .saturating_add(plan.total_pool_bytes.max(staging_bytes))
+        }
+    };
+    Ok((bytes, Some(planned)))
+}
+
+/// Planned Llama 4 GPU/CPU weight + streamed-arena bytes for standalone `--paged-kv` admission.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn llama4_paged_planned_weight_bytes(
+    path: &Path,
+    header: &crate::gguf::Header,
+    device: Device,
+    f32_residual: bool,
+    offload: &crate::offload::OffloadOptions,
+    cache: u64,
+    facts: &crate::preflight::Facts,
+    effective_limit: Option<u64>,
+) -> Result<u64> {
+    Ok(plan_llama4_paged_offload(
+        path,
+        header,
+        device,
+        f32_residual,
+        offload,
+        cache,
+        facts,
+        effective_limit,
+    )?
+    .0)
+}
+
+/// Check the standalone Llama 4 paged working set before opening model weight mappings,
+/// returning `Ok(Some(PagedLoadReserve { kv_bytes, budget_bytes }))` when Llama 4 paged KV is
+/// active so the GGUF offload planner shares the exact same KV reservation and effective cap.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn precheck_llama4_paged(
+    path: &Path,
+    device: Device,
+    exec_mode: crate::ExecMode,
+    attn: Option<crate::AttnImpl>,
+    f32_residual: bool,
+    cfg: &super::ServeConfig,
+    offload: &crate::offload::OffloadOptions,
+    slots_auto: bool,
+) -> Result<Option<PagedLoadReserve>> {
+    if !cfg.paged_kv || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) {
+        return Ok(None);
+    }
+    let Ok(header) = crate::gguf::parse_header_from_file(path) else {
+        return Ok(None);
+    };
+    let arch = header
+        .metadata
+        .iter()
+        .find(|(key, _)| key == "general.architecture")
+        .and_then(|(_, value)| value.as_str());
+    if arch != Some("llama4") {
+        return Ok(None);
+    }
+    let slots = if slots_auto { 1 } else { cfg.slots };
+    let radix_cap = super::profile::effective_radix_cap(cfg.profile);
+    let cache = super::paged::estimate_path_paged_kv_bytes_with_mode(
+        path,
+        cfg.ctx_size,
+        slots,
+        &cfg.kv_config,
+        exec_mode,
+        device,
+        attn,
+        f32_residual,
+        cfg.prefill_chunk,
+        radix_cap,
+    )?
+    .ok_or_else(|| Error::Format("Llama 4 paged KV geometry: cannot estimate paged KV working set".into()))?;
+    let facts = if device == Device::Cpu {
+        crate::preflight::probe_cpu()
+    } else {
+        crate::preflight::probe()
+    };
+    let host_limit = super::slots::usable_memory(facts.physical_memory, facts.effective_wired_limit());
+    let user_limit = offload.mem_budget_mib.map(|mib| mib.saturating_mul(1 << 20));
+    let effective_limit = host_limit.into_iter().chain(user_limit).min();
+    let weights = llama4_paged_planned_weight_bytes(
+        path,
+        &header,
+        device,
+        f32_residual,
+        offload,
+        cache,
+        &facts,
+        effective_limit,
+    )?;
+    let total = weights
+        .checked_add(cache)
+        .ok_or_else(|| Error::Format(crate::kvcache::pool::ERR_LOCAL_KV_BUDGET_OVERFLOW.into()))?;
+    if let Some(limit) = effective_limit
+        && total > limit
+    {
+        return Err(Error::InvalidArgument(format!(
+            "--paged-kv: working set requires {total} bytes, exceeding admission budget {limit} bytes"
+        )));
+    }
+    Ok(Some(PagedLoadReserve { kv_bytes: cache, budget_bytes: effective_limit }))
 }

@@ -221,6 +221,7 @@ fn cli_matrix_help_smoke_categories_and_drift_fixes() {
                 "advanced / research options:",
                 "RUSTYMETAL_API_KEY",
                 "--kv-quant",
+                "Llama 4 GGUF is dense-only on global NoPE layers",
                 "--[no-]context-shift",
                 "--no-mtp",
                 "--model-draft",

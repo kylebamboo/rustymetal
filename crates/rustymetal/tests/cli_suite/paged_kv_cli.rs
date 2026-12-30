@@ -172,7 +172,7 @@ fn cli_matrix_serve_paged_kv_interactions() {
 fn paged_kv_caps_and_model_refusals_and_budget() {
     // Nemotron-H advertises dense Exact paging at the architecture level.
     // Loaded capabilities still reject attention-free Mamba models.
-    assert!(!ArchId::Llama4.base_caps().kv.supports_paged_kv);
+    assert!(ArchId::Llama4.base_caps().kv.supports_paged_kv);
     assert!(ArchId::Standard.base_caps().kv.supports_paged_kv);
     assert!(ArchId::MiniCpm5.base_caps().kv.supports_paged_kv);
     assert!(ArchId::Qwen35Hybrid.base_caps().kv.supports_paged_kv);

@@ -52,9 +52,9 @@ impl LlamaModel {
         caps.ffn.has_moe = experts > 1;
         caps.depth.low_mem_flash &= self.config.head_dim <= crate::flash::MAX_D;
 
-        if self.llama4.as_ref().is_some_and(|l4| l4.config.attn_chunk_size > 0) {
-            caps.kv.supports_kv_window_and_quant = false;
-            caps.kv.supports_paged_kv = false;
+        if let Some(l4) = &self.llama4 {
+            if l4.config.attn_chunk_size > 0 { caps.kv.supports_kv_window_and_quant = false; }
+            caps.kv.supports_paged_kv &= !matches!(self.config.rope_scaling, crate::rope::Scaling::Dynamic { .. }) && (l4.config.attn_chunk_size == 0 || (l4.config.no_rope_layer_step > 0 && self.layers.len() >= l4.config.no_rope_layer_step && self.attn_impl != crate::AttnImpl::Flash));
         }
         if self.muse.as_ref().is_some_and(|mu| mu.config.sliding_window > 0 && mu.config.is_swa.iter().any(|&s| s)) {
             caps.kv.supports_kv_window_and_quant = false;

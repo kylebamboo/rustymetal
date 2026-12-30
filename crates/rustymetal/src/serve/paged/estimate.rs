@@ -4,6 +4,7 @@
 //! layers plus per-slot recurrent (`Qwen3.5`, `LFM2`) and bounded SWA ring (`Gemma4`) storage.
 
 use super::configured_pool_blocks;
+use super::estimate_llama4::{estimate_llama4_gguf_paged_bytes, inspect_llama4_paged_header};
 use crate::gguf::{Header, Value};
 use crate::json::Json;
 use crate::kvcache::pool::{
@@ -13,7 +14,7 @@ use crate::kvcache::pool::{
 use crate::kvcache::tq4::paged_sealed;
 use crate::kvcache::{KV_BLOCK_SIZE, KvCacheConfig, KvQuant, PagedKvPool, paged_swa_ring_rows};
 use crate::nn::{Config, is_gemma4_hf_config};
-use crate::{Device, Dtype, Error, ExecMode, Result};
+use crate::{AttnImpl, Device, Dtype, Error, ExecMode, Result};
 use std::path::Path;
 
 /// Upper bound on GGUF `block_count` before calling allocating `Gguf::model_config()` for
@@ -174,7 +175,12 @@ fn inspect_gemma4_paged_header(path: &Path) -> Option<(bool, bool)> {
 /// so generic `validate_paged_kv_config` accepts it while preserving non-Gemma4 `Auto` refusal.
 #[doc(hidden)]
 pub fn resolve_path_paged_kv_auto(path: &Path, cfg: &mut super::ServeConfig) {
-    if cfg.paged_kv && cfg.kv_config.quant == Some(KvQuant::Auto) && (inspect_gemma4_paged_header(path).is_some() || super::muse::is_muse_paged_header(path)) {
+    if cfg.paged_kv
+        && cfg.kv_config.quant == Some(KvQuant::Auto)
+        && (inspect_gemma4_paged_header(path).is_some()
+            || super::muse::is_muse_paged_header(path)
+            || inspect_llama4_paged_header(path).ok().flatten().is_some())
+    {
         cfg.kv_config.quant = None;
     }
 }
@@ -459,9 +465,9 @@ fn normalize_gemma4_kv(kv_cfg: &KvCacheConfig) -> KvCacheConfig {
 }
 
 /// Checked pre-load bucketed byte estimate for a paged pool from a safetensors directory or GGUF
-/// header (plain reads for Gemma 4, zero weight allocation). Returns `Err(Error::Format)` for
-/// malformed Gemma 4 geometry (so router admission refuses cleanly instead of falling back),
-/// `Ok(None)` when a non-Gemma4 header lacks enough geometry, or `Ok(Some(bytes))`.
+/// header (plain reads for Gemma 4 / Llama 4, zero weight allocation). Returns `Err(Error::Format)`
+/// for malformed Gemma 4 / Llama 4 geometry (so router admission refuses cleanly instead of
+/// falling back), `Ok(None)` when a non-Gemma4 header lacks enough geometry, or `Ok(Some(bytes))`.
 pub(crate) fn estimate_path_paged_kv_bytes_checked(
     path: &Path,
     ctx_size: usize,
@@ -471,6 +477,29 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
     serve_prefill_chunk: usize,
     radix_cap: Option<usize>,
 ) -> Result<Option<u64>> {
+    let (exec_mode, device) = if fast_gpu { (ExecMode::Fast, Device::Gpu) } else { (ExecMode::Exact, Device::Cpu) };
+    estimate_path_paged_kv_bytes_with_mode(
+        path, ctx_size, slots, kv_cfg, exec_mode, device, None, false, serve_prefill_chunk, radix_cap,
+    )
+}
+
+/// Like [`estimate_path_paged_kv_bytes_checked`], passing explicit `(exec_mode, device, explicit_attn, f32_residual)`
+/// so Llama 4 `C == 0` explicit `--attn flash` omits Exact global gather & score workspace and
+/// `--f32-residual` resolves `act_dt = F32` identically across header and loaded ledgers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn estimate_path_paged_kv_bytes_with_mode(
+    path: &Path,
+    ctx_size: usize,
+    slots: usize,
+    kv_cfg: &KvCacheConfig,
+    exec_mode: ExecMode,
+    device: Device,
+    explicit_attn: Option<AttnImpl>,
+    f32_residual: bool,
+    serve_prefill_chunk: usize,
+    radix_cap: Option<usize>,
+) -> Result<Option<u64>> {
+    let fast_gpu = exec_mode == ExecMode::Fast && device == Device::Gpu;
     if path.is_dir()
         && let Ok(bytes) = std::fs::read(path.join("config.json"))
         && let Ok(j) = crate::json::parse_bytes(&bytes)
@@ -516,10 +545,23 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
         return Ok(Some(estimate_pool_bytes(n_glo, hkv_glo, hd_glo, dt, swa_per_slot, ctx_size, slots, &g4_kv, fast_gpu, radix_cap)));
     }
     if arch == Some("muse-glimmer") {
-        let exec_mode = if fast_gpu { ExecMode::Fast } else { ExecMode::Exact };
         return super::muse::estimate_muse_header_paged_bytes(
-            &h, path, ctx_size, slots, kv_cfg, false, exec_mode, None, serve_prefill_chunk, radix_cap,
+            &h, path, ctx_size, slots, kv_cfg, f32_residual, exec_mode, explicit_attn, serve_prefill_chunk, radix_cap,
         );
+    }
+    if arch == Some("llama4") {
+        return Ok(Some(estimate_llama4_gguf_paged_bytes(
+            &h,
+            path,
+            ctx_size,
+            slots,
+            kv_cfg,
+            exec_mode,
+            explicit_attn,
+            f32_residual,
+            serve_prefill_chunk,
+            radix_cap,
+        )?));
     }
     if let Some(arch @ ("nemotron_h" | "nemotron_h_moe")) = arch {
         crate::gguf::validate_primary_header(path, &h)?;

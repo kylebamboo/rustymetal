@@ -93,6 +93,15 @@ fn resolve_kv_impl(
     paged_kv: bool,
 ) -> Result<(KvCacheConfig, Option<String>)> {
     if paged_kv {
+        if model.llama4.is_some() {
+            crate::kvcache::pool::check_llama4_paged_kv_model(model, &cfg)?;
+            let resolved = if cfg.quant == Some(KvQuant::Auto) {
+                KvCacheConfig { quant: None, ..cfg }
+            } else {
+                cfg
+            };
+            return Ok((resolved, None));
+        }
         if let Some(g4) = &model.gemma4
             && g4.config.has_ple_or_kv_sharing()
         {

@@ -352,20 +352,22 @@ fn paged_forward_tq4_exact_parity() -> Result<()> {
     model.llama4 = Some(Box::new(Llama4Extra {
         config: Llama4Config {
             no_rope_layer_step: 4,
-            attn_chunk_size: 0,
+            attn_chunk_size: 4,
             use_qk_norm: false,
             attn_temp_floor_scale: 8192,
             attn_temp_scale: 0.1,
         },
         rope_freqs: None,
     }));
+    // 3-layer model with step=4 and C=4 has zero global NoPE layers -> refused on dense config.
     match PagedKvPool::check_eligible(&model, &KvCacheConfig::default()) {
-        Err(Error::Unsupported(m)) => assert_eq!(m, "--paged-kv: Llama 4 decoder is not supported in paged serve yet"),
-        other => panic!("expected Llama4 check_eligible refusal, got {other:?}"),
+        Err(Error::Unsupported(m)) => assert_eq!(m, "--paged-kv: Llama 4 requires at least one global NoPE layer"),
+        other => panic!("expected Llama4 missing global NoPE refusal, got {other:?}"),
     }
+    // Quantised (`Tq4`) pool is refused on Llama 4 with dense-only diagnostic.
     match model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[5]], &[false]) {
-        Err(Error::Unsupported(m)) => assert_eq!(m, "--paged-kv: Llama 4 decoder is not supported in paged serve yet"),
-        other => panic!("expected Llama4 forward refusal, got {other:?}"),
+        Err(Error::Unsupported(m)) => assert_eq!(m, "--paged-kv: Llama 4 paged KV supports dense unquantised global KV only"),
+        other => panic!("expected Llama4 dense-only forward refusal, got {other:?}"),
     }
     model.llama4 = None;
 

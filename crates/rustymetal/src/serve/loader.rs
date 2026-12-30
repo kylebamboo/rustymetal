@@ -3,7 +3,11 @@
 
 mod admission;
 mod kv_est;
-pub(crate) use admission::estimate_model_bytes;
+#[cfg(test)]
+use admission::{estimate_model_bytes, estimate_model_bytes_for_budget};
+pub(crate) use admission::{
+    RouterAdmissionPlan, RouterPagedLoadReserve, estimate_model_bytes_for_router_budget,
+};
 
 use super::engine::SharedScheduler;
 use super::lora_set::load_bank_entries;
@@ -228,7 +232,7 @@ impl ModelEntryConfig {
         crate::nn::precheck_loop_passes_path(path, p)
     }
 
-    /// Header-only pre-load validation for per-model Gemma 4 and Nemotron-H paged KV.
+    /// Header-only pre-load validation for per-model Gemma 4, Llama 4, and Nemotron-H paged KV.
     #[doc(hidden)]
     pub fn validate_paged_kv_startup(&self) -> Result<()> {
         match self.path.as_deref() {
@@ -240,6 +244,9 @@ impl ModelEntryConfig {
                     .then_some(self.attn_impl);
                 super::paged::validate_path_paged_kv_gemma4(path, &self.serve)?;
                 super::paged::validate_path_paged_kv_muse_with(path, &self.serve, explicit_attn, self.f32_residual)?;
+                super::paged::validate_path_paged_kv_llama4(
+                    path, &self.serve, self.exec_mode, explicit_attn, self.f32_residual,
+                )?;
                 super::paged::validate_path_paged_kv_nemotron_h(
                     path, &self.serve, self.exec_mode, self.draft_path.is_some(), false, !self.mmproj.is_empty(),
                 )
@@ -250,6 +257,7 @@ impl ModelEntryConfig {
 }
 
 /// Load a model + tokenizer (+ optional draft model) from disk and construct its [`LoadedBundle`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_model_bundle(
     cfg: &ModelEntryConfig,
     tune: AppliedServeTuneEntry,
@@ -257,6 +265,7 @@ pub(crate) fn load_model_bundle(
     metrics_enabled: bool,
     wake_hook: Arc<dyn Fn() + Send + Sync>,
     watcher: Option<Arc<DisconnectWatcher>>,
+    load_reserve: Option<RouterPagedLoadReserve>,
 ) -> Result<LoadedBundle> {
     cfg.validate_draft_startup()?;
     cfg.validate_loop_passes_startup()?;
@@ -289,7 +298,18 @@ pub(crate) fn load_model_bundle(
         || cfg.draft_path.is_some()
         || cfg.serve.draft_head.is_some()
         || cfg.serve.fuse_adapter.is_some();
-    let (tok, mut model) = load_one(path, cfg.device, cfg.f32_residual, skip_mtp)?;
+    let (kv_reserve, budget_override, planned_weight_bytes) = if let Some(res) = load_reserve {
+        (Some(res.kv_bytes), res.budget_bytes, Some(res.planned_weight_bytes))
+    } else if cfg.serve.paged_kv
+        && !cfg.serve.embeddings_only
+        && !crate::encoder::is_encoder_path(path)
+    {
+        let kv = admission::estimate_router_paged_kv_bytes(cfg, path)?;
+        (Some(kv), None, None)
+    } else {
+        (None, None, None)
+    };
+    let (tok, mut model) = load_one(path, cfg.device, cfg.f32_residual, skip_mtp, kv_reserve, budget_override)?;
     super::spec_sidecar::attach_mtp_model(&mut model, &cfg.serve)?;
     let mounted_wsp = if let Some(wp) = cfg.wsp_patch.as_deref() {
         super::wsp_mount::apply_or_mount_wsp_patch(&mut model, Some(path), wp, &cfg.wsp_scales, cfg.wsp_allow_routed_experts, has_lora, skip_mtp)?
@@ -334,7 +354,7 @@ pub(crate) fn load_model_bundle(
     let cfg = &resolved;
     let draft = match cfg.draft_path.as_deref() {
         Some(dp) => {
-            let (dtok, mut dm) = load_one(dp, cfg.device, cfg.f32_residual, true)?;
+            let (dtok, mut dm) = load_one(dp, cfg.device, cfg.f32_residual, true, None, None)?;
             let draft_kv = cfg.serve.kv_config.for_draft();
             dm.attn_impl = if model.attn_impl == crate::AttnImpl::Flash
                 && !super::profile::supports_flash_attention(&dm, &draft_kv)
@@ -352,11 +372,18 @@ pub(crate) fn load_model_bundle(
     };
     build_loaded_bundle_with_wsp(
         cfg, model, draft, (tok, mmproj_bytes), mounted_wsp,
-        api_key, metrics_enabled, wake_hook, watcher,
+        api_key, metrics_enabled, wake_hook, watcher, planned_weight_bytes,
     )
 }
 
-fn load_one(path: &Path, device: crate::Device, f32_residual: bool, skip_mtp: bool) -> Result<(Tokenizer, LlamaModel)> {
+fn load_one(
+    path: &Path,
+    device: crate::Device,
+    f32_residual: bool,
+    skip_mtp: bool,
+    kv_reserve_bytes: Option<u64>,
+    budget_override_bytes: Option<u64>,
+) -> Result<(Tokenizer, LlamaModel)> {
     let is_gguf = path
         .extension()
         .and_then(|s| s.to_str())
@@ -365,7 +392,12 @@ fn load_one(path: &Path, device: crate::Device, f32_residual: bool, skip_mtp: bo
         let g = crate::gguf::Gguf::open(path, device)?;
         g.check_arch()?;
         let tok = Tokenizer::from_gguf(&g)?;
-        let m = g.load_model_with(crate::gguf::GgufLoadOptions { f32_residual, skip_mtp })?;
+        let m = g.load_model_with_offload_and_kv_reserve(
+            crate::gguf::GgufLoadOptions { f32_residual, skip_mtp },
+            &crate::offload::OffloadOptions::default(),
+            kv_reserve_bytes,
+            budget_override_bytes,
+        )?;
         Ok((tok, m))
     } else {
         let tok = Tokenizer::from_file(path.join("tokenizer.json"))?;
@@ -431,7 +463,7 @@ pub(crate) fn build_loaded_bundle(
 ) -> Result<LoadedBundle> {
     let mounted = super::wsp_mount::MountedWspPatch { overlay: None, lowrank_tag: None };
     build_loaded_bundle_with_wsp(
-        cfg, model, draft, (tok, mmproj_bytes), mounted, api_key, metrics_enabled, wake_hook, watcher,
+        cfg, model, draft, (tok, mmproj_bytes), mounted, api_key, metrics_enabled, wake_hook, watcher, None,
     )
 }
 
@@ -447,6 +479,7 @@ fn build_loaded_bundle_with_wsp(
     metrics_enabled: bool,
     wake_hook: Arc<dyn Fn() + Send + Sync>,
     watcher: Option<Arc<DisconnectWatcher>>,
+    planned_weight_bytes: Option<u64>,
 ) -> Result<LoadedBundle> {
     cfg.serve.validate()?;
     let mut serve_config = cfg.serve.clone();
@@ -564,7 +597,16 @@ fn build_loaded_bundle_with_wsp(
     let draft_weights = draft.as_ref().map_or(0, LlamaModel::weight_bytes)
         + sidecar.as_deref().map_or(0, crate::mtp::sidecar::SidecarDraftHead::weight_bytes);
     let draft_ring_bytes = sidecar.as_deref().map_or(0, crate::mtp::sidecar::SidecarDraftHead::kv_bytes_per_slot) as u64;
-    let weight_bytes = ((model.weight_bytes() + draft_weights) as u64).saturating_add(vision_bytes);
+    let mtp_weights = match cfg.serve.mtp_model.as_deref() {
+        Some(mp) if planned_weight_bytes.is_some() => estimate_path_weight_bytes(mp)?,
+        _ => 0,
+    };
+    let base_weights = planned_weight_bytes
+        .map(|p| p.saturating_add(mtp_weights))
+        .unwrap_or(model.weight_bytes() as u64);
+    let weight_bytes = base_weights
+        .saturating_add(draft_weights as u64)
+        .saturating_add(vision_bytes);
     if let Some(path) = cfg.path.as_deref() {
         let extra = (draft_weights as u64).saturating_add(draft_ring_bytes.saturating_mul(effective_slots as u64));
         serve_config.resolve_spec_headroom(path, &model, extra);
@@ -635,3 +677,9 @@ fn build_loaded_bundle_with_wsp(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_llama4;
+#[cfg(test)]
+mod tests_llama4_fixtures;
+#[cfg(test)]
+mod tests_llama4_router;

@@ -14,7 +14,9 @@ pub(super) fn check_paged_startup(
     use rustymetal::{kvcache::PagedKvPool, serve::paged};
     let enforce_mem_budget = matches!(
         model.arch_id(),
-        rustymetal::nn::ArchId::NemotronH | rustymetal::nn::ArchId::MuseGlimmer
+        rustymetal::nn::ArchId::NemotronH
+            | rustymetal::nn::ArchId::MuseGlimmer
+            | rustymetal::nn::ArchId::Llama4
     );
     let user_limit = if enforce_mem_budget { mem_budget_mib.map(|mib| mib.saturating_mul(1 << 20)) } else { None };
     let resident_bytes = paged::paged_resident_weight_bytes(model, weight_bytes);

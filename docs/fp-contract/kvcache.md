@@ -1045,16 +1045,30 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
   `all_rows_per_slot[s]` is `true` or `[1, vocab_size]` (last row) when `false`. Eligible for
   `ArchId::Standard | ArchId::MiniCpm5 | ArchId::Qwen35Hybrid | ArchId::Lfm2` (plus dense unquantised
   paged KV on non-PLE, non-KV-sharing `ArchId::Gemma4`, text-only `ArchId::NemotronH` with full-causal
-  NoPE attention, and text-only `ArchId::MuseGlimmer` with at least one global NoPE layer and
-  non-dynamic RoPE) with
-  `sliding_window == None`, `layer_attn == None` (except non-PLE `Gemma4` and `MuseGlimmer`), no Llama 4, no residual steering, and no multimodal
-  projector, under `ExecMode::Exact` (GPU or CPU, `AttnImpl::Exact` or `AttnImpl::Flash` with `D <= 512`)
+  NoPE attention, text-only `ArchId::MuseGlimmer` with at least one global NoPE layer and non-dynamic
+  RoPE, and `ArchId::Llama4` with non-dynamic RoPE and at least one global NoPE layer when `C > 0`) with
+  `sliding_window == None`, `layer_attn == None` (except non-PLE `Gemma4` and `MuseGlimmer`), no residual steering, and no multimodal
+  projector, under `ExecMode::Exact` (GPU or CPU, `AttnImpl::Exact`, or `AttnImpl::Flash` with `D <= 512` and
+  `C == 0` on `Llama4`)
   or `ExecMode::Fast` on GPU (dense, legacy `Tq4` / `TqK8V4`, or sealed `SealedTq4` / `TqK4V2` / `TqK3V2`
-  with optional `dyadic_sparse` across `D ∈ {64, 80, 128, 256, 512}` on non-Gemma4/Nemotron-H/Muse-Glimmer models), preserving `q_norm`/`k_norm`,
+  with optional `dyadic_sparse` across `D ∈ {64, 80, 128, 256, 512}` on non-Gemma4/Nemotron-H/Muse-Glimmer/Llama4 models), preserving `q_norm`/`k_norm`,
   `output_gate`, `attn_temp_scale`, and active LoRA adapters (refused on LFM2 and Nemotron-H). `PagedPoolGeometry`
   (`pool/geom.rs`, derived from `KvModelTopology::from_model`) compacts `PagedKvPool` to `num_attn_layers`
-  (`~75%` fewer pool layers on 3:1 hybrids) or `N_glo` global layers (`~1/6` of layers on 5:1 `Gemma4`, `1/4` on 3:1 `MuseGlimmer`).
+  (`~75%` fewer pool layers on 3:1 hybrids), `N_glo` global layers (`~1/6` of layers on 5:1 `Gemma4`,
+  `1/4` on 3:1 `MuseGlimmer`), or `N_glo = L / no_rope_layer_step` global NoPE layers (`1/4` of layers on
+  3:1 `Llama4`, or all layers when `C == 0`).
   [Hybrid recurrent paging](#hybrid-recurrent-paging) defines the per-sequence state commit and memory accounting.
+  On `Llama4` (`llama4/paged_forward.rs`, `kvcache/pool/irope.rs`; see [FP_CONTRACT_LLAMA4.md §1.4](../FP_CONTRACT_LLAMA4.md#14-paged-kv-serve---paged-kv-forward_batch_tokens_paged)),
+  dense unquantised global KV is admitted under `ExecMode::Exact` (CPU & GPU) and `ExecMode::Fast` (GPU), with
+  `AttnImpl::Flash` allowed iff `C == 0` (refused when `C > 0`). Chunked local iRoPE layers (`C > 0`) hold
+  per-slot open chunks (`PagedSeq::irope`, `<= C` rows, `0 B` at `len % C == 0`) with local mixed-store
+  operands for `need <= C` and on Fast GPU T1 Flash (`use_t1`), and `store::widened` on `Exact` /
+  non-T1 (`!use_t1`) for `need > C`. Under `ExecMode::Exact && AttnImpl::Exact`,
+  single-token (`m_s == 1`) global slots use `Prim::KvAttentionPaged` while multi-token (`m_s > 1`) global
+  slots lazily gather `[1, Hkv, need, D]` in store dtype and call `AttnImpl::Exact.attend` so masked-row
+  `+Inf`/`NaN` FMA semantics match contiguous `LlamaModel::forward` at `0-ULP` under matched per-slot call
+  segmentation; NoPE temperature scaling skips the multiply completely per slot when
+  `off + m < attn_temp_floor_scale`.
   On non-PLE, non-KV-sharing `Gemma4` (`26B-A4B`, `31B`; `gemma4/paged_forward.rs`),
   only the global layers (`D = 512`, `W = 0`, `scale = 1.0`, storing distinct post-RoPE `K` and unit-norm `V`
   for dense `k_eq_v`) are pooled in `PagedKvPool`, while 5:1 sliding-window layers (`D = 256`, `W > 0`)
@@ -1177,8 +1191,14 @@ reuse only (`SlotKv::has_recurrent_state()` delegates to `PagedSeq::has_recurren
 `TruncateStateless`; `PagedSeq::reusable_prefix(n)` returns `n` only for `n == self.len`, else `0`;
 intermediate `truncate`/`fork_prefix` with `0 < n < len` fail closed with
 `"paged_kv: cannot truncate recurrent PagedSeq to intermediate prefix"` /
-`"paged_kv: cannot fork recurrent PagedSeq to intermediate prefix"`). Any Llama 4 model returns
-`"--paged-kv: Llama 4 decoder is not supported in paged serve yet"`. Paged sparse KV refuses dynamic RoPE
+`"paged_kv: cannot fork recurrent PagedSeq to intermediate prefix"`). `Llama4` GGUF models are eligible in
+dense unquantised global KV mode (`--kv-quant auto` resolves to dense `None`; explicit non-dense `--kv-quant`
+and `dyadic_sparse` return `"--paged-kv: Llama 4 paged KV supports dense unquantised global KV only"`;
+chunked `C > 0` with `AttnImpl::Flash` returns `"Llama 4 chunked iRoPE does not support AttnImpl::Flash"`;
+`Scaling::Dynamic` returns `"--paged-kv: dynamic RoPE is not supported for Muse-Glimmer or Llama 4"`;
+schedules with zero global NoPE layers return `"--paged-kv: Llama 4 requires at least one global NoPE layer"`;
+rewinds past the open iRoPE chunk return `"prefix rewind target precedes retained Llama 4 iRoPE chunk"`, and
+non-seam intermediate forks return `"paged_kv: cannot fork Llama 4 chunked iRoPE PagedSeq to non-chunk-boundary intermediate prefix"`). Paged sparse KV refuses dynamic RoPE
 scaling (`"paged sparse KV does not support dynamic RoPE scaling"`, `pool.rs`, `paged_sealed/dyadic_state.rs`).
 Windowed `Tq4` / `TqK8V4` / sealed KV returns `ERR_SWA_WINDOW_SHIFT`. Sealed KV under non-Fast or CPU
 execution returns `ERR_MODE` (`"paged sealed KV requires Fast GPU execution"`). Affine quantisation, unresolved `Auto`,

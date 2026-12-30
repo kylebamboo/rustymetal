@@ -1,6 +1,9 @@
 //! Llama 4 (`general.architecture = "llama4"`, Scout & Maverick) iRoPE decoder forward and
 //! per-frequency RoPE table helper (docs/FP_CONTRACT_LLAMA4.md).
 
+mod paged_forward;
+pub(crate) use paged_forward::forward_batch_tokens_paged_llama4;
+
 use crate::nn::{KvCache, LlamaModel, Mixer, RmsNorm};
 use crate::qwen4::append_kv_4d;
 use crate::steer;
