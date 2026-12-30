@@ -56,30 +56,69 @@ fn infer_zero_tensor_split_count(path: &Path) -> Option<usize> {
 }
 
 /// Upper bound on sibling shard count scanned by bounded header-only preflight inspection.
-const MAX_PRECHECK_SPLIT_SHARDS: usize = 1024;
+pub(crate) const MAX_PRECHECK_SPLIT_SHARDS: usize = 1024;
 
-/// Enumerate sibling shard paths (`2..=split.count`) for a shard-1 GGUF header without opening or
-/// mapping any files. Returns empty for single-file GGUFs, non-shard-1 headers, or invalid counts.
-pub(crate) fn split_sibling_paths(path: &Path, header: &Header) -> Vec<PathBuf> {
+/// Result of bounded header-only split-GGUF sibling discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SplitSiblingsOutcome {
+    /// Complete sibling shard list (`2..=split.count`, empty if single-file or invalid header).
+    Complete(Vec<PathBuf>),
+    /// `split.count` exceeded `max_shards`; `found` contains the bounded prefix so known overlaps
+    /// still report the pinned overlap diagnostic while callers fail closed for unknown identities.
+    Incomplete { found: Vec<PathBuf>, reason: String },
+}
+
+/// Bounded sibling shard enumeration distinguishing a complete sibling list from an over-cap
+/// `split.count` so fail-closed validators never treat truncated discovery as disjoint.
+pub(crate) fn split_sibling_paths_bounded(
+    path: &Path,
+    header: &Header,
+    max_shards: usize,
+) -> SplitSiblingsOutcome {
     if header_usize(header, "split.no").ok().flatten().is_some_and(|n| n > 0) {
-        return Vec::new();
+        return SplitSiblingsOutcome::Complete(Vec::new());
     }
-    let mut split_count = header_usize(header, "split.count").ok().flatten();
+    let mut split_count = match header_usize(header, "split.count") {
+        Ok(v) => v,
+        Err(_) => return SplitSiblingsOutcome::Complete(Vec::new()),
+    };
     if split_count == Some(0) {
-        return Vec::new();
+        return SplitSiblingsOutcome::Complete(Vec::new());
     }
     if split_count.is_none() && header.tensors.is_empty() {
         split_count = infer_zero_tensor_split_count(path);
     }
-    let Some(count) = split_count.filter(|&c| c > 1 && c <= MAX_PRECHECK_SPLIT_SHARDS) else {
-        return Vec::new();
+    let Some(count) = split_count.filter(|&c| c > 1) else {
+        return SplitSiblingsOutcome::Complete(Vec::new());
     };
     let Ok((dir, stem, ext)) = split_shard1_parts(path, count) else {
-        return Vec::new();
+        return SplitSiblingsOutcome::Complete(Vec::new());
     };
-    (1..count)
+    if count > max_shards {
+        let limit = max_shards.max(1);
+        let found = (1..limit)
+            .map(|s| dir.join(format!("{stem}-{:05}-of-{count:05}.{ext}", s + 1)))
+            .collect();
+        return SplitSiblingsOutcome::Incomplete {
+            found,
+            reason: format!(
+                "GGUF split.count ({count}) exceeds {max_shards}-shard pre-load discovery budget"
+            ),
+        };
+    }
+    let found = (1..count)
         .map(|s| dir.join(format!("{stem}-{:05}-of-{count:05}.{ext}", s + 1)))
-        .collect()
+        .collect();
+    SplitSiblingsOutcome::Complete(found)
+}
+
+/// Enumerate sibling shard paths (`2..=split.count`) for a shard-1 GGUF header without opening or
+/// mapping any files. Returns empty for single-file GGUFs, non-shard-1 headers, or invalid counts.
+pub(crate) fn split_sibling_paths(path: &Path, header: &Header) -> Vec<PathBuf> {
+    match split_sibling_paths_bounded(path, header, MAX_PRECHECK_SPLIT_SHARDS) {
+        SplitSiblingsOutcome::Complete(paths) => paths,
+        SplitSiblingsOutcome::Incomplete { .. } => Vec::new(),
+    }
 }
 
 fn open_shard_image(path: &Path, max: usize, header_only: bool) -> Result<(FileImage, Header)> {

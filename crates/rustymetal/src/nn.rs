@@ -33,6 +33,8 @@ mod swa;
 mod weight_bytes;
 mod weights;
 
+pub(crate) use weights::BoundedShardsOutcome;
+
 use crate::json::Json;
 use crate::{Error, Result};
 pub use crate::kvcache::{KvCache, KvCacheConfig};

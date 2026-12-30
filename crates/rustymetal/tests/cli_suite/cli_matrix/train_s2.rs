@@ -9,6 +9,7 @@ use rustymetal::lora::checkpoint::{
 };
 use rustymetal::optim::LrScheduleKind;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 
@@ -20,6 +21,12 @@ fn assert_exit2_exact(args: &[&str], expected_line: &str) {
         format!("{expected_line}\n"),
         "{args:?}: stderr mismatch"
     );
+}
+
+fn assert_exit2_contains(args: &[&str], needle: &str) {
+    let (code, _, err) = run_code(args);
+    assert_eq!(code, Some(2), "{args:?}: expected exit 2, got {code:?}: {err}");
+    assert!(err.contains(needle), "{args:?}: expected {needle:?} in stderr, got: {err:?}");
 }
 
 fn minimal_split_gguf_header(split_count: u32) -> Vec<u8> {
@@ -128,6 +135,28 @@ pub(super) fn run_contract() {
     let ext_opt = work.join("ext_opt.safetensors");
     let hard_opt = work.join("hard_opt.safetensors");
 
+    // Canonical periodic step resume `<old-out>/checkpoints/step-000001` parent fallback sentinels
+    let parent_out = work.join("parent_out");
+    let parent_step = parent_out.join("checkpoints/step-000001");
+    let parent_ref = parent_out.join("ref_nlls_0123456789abcdef.safetensors");
+    let hard_parent_ref = work.join("hard_parent_ref.safetensors");
+    let parent_loop_ref = parent_out.join("loop_depth_ref.json");
+    let hard_parent_loop_ref = work.join("hard_parent_loop_ref.json");
+    let parent_loop_hist = parent_out.join("loop_depth_history.jsonl");
+    let hard_parent_loop_hist = work.join("hard_parent_loop_hist.jsonl");
+    let parent_unrelated = parent_out.join("unrelated.jsonl");
+
+    // Incomplete-discovery fixtures: > 64 MiB index naming non-`model*` shard, > 1024 split GGUF,
+    // and > 256 checkpoint-dir scan exhaustion.
+    let big_idx_snap = work.join("big_idx_snap");
+    let big_part = big_idx_snap.join("part.safetensors");
+    let hard_big_part = work.join("hard_big_part.safetensors");
+    let overcap_gguf_dir = work.join("overcap_gguf");
+    let overcap_g1 = overcap_gguf_dir.join("big-00001-of-01025.gguf");
+    let hard_overcap_g = work.join("hard_overcap_g1025.gguf");
+    let crowded_out = work.join("crowded_ckpts_out");
+    let existing_cap_sentinel = work.join("existing_cap_sentinel.jsonl");
+
     fs::create_dir_all(&out_dir).unwrap();
     fs::create_dir_all(&init_dir).unwrap();
     fs::create_dir_all(&merged_dir).unwrap();
@@ -173,6 +202,34 @@ pub(super) fn run_contract() {
     fs::hard_link(&ext_opt, &hard_opt).unwrap();
     symlink(&ext_opt, resume_dir.join("optimizer_state.safetensors")).unwrap();
 
+    write_synth_resume_state(&parent_step, 2, 6);
+    fs::write(&parent_ref, b"SENTINEL_PARENT_REF").unwrap();
+    fs::hard_link(&parent_ref, &hard_parent_ref).unwrap();
+    fs::write(&parent_loop_ref, b"SENTINEL_PARENT_LOOP_REF").unwrap();
+    fs::hard_link(&parent_loop_ref, &hard_parent_loop_ref).unwrap();
+    fs::write(&parent_loop_hist, b"SENTINEL_PARENT_LOOP_HIST").unwrap();
+    fs::hard_link(&parent_loop_hist, &hard_parent_loop_hist).unwrap();
+
+    fs::create_dir_all(&big_idx_snap).unwrap();
+    fs::write(&big_part, b"SENTINEL_BIG_PART").unwrap();
+    fs::hard_link(&big_part, &hard_big_part).unwrap();
+    {
+        let mut idx_f = fs::File::create(big_idx_snap.join("model.safetensors.index.json")).unwrap();
+        let pad = vec![b' '; 1024 * 1024];
+        idx_f.write_all(br#"{"weight_map":{"w":"part.safetensors"}"#).unwrap();
+        for _ in 0..64 {
+            idx_f.write_all(&pad).unwrap();
+        }
+        idx_f.write_all(b"}\n").unwrap();
+    }
+    fs::create_dir_all(&overcap_gguf_dir).unwrap();
+    fs::write(&overcap_g1, minimal_split_gguf_header(1025)).unwrap();
+    fs::write(&hard_overcap_g, b"SENTINEL_OVERCAP_GGUF").unwrap();
+    for i in 1..=257 {
+        fs::create_dir_all(crowded_out.join(format!("checkpoints/step-{i:06}"))).unwrap();
+    }
+    fs::write(&existing_cap_sentinel, b"SENTINEL_CAP_EXISTING").unwrap();
+
     let out_s = out_dir.to_str().unwrap();
     let data_s = data_file.to_str().unwrap();
     let init_s = init_dir.to_str().unwrap();
@@ -205,6 +262,20 @@ pub(super) fn run_contract() {
     let hard_adapter_s = hard_adapter.to_str().unwrap();
     let ext_opt_s = ext_opt.to_str().unwrap();
     let hard_opt_s = hard_opt.to_str().unwrap();
+    let pstep_s = parent_step.to_str().unwrap();
+    let pref_s = parent_ref.to_str().unwrap();
+    let hpref_s = hard_parent_ref.to_str().unwrap();
+    let plref_s = parent_loop_ref.to_str().unwrap();
+    let hplref_s = hard_parent_loop_ref.to_str().unwrap();
+    let plhist_s = parent_loop_hist.to_str().unwrap();
+    let hplhist_s = hard_parent_loop_hist.to_str().unwrap();
+    let punrel_s = parent_unrelated.to_str().unwrap();
+    let big_idx_s = big_idx_snap.to_str().unwrap();
+    let hbig_part_s = hard_big_part.to_str().unwrap();
+    let overcap_g1_s = overcap_g1.to_str().unwrap();
+    let hovercap_g_s = hard_overcap_g.to_str().unwrap();
+    let crowded_out_s = crowded_out.to_str().unwrap();
+    let cap_sent_s = existing_cap_sentinel.to_str().unwrap();
     let trailing_telem_s = format!("{}/nonexistent_telem/", work.display());
     let trailing_trace_s = format!("{}/nonexistent_trace/", work.display());
 
@@ -468,8 +539,48 @@ pub(super) fn run_contract() {
                     &[cmd, diag_flag, ref_s, "--cache-ref-logprobs", ref_s, "--out", out_s, MISSING],
                     &expected,
                 );
+                // Canonical periodic step resume into different `--out`: parent auto ref cache
+                for target in [pref_s, hpref_s] {
+                    assert_exit2_exact(
+                        &[cmd, diag_flag, target, "--resume", pstep_s, "--out", out_s, MISSING],
+                        &expected,
+                    );
+                }
+            } else {
+                // Canonical periodic step resume into different `--out`: parent loop-depth baseline/history
+                for target in [plref_s, hplref_s, plhist_s, hplhist_s] {
+                    assert_exit2_exact(
+                        &[cmd, diag_flag, target, "--resume", pstep_s, "--out", out_s, MISSING],
+                        &expected,
+                    );
+                }
             }
+
+            // Incomplete discovery (> 64 MiB index naming non-model shard, > 1024 split GGUF,
+            // and > 256 checkpoints scan cap) fails closed on existing alias sentinels.
+            let incomplete_prefix = format!("{cmd}: {diag_flag} cannot verify disjointness from training inputs");
+            assert_exit2_contains(
+                &[cmd, diag_flag, hbig_part_s, "--out", out_s, big_idx_s],
+                &incomplete_prefix,
+            );
+            assert_exit2_contains(
+                &[cmd, diag_flag, hovercap_g_s, "--out", out_s, overcap_g1_s],
+                &incomplete_prefix,
+            );
+            assert_exit2_contains(
+                &[cmd, diag_flag, cap_sent_s, "--out", crowded_out_s, MISSING],
+                &incomplete_prefix,
+            );
         }
+        // Unrelated sibling inside `<old-out>` is NOT falsely reserved on canonical-step resume.
+        let unrel_res = run_code(&[cmd, "--telemetry-jsonl", punrel_s, "--resume", pstep_s, "--out", out_s, MISSING]);
+        assert_ne!(
+            unrel_res.0,
+            Some(2),
+            "{cmd}: unrelated sibling in parent root must not fail pre-load: {}",
+            unrel_res.2
+        );
+        assert!(!parent_unrelated.exists(), "{cmd}: unrelated sibling must not be created pre-load");
         assert!(!yield_file.exists(), "{cmd}: yield file sentinel must not be created");
         assert!(fs::read_dir(&yield_empty_dir).unwrap().next().is_none(), "{cmd}: empty yield dir must stay empty");
         assert_eq!(fs::read(&ext_model).unwrap(), b"SENTINEL_MODEL_SHARD");
@@ -477,6 +588,12 @@ pub(super) fn run_contract() {
         assert_eq!(fs::read(&ext_gguf_s2).unwrap(), b"SENTINEL_GGUF_S2");
         assert_eq!(fs::read(&ext_adapter).unwrap(), b"SENTINEL_ADAPTER");
         assert_eq!(fs::read(&ext_opt).unwrap(), b"SENTINEL_OPTIMIZER");
+        assert_eq!(fs::read(&parent_ref).unwrap(), b"SENTINEL_PARENT_REF");
+        assert_eq!(fs::read(&parent_loop_ref).unwrap(), b"SENTINEL_PARENT_LOOP_REF");
+        assert_eq!(fs::read(&parent_loop_hist).unwrap(), b"SENTINEL_PARENT_LOOP_HIST");
+        assert_eq!(fs::read(&big_part).unwrap(), b"SENTINEL_BIG_PART");
+        assert_eq!(fs::read(&hard_overcap_g).unwrap(), b"SENTINEL_OVERCAP_GGUF");
+        assert_eq!(fs::read(&existing_cap_sentinel).unwrap(), b"SENTINEL_CAP_EXISTING");
 
         // 9. Existing --trace-kernels target, non-regular --telemetry-jsonl targets, and trailing `/`
         if is_metal_host {

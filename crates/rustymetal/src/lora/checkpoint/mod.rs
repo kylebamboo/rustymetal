@@ -11,7 +11,7 @@ pub use fs::{MAX_JSON_BYTES, save_peft_atomic, unlink_stale_sidecars, write_atom
 pub use periodic::{
     CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, LATEST_CHECKPOINT_FORMAT, LATEST_CHECKPOINT_VERSION,
     LatestCheckpoint, PeriodicCheckpointConfig, PeriodicSaveResult, parse_canonical_step_dir,
-    prune_old_checkpoints, read_latest_checkpoint, save_periodic_checkpoint,
+    periodic_parent_root, prune_old_checkpoints, read_latest_checkpoint, save_periodic_checkpoint,
     save_periodic_checkpoint_with_hook, step_dir_name, write_latest_checkpoint,
 };
 pub use schema::{

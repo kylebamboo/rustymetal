@@ -147,7 +147,8 @@ fn lora_train_gpu_trace_kernels_and_yield_finalization() {
     let ms = model.to_str().unwrap();
     let ds = data.to_str().unwrap();
 
-    // 1. Multi-step GPU --trace-kernels --trace-kernels-steps 2..=3 on 4-step run
+    // 1. Multi-step GPU --trace-kernels --trace-kernels-steps 2..=3 on 4-step run (Metal-only;
+    //    non-macOS platforms assert the pinned exit-2 Metal refusal with zero writes).
     let out1 = root.join("out_trace");
     let telem1 = root.join("telem_trace.jsonl");
     let trace1 = root.join("trace_2_3.json");
@@ -158,51 +159,74 @@ fn lora_train_gpu_trace_kernels_and_yield_finalization() {
         "--trace-kernels-steps", "2..=3",
         "--out", out1.to_str().unwrap(), ms,
     ]);
-    assert_eq!(c1, Some(0), "gpu trace failed: {e1}");
-    let tjson = json::parse(&fs::read_to_string(&trace1).unwrap()).unwrap();
-    assert_eq!(tjson.get("format").and_then(Json::as_str), Some("rmx-train-kernel-trace-v1"));
-    let steps = tjson.get("steps").and_then(Json::as_array).unwrap();
-    assert_eq!(steps.len(), 2);
-    assert_eq!(steps[0].get("opt_step").and_then(Json::as_u64), Some(2));
-    assert_eq!(steps[1].get("opt_step").and_then(Json::as_u64), Some(3));
-    assert!(!steps[0].get("kernel_profile").and_then(Json::as_array).unwrap().is_empty());
-    assert!(!steps[0].get("kernel_trace").and_then(Json::as_array).unwrap().is_empty());
+    if cfg!(target_os = "macos") {
+        assert_eq!(c1, Some(0), "gpu trace failed: {e1}");
+        let tjson = json::parse(&fs::read_to_string(&trace1).unwrap()).unwrap();
+        assert_eq!(tjson.get("format").and_then(Json::as_str), Some("rmx-train-kernel-trace-v1"));
+        let steps = tjson.get("steps").and_then(Json::as_array).unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].get("opt_step").and_then(Json::as_u64), Some(2));
+        assert_eq!(steps[1].get("opt_step").and_then(Json::as_u64), Some(3));
+        assert!(!steps[0].get("kernel_profile").and_then(Json::as_array).unwrap().is_empty());
+        assert!(!steps[0].get("kernel_trace").and_then(Json::as_array).unwrap().is_empty());
 
-    let evs1 = parse_jsonl(&telem1);
-    let opt_flags: Vec<(u64, bool)> = evs1
-        .iter()
-        .filter(|e| e.get("event").and_then(Json::as_str) == Some("opt_step"))
-        .map(|e| (
-            e.get("opt_step").and_then(Json::as_u64).unwrap(),
-            e.get("kernel_trace_active").and_then(Json::as_bool).unwrap(),
-        ))
-        .collect();
-    assert_eq!(opt_flags, vec![(1, false), (2, true), (3, true), (4, false)]);
+        let evs1 = parse_jsonl(&telem1);
+        let opt_flags: Vec<(u64, bool)> = evs1
+            .iter()
+            .filter(|e| e.get("event").and_then(Json::as_str) == Some("opt_step"))
+            .map(|e| (
+                e.get("opt_step").and_then(Json::as_u64).unwrap(),
+                e.get("kernel_trace_active").and_then(Json::as_bool).unwrap(),
+            ))
+            .collect();
+        assert_eq!(opt_flags, vec![(1, false), (2, true), (3, true), (4, false)]);
+    } else {
+        assert_eq!(c1, Some(2), "non-Metal trace must fail with exit 2: {e1}");
+        assert_eq!(e1, "lora-train: --trace-kernels requires the Metal GPU backend\n");
+        assert!(!telem1.exists() && !trace1.exists(), "non-Metal refusal must not write files");
+    }
 
-    // 2. Cooperative yield (exit 75) finalizes both JSONL run_end and streaming trace JSON
+    // 2. Cooperative yield (exit 75) finalizes JSONL run_end (and streaming trace JSON on Metal)
     let out_y = root.join("out_yield");
     let telem_y = root.join("telem_yield.jsonl");
     let trace_y = root.join("trace_yield.json");
     let yflag = root.join("yield.now");
     fs::write(&yflag, "1").unwrap();
-    let (cy, _, ey) = run_cmd(&[
-        "lora-train", "--raw", "--skip-preflight", "--data", ds, "--rank", "2", "--alpha", "4", "--steps", "4",
-        "--yield-on-file", yflag.to_str().unwrap(), "--min-hold-secs", "0",
-        "--telemetry-jsonl", telem_y.to_str().unwrap(),
-        "--trace-kernels", trace_y.to_str().unwrap(),
-        "--trace-kernels-steps", "1..=3",
-        "--out", out_y.to_str().unwrap(), ms,
-    ]);
-    assert_eq!(cy, Some(75), "expected exit 75 on yield: {ey}");
-    let evs_y = parse_jsonl(&telem_y);
-    assert_eq!(evs_y.last().unwrap().get("event").and_then(Json::as_str), Some("run_end"));
-    assert_eq!(evs_y.last().unwrap().get("completed_opt_steps").and_then(Json::as_u64), Some(1));
-    assert!(evs_y.iter().any(|e| {
-        e.get("event").and_then(Json::as_str) == Some("checkpoint_write")
-            && e.get("reason").and_then(Json::as_str) == Some("cooperative_yield")
-    }));
-    let ty = json::parse(&fs::read_to_string(&trace_y).unwrap()).unwrap();
-    let ysteps = ty.get("steps").and_then(Json::as_array).unwrap();
-    assert_eq!(ysteps.len(), 1);
-    assert_eq!(ysteps[0].get("opt_step").and_then(Json::as_u64), Some(1));
+    if cfg!(target_os = "macos") {
+        let (cy, _, ey) = run_cmd(&[
+            "lora-train", "--raw", "--skip-preflight", "--data", ds, "--rank", "2", "--alpha", "4", "--steps", "4",
+            "--yield-on-file", yflag.to_str().unwrap(), "--min-hold-secs", "0",
+            "--telemetry-jsonl", telem_y.to_str().unwrap(),
+            "--trace-kernels", trace_y.to_str().unwrap(),
+            "--trace-kernels-steps", "1..=3",
+            "--out", out_y.to_str().unwrap(), ms,
+        ]);
+        assert_eq!(cy, Some(75), "expected exit 75 on yield: {ey}");
+        let evs_y = parse_jsonl(&telem_y);
+        assert_eq!(evs_y.last().unwrap().get("event").and_then(Json::as_str), Some("run_end"));
+        assert_eq!(evs_y.last().unwrap().get("completed_opt_steps").and_then(Json::as_u64), Some(1));
+        assert!(evs_y.iter().any(|e| {
+            e.get("event").and_then(Json::as_str) == Some("checkpoint_write")
+                && e.get("reason").and_then(Json::as_str) == Some("cooperative_yield")
+        }));
+        let ty = json::parse(&fs::read_to_string(&trace_y).unwrap()).unwrap();
+        let ysteps = ty.get("steps").and_then(Json::as_array).unwrap();
+        assert_eq!(ysteps.len(), 1);
+        assert_eq!(ysteps[0].get("opt_step").and_then(Json::as_u64), Some(1));
+    } else {
+        let (cy, _, ey) = run_cmd(&[
+            "lora-train", "--cpu", "--raw", "--skip-preflight", "--data", ds, "--rank", "2", "--alpha", "4", "--steps", "4",
+            "--yield-on-file", yflag.to_str().unwrap(), "--min-hold-secs", "0",
+            "--telemetry-jsonl", telem_y.to_str().unwrap(),
+            "--out", out_y.to_str().unwrap(), ms,
+        ]);
+        assert_eq!(cy, Some(75), "expected exit 75 on CPU yield: {ey}");
+        let evs_y = parse_jsonl(&telem_y);
+        assert_eq!(evs_y.last().unwrap().get("event").and_then(Json::as_str), Some("run_end"));
+        assert_eq!(evs_y.last().unwrap().get("completed_opt_steps").and_then(Json::as_u64), Some(1));
+        assert!(evs_y.iter().any(|e| {
+            e.get("event").and_then(Json::as_str) == Some("checkpoint_write")
+                && e.get("reason").and_then(Json::as_str) == Some("cooperative_yield")
+        }));
+    }
 }

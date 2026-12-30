@@ -133,6 +133,24 @@ pub fn parse_canonical_step_dir(name: &str) -> Option<u64> {
     (step_dir_name(step) == name).then_some(step)
 }
 
+/// If `dir` is a canonical `<root>/checkpoints/step-DDDDDD` periodic snapshot path, return
+/// `<root>` (normalizing an empty relative parent to `"."`). Otherwise return `None`.
+pub fn periodic_parent_root(dir: &Path) -> Option<&Path> {
+    let name = dir.file_name()?.to_str()?;
+    parse_canonical_step_dir(name)?;
+    let parent = dir.parent()?;
+    if parent.file_name().and_then(|n| n.to_str()) == Some(CHECKPOINTS_DIR) {
+        let root = parent.parent()?;
+        if root.as_os_str().is_empty() {
+            Some(Path::new("."))
+        } else {
+            Some(root)
+        }
+    } else {
+        None
+    }
+}
+
 /// Metadata stored in `<out>/checkpoints/latest.json` via `crate::json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LatestCheckpoint {

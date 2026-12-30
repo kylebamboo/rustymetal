@@ -150,6 +150,7 @@ fn dpo_train_cli_telemetry_byte_parity_schema_and_gpu_trace() {
     }
 
     // GPU --trace-kernels --trace-kernels-steps 2..=2 excludes ref-cache precompute & step 1
+    // (Metal-only; non-macOS platforms assert the pinned exit-2 Metal refusal with zero writes).
     let out_gpu = root.join("gpu_trace_out");
     let telem_gpu = root.join("gpu_telem.jsonl");
     let trace_gpu = root.join("gpu_trace_step2.json");
@@ -160,23 +161,29 @@ fn dpo_train_cli_telemetry_byte_parity_schema_and_gpu_trace() {
         "--trace-kernels-steps", "2..=2",
         "--out", out_gpu.to_str().unwrap(), ms,
     ]);
-    assert_eq!(cg, Some(0), "dpo gpu trace failed: {eg}");
-    let tjson = json::parse(&fs::read_to_string(&trace_gpu).unwrap()).unwrap();
-    assert_eq!(tjson.get("trainer").and_then(Json::as_str), Some("dpo-train"));
-    let steps = tjson.get("steps").and_then(Json::as_array).unwrap();
-    assert_eq!(steps.len(), 1);
-    assert_eq!(steps[0].get("opt_step").and_then(Json::as_u64), Some(2));
-    assert!(!steps[0].get("kernel_profile").and_then(Json::as_array).unwrap().is_empty());
-    assert!(!steps[0].get("kernel_trace").and_then(Json::as_array).unwrap().is_empty());
+    if cfg!(target_os = "macos") {
+        assert_eq!(cg, Some(0), "dpo gpu trace failed: {eg}");
+        let tjson = json::parse(&fs::read_to_string(&trace_gpu).unwrap()).unwrap();
+        assert_eq!(tjson.get("trainer").and_then(Json::as_str), Some("dpo-train"));
+        let steps = tjson.get("steps").and_then(Json::as_array).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].get("opt_step").and_then(Json::as_u64), Some(2));
+        assert!(!steps[0].get("kernel_profile").and_then(Json::as_array).unwrap().is_empty());
+        assert!(!steps[0].get("kernel_trace").and_then(Json::as_array).unwrap().is_empty());
 
-    let evs_g = parse_jsonl(&telem_gpu);
-    let opt_flags: Vec<(u64, bool)> = evs_g
-        .iter()
-        .filter(|e| e.get("event").and_then(Json::as_str) == Some("opt_step"))
-        .map(|e| (
-            e.get("opt_step").and_then(Json::as_u64).unwrap(),
-            e.get("kernel_trace_active").and_then(Json::as_bool).unwrap(),
-        ))
-        .collect();
-    assert_eq!(opt_flags, vec![(1, false), (2, true), (3, false)]);
+        let evs_g = parse_jsonl(&telem_gpu);
+        let opt_flags: Vec<(u64, bool)> = evs_g
+            .iter()
+            .filter(|e| e.get("event").and_then(Json::as_str) == Some("opt_step"))
+            .map(|e| (
+                e.get("opt_step").and_then(Json::as_u64).unwrap(),
+                e.get("kernel_trace_active").and_then(Json::as_bool).unwrap(),
+            ))
+            .collect();
+        assert_eq!(opt_flags, vec![(1, false), (2, true), (3, false)]);
+    } else {
+        assert_eq!(cg, Some(2), "non-Metal dpo trace must fail with exit 2: {eg}");
+        assert_eq!(eg, "dpo-train: --trace-kernels requires the Metal GPU backend\n");
+        assert!(!telem_gpu.exists() && !trace_gpu.exists(), "non-Metal refusal must not write files");
+    }
 }

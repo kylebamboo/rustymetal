@@ -213,6 +213,180 @@ fn path_overlap_catches_external_input_file_aliases_and_trailing_separators() {
     assert!(!root.join("nonexistent_telem").exists());
     assert!(!root.join("nonexistent_trace").exists());
     assert!(!root.join("nonexistent_dot").exists());
+
+    // 6. Canonical periodic resume `<old-out>/checkpoints/step-000001` -> different `--out`:
+    //    parent fallback files reserved (direct + external hardlink), unrelated sibling allowed.
+    let old_out = root.join("old_out");
+    let old_step = old_out.join("checkpoints/step-000001");
+    let new_out = root.join("new_out");
+    fs::create_dir_all(&old_step).unwrap();
+    fs::create_dir_all(&new_out).unwrap();
+    let parent_ref = old_out.join("ref_nlls_deadbeef.safetensors");
+    let hard_parent_ref = root.join("hard_parent_ref.safetensors");
+    let parent_loop_ref = old_out.join("loop_depth_ref.json");
+    let hard_loop_ref = root.join("hard_loop_ref.json");
+    let parent_loop_hist = old_out.join("loop_depth_history.jsonl");
+    let hard_loop_hist = root.join("hard_loop_hist.jsonl");
+    let unrelated_sibling = old_out.join("unrelated.jsonl");
+    fs::write(&parent_ref, b"PARENT_REF_SENTINEL").unwrap();
+    fs::hard_link(&parent_ref, &hard_parent_ref).unwrap();
+    fs::write(&parent_loop_ref, b"{\"ref_nlls\":[1.0,0.5]}\n").unwrap();
+    fs::hard_link(&parent_loop_ref, &hard_loop_ref).unwrap();
+    fs::write(&parent_loop_hist, b"{\"step\":0}\n").unwrap();
+    fs::hard_link(&parent_loop_hist, &hard_loop_hist).unwrap();
+    let fork_reserved: [&Path; 2] = [old_step.as_path(), new_out.as_path()];
+    for p in [&parent_ref, &hard_parent_ref] {
+        let e = validate_diagnostic_paths("dpo-train", Some(p), None, &fork_reserved).unwrap_err();
+        assert_eq!(e.to_string(), "invalid argument: dpo-train: --telemetry-jsonl path overlaps a training input or output");
+    }
+    for p in [&parent_loop_ref, &hard_loop_ref, &parent_loop_hist, &hard_loop_hist] {
+        let e = validate_diagnostic_paths("lora-train", Some(p), None, &fork_reserved).unwrap_err();
+        assert_eq!(e.to_string(), "invalid argument: lora-train: --telemetry-jsonl path overlaps a training input or output");
+    }
+    assert!(validate_diagnostic_paths("dpo-train", Some(&unrelated_sibling), None, &fork_reserved).is_ok());
+    assert!(validate_diagnostic_paths("lora-train", Some(&unrelated_sibling), None, &fork_reserved).is_ok());
+
+    // 7. Incomplete discovery fails closed for existing destinations (oversized index naming
+    //    non-`model*` shard, over-cap GGUF split metadata, dir-entry & checkpoint-dir caps)
+    //    while preserving exact overlap errors for known overlaps and allowing new non-overlapping files.
+    let small_budget = paths::DiscoveryBudget {
+        max_index_bytes: 64,
+        max_dir_entries: 4,
+        max_ckpt_dirs: 2,
+        max_split_shards: 4,
+    };
+
+    // 7a. Oversized valid index naming `part.safetensors` -> external hardlink sentinel refused
+    let big_idx_dir = root.join("big_idx_snap");
+    fs::create_dir_all(&big_idx_dir).unwrap();
+    let part_shard = big_idx_dir.join("part.safetensors");
+    let hard_part = root.join("hard_part.safetensors");
+    fs::write(&part_shard, b"PART_SENTINEL").unwrap();
+    fs::hard_link(&part_shard, &hard_part).unwrap();
+    let padded_idx = format!(
+        "{{\"weight_map\":{{\"w\":\"part.safetensors\"}}{}}}\n",
+        " ".repeat(128)
+    );
+    fs::write(big_idx_dir.join("model.safetensors.index.json"), padded_idx).unwrap();
+    let e_idx = paths::validate_diagnostic_paths_with_budget(
+        "lora-train",
+        Some(&hard_part),
+        None,
+        &[big_idx_dir.as_path()],
+        small_budget,
+    )
+    .unwrap_err();
+    assert!(
+        e_idx.to_string().contains("lora-train: --telemetry-jsonl cannot verify disjointness from training inputs"),
+        "expected fail-closed incomplete error, got: {e_idx}"
+    );
+    // Direct path inside `big_idx_dir` still reports exact overlap before discovery
+    let e_idx_direct = paths::validate_diagnostic_paths_with_budget(
+        "lora-train",
+        Some(&part_shard),
+        None,
+        &[big_idx_dir.as_path()],
+        small_budget,
+    )
+    .unwrap_err();
+    assert_eq!(
+        e_idx_direct.to_string(),
+        "invalid argument: lora-train: --telemetry-jsonl path overlaps a training input or output"
+    );
+    // Brand-new nonexistent destination outside `big_idx_dir` is still permitted
+    let fresh_dest = root.join("brand_new_ok.jsonl");
+    assert!(
+        paths::validate_diagnostic_paths_with_budget(
+            "lora-train",
+            Some(&fresh_dest),
+            None,
+            &[big_idx_dir.as_path()],
+            small_budget,
+        )
+        .is_ok()
+    );
+
+    // 7b. Over-cap split GGUF (`split.count = 5 > max_split_shards = 4`)
+    let over_gguf_dir = root.join("over_gguf");
+    fs::create_dir_all(&over_gguf_dir).unwrap();
+    let over_g1 = over_gguf_dir.join("m-00001-of-00005.gguf");
+    let over_g2 = over_gguf_dir.join("m-00002-of-00005.gguf");
+    let over_g5 = over_gguf_dir.join("m-00005-of-00005.gguf");
+    let hard_g2 = root.join("hard_over_g2.gguf");
+    let hard_g5 = root.join("hard_over_g5.gguf");
+    fs::write(&over_g1, minimal_split_gguf_header(5)).unwrap();
+    fs::write(&over_g2, b"G2").unwrap();
+    fs::hard_link(&over_g2, &hard_g2).unwrap();
+    fs::write(&over_g5, b"G5_SENTINEL").unwrap();
+    fs::hard_link(&over_g5, &hard_g5).unwrap();
+    // Known shard within prefix still gives exact overlap message
+    let e_g2 = paths::validate_diagnostic_paths_with_budget(
+        "dpo-train",
+        Some(&hard_g2),
+        None,
+        &[over_g1.as_path()],
+        small_budget,
+    )
+    .unwrap_err();
+    assert_eq!(
+        e_g2.to_string(),
+        "invalid argument: dpo-train: --telemetry-jsonl path overlaps a training input or output"
+    );
+    // Shard beyond cap fails closed on existing sentinel
+    let e_g5 = paths::validate_diagnostic_paths_with_budget(
+        "dpo-train",
+        Some(&hard_g5),
+        None,
+        &[over_g1.as_path()],
+        small_budget,
+    )
+    .unwrap_err();
+    assert!(
+        e_g5.to_string().contains("dpo-train: --telemetry-jsonl cannot verify disjointness from training inputs"),
+        "expected fail-closed GGUF cap error, got: {e_g5}"
+    );
+
+    // 7c. Dir-entry budget exhaustion (`> 4` entries) & checkpoint-dir cap (`> 2` step dirs)
+    let crowded_dir = root.join("crowded_model");
+    fs::create_dir_all(&crowded_dir).unwrap();
+    for i in 0..5 {
+        fs::write(crowded_dir.join(format!("extra_{i}.bin")), b"x").unwrap();
+    }
+    let existing_sentinel = root.join("existing_sentinel.jsonl");
+    fs::write(&existing_sentinel, b"SENTINEL_UNTOUCHED").unwrap();
+    let e_dir = paths::validate_diagnostic_paths_with_budget(
+        "lora-train",
+        Some(&existing_sentinel),
+        None,
+        &[crowded_dir.as_path()],
+        small_budget,
+    )
+    .unwrap_err();
+    assert!(
+        e_dir.to_string().contains("cannot verify disjointness from training inputs"),
+        "expected fail-closed dir-budget error, got: {e_dir}"
+    );
+
+    let crowded_ckpts = root.join("crowded_out");
+    for i in 1..=3 {
+        fs::create_dir_all(crowded_ckpts.join(format!("checkpoints/step-{i:06}"))).unwrap();
+    }
+    let e_ckpt = paths::validate_diagnostic_paths_with_budget(
+        "lora-train",
+        Some(&existing_sentinel),
+        None,
+        &[crowded_ckpts.as_path()],
+        small_budget,
+    )
+    .unwrap_err();
+    assert!(
+        e_ckpt.to_string().contains("cannot verify disjointness from training inputs"),
+        "expected fail-closed ckpt-dir cap error, got: {e_ckpt}"
+    );
+    assert_eq!(fs::read(&part_shard).unwrap(), b"PART_SENTINEL");
+    assert_eq!(fs::read(&over_g5).unwrap(), b"G5_SENTINEL");
+    assert_eq!(fs::read(&existing_sentinel).unwrap(), b"SENTINEL_UNTOUCHED");
+    assert_eq!(fs::read(&parent_ref).unwrap(), b"PARENT_REF_SENTINEL");
 }
 
 #[test]
@@ -350,6 +524,52 @@ fn streaming_trace_file_cleans_up_partial_on_mid_write_failure() {
         assert!(matches!(err, Error::Io(_)), "expected Error::Io, got {err:?}");
     }
     assert!(!trace_path.exists(), "Drop must unlink unfinalized partial trace file");
+}
+
+#[test]
+fn streaming_trace_file_cleans_up_on_clone_failure_and_allows_retry() {
+    let dir = TempDir::new("trace-clone-fail");
+    let trace_path = dir.path().join("trace.json");
+    let header = KernelTraceHeader {
+        trainer: "lora-train".into(),
+        git_sha: "abc".into(),
+        model: "m".into(),
+    };
+    let err = KernelTraceFile::create_new_with_cloner(
+        "lora-train",
+        &trace_path,
+        &header,
+        |_| Err(io::Error::other("injected EMFILE")),
+        |f| f,
+    )
+    .err()
+    .expect("injected clone failure must return Err");
+    assert!(matches!(err, Error::Io(_)), "expected Error::Io, got {err:?}");
+    assert!(
+        !trace_path.exists(),
+        "cleanup guard must unlink newly created file when try_clone() fails"
+    );
+
+    // Retry on the exact same path must succeed cleanly.
+    let mut retry = KernelTraceFile::create_new("lora-train", &trace_path, &header).unwrap();
+    retry
+        .write_step(&StepKernelTrace {
+            opt_step: 1,
+            kernel_profile: vec![KernelProfileEntry {
+                kernel_class: "matmul".into(),
+                dispatches: 1,
+                gpu_ms: 0.5,
+            }],
+            kernel_trace: vec![KernelTraceEntry {
+                detail: "matmul [4, 4] F32".into(),
+                gpu_ms: 0.5,
+            }],
+        })
+        .unwrap();
+    retry.finish().unwrap();
+    let parsed = json::parse(&fs::read_to_string(&trace_path).unwrap()).unwrap();
+    assert_eq!(parsed.get("format").and_then(json::Json::as_str), Some(KERNEL_TRACE_FORMAT));
+    assert_eq!(parsed.get("steps").and_then(json::Json::as_array).map(<[_]>::len), Some(1));
 }
 
 #[test]

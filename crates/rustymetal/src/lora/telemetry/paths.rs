@@ -1,18 +1,38 @@
 //! Fail-closed path normalization, file-identity comparison, reserved-path overlap checks,
 //! and checkpoint byte-size accounting for training telemetry and kernel traces.
 
-use crate::lora::checkpoint::{CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE};
+use crate::gguf::{MAX_PRECHECK_SPLIT_SHARDS, SplitSiblingsOutcome, split_sibling_paths_bounded};
+use crate::lora::checkpoint::{CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, periodic_parent_root};
 use crate::lora::{CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
+use crate::nn::{BoundedShardsOutcome, Weights};
 use crate::{Error, Result};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 /// Upper bound on `model.safetensors.index.json` size read during pre-load overlap discovery.
 const MAX_PRELOAD_INDEX_BYTES: u64 = 64 * 1024 * 1024;
-/// Upper bound on direct directory entries inspected during fallback pre-load discovery.
+/// Upper bound on direct directory entries inspected during pre-load discovery.
 const MAX_PRELOAD_DIR_ENTRIES: usize = 4096;
 /// Upper bound on periodic `checkpoints/step-*` subdirectories inspected pre-load.
 const MAX_PRELOAD_CKPT_DIRS: usize = 256;
+
+/// Explicit safety budgets enforced during pre-load input-identity discovery.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct DiscoveryBudget {
+    pub max_index_bytes: u64,
+    pub max_dir_entries: usize,
+    pub max_ckpt_dirs: usize,
+    pub max_split_shards: usize,
+}
+
+impl DiscoveryBudget {
+    pub(crate) const DEFAULT: Self = Self {
+        max_index_bytes: MAX_PRELOAD_INDEX_BYTES,
+        max_dir_entries: MAX_PRELOAD_DIR_ENTRIES,
+        max_ckpt_dirs: MAX_PRELOAD_CKPT_DIRS,
+        max_split_shards: MAX_PRECHECK_SPLIT_SHARDS,
+    };
+}
 
 const RESERVED_MODEL_FILES: [&str; 11] = [
     "model.safetensors.index.json",
@@ -145,68 +165,148 @@ pub fn paths_overlap(diag: &Path, other: &Path) -> Result<bool> {
     Ok(rd.starts_with(&ro) || ro.starts_with(&rd))
 }
 
-/// Bounded loader-compatible discovery of actual files belonging to a reserved training directory
-/// or split GGUF file (HF shards via `Weights::discover_shards`, model/tokenizer/adapter/checkpoint
-/// files, periodic `checkpoints/step-*` snapshots, auto DPO ref caches, and split GGUF siblings).
-/// Never maps weights and ignores malformed/partial inputs so downstream loaders surface their
-/// own diagnostics while still blocking external symlink/hardlink aliases.
-fn expand_reserved_inputs(other: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+#[derive(Default)]
+struct DiscoveryResult {
+    paths: Vec<PathBuf>,
+    incomplete_reason: Option<String>,
+}
+
+impl DiscoveryResult {
+    fn record_incomplete(&mut self, reason: String) {
+        if self.incomplete_reason.is_none() {
+            self.incomplete_reason = Some(reason);
+        }
+    }
+}
+
+fn is_ref_cache_filename(name: &str) -> bool {
+    name.starts_with("ref_nlls_") && name.ends_with(".safetensors")
+}
+
+fn scan_dir_for_ref_caches(
+    dir: &Path,
+    max_entries: usize,
+    out: &mut DiscoveryResult,
+) {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            out.record_incomplete(format!("cannot read directory {}: {e}", dir.display()));
+            return;
+        }
+    };
+    let mut seen = 0usize;
+    for entry in rd {
+        seen += 1;
+        if seen > max_entries {
+            out.record_incomplete(format!(
+                "directory {} exceeds {max_entries}-entry pre-load discovery budget",
+                dir.display()
+            ));
+            break;
+        }
+        if let Ok(e) = entry {
+            let p = e.path();
+            if p.file_name().and_then(|n| n.to_str()).is_some_and(is_ref_cache_filename) {
+                out.paths.push(p);
+            }
+        }
+    }
+}
+
+/// Bounded loader-compatible discovery of actual files belonging to a reserved training directory,
+/// canonical-step resume parent fallback inputs, or split GGUF file (HF shards via
+/// `Weights::discover_shards_bounded`, model/tokenizer/adapter/checkpoint files, periodic
+/// `checkpoints/step-*` snapshots, auto DPO ref caches, and split GGUF siblings).
+/// Records an explicit `incomplete_reason` whenever any safety budget is exhausted so callers
+/// fail closed instead of silently treating truncated discovery as disjoint.
+fn expand_reserved_inputs_into(
+    cmd: &str,
+    other: &Path,
+    reserved_resolved: &[PathBuf],
+    budget: DiscoveryBudget,
+    out: &mut DiscoveryResult,
+) {
+    // When resuming from `<old-out>/checkpoints/step-DDDDDD` into a different `--out`, reserve
+    // only the specific parent-root fallback files that each trainer can read (never `<old-out>`
+    // itself or unrelated siblings).
+    if let Some(parent_root) = periodic_parent_root(other) {
+        if cmd != "dpo-train" {
+            out.paths.push(parent_root.join("loop_depth_ref.json"));
+            out.paths.push(parent_root.join("loop_depth_history.jsonl"));
+        }
+        if cmd != "lora-train" {
+            let parent_already_reserved = normalize_resolved_path(parent_root)
+                .ok()
+                .is_some_and(|rp| reserved_resolved.iter().any(|r| r == &rp));
+            if !parent_already_reserved && std::fs::metadata(parent_root).is_ok_and(|m| m.is_dir()) {
+                scan_dir_for_ref_caches(parent_root, budget.max_dir_entries, out);
+            }
+        }
+    }
+
     let Ok(md) = std::fs::metadata(other) else {
-        return out;
+        return;
     };
     if md.is_dir() {
-        let index_path = other.join("model.safetensors.index.json");
-        let index_ok = match std::fs::metadata(&index_path) {
-            Ok(imd) => imd.is_file() && imd.len() <= MAX_PRELOAD_INDEX_BYTES,
-            Err(_) => true,
-        };
-        let mut discovered_shards = false;
-        if index_ok
-            && let Ok((_, shards)) = crate::nn::Weights::discover_shards(other)
-        {
-            discovered_shards = true;
-            out.extend(shards);
+        match Weights::discover_shards_bounded(other, budget.max_index_bytes, budget.max_dir_entries) {
+            BoundedShardsOutcome::Complete(shards) => out.paths.extend(shards),
+            BoundedShardsOutcome::Incomplete { found, reason } => {
+                out.paths.extend(found);
+                out.record_incomplete(reason);
+            }
         }
         for name in RESERVED_MODEL_FILES.iter().chain(RESERVED_ADAPTER_FILES.iter()) {
             let p = other.join(name);
             if std::fs::symlink_metadata(&p).is_ok() {
-                out.push(p);
+                out.paths.push(p);
             }
         }
-        if let Ok(rd) = std::fs::read_dir(other) {
-            for entry in rd.take(MAX_PRELOAD_DIR_ENTRIES).flatten() {
-                let p = entry.path();
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let is_ref_cache = name.starts_with("ref_nlls_") && name.ends_with(".safetensors");
-                let is_model_shard =
-                    !discovered_shards && name.starts_with("model") && name.ends_with(".safetensors");
-                if is_ref_cache || is_model_shard {
-                    out.push(p);
-                }
-            }
+        if cmd != "lora-train" {
+            scan_dir_for_ref_caches(other, budget.max_dir_entries, out);
         }
         let ckpt_root = other.join(CHECKPOINTS_DIR);
         if std::fs::metadata(&ckpt_root).is_ok_and(|m| m.is_dir()) {
             let latest = ckpt_root.join(LATEST_CHECKPOINT_FILE);
             if std::fs::symlink_metadata(&latest).is_ok() {
-                out.push(latest);
+                out.paths.push(latest);
             }
-            if let Ok(rd) = std::fs::read_dir(&ckpt_root) {
-                for entry in rd.take(MAX_PRELOAD_CKPT_DIRS).flatten() {
-                    let step_dir = entry.path();
-                    let is_step = step_dir
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("step-"));
-                    if is_step && std::fs::metadata(&step_dir).is_ok_and(|m| m.is_dir()) {
-                        for name in RESERVED_ADAPTER_FILES {
-                            let p = step_dir.join(name);
-                            if std::fs::symlink_metadata(&p).is_ok() {
-                                out.push(p);
+            match std::fs::read_dir(&ckpt_root) {
+                Ok(rd) => {
+                    let mut seen = 0usize;
+                    for entry in rd {
+                        seen += 1;
+                        if seen > budget.max_ckpt_dirs {
+                            out.record_incomplete(format!(
+                                "checkpoints directory {} exceeds {}-entry pre-load discovery budget",
+                                ckpt_root.display(),
+                                budget.max_ckpt_dirs
+                            ));
+                            break;
+                        }
+                        let Ok(entry) = entry else {
+                            continue;
+                        };
+                        let step_dir = entry.path();
+                        let is_step = step_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("step-"));
+                        if is_step && std::fs::metadata(&step_dir).is_ok_and(|m| m.is_dir()) {
+                            for name in RESERVED_ADAPTER_FILES {
+                                let p = step_dir.join(name);
+                                if std::fs::symlink_metadata(&p).is_ok() {
+                                    out.paths.push(p);
+                                }
                             }
                         }
                     }
+                }
+                Err(e) => {
+                    out.record_incomplete(format!(
+                        "cannot read checkpoints directory {}: {e}",
+                        ckpt_root.display()
+                    ));
                 }
             }
         }
@@ -216,20 +316,43 @@ fn expand_reserved_inputs(other: &Path) -> Vec<PathBuf> {
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
         };
-        let is_gguf = has_gguf_ext(other)
-            || normalize_resolved_path(other).ok().is_some_and(|r| has_gguf_ext(&r));
+        let resolved = normalize_resolved_path(other).ok();
+        let is_gguf = has_gguf_ext(other) || resolved.as_deref().is_some_and(has_gguf_ext);
         if is_gguf && let Ok(hdr) = crate::gguf::parse_header_from_file(other) {
-            let mut sibs = crate::gguf::split_sibling_paths(other, &hdr);
-            if sibs.is_empty()
-                && let Ok(resolved) = normalize_resolved_path(other)
-                && resolved != other
+            let mut outcome = split_sibling_paths_bounded(other, &hdr, budget.max_split_shards);
+            if matches!(&outcome, SplitSiblingsOutcome::Complete(v) if v.is_empty())
+                && let Some(ref res) = resolved
+                && res != other
             {
-                sibs = crate::gguf::split_sibling_paths(&resolved, &hdr);
+                outcome = split_sibling_paths_bounded(res, &hdr, budget.max_split_shards);
             }
-            out.extend(sibs);
+            match outcome {
+                SplitSiblingsOutcome::Complete(sibs) => out.paths.extend(sibs),
+                SplitSiblingsOutcome::Incomplete { found, reason } => {
+                    out.paths.extend(found);
+                    out.record_incomplete(reason);
+                }
+            }
         }
     }
-    out
+}
+
+struct DiagTarget<'a> {
+    flag: &'static str,
+    raw: &'a Path,
+    resolved: PathBuf,
+    dev_ino: Option<(u64, u64)>,
+    exists: bool,
+}
+
+impl<'a> DiagTarget<'a> {
+    fn inspect(flag: &'static str, raw: &'a Path) -> Result<Self> {
+        let resolved = normalize_resolved_path(raw)?;
+        let dev_ino = std::fs::metadata(raw).ok().map(|m| (m.dev(), m.ino()));
+        let lex = normalize_lexical_path(raw);
+        let exists = dev_ino.is_some() || std::fs::symlink_metadata(&lex).is_ok();
+        Ok(Self { flag, raw, resolved, dev_ino, exists })
+    }
 }
 
 fn check_diag_against_other(
@@ -249,44 +372,60 @@ fn check_diag_against_other(
     Ok(false)
 }
 
-fn check_diag_overlaps_any(
+fn direct_parent_fallback_overlap(
     cmd: &str,
-    flag: &str,
-    diag: &Path,
-    reserved_paths: &[&Path],
-    expanded: &[PathBuf],
-) -> Result<()> {
-    let diag_resolved = normalize_resolved_path(diag)?;
-    let diag_dev_ino = std::fs::metadata(diag).ok().map(|m| (m.dev(), m.ino()));
-    for &other in reserved_paths {
-        if other.as_os_str().is_empty() {
-            continue;
-        }
-        if check_diag_against_other(&diag_resolved, diag_dev_ino, other)? {
-            return Err(Error::InvalidArgument(format!(
-                "{cmd}: {flag} path overlaps a training input or output"
-            )));
+    diag: &DiagTarget<'_>,
+    other: &Path,
+) -> Result<bool> {
+    let Some(parent_root) = periodic_parent_root(other) else {
+        return Ok(false);
+    };
+    if cmd != "dpo-train" {
+        for name in ["loop_depth_ref.json", "loop_depth_history.jsonl"] {
+            if check_diag_against_other(&diag.resolved, diag.dev_ino, &parent_root.join(name))? {
+                return Ok(true);
+            }
         }
     }
-    for other in expanded {
-        if check_diag_against_other(&diag_resolved, diag_dev_ino, other)? {
-            return Err(Error::InvalidArgument(format!(
-                "{cmd}: {flag} path overlaps a training input or output"
-            )));
-        }
+    if cmd != "lora-train"
+        && let (Some(diag_parent), Some(fname)) = (
+            diag.resolved.parent(),
+            diag.resolved.file_name().and_then(|n| n.to_str()),
+        )
+        && is_ref_cache_filename(fname)
+        && normalize_resolved_path(parent_root)? == diag_parent
+    {
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Validate `--telemetry-jsonl` and `--trace-kernels` paths against each other, every reserved
 /// training input/output/yield sentinel path (including actual input file identities inside
-/// reserved directories and split GGUF siblings), pre-existing trace targets, and non-regular /
-/// directory-syntax destinations. Executes read-only before model loading or file creation.
+/// reserved directories, canonical-step parent fallback inputs, and split GGUF siblings),
+/// pre-existing trace targets, and non-regular / directory-syntax destinations.
+/// Executes read-only before model loading or file creation.
 pub fn validate_diagnostic_paths(
     cmd: &str,
     telemetry_jsonl: Option<&Path>,
     trace_kernels: Option<&Path>,
     reserved_paths: &[&Path],
+) -> Result<()> {
+    validate_diagnostic_paths_with_budget(
+        cmd,
+        telemetry_jsonl,
+        trace_kernels,
+        reserved_paths,
+        DiscoveryBudget::DEFAULT,
+    )
+}
+
+pub(crate) fn validate_diagnostic_paths_with_budget(
+    cmd: &str,
+    telemetry_jsonl: Option<&Path>,
+    trace_kernels: Option<&Path>,
+    reserved_paths: &[&Path],
+    budget: DiscoveryBudget,
 ) -> Result<()> {
     if let (Some(telem), Some(trace)) = (telemetry_jsonl, trace_kernels)
         && same_file_identity(telem, trace)?
@@ -295,44 +434,101 @@ pub fn validate_diagnostic_paths(
             "{cmd}: telemetry and kernel trace paths must be distinct"
         )));
     }
-    let mut expanded = Vec::new();
+
+    let mut targets = Vec::new();
+    if let Some(telem) = telemetry_jsonl {
+        targets.push(DiagTarget::inspect("--telemetry-jsonl", telem)?);
+    }
+    if let Some(trace) = trace_kernels {
+        targets.push(DiagTarget::inspect("--trace-kernels", trace)?);
+    }
+
+    // 1. Cheap literal / direct reserved-path overlaps FIRST (zero index/dir/GGUF scanning).
+    let mut reserved_resolved = Vec::with_capacity(reserved_paths.len());
     for &other in reserved_paths {
-        if !other.as_os_str().is_empty() {
-            expanded.extend(expand_reserved_inputs(other));
+        if other.as_os_str().is_empty() {
+            continue;
+        }
+        let ro = normalize_resolved_path(other)?;
+        let other_dev_ino = std::fs::metadata(other).ok().map(|m| (m.dev(), m.ino()));
+        for t in &targets {
+            let direct_hit = t.resolved == ro
+                || t.resolved.starts_with(&ro)
+                || ro.starts_with(&t.resolved)
+                || (t.dev_ino.is_some() && t.dev_ino == other_dev_ino)
+                || direct_parent_fallback_overlap(cmd, t, other)?;
+            if direct_hit {
+                return Err(Error::InvalidArgument(format!(
+                    "{cmd}: {} path overlaps a training input or output",
+                    t.flag
+                )));
+            }
+        }
+        reserved_resolved.push(ro);
+    }
+
+    // 2. Bounded loader-equivalent input-file identity discovery.
+    let mut discovery = DiscoveryResult::default();
+    if !targets.is_empty() {
+        for &other in reserved_paths {
+            if !other.as_os_str().is_empty() {
+                expand_reserved_inputs_into(cmd, other, &reserved_resolved, budget, &mut discovery);
+            }
         }
     }
-    if let Some(telem) = telemetry_jsonl {
-        check_diag_overlaps_any(cmd, "--telemetry-jsonl", telem, reserved_paths, &expanded)?;
-    }
-    if let Some(trace) = trace_kernels {
-        check_diag_overlaps_any(cmd, "--trace-kernels", trace, reserved_paths, &expanded)?;
-    }
-    if let Some(trace) = trace_kernels {
-        let trace_lex = normalize_lexical_path(trace);
-        if std::fs::symlink_metadata(&trace_lex).is_ok() {
-            return Err(Error::InvalidArgument(format!(
-                "{cmd}: --trace-kernels output already exists"
-            )));
-        }
-        if has_trailing_separator(trace) {
-            return Err(Error::InvalidArgument(format!(
-                "{cmd}: --trace-kernels must be a regular file path"
-            )));
+
+    // 3. Check discovered input file identities (preserves pinned overlap error when known).
+    for t in &targets {
+        for other in &discovery.paths {
+            if check_diag_against_other(&t.resolved, t.dev_ino, other)? {
+                return Err(Error::InvalidArgument(format!(
+                    "{cmd}: {} path overlaps a training input or output",
+                    t.flag
+                )));
+            }
         }
     }
-    if let Some(telem) = telemetry_jsonl {
-        if has_trailing_separator(telem) {
-            return Err(Error::InvalidArgument(format!(
-                "{cmd}: --telemetry-jsonl must be a regular file path"
-            )));
+
+    // 4. Fail closed if discovery hit a budget and an existing destination cannot be proven disjoint.
+    if let Some(reason) = &discovery.incomplete_reason {
+        for t in &targets {
+            if t.exists {
+                return Err(Error::InvalidArgument(format!(
+                    "{cmd}: {} cannot verify disjointness from training inputs ({reason})",
+                    t.flag
+                )));
+            }
         }
-        let telem_lex = normalize_lexical_path(telem);
-        if let Ok(md) = std::fs::symlink_metadata(&telem_lex)
-            && (md.file_type().is_symlink() || !md.is_file())
-        {
-            return Err(Error::InvalidArgument(format!(
-                "{cmd}: --telemetry-jsonl must be a regular file path"
-            )));
+    }
+
+    // 5. Trace pre-existence and trailing-separator / regular-file path checks.
+    for t in &targets {
+        if t.flag == "--trace-kernels" {
+            let trace_lex = normalize_lexical_path(t.raw);
+            if std::fs::symlink_metadata(&trace_lex).is_ok() {
+                return Err(Error::InvalidArgument(format!(
+                    "{cmd}: --trace-kernels output already exists"
+                )));
+            }
+            if has_trailing_separator(t.raw) {
+                return Err(Error::InvalidArgument(format!(
+                    "{cmd}: --trace-kernels must be a regular file path"
+                )));
+            }
+        } else {
+            if has_trailing_separator(t.raw) {
+                return Err(Error::InvalidArgument(format!(
+                    "{cmd}: --telemetry-jsonl must be a regular file path"
+                )));
+            }
+            let telem_lex = normalize_lexical_path(t.raw);
+            if let Ok(md) = std::fs::symlink_metadata(&telem_lex)
+                && (md.file_type().is_symlink() || !md.is_file())
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "{cmd}: --telemetry-jsonl must be a regular file path"
+                )));
+            }
         }
     }
     Ok(())

@@ -225,6 +225,16 @@ impl<W: Write> KernelTraceFile<W> {
         header: &KernelTraceHeader,
         wrap: impl FnOnce(File) -> W,
     ) -> Result<Self> {
+        Self::create_new_with_cloner(cmd, path, header, File::try_clone, wrap)
+    }
+
+    pub(crate) fn create_new_with_cloner(
+        cmd: &str,
+        path: &Path,
+        header: &KernelTraceHeader,
+        clone_handle: impl FnOnce(&File) -> std::io::Result<File>,
+        wrap: impl FnOnce(File) -> W,
+    ) -> Result<Self> {
         let norm = normalize_lexical_path(path);
         if std::fs::symlink_metadata(&norm).is_ok() {
             return Err(Error::InvalidArgument(format!(
@@ -248,11 +258,12 @@ impl<W: Write> KernelTraceFile<W> {
                     Error::Io(format!("{}: {e}", norm.display()))
                 }
             })?;
-        let handle = file
-            .try_clone()
-            .map_err(|e| Error::Io(format!("{}: {e}", norm.display())))?;
-        let mut guard = Self { path: norm, handle, writer: None, finalized: false };
-        let sink = wrap(file);
+        // Arm the (dev, ino)-checked cleanup guard immediately on `create_new(true)` so a
+        // subsequent `try_clone()` or header-write failure unlinks the empty/partial file.
+        let mut guard = Self { path: norm, handle: file, writer: None, finalized: false };
+        let sink_file = clone_handle(&guard.handle)
+            .map_err(|e| Error::Io(format!("{}: {e}", guard.path.display())))?;
+        let sink = wrap(sink_file);
         let writer = KernelTraceWriter::new(sink, header)?;
         guard.writer = Some(writer);
         Ok(guard)

@@ -14,8 +14,8 @@ use rustymetal::dpo::{
     compute_ref_nlls_with_mode, load_ref_cache, preference_batch_loss, save_ref_cache_atomic,
 };
 use rustymetal::lora::checkpoint::{
-    CHECKPOINTS_DIR, PeriodicCheckpointConfig, ResumeExpectations, SaveReason,
-    parse_canonical_step_dir, peek_trainer_state,
+    PeriodicCheckpointConfig, ResumeExpectations, SaveReason, peek_trainer_state,
+    periodic_parent_root,
 };
 use rustymetal::lora::telemetry::{
     RunStartEvent, TelemetryCliConfig, TrainingTelemetrySession, unix_time_ms,
@@ -479,13 +479,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
                 {
                     let rpath = Path::new(rdir);
                     let resume_cache = auto_ref_cache_path(rpath, &key);
-                    let parent_cache = rpath
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|n| parse_canonical_step_dir(n).is_some())
-                        .and_then(|_| rpath.parent())
-                        .filter(|p| p.file_name().is_some_and(|n| n == CHECKPOINTS_DIR))
-                        .and_then(Path::parent)
+                    let parent_cache = periodic_parent_root(rpath)
                         .map(|root| auto_ref_cache_path(root, &key))
                         .filter(|p| p.symlink_metadata().is_ok());
                     if resume_cache.symlink_metadata().is_ok() {

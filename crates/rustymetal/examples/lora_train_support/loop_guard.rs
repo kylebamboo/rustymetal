@@ -3,9 +3,7 @@
 //! `--loop-depth-min-final-gain`) and deterministic `--loop-aux-exit-weight` setup hook.
 
 use rustymetal::json::{self, Json};
-use rustymetal::lora::checkpoint::{
-    CHECKPOINTS_DIR, parse_canonical_step_dir, write_atomic_file_checked,
-};
+use rustymetal::lora::checkpoint::{periodic_parent_root, write_atomic_file_checked};
 use rustymetal::lora::{LoraTrainer, validate_loop_aux_exit_weight};
 use rustymetal::nn::{LlamaModel, inkling2_loop_depth_nlls};
 use rustymetal::{Error, Result};
@@ -360,17 +358,6 @@ pub fn configure_aux_exit(model: &LlamaModel, trainer: &mut LoraTrainer, weight:
     let passes = validate_loop_aux_exit_weight(model, weight)?;
     trainer.set_loop_aux_exit_weight(model, weight)?;
     Ok(passes)
-}
-
-fn periodic_parent_root(dir: &Path) -> Option<&Path> {
-    let name = dir.file_name()?.to_str()?;
-    parse_canonical_step_dir(name)?;
-    let parent = dir.parent()?;
-    if parent.file_name().and_then(|n| n.to_str()) == Some(CHECKPOINTS_DIR) {
-        parent.parent()
-    } else {
-        None
-    }
 }
 
 fn parse_ref_nlls_from_json(j: &Json, path: &Path, expected_passes: usize) -> Result<Vec<f32>> {
