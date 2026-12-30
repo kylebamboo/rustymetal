@@ -12,7 +12,7 @@ use super::partition::{partition_meta_layers, partition_meta_layers_forced};
 use super::MoeStoreError;
 use crate::gguf::{Arch, Gguf, GgufLoadOptions, GgufPlacement, ModelConfig};
 use crate::offload::{
-    ModelMemoryFootprint, OffloadMode, OffloadOptions, OffloadPlan, OffloadReport, OffloadRung,
+    ModelMemoryFootprint, OffloadMode, OffloadOptions, OffloadPlan, OffloadPlanError, OffloadReport, OffloadRung,
     PreflightMemoryLimits, plan_auto_offload,
 };
 use crate::{Device, Error, Result};
@@ -47,13 +47,14 @@ pub(crate) struct PlannedMoeOffload {
 pub(crate) enum MoePlanningError {
     Model(Error),
     Partition(MoeStoreError),
+    AutoPlan(OffloadPlanError),
 }
 
 impl MoePlanningError {
     pub(crate) fn is_partition_budget_failure(&self) -> bool {
         matches!(self, Self::Partition(
             MoeStoreError::PinnedLayersExceedBudget { .. } | MoeStoreError::InsufficientPoolBudget { .. }
-        ))
+        ) | Self::AutoPlan(OffloadPlanError::BudgetTooSmallForDoubleBuffer { .. }))
     }
 }
 
@@ -70,6 +71,7 @@ impl From<MoePlanningError> for Error {
         match error {
             MoePlanningError::Model(error) => error,
             MoePlanningError::Partition(error) => error.into(),
+            MoePlanningError::AutoPlan(error) => error.into(),
         }
     }
 }
@@ -153,7 +155,7 @@ pub(crate) fn plan_gguf_moe_offload_meta(
                 },
                 None => PreflightMemoryLimits::from_preflight(mem_probe, offload.mem_budget_mib, 0)?,
             };
-            match plan_auto_offload(&footprint, &limits).map_err(Error::from)? {
+            match plan_auto_offload(&footprint, &limits).map_err(MoePlanningError::AutoPlan)? {
                 OffloadPlan::AllResident | OffloadPlan::HostEmbedTable
                     if has_ple_or_engram && ple_table_bytes > crate::ple_store::MAX_RESIDENT_PLE_BYTES =>
                 {

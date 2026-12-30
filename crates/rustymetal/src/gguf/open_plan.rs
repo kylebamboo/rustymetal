@@ -586,7 +586,7 @@ impl GgufHeaderPlan {
         budget_override_bytes: Option<u64>,
         default_mtp: bool,
     ) -> Result<GgufPlacement> {
-        self.placement_with_mtp_for_facts(device, load, offload, kv_reserve_bytes, budget_override_bytes, default_mtp, &planning_facts(device))
+        self.placement_with_mtp_for_facts(device, load, offload, kv_reserve_bytes, None, budget_override_bytes, default_mtp, &planning_facts(device))
             .map_err(Into::into)
     }
 
@@ -597,6 +597,7 @@ impl GgufHeaderPlan {
         mut load: GgufLoadOptions,
         offload: &OffloadOptions,
         kv_reserve_bytes: Option<u64>,
+        kv_bytes_skip_mtp: Option<u64>,
         budget_override_bytes: Option<u64>,
         default_mtp: bool,
         facts: &PlanningFacts,
@@ -605,9 +606,10 @@ impl GgufHeaderPlan {
         if can_latch && matches!(offload.mode, crate::offload::OffloadMode::Moe | crate::offload::OffloadMode::Layer) {
             load.skip_mtp = true;
         }
-        let place = |load| gguf_open_placement(
-            self, device, load, offload, kv_reserve_bytes, budget_override_bytes, facts,
-        );
+        let place = |load: GgufLoadOptions| {
+            let reserve = kv_bytes_skip_mtp.filter(|_| load.skip_mtp).or(kv_reserve_bytes);
+            gguf_open_placement(self, device, load, offload, reserve, budget_override_bytes, facts)
+        };
         let first = place(load);
         let retry = match &first {
             Ok((_, rung)) => matches!(rung, OffloadRung::HybridMoePool | OffloadRung::SequentialLayerDoubleBuffer),

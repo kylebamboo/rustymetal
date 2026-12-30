@@ -108,6 +108,7 @@ pub(crate) struct PreparedRouterAdmission<'a> {
     default_mtp: bool,
     weight_bytes: u64,
     kv_bytes: u64,
+    kv_bytes_skip_mtp: Option<u64>,
     auto_kv: Option<AutoKvReservation>,
     checked_total: bool,
 }
@@ -150,7 +151,7 @@ pub(crate) fn prepare_model_admission_with_header<'a>(
     if let Some(ov) = cfg.estimated_bytes_override {
         return Ok(PreparedRouterAdmission {
             cfg, facts, tune, gguf: None, load: crate::gguf::GgufLoadOptions::default(), default_mtp: false,
-            weight_bytes: ov, kv_bytes: 0, auto_kv: None, checked_total: false,
+            weight_bytes: ov, kv_bytes: 0, kv_bytes_skip_mtp: None, auto_kv: None, checked_total: false,
         });
     }
     let contiguous = !cfg.serve.paged_kv && !cfg.serve.embeddings_only;
@@ -202,10 +203,10 @@ pub(crate) fn prepare_model_admission_with_header<'a>(
         _ => None,
     };
     let mut auto_kv = None;
-    let kv_bytes = if cfg.serve.embeddings_only || crate::encoder::is_encoder_path(path) {
-        0
+    let (kv_bytes, kv_bytes_skip_mtp) = if cfg.serve.embeddings_only || crate::encoder::is_encoder_path(path) {
+        (0, None)
     } else if cfg.serve.paged_kv {
-        estimate_router_paged_kv_bytes(cfg, path)?
+        (estimate_router_paged_kv_bytes(cfg, path)?, None)
     } else {
         // Reserve for either the requested defaults or an applicable cached increase.
         // Keep the larger estimate when a tuned reduction depends on load-time capabilities.
@@ -215,7 +216,15 @@ pub(crate) fn prepare_model_admission_with_header<'a>(
         {
             slots = slots.max(tuned);
         }
-        let mut total = if let Some(plan) = nemo {
+        let kv_bytes_skip_mtp = match (&gguf, &inventory) {
+            (Some(header), Some(inv)) if nemo.is_some() && depth.is_none() && !load.skip_mtp && header.has_bundled_mtp() => {
+                let disabled = crate::gguf::GgufLoadOptions { skip_mtp: true, ..load };
+                crate::serve::admission::NemoChonkAdmission::from_plan(header, inv, cfg.device, &planned, disabled)?
+                    .map(|plan| plan.runtime_bytes(slots))
+            }
+            _ => None,
+        };
+        let total = if let Some(plan) = nemo {
             eprintln!("{}", plan.ledger(slots));
             plan.runtime_bytes(slots)
         } else if kv_config.quant == Some(KvQuant::Auto) {
@@ -232,14 +241,12 @@ pub(crate) fn prepare_model_admission_with_header<'a>(
         } else {
             super::contiguous_kv_bytes(path, gguf.as_ref(), inventory.as_ref(), &planned, slots, &kv_config)
         };
-        if sidecar.is_some() {
-            total = total.saturating_add((4 << 20) * slots as u64);
-        }
+        let mut extra = if sidecar.is_some() { (4 << 20) * slots as u64 } else { 0 };
         if let Some(draft) = draft {
-            total = total.saturating_add(estimate_path_kv_bytes(draft, cfg.serve.ctx_size, slots, &kv_config.for_draft()));
+            extra = extra.saturating_add(estimate_path_kv_bytes(draft, cfg.serve.ctx_size, slots, &kv_config.for_draft()));
         }
-        total = total.saturating_add(crate::serve::spec_sidecar::mtp_model_kv_bytes(cfg, slots));
-        total
+        extra = extra.saturating_add(crate::serve::spec_sidecar::mtp_model_kv_bytes(cfg, slots));
+        (total.saturating_add(extra), kv_bytes_skip_mtp.map(|bytes| bytes.saturating_add(extra)))
     };
     let weight_bytes = if gguf.is_some() { 0 } else { estimate_path_weight_bytes(path)? };
     let checked_total = cfg.serve.paged_kv && if let Some(header) = &gguf {
@@ -248,7 +255,7 @@ pub(crate) fn prepare_model_admission_with_header<'a>(
         crate::serve::paged::is_muse_paged_header(path)
     };
     Ok(PreparedRouterAdmission {
-        cfg, facts, tune, gguf, load, default_mtp: depth.is_none(), kv_bytes, auto_kv, checked_total,
+        cfg, facts, tune, gguf, load, default_mtp: depth.is_none(), kv_bytes, kv_bytes_skip_mtp, auto_kv, checked_total,
         weight_bytes: weight_bytes.saturating_add(extra_weight_bytes),
     })
 }
@@ -348,18 +355,20 @@ impl PreparedRouterAdmission<'_> {
         &self, kv_bytes: u64, cap: Option<u64>, auto_kv: Option<AdmittedAutoKv>,
     ) -> std::result::Result<RouterAdmissionPlan, crate::moe_store::gguf_load::MoePlanningError> {
         let cfg = self.cfg;
-        let (weight_bytes, load_reserve, gguf) = if let Some(header) = &self.gguf {
+        let (weight_bytes, kv_bytes, load_reserve, gguf) = if let Some(header) = &self.gguf {
             let map = crate::filemap::map_weight_files();
             let placement = header.placement_with_mtp_for_facts(
-                cfg.device, self.load, &cfg.offload, Some(kv_bytes), cap.map(|n| n.saturating_sub(self.weight_bytes)), self.default_mtp, &self.facts,
+                cfg.device, self.load, &cfg.offload, Some(kv_bytes), self.kv_bytes_skip_mtp,
+                cap.map(|n| n.saturating_sub(self.weight_bytes)), self.default_mtp, &self.facts,
             )?;
             let (metal, host) = crate::preflight::planned_gguf_weight_split(header, &placement, map);
             let weights = metal.saturating_add(host);
             let planned_embed_host_bytes = if !map && placement.offload_embed { header.embed_file_bytes() } else { 0 };
+            let kv_bytes = placement.kv_reserve_bytes.unwrap_or(kv_bytes);
             let reserve = RouterPagedLoadReserve { kv_bytes, budget_bytes: cap, planned_weight_bytes: weights, planned_embed_host_bytes };
-            (weights, Some(reserve), Some(RouterGgufLoad { header: header.clone(), placement }))
+            (weights, kv_bytes, Some(reserve), Some(RouterGgufLoad { header: header.clone(), placement }))
         } else {
-            (0, None, None)
+            (0, kv_bytes, None, None)
         };
         let weight_bytes = weight_bytes.saturating_add(self.weight_bytes);
         let total_bytes = if self.checked_total {

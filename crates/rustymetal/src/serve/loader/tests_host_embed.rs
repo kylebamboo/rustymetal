@@ -12,17 +12,19 @@ use crate::tmp_path::TmpPath;
 use crate::ExecMode;
 use crate::Device;
 
-fn write_decoder(path: &Path, mtp: bool) -> Result<()> {
+fn write_decoder(path: &Path, mtp: bool, moe: bool) -> Result<()> {
     let d = 64;
     let vocab = 4096;
+    let arch = if moe { "qwen3moe" } else { "qwen3" };
+    let key = |field| format!("{arch}.{field}");
     let mut tags = vec![
-        ("general.architecture".into(), Value::String("qwen3".into())),
-        ("qwen3.embedding_length".into(), Value::U32(d as u32)),
-        ("qwen3.feed_forward_length".into(), Value::U32(d as u32)),
-        ("qwen3.block_count".into(), Value::U32(if mtp { 2 } else { 1 })),
-        ("qwen3.attention.head_count".into(), Value::U32(1)),
-        ("qwen3.attention.head_count_kv".into(), Value::U32(1)),
-        ("qwen3.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-5)),
+        ("general.architecture".into(), Value::String(arch.into())),
+        (key("embedding_length"), Value::U32(d as u32)),
+        (key("feed_forward_length"), Value::U32(d as u32)),
+        (key("block_count"), Value::U32(if mtp { 2 } else { 1 })),
+        (key("attention.head_count"), Value::U32(1)),
+        (key("attention.head_count_kv"), Value::U32(1)),
+        (key("attention.layer_norm_rms_epsilon"), Value::F32(1e-5)),
         ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
         ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
         ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String((0..vocab).map(|i| format!("t{i}")).collect()))),
@@ -37,14 +39,26 @@ fn write_decoder(path: &Path, mtp: bool) -> Result<()> {
         ("blk.0.attn_q_norm.weight", vec![d]),
         ("blk.0.attn_k_norm.weight", vec![d]),
     ];
-    for name in [
-        "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight", "blk.0.attn_output.weight",
-        "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight",
-    ] {
+    for name in ["blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight", "blk.0.attn_output.weight"] {
         dims.push((name, vec![d, d]));
     }
+    if moe {
+        tags.extend([
+            (key("expert_count"), Value::U32(4)),
+            (key("expert_used_count"), Value::U32(2)),
+            (key("expert_feed_forward_length"), Value::U32(d as u32)),
+        ]);
+        dims.push(("blk.0.ffn_gate_inp.weight", vec![d, 4]));
+        for name in ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"] {
+            dims.push((name, vec![d, d, 4]));
+        }
+    } else {
+        for name in ["blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight"] {
+            dims.push((name, vec![d, d]));
+        }
+    }
     if mtp {
-        tags.push(("qwen3.nextn_predict_layers".into(), Value::U32(1)));
+        tags.push((key("nextn_predict_layers"), Value::U32(1)));
         dims.push(("blk.1.nextn.eh_proj.weight", vec![d, 8192]));
     }
     let specs = dims.iter().map(|(name, dims)| TensorSpec { name: (*name).into(), dims: dims.clone(), ty: GgmlType::BF16 }).collect();
@@ -70,7 +84,7 @@ fn gguf_entry(path: &Path) -> ModelEntryConfig {
 fn router_auto_kv_uses_fenced_weights_and_loads_admitted_quant() -> Result<()> {
     let td = TmpPath::dir("router-auto-fenced-kv", "model");
     let path = td.join("model.gguf");
-    write_decoder(&path, true)?;
+    write_decoder(&path, true, false)?;
     let mut entry = gguf_entry(&path);
     entry.serve.kv_config.quant = Some(KvQuant::Auto);
     let inv = crate::preflight::autotune::ModelByteInventory::from_path(&path)?;
@@ -92,10 +106,58 @@ fn router_auto_kv_uses_fenced_weights_and_loads_admitted_quant() -> Result<()> {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn router_auto_moe_retries_sealed_kv_after_dense_double_buffer_refusal() -> Result<()> {
+    use crate::gguf::{GgufHeaderPlan, GgufLoadOptions};
+    use crate::moe_store::gguf_load::{MoePlanningError, planning_facts};
+    use crate::offload::{OffloadMode, OffloadPlanError, OffloadRung};
+    use crate::preflight::autotune::ModelByteInventory;
+
+    let td = TmpPath::dir("router-moe-auto-kv", "model");
+    let path = td.join("model.gguf");
+    write_decoder(&path, true, true)?;
+    let mut entry = gguf_entry(&path);
+    assert_eq!(entry.device, Device::Gpu);
+    assert_eq!(entry.offload.mode, OffloadMode::Auto);
+    entry.offload.offload_embed = false;
+    entry.serve.ctx_size = 16_384;
+    entry.serve.kv_config.quant = Some(KvQuant::Auto);
+    entry.serve.explicit_tune_overrides.insert(crate::serve::config::ExplicitServeOverrides::KV_QUANT);
+    let header = GgufHeaderPlan::read(&path, &entry.offload)?;
+    assert!(header.has_bundled_mtp());
+    let inv = ModelByteInventory::from_gguf_plan(&header)?;
+    let (ctx, chunk) = (entry.serve.ctx_size, entry.serve.prefill_chunk);
+    let dense = inv.auto_kv_candidates(ctx, chunk)[0];
+    let sealed = inv.sealed_kv_residency_bytes(ctx, chunk, 8);
+    let weights = inv.effective_resident_bytes(false, true);
+    let cap = weights + sealed;
+    assert!(cap < weights + dense);
+    let disabled = GgufLoadOptions { skip_mtp: true, ..Default::default() };
+    assert!(matches!(header.placement_with_mtp_for_facts(
+        Device::Gpu, disabled, &entry.offload, Some(dense), None, Some(cap), false, &planning_facts(Device::Gpu),
+    ), Err(MoePlanningError::AutoPlan(OffloadPlanError::BudgetTooSmallForDoubleBuffer { required, budget }))
+        if required > cap && budget == cap));
+
+    let plan = estimate_model_bytes_for_router_budget(&entry, None, Some(cap), 0, Some(cap))?;
+    assert_eq!(plan.total_bytes, cap);
+    let reserve = plan.load_reserve.ok_or_else(|| Error::Internal("missing GGUF reserve".into()))?;
+    assert_eq!((reserve.planned_weight_bytes, reserve.kv_bytes), (weights, sealed));
+    assert!(plan.auto_kv.is_some_and(|kv| kv.quant == Some(KvQuant::SealedTq4) && kv.bytes == sealed));
+    assert!(plan.gguf.as_ref().and_then(|g| g.placement.moe.as_ref())
+        .is_some_and(|moe| moe.total_moe_layers == 1 && moe.rung == OffloadRung::AllResident));
+    let router = Router::new(RouterConfig::default(), vec![entry.clone()]);
+    let bundle = load_admitted_model_bundle(&entry, plan, &router)?;
+    assert_eq!(bundle.kv_config.quant, Some(KvQuant::SealedTq4));
+    assert_eq!(bundle.memory_bytes, cap);
+    assert!(bundle.model.mtp_head().is_none());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn router_owned_mmap_fallback_at_cap_and_reservation_rollback() -> Result<()> {
     let td = TmpPath::dir("router-owned-fallback", "model");
     let path = td.join("model.gguf");
-    write_decoder(&path, false)?;
+    write_decoder(&path, false, false)?;
     let mut entry = gguf_entry(&path);
     entry.serve.embeddings_only = true;
     entry.preload = false;
@@ -143,7 +205,7 @@ fn router_owned_mmap_fallback_at_cap_and_reservation_rollback() -> Result<()> {
 fn in_memory_lora_identity_and_wsp_session_refuse_host_embeddings() -> Result<()> {
     let td = TmpPath::dir("host-embedding-mutation-guards", "model");
     let path = td.join("model.gguf");
-    write_decoder(&path, false)?;
+    write_decoder(&path, false, false)?;
     let offload = crate::offload::OffloadOptions { offload_embed: true, ..Default::default() };
     let load = crate::gguf::GgufLoadOptions::default();
     let model = crate::gguf::Gguf::open_with_options(&path, Device::Cpu, load, &offload, None, None)?
@@ -202,7 +264,7 @@ fn standalone_gguf_reserve_accounts_for_window_swa_quant_and_embeddings() -> Res
     use crate::preflight::autotune::{KvChoice, ModelByteInventory};
     let td = TmpPath::dir("contiguous-gguf-reserve", "model");
     let path = td.join("model.gguf");
-    write_decoder(&path, false)?;
+    write_decoder(&path, false, false)?;
     let header = crate::gguf::GgufHeaderPlan::read(&path, &Default::default())?;
     let inventory = ModelByteInventory::from_gguf_plan(&header)?;
     let mut cfg = ServeConfig { ctx_size: 4096, prefill_chunk: 64, slots: 2, ..Default::default() };
@@ -266,6 +328,125 @@ fn write_sparse_gguf(path: &Path, metadata: &[(String, Value)], specs: &[TensorS
     let io = |e: std::io::Error| Error::Io(e.to_string());
     std::fs::write(path, header).map_err(io)?;
     std::fs::OpenOptions::new().write(true).open(path).and_then(|f| f.set_len(len as u64)).map_err(io)
+}
+
+fn write_nemochonk_moe_header(path: &Path) -> Result<()> {
+    let mut metadata = vec![("general.architecture".into(), Value::String("nemochonk".into()))];
+    for (field, value) in [
+        ("block_count", 5), ("nextn_predict_layers", 1), ("context_length", 128),
+        ("embedding_length", 64), ("attention.head_count", 2), ("attention.head_count_kv", 1),
+        ("attention.indexer.head_count", 2), ("attention.indexer.key_length", 32), ("attention.indexer.top_k", 8),
+        ("expert_feed_forward_length", 32), ("moe_latent_size", 32),
+        ("expert_count", 64), ("expert_used_count", 2),
+    ] {
+        metadata.push((format!("nemochonk.{field}"), Value::U32(value)));
+    }
+    let tensor = |name: &str, dims, ty| TensorSpec { name: name.into(), dims, ty };
+    let mut specs = vec![
+        tensor("token_embd.weight", vec![64, 32], GgmlType::BF16),
+        tensor("output.weight", vec![64, 32], GgmlType::BF16),
+        tensor("blk.4.nextn.eh_proj.weight", vec![128, 64], GgmlType::BF16),
+    ];
+    for i in 0..4 {
+        for component in ["up", "down"] {
+            specs.push(tensor(&format!("blk.{i}.ffn_{component}_exps.weight"), vec![32, 32, 64], GgmlType::Q8_0));
+        }
+    }
+    write_sparse_gguf(path, &metadata, &specs)
+}
+
+#[test]
+fn auto_rung3_retries_mtp_off_between_double_buffer_minimums() -> Result<()> {
+    use crate::gguf::{GgufHeaderPlan, GgufLoadOptions};
+    use crate::moe_store::gguf_load::{MoePlanningError, planning_facts};
+    use crate::offload::{OffloadOptions, OffloadPlanError, OffloadRung};
+
+    let td = TmpPath::dir("auto-rung3-mtp", "model");
+    let path = td.join("model.gguf");
+    write_nemochonk_moe_header(&path)?;
+    let options = OffloadOptions::default();
+    let header = GgufHeaderPlan::read(&path, &options)?;
+    assert!(header.has_bundled_mtp());
+    let facts = planning_facts(Device::Cpu);
+    let on = GgufLoadOptions::default();
+    let off = GgufLoadOptions { skip_mtp: true, ..on };
+    let minimum = |load| match header.placement_with_mtp_for_facts(
+        Device::Gpu, load, &options, None, None, Some(0), false, &facts,
+    ) {
+        Err(MoePlanningError::AutoPlan(OffloadPlanError::BudgetTooSmallForDoubleBuffer { required, budget: 0 })) => Ok(required),
+        Err(error) => Err(Error::from(error)),
+        Ok(_) => Err(Error::Internal("zero cap unexpectedly admitted a MoE plan".into())),
+    };
+    let off_min = minimum(off)?;
+    let on_min = minimum(on)?;
+    let cap = off_min + 1;
+    assert!(off_min < cap && cap < on_min);
+    let default = header.placement_with_mtp(Device::Gpu, on, &options, None, Some(cap), true)?;
+    let disabled = header.placement(Device::Gpu, off, &options, None, Some(cap))?;
+    assert!(default.load.skip_mtp);
+    assert_eq!(default.metal_weight_bytes, disabled.metal_weight_bytes);
+    assert!(default.moe.as_ref().is_some_and(|moe| moe.rung == OffloadRung::SequentialLayerDoubleBuffer));
+    assert_eq!(default.moe.as_ref().and_then(|moe| moe.partition.as_ref()),
+        disabled.moe.as_ref().and_then(|moe| moe.partition.as_ref()));
+    let expected = format!("offload: insufficient memory budget for SequentialLayerDoubleBuffer (required={on_min}, budget={cap})");
+    assert!(matches!(header.placement_with_mtp(Device::Gpu, on, &options, None, Some(cap), false),
+        Err(Error::Unsupported(message)) if message == expected));
+    assert!(matches!(header.placement_with_mtp(Device::Gpu, on, &options, Some(u64::MAX), Some(cap), true),
+        Err(Error::InvalidArgument(message)) if message.starts_with("offload: invalid layer geometry (max_layer_bytes=")));
+    Ok(())
+}
+
+#[test]
+fn router_nemochonk_mtp_fence_reserves_same_bytes_as_explicit_zero() -> Result<()> {
+    use crate::offload::{OffloadMode, OffloadRung};
+    use crate::preflight::autotune::ModelByteInventory;
+    use crate::serve::admission::NemoChonkAdmission;
+
+    let td = TmpPath::dir("router-nemochonk-mtp-cap", "model");
+    let path = td.join("model.gguf");
+    write_nemochonk_moe_header(&path)?;
+    let mut entry = ModelEntryConfig::from_serve("pinned", Some(path), ServeConfig {
+        ctx_size: 4096, prefill_chunk: 64, slots: 2, no_tune_profile: true, ..Default::default()
+    });
+    entry.offload.mode = OffloadMode::Moe;
+    entry.offload.pin_moe_layers = vec![0];
+    entry.serve.mtp_draft_k = Some(0);
+    let admit = |entry: &ModelEntryConfig, cap| estimate_model_bytes_for_router_budget(entry, None, Some(cap), 0, Some(cap));
+    let roomy = 64 << 20;
+    let cap = admit(&entry, roomy)?.total_bytes;
+    let zero = admit(&entry, cap)?;
+    assert!(zero.fits(cap));
+    let reserve = zero.load_reserve.ok_or_else(|| Error::Internal("missing NemoChonk reserve".into()))?;
+    let gguf = zero.gguf.ok_or_else(|| Error::Internal("missing NemoChonk placement".into()))?;
+    let inv = ModelByteInventory::from_gguf_plan(&gguf.header)?;
+    let runtime = |load| {
+        NemoChonkAdmission::from_plan(&gguf.header, &inv, entry.device, &entry.serve, load)?
+            .map(|plan| plan.runtime_bytes(entry.serve.slots))
+            .ok_or_else(|| Error::Internal("missing NemoChonk runtime reserve".into()))
+    };
+    let on_bytes = runtime(Default::default())?;
+    assert_eq!(reserve.kv_bytes, runtime(gguf.placement.load)?);
+    assert!(cap < reserve.planned_weight_bytes + on_bytes);
+    let planned_moe = gguf.placement.moe.as_ref().ok_or_else(|| Error::Internal("missing NemoChonk MoE plan".into()))?;
+    assert_eq!(planned_moe.rung, OffloadRung::HybridMoePool);
+    assert!(planned_moe.partition.as_ref().is_some_and(|p|
+        p.resident_layers.iter().copied().eq([0]) && p.offloaded_layers == [1, 2, 3]));
+
+    entry.serve.mtp_draft_k = None;
+    let default = admit(&entry, cap)?;
+    let placement = default.gguf.ok_or_else(|| Error::Internal("missing default MTP placement".into()))?.placement;
+    assert!(placement.load.skip_mtp);
+    assert_eq!(placement.kv_reserve_bytes, Some(reserve.kv_bytes));
+    assert_eq!(default.load_reserve, Some(reserve));
+    assert_eq!(default.total_bytes, zero.total_bytes);
+    assert_eq!(placement.moe.as_ref().and_then(|p| p.partition.as_ref()), planned_moe.partition.as_ref());
+
+    entry.serve.mtp_draft_k = Some(1);
+    assert!(!admit(&entry, cap).is_ok_and(|plan| plan.fits(cap)));
+    let positive = admit(&entry, roomy)?;
+    assert!(positive.gguf.is_some_and(|g| !g.placement.load.skip_mtp));
+    assert!(positive.load_reserve.is_some_and(|r| r.kv_bytes == on_bytes));
+    Ok(())
 }
 
 #[test]
