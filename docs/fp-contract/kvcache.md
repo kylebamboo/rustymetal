@@ -1012,6 +1012,8 @@ require recurrent state.
   prefill with HTTP 200).
 
 
+### Paged KV pool
+
 **Paged full-mode KV pool (`PagedKvPool` ↔ `reference::kvcache::paged_attention` ↔ `kv_paged_*` in `kvcache.metal`).**
 In full unquantised mode, [`PagedKvPool::try_attention_layer`] / [`PagedKvPool::try_attention_layer_with_mode`] and
 [`PagedKvPool::try_attention_layer_batch`] / [`PagedKvPool::try_attention_layer_batch_with_mode`]
@@ -1041,15 +1043,17 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
 - [`LlamaModel::forward_batch_tokens_paged`] drives `B >= 1` ragged sequences in one `[1, M_tot, hidden_size]`
   projection/MLP graph and one `eval` via `PagedBatchWriteTx`, returning `[m_s, vocab_size]` when
   `all_rows_per_slot[s]` is `true` or `[1, vocab_size]` (last row) when `false`. Eligible for
-  `ArchId::Standard | ArchId::MiniCpm5 | ArchId::Qwen35Hybrid | ArchId::Lfm2` (and non-PLE,
-  non-KV-sharing `ArchId::Gemma4` in dense unquantised global KV mode) with
-  `sliding_window == None`, `layer_attn == None` (except non-PLE `Gemma4`), no Llama 4, no residual steering, and no multimodal
+  `ArchId::Standard | ArchId::MiniCpm5 | ArchId::Qwen35Hybrid | ArchId::Lfm2` (plus dense unquantised
+  paged KV on non-PLE, non-KV-sharing `ArchId::Gemma4`, text-only `ArchId::NemotronH` with full-causal
+  NoPE attention, and text-only `ArchId::MuseGlimmer` with at least one global NoPE layer and
+  non-dynamic RoPE) with
+  `sliding_window == None`, `layer_attn == None` (except non-PLE `Gemma4` and `MuseGlimmer`), no Llama 4, no residual steering, and no multimodal
   projector, under `ExecMode::Exact` (GPU or CPU, `AttnImpl::Exact` or `AttnImpl::Flash` with `D <= 512`)
   or `ExecMode::Fast` on GPU (dense, legacy `Tq4` / `TqK8V4`, or sealed `SealedTq4` / `TqK4V2` / `TqK3V2`
-  with optional `dyadic_sparse` across `D ∈ {64, 80, 128, 256, 512}` on non-Gemma4 models), preserving `q_norm`/`k_norm`,
-  `output_gate`, `attn_temp_scale`, and active LoRA adapters (refused on LFM2). `PagedPoolGeometry`
+  with optional `dyadic_sparse` across `D ∈ {64, 80, 128, 256, 512}` on non-Gemma4/Nemotron-H/Muse-Glimmer models), preserving `q_norm`/`k_norm`,
+  `output_gate`, `attn_temp_scale`, and active LoRA adapters (refused on LFM2 and Nemotron-H). `PagedPoolGeometry`
   (`pool/geom.rs`, derived from `KvModelTopology::from_model`) compacts `PagedKvPool` to `num_attn_layers`
-  (`~75%` fewer pool layers on 3:1 hybrids) or `N_glo` global layers (`~1/6` of layers on 5:1 `Gemma4`).
+  (`~75%` fewer pool layers on 3:1 hybrids) or `N_glo` global layers (`~1/6` of layers on 5:1 `Gemma4`, `1/4` on 3:1 `MuseGlimmer`).
   [Hybrid recurrent paging](#hybrid-recurrent-paging) defines the per-sequence state commit and memory accounting.
   On non-PLE, non-KV-sharing `Gemma4` (`26B-A4B`, `31B`; `gemma4/paged_forward.rs`),
   only the global layers (`D = 512`, `W = 0`, `scale = 1.0`, storing distinct post-RoPE `K` and unit-norm `V`
@@ -1063,11 +1067,63 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
   global planes (`KvModelTopology::allows_v2b`), and quantised/sealed `Gemma4` paged global KV fail closed
   (both header-only pre-load via `validate_path_paged_kv_gemma4` and at load; `--kv-quant auto` resolves
   to dense on non-PLE `Gemma4`).
-  Dense `Exact` matches contiguous `forward` / `forward_batch_tokens_selected` under
-  matched per-slot call segmentation (contiguous `forward` may split prompts on `cache.forward_chunk()`,
-  whereas `forward_batch_tokens_paged` executes the caller-supplied slot spans) at
-  **0-ULP (`to_bits()`)** on both GPU and CPU (and **0-ULP `GPU == CPU == contiguous Flash`** under
-  `AttnImpl::Flash`); `Tq4` / `TqK8V4` `Exact` is **0-ULP GPU == CPU**. On any error, `pool` and every
+  On text-only `MuseGlimmer` (`general.architecture = "muse-glimmer"`; `muse/paged_forward.rs`,
+  `serve/paged/muse.rs`), global NoPE full-causal layers (`!is_swa`) are pooled in `PagedKvPool`
+  (`N_glo`) while interleaved-RoPE sliding-window layers (`is_swa`, `W > 0`) live in per-slot bounded
+  dense rings (`PagedSeq::swa`, sized by `paged_swa_ring_rows(W, prefill_chunk)` and reusing
+  `SwaBatchState`, `swa_append_raw`, `swa_attend_slot`, and `can_swa_fast_decode_batch` /
+  `swa_attend_fast_decode_batch` via `FastFlashDecodeBatch` on Fast GPU when `2 <= B <= MAX_FLASH_DECODE_BATCH`,
+  `head_dim ∈ {64, 128, 256, 512}`, and every slot span `m <= T1_DECODE_SPLITK_MAX_TQ`).
+  The forward path preserves post-embedding parameterless RMSNorm, all three `attn_gate` forms
+  (fused 4-output `qkv`, separate `ml.attn_gate`, and folded `None`), the separately `dt`-rounded
+  `sigmoid_f32` pre-`o_proj` gate multiply, `muse::norm_pair`, and active LoRA adapters (`Q/K/V/O/AttnGate/Gate/Up/Down`),
+  and refuses image tokens (`"Muse-Glimmer image tokens run in the single-sequence forward"`).
+  For global NoPE layers, `MuseGlimmer` calls `PagedBatchWriteTx::write_and_attend_layer_exact_full_causal`
+  (`pool/batch.rs`), which routes multi-row prefill slots (`m_s > 1`) under `ExecMode::Exact && AttnImpl::Exact`
+  through `PagedKvPool::attend_dense_exact_causal_slot` (`pool/attend.rs`, gathering `[1, Hkv, view.len, D]`
+  and calling `AttnImpl::Exact.attend` with `AttnMask::Causal { offset, window: 0 }`) so masked future
+  non-finite `V` values propagate identically to contiguous `KvCache` (`0-ULP` on GPU and CPU), while
+  single-row decode, `AttnImpl::Flash`, and `ExecMode::Fast` dispatch directly through `attend_planes_with_views`.
+  Serving and CLI resolution before pool geometry (`validate_and_resolve_path_paged_kv_muse`,
+  `precheck_loaded_muse_paged_kv`, `check_and_resolve_muse_paged_kv`, `resolve_kv_at_load_for_paged`)
+  normalizes `--kv-quant auto` to dense (`None`); direct `PagedPoolGeometry::from_model` and
+  `PagedKvPool::for_model` refuse every `Some(quant)` including `KvQuant::Auto` (`pool/geom.rs:166-175`,
+  `pool.rs:271-281`). After header parsing (malformed GGUF geometry fails closed with
+  `Error::Format("Muse-Glimmer paged KV geometry: ...")`) and generic pre-load embedding/flag checks on
+  header-only validators (`validate_path_paged_kv_muse[_with]`, `validate_and_resolve_path_paged_kv_muse`),
+  the Muse-specific rules (`check_muse_paged_kv_rules`) fail closed in locked precedence:
+  dynamic RoPE (`"--paged-kv: dynamic RoPE is not supported for Muse-Glimmer or Llama 4"`),
+  then all-SWA / zero global NoPE layers (`"--paged-kv: Muse-Glimmer requires at least one global NoPE layer"`),
+  then explicit quantised, sealed, or sparse global KV (`"--paged-kv: Muse-Glimmer paged KV supports dense unquantised global KV only"`),
+  followed by explicit Flash `head_dim` (`"paged_kv: --attn flash requires head_dim <= 512 (got {head_dim})"`)
+  and normalized KV validation / `act_dt` compatibility checks (`--kv-dtype` vs `act_dt`, honoring `--f32-residual`).
+  Checked header-only (`estimate_path_paged_kv_bytes_muse_checked`, O(1) on scalar/omitted
+  `sliding_window_pattern`) and loaded-model admission (`PagedEngineState::new` calling
+  `muse_paged_raw_bytes_checked` at `serve/paged.rs:169`, propagating the pinned overflow error
+  `Error::InvalidArgument("--paged-kv: local KV memory budget overflows")`; whereas the scalar estimate
+  wrapper `paged_raw_bytes_for_ctx` at `serve/paged.rs:235-245` maps estimator failure to `usize::MAX`)
+  share `muse_paged_local_bytes_checked` (persistent `(slots + radix) * swa_ring_layer_bytes_checked`
+  plus, when `slots > 0`, active SWA gather staging over `gather_tk = max(ring, (W - 1) + 255 + eff_chunk)`,
+  optional `store_dt != act_dt` cast staging, and `attention_scratch_bound`) and
+  `muse_paged_exact_global_workspace_bytes_checked` (charged only when `ExecMode::Exact && AttnImpl::Exact`
+  and `n_glo > 0 && slots > 0`, `0` under `ExecMode::Fast` or `AttnImpl::Flash`: with
+  `tk_blocks = 256 * max(1, ceil(ctx_size / 256))`, `tk_logical = max(1, ctx_size)`, and
+  `tq = min(eff_chunk.max(1), tk_logical)`, two bucketed K/V store-staging pairs over `tk_blocks`,
+  optional one K/V mixed-dtype cast pair over `tk_logical` when `store_dt != act_dt`, plus
+  `attention_scratch_bound(heads, tq, tk_logical, act_dt.size(), usize::MAX)`), gating pre-load standalone
+  (`precheck_muse_paged`, honoring `--mem-budget`) and pre-bind router preload
+  (`precheck_router_muse_paged_preload`) admission before weight mapping.
+  Dense `Exact` is **0-ULP (`to_bits()`) `GPU == CPU`** under both `AttnImpl::Exact` and `AttnImpl::Flash`.
+  Against contiguous `forward` / `forward_batch_tokens_selected`, **0-ULP (`to_bits()`)**
+  `GPU == CPU == contiguous` parity requires matched per-slot call segmentation (contiguous `forward` may
+  split prompts on `cache.forward_chunk()`, whereas `forward_batch_tokens_paged` executes caller-supplied
+  slot spans) under `AttnImpl::Flash`, and under `ExecMode::Exact && AttnImpl::Exact` additionally requires
+  on SWA-bearing pools (`Gemma4`, `MuseGlimmer`) matching gathered SWA operands or finite masked SWA history
+  where paged (`paged_swa_ring_rows`) and contiguous (`swa_ring_rows`) ring capacities differ
+  (e.g. `W = 4, prefill_chunk = 60` gives a 64-row paged ring vs a 1088-row contiguous ring, where evicted
+  masked rows are zero-filled in paged vs retained in contiguous so a masked `+Inf` in `V` can produce
+  `0 * Inf -> NaN` in contiguous `AttnImpl::Exact` while remaining `0` in paged); `Tq4` / `TqK8V4` `Exact`
+  is **0-ULP GPU == CPU**. On any error, `pool` and every
   `seq` stay rolled back to their pre-call logical state (`seq.len`, global block table, `seq.linear`,
   and the preserved old SWA rows `[(len + 1).saturating_sub(window)..len]` required by the next query
   at position `len` survive exact continuation). For SWA pools, an in-place donated wrapped write of up
@@ -1126,9 +1182,10 @@ intermediate `truncate`/`fork_prefix` with `0 < n < len` fail closed with
 scaling (`"paged sparse KV does not support dynamic RoPE scaling"`, `pool.rs`, `paged_sealed/dyadic_state.rs`).
 Windowed `Tq4` / `TqK8V4` / sealed KV returns `ERR_SWA_WINDOW_SHIFT`. Sealed KV under non-Fast or CPU
 execution returns `ERR_MODE` (`"paged sealed KV requires Fast GPU execution"`). Affine quantisation, unresolved `Auto`,
-a window, sinks, and a non-full model (sliding window, per-layer attention, gpt-oss, Gemma 4, Muse,
+a window, sinks, and remaining non-full models (uniform sliding window, other per-layer attention, gpt-oss,
 DeepSeek2, Nanbeige, populated `mla_kv`) still return `"paged_kv: only full-mode non-quantised KV is supported"`
-for legacy paging. `attend_planes_with_views` supports both `AttnImpl::Exact` and `AttnImpl::Flash`
+for legacy paging (while Gemma 4 and Muse-Glimmer apply their dedicated dense-only / PLE / dynamic-RoPE /
+global-NoPE guards above). `attend_planes_with_views` supports both `AttnImpl::Exact` and `AttnImpl::Flash`
 (with `D <= 512`, else `"paged_kv: --attn flash requires head_dim <= 512 (got {d})"`) across
 `ExecMode::Fast` on GPU (dense via `FastKvAttentionPaged` below, paged `Tq4`/`TqK8V4`/boundary-Q8 via the T1
 paged path, and sealed KV via the Fast sealed path) and `ExecMode::Exact` (GPU or CPU, dense via
@@ -1519,8 +1576,11 @@ Fast `t1_attn_flash_paged_t2_flash_fallback`, Exact/CPU paged `Tq4`/`TqK8V4` `T2
 fallback, and Fast GPU sealed Flash), `rustymetal/tests/kvcache/paged_batch_decode/paged_nemotron_h.rs`,
 `rustymetal/tests/kvcache/paged_batch_decode/paged_nemotron_h_fast.rs` (Nemotron-H & Nemotron-H-MoE
 Fast dense paged KV parity vs contiguous Fast, resident one-slot single-flush decode timeline, D=8 T2 fallback, and CoW),
+`rustymetal/tests/kvcache/paged_batch_decode/paged_muse.rs`,
+`rustymetal/tests/kvcache/paged_batch_decode/paged_muse_edge.rs` (Muse-Glimmer dense paged KV `0-ULP` (`to_bits()`) GPU == CPU == contiguous across `Exact`/`Flash` on the tested matched-span/finite-SWA-history fixtures, store dtypes, `attn_gate` variants, LoRA, SWA wraparound/rewind/CoW, masked future `NaN`/`+Inf` on Exact global prefill (`to_bits()`), `BF16` separate `sigmoid_f32` cast discriminator, Fast GPU roundoff (`max abs diff <= 0.02 * max(1, max_finite(abs(exact)))` vs paged Exact) and T1 dispatch check (`1` global `t1_attn_flash_paged` + `3` SWA `t1_flash_decode_batch`), and `alloc::fault` rollback),
 `rustymetal/tests/serve/paged_kv.rs`, `rustymetal/tests/serve/paged_kv_fast.rs`,
 `rustymetal/tests/serve/paged_kv_flash.rs`, `rustymetal/tests/serve/paged_kv_nemotron_h.rs`,
+`rustymetal/tests/serve/paged_kv_muse.rs`, `serve/paged/muse_tests.rs`, `kvcache/pool/swa_tests.rs`,
 `rustymetal/tests/cli_suite/paged_kv_cli.rs`,
 `rustymetal/tests/serve_router/router_config.rs`, `serve/config/tests.rs`, `serve/profile/tests.rs`
 (`paged_kv_blocks_tuned_flash_attn`, `resolve_router_attn_and_windowed_auto_kv_normalization`),

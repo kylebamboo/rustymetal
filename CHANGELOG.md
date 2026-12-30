@@ -7,6 +7,35 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Dense unquantised paged KV (`serve --paged-kv`, router key `paged_kv`) for text-only
+  Muse-Glimmer (`general.architecture = "muse-glimmer"`, requiring `>= 1` global NoPE layer and
+  non-dynamic RoPE) across both `ExecMode::Exact` (GPU and CPU) and `ExecMode::Fast` (Metal GPU)
+  with `AttnImpl::Exact` and `AttnImpl::Flash` (`D <= 512`;
+  `crates/rustymetal/src/muse/paged_forward.rs`, `src/serve/paged/muse.rs`,
+  `src/kvcache/pool/{geom,attend,batch,swa}.rs`, `src/serve/{admission,paged,loader/admission}.rs`,
+  `examples/serve/{args,cli,main,paged_startup}.rs`):
+  - Compacts global NoPE full-causal layers (`!is_swa`) into `PagedKvPool` while keeping 3:1
+    interleaved-RoPE SWA layers (`is_swa`) in per-slot bounded dense rings (`PagedSeq::swa`,
+    `paged_swa_ring_rows(W, prefill_chunk)` = `W + prefill_chunk` 64-row aligned, 1024 default
+    when unset), reusing `SwaBatchState` and `FastFlashDecodeBatch` for eligible Fast GPU
+    `B >= 2` decode with zero `unsafe` and zero new Metal kernels. Preserves post-embedding
+    parameterless RMSNorm, all three `attn_gate` variants (fused, separate, folded) with separate
+    `dt`-rounded `sigmoid_f32` gate multiplication, `muse::norm_pair`, and active LoRA adapters.
+  - Routes multi-row `ExecMode::Exact && AttnImpl::Exact` global prefill through
+    `PagedBatchWriteTx::write_and_attend_layer_exact_full_causal` /
+    `PagedKvPool::attend_dense_exact_causal_slot` so masked future non-finite `V` values propagate
+    identically to contiguous `KvCache` (`0-ULP` `GPU == CPU == contiguous` on `Exact` and `Flash`).
+  - Normalizes `--kv-quant auto` to dense (`None`) under `--paged-kv` and enforces header-only
+    pre-load validation, O(1) checked budget parity (`muse_paged_local_bytes_checked` +
+    `muse_paged_exact_global_workspace_bytes_checked` honoring `--f32-residual`, `exec_mode`, and
+    explicit `--attn`), standalone `--mem-budget` / pre-load admission (`precheck_muse_paged`),
+    and pre-bind router preload admission (`precheck_router_muse_paged_preload`). Refuses dynamic
+    RoPE, all-SWA configs with zero global NoPE layers, explicit quantised/sealed/sparse global
+    KV, image tokens, and malformed GGUF geometry fail-closed.
+    [Muse-Glimmer contract](docs/FP_CONTRACT_MUSE_GLIMMER.md#24-dense-paged-kv-serve---paged-kv) ·
+    [KV contract](docs/fp-contract/kvcache.md#paged-kv-pool) ·
+    [Serving reference](docs/SERVE_REFERENCE.md#overview--flags)
+
 - APNG animation support for local `rustymetal embed --video-frames` and HTTP
   `POST /v1/embeddings` (`/embeddings`, plus `POST /api/embed` on standalone bidirectional
   encoder servers) `video_frames` across decoder, encoder, and router servers

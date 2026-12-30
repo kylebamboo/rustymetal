@@ -122,6 +122,47 @@ After layer $L - 1$:
    \end{cases}$$
    $$\mathrm{logits} = R_{\mathrm{dt}}(z_2)$$
 
+### 2.4 Dense Paged KV (`serve --paged-kv`)
+
+Text-only Muse-Glimmer models (`muse/paged_forward.rs`, `serve/paged/muse.rs`) support dense unquantised
+`--paged-kv` in both `ExecMode::Exact` (GPU and CPU) and `ExecMode::Fast` (Metal GPU), under both
+`AttnImpl::Exact` and `AttnImpl::Flash` ($d_h \le 512$; `--attn auto` resolves to `flash` on Fast GPU when
+$d_h \le 512$ and `exact` under `--exact`/`--t2`/`--cpu`):
+
+- **Compacted global NoPE pool + per-slot SWA rings:** Global NoPE layers (`!is_swa[i]`) are pooled in
+  `PagedKvPool` (`N_glo`), while interleaved-RoPE SWA layers (`is_swa[i]`, `W > 0`) live in per-slot
+  bounded dense rings (`PagedSeq::swa`, `ring = paged_swa_ring_rows(W, prefill_chunk)` = `W + prefill_chunk`
+  rounded up to 64 rows, defaulting chunk to `1024` when unset or `0`), staged and committed atomically in
+  `PagedBatchWriteTx` (`SwaBatchState`, `swa_append_raw`, `swa_attend_slot`, and `FastFlashDecodeBatch` for
+  eligible Fast GPU `B >= 2` decode).
+- **Exact multi-row global prefill & `0-ULP` parity:** Global NoPE layers call
+  `PagedBatchWriteTx::write_and_attend_layer_exact_full_causal`, which routes multi-row (`m_s > 1`)
+  `ExecMode::Exact && AttnImpl::Exact` prefill slots through `PagedKvPool::attend_dense_exact_causal_slot`
+  (gathering logical blocks and evaluating `AttnImpl::Exact` with `window: 0`) so masked future
+  `NaN`/`+Inf` values in `V` propagate identically to contiguous `KvCache`. Single-row decode,
+  `AttnImpl::Flash`, and `ExecMode::Fast` dispatch directly through `attend_planes_with_views`. All §2.1–2.3
+  equations (post-embedding parameterless RMSNorm, all three `attn_gate` forms including separate
+  `dt`-rounded `sigmoid_f32` gate multiplication, `muse::norm_pair`, `logit_scale` + `softcap_f32`, and
+  LoRA adapters on `Q/K/V/O/AttnGate/Gate/Up/Down`) hold at **0-ULP (`to_bits()`)** `GPU == CPU` under
+  `ExecMode::Exact`. Against contiguous `KvCache` (`forward` / `forward_batch_tokens_selected`),
+  **0-ULP (`to_bits()`)** `GPU == CPU == contiguous` parity holds under matched per-slot call segmentation
+  (contiguous `forward` may split prompts at `cache.forward_chunk()`, whereas `forward_batch_tokens_paged`
+  executes caller-supplied slot spans) for `AttnImpl::Flash`, and under `ExecMode::Exact && AttnImpl::Exact`
+  when additionally the gathered SWA operands match (or masked SWA history is finite where paged
+  `paged_swa_ring_rows` and contiguous `swa_ring_rows` ring capacities differ — e.g. `W = 4, prefill_chunk = 60`
+  yields a 64-row paged ring vs a 1088-row contiguous ring, where paged zero-fills evicted masked rows that
+  contiguous still retains, so a masked `+Inf` in `V` can produce `0 * Inf -> NaN` in contiguous Exact while
+  remaining `0` in paged).
+- **Fail-closed guards & `--kv-quant auto`:** `--kv-quant auto` resolves to dense (`None`) during
+  serving/CLI resolution before pool geometry (direct `PagedPoolGeometry::from_model` / `PagedKvPool::for_model`
+  refuse every `Some(quant)` including `Auto`). Dynamic RoPE scaling (`"--paged-kv: dynamic RoPE is not supported for Muse-Glimmer or Llama 4"`),
+  all-SWA configs with zero global NoPE layers (`"--paged-kv: Muse-Glimmer requires at least one global NoPE layer"`),
+  explicit quantised, sealed, or sparse global KV (`"--paged-kv: Muse-Glimmer paged KV supports dense unquantised global KV only"`),
+  image tokens (`"Muse-Glimmer image tokens run in the single-sequence forward"`), and malformed header
+  geometry (`Error::Format("Muse-Glimmer paged KV geometry: ...")`) fail closed; checked header-only and
+  loaded-model admission budgets local SWA rings, SWA gather scratch, and (strictly when
+  `ExecMode::Exact && AttnImpl::Exact`) Exact global prefill workspace ([KV contract](fp-contract/kvcache.md#paged-kv-pool)).
+
 ---
 
 ## 3. Native LoRA & QLoRA Contract
@@ -164,6 +205,15 @@ After layer $L - 1$:
    for split-half NeoX RoPE, applying RoPE or SWA to global NoPE layers, using `1e-5` instead of
    `1e-8` on post-norms, omitting `attn_gate`, or omitting `logit_scale` / `softcap_f32` must each
    fail the reference equality check.
+5. **Dense paged KV parity & edge regressions** (`tests/kvcache/paged_batch_decode/{paged_muse,paged_muse_edge}.rs`,
+   `tests/serve/paged_kv_muse.rs`, `src/serve/paged/muse_tests.rs`): `0-ULP` (`to_bits()`) `GPU == CPU == contiguous`
+   under `Exact`/`Flash` (for the tested matched-span/finite-SWA-history fixtures across store dtypes `F32/F32`,
+   `F32/BF16`, `BF16/BF16`, `F16`, all three `attn_gate` forms, LoRA, and SWA ring wraparound / gather wider
+   than physical ring / rewind / exact-anchor CoW), `BF16` separate `sigmoid_f32` cast discriminator, masked
+   future `NaN`/`+Inf` in `V` on Exact global prefill (`to_bits()`), `ExecMode::Fast` GPU roundoff
+   (`max abs diff <= 0.02 * max(1, max_finite(abs(exact)))` vs paged Exact) and T1 dispatch count check
+   (`1` global `t1_attn_flash_paged` + `3` SWA `t1_flash_decode_batch`), `alloc::fault` rollback,
+   header-vs-loaded budget parity (including Exact global workspace), and pinned refusals.
 
 ---
 

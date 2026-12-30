@@ -336,14 +336,21 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   `"--paged-kv: Gemma 4 PLE / KV-sharing models are not supported in paged serve yet"`, quantised/sealed Gemma 4
   paged KV returns `"--paged-kv: Gemma 4 paged KV supports dense unquantised global KV only"`, and `tq-k4v2`/`tq-k3v2`
   on shared `K=V` global planes enforces `KvModelTopology::allows_v2b`.
+  Text-only Muse-Glimmer (`general.architecture = "muse-glimmer"`) supports dense unquantised global NoPE KV
+  paging with per-slot bounded dense SWA rings in both Exact (`--exact`/`--cpu`, `0-ULP` GPU == CPU == contiguous
+  across `Exact` and `Flash`, including multi-row Exact global prefill via `attend_dense_exact_causal_slot`) and
+  Fast (Metal GPU) execution (`--kv-quant auto` resolves to dense; dynamic RoPE returns
+  `"--paged-kv: dynamic RoPE is not supported for Muse-Glimmer or Llama 4"`, all-SWA configs with zero global NoPE
+  layers return `"--paged-kv: Muse-Glimmer requires at least one global NoPE layer"`, and quantised/sealed/sparse
+  configs return `"--paged-kv: Muse-Glimmer paged KV supports dense unquantised global KV only"`).
   Text-only Nemotron-H and Nemotron-H-MoE with full-causal NoPE attention support dense unquantised
   paged KV in Exact (`--exact`/`--cpu`) and Fast (Metal GPU) execution with per-slot and radix-anchor
   Mamba2 state (quantised, sealed, or sparse KV returns
   `"--paged-kv: Nemotron-H Mamba2 requires dense unquantised KV"`, and spilling is refused before pool allocation).
   Affine quantisation, unresolved `Auto`, a window, sinks, non-eligible recurrent architectures (pure-Mamba Nemotron-H with zero attention layers, Qwen4, Inkling 2, GLM-5, NemoChonk, DeepSeek-V4.1), dynamic RoPE with paged sparse KV
   (`"paged sparse KV does not support dynamic RoPE scaling"`), non-Fast or CPU sealed KV
-  (`"paged sealed KV requires Fast GPU execution"`), and the same non-full models (sliding window,
-  per-layer attention, gpt-oss, Muse, DeepSeek2, Nanbeige, populated `mla_kv`)
+  (`"paged sealed KV requires Fast GPU execution"`), and the remaining non-full models (uniform sliding window,
+  other per-layer attention, gpt-oss, DeepSeek2, Nanbeige, populated `mla_kv`)
   stay refused (`"paged_kv: only full-mode non-quantised KV is supported"` or the mode/recurrent-state strings).
   Contract: [fp-contract/kvcache.md](fp-contract/kvcache.md).
 
