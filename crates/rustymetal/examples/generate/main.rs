@@ -113,7 +113,20 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     };
     let model_path = std::path::PathBuf::from(&parsed.dir);
     let dir = model_path.as_path();
+    if parsed.draft_head_path.is_none() && parsed.wsp_patch.is_some()
+        && let Err(Error::Unsupported(msg)) = rustymetal::wsp::check_wsp_patch_model_path(dir)
+    {
+        eprintln!("error: {msg}");
+        std::process::exit(2);
+    }
     let header = read_gguf_startup(dir, &parsed.offload)?;
+    if let Some(passes) = parsed.loop_passes
+        && let Err(Error::InvalidArgument(msg) | Error::Unsupported(msg)) =
+            rustymetal::nn::precheck_loop_passes_path(dir, passes)
+    {
+        eprintln!("{msg}");
+        std::process::exit(2);
+    }
     let inventory = header.as_ref().and_then(|h| rustymetal::preflight::autotune::ModelByteInventory::from_gguf_plan(h).ok());
     let profile_path = default_tune_profile_path();
     let mut tune = if profile_mode.enabled() && (parsed.recalibrate || parsed.autotune) {
@@ -136,19 +149,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     let skip_mtp = parsed.mtp_draft_k.is_none_or(|k| k == 0) || !inline_mtp_legal(&parsed)
         || parsed.mtp_model.is_some();
-    if parsed.draft_head_path.is_none() && parsed.wsp_patch.is_some()
-        && let Err(Error::Unsupported(msg)) = rustymetal::wsp::check_wsp_patch_model_path(dir)
-    {
-        eprintln!("error: {msg}");
-        std::process::exit(2);
-    }
-    if let Some(passes) = parsed.loop_passes
-        && let Err(Error::InvalidArgument(msg) | Error::Unsupported(msg)) =
-            rustymetal::nn::precheck_loop_passes_path(dir, passes)
-    {
-        eprintln!("{msg}");
-        std::process::exit(2);
-    }
 
     let extra_fds = (parsed.offload.ple_shards().len()
         + parsed.offload.engram_shards().len()
