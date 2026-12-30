@@ -7,6 +7,34 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Crash-safe in-process periodic checkpointing (`--save-every N`, `--keep-last-checkpoints K`) for
+  `rustymetal lora-train` and `rustymetal dpo-train`
+  (`crates/rustymetal/src/lora/checkpoint/{periodic,fs,mod,schema}.rs`,
+  `crates/rustymetal/src/dpo/checkpoint.rs`,
+  `crates/rustymetal/examples/{lora_train,dpo_train}.rs`,
+  `crates/rustymetal/examples/lora_train_support/{ckpt,loop_guard,mod}.rs`,
+  `crates/rustymetal/examples/dpo_train_support/mod.rs`):
+  - Stages versioned snapshots inside `<out>/checkpoints/.tmp-step-DDDDDD-{pid}-{seq}/`, verifies
+    required files and `(dev, ino)` ownership, atomically renames into
+    `<out>/checkpoints/step-DDDDDD/` (backing up same-step replacements through `.old-step-*` with
+    `same_file` verification and parent `sync_all()`), atomically writes
+    `<out>/checkpoints/latest.json` (`LatestCheckpoint`, `format = "rustymetal.lora-checkpoint-latest"`,
+    `version = 1`), and only then prunes canonical `step-DDDDDD` directories beyond `K` while
+    protecting `protected_step` and removing lowest step numbers first.
+  - Adds pre-load `exit 2` CLI and read-only destination validation
+    (`PeriodicCheckpointConfig::{validate_cli, validate_destination_preload}` with lexical
+    trailing-`/` and `/.` normalization), auto-implies `--save-trainer-state`, avoids double-saves
+    with cooperative yield (`exit 75`) and `LoopDepthGuard`, and records `optimizer_kind = "adamw"`
+    and optional `save_reason` (`SaveReason`, excluded from `checkpoint_id`) in `trainer_state.json`.
+  - Stages snapshot-local `loop_depth_ref.json` (`ref_nlls` + exact `f32::to_bits()` `ref_nlls_bits`)
+    in guarded `lora-train` periodic snapshots (preferring `<resume>/loop_depth_ref.json` first and
+    failing closed `exit 2` when no baseline is found at `step > 0`), and persists `dpo_ref_meta.json`
+    plus any validated `AttachedInitAdapter` ref cache loaded from outside `<out>` into `<out>` when
+    absent there on `dpo-train` so multi-hop periodic forks (`A -> B -> C`) stay `0-ULP` self-contained
+    without recomputing reference forwards (existing entries at `<out>`'s auto-cache path are not overwritten).
+    [LoRA resume contract](docs/FP_CONTRACT_LORA_RESUME.md) ·
+    [DPO contract](docs/FP_CONTRACT_DPO.md#4-reference-nll-cache---cache-ref-logprobs) ·
+    [CLI reference](docs/CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags)
 - Fast mixed-adapter LoRA decode bank with Metal step controls (`crates/kernels/src/step_control.rs`,
   `crates/kernels/src/msl/fast/{step_control.h,lora_moe_t1.metal}`, `crates/kernels/src/domains.rs`,
   `crates/kernels/src/bin/spillcheck/{inventory,reflection}.rs`,

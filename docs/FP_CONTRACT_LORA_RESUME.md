@@ -204,33 +204,44 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     `completed_steps % N == 0 && completed_steps < end_step` and neither `LoopDepthGuard` nor
     `YieldController` already saved/yielded at `completed_steps` (zero double-saves, zero base
     model reloads).
-  - Crash-safe directory staging (`lora/checkpoint/periodic.rs`): stages all 4 files (5 on DPO
-    when ref caching is active, including `dpo_ref_meta.json`) inside
+  - Crash-safe directory staging (`lora/checkpoint/periodic.rs`): stages all 4 files (plus
+    `dpo_ref_meta.json` on DPO when ref caching is active, or `loop_depth_ref.json` on `lora-train`
+    when `LoopDepthGuard` is active) inside
     `<out>/checkpoints/.tmp-step-{completed_steps:06}-{pid}-{seq}/`, `sync_all()`s every file and
     the staged directory, verifies `(dev, ino)` & no-symlink safety, atomically renames into
     `<out>/checkpoints/step-{completed_steps:06}/` (moving any pre-existing same-step dir to
     `.old-step-...` first, syncing `<out>/checkpoints/`, verifying `(dev, ino)` before removing
     `.old-...`, and syncing `<out>` once when `checkpoints/` is newly created), atomically updates
-    `<out>/checkpoints/latest.json` via `crate::json`, and ONLY THEN prunes canonical `step-DDDDDD`
+    `<out>/checkpoints/latest.json` via `crate::json` (`format = "rustymetal.lora-checkpoint-latest"`,
+    `version = 1`, exact 6 sorted keys `completed_steps`, `format`, `path`, `save_reason`,
+    `total_steps`, `version`; strict RFC 8259 validation with `completed_steps <= total_steps`,
+    non-empty `path`, and valid `SaveReason`; `path = "checkpoints/step-{completed_steps:06}"` and
+    `save_reason = "periodic_step"`), and ONLY THEN prunes canonical `step-DDDDDD`
     directories beyond `--keep-last-checkpoints K` (refusing symlinks fail-closed).
   - **Retention / non-monotonic rerun rule:** `prune_old_checkpoints` always protects the newly
     committed `protected_step` so `latest.json` remains valid and prunes lowest canonical step
     numbers first (e.g. if `<out>/checkpoints/` already holds `{step-000004, step-000006}` and a
     rerun commits `step-000002` with `K = 2`, step `2` is protected, step `4` is pruned, and
-    `{step-000002, step-000006}` remain). Exit/yield/completion saves write cleanly to `<out>/`
-    and atomically update `<out>/checkpoints/latest.json` when `--save-every` is active.
-  - **Multi-hop anchored DPO forks:** Whenever `dpo-train` loads a validated `RefPolicyMode::AttachedInitAdapter`
-    reference cache from outside `<out>` (inherited auto-cache or explicit `--cache-ref-logprobs`)
-    and `save_trainer_state` is true, it atomically persists that validated cache once to
-    `<out>/ref_nlls_<data>_<ref>.safetensors` (zero recompute) before publishing any periodic or
-    root checkpoint so second-generation forks (`A -> B -> C`) remain self-contained.
+    `{step-000002, step-000006}` remain). Exit/yield/completion saves — and `LoopDepthGuard`
+    `<out>/` saves on `lora-train` — write cleanly to `<out>/` and atomically update
+    `<out>/checkpoints/latest.json` (`path = "."`) when `--save-every` is active.
+  - **Multi-hop anchored DPO forks:** Whenever `save_trainer_state` is true, `dpo-train` loads a
+    validated `RefPolicyMode::AttachedInitAdapter` reference cache from a path different from
+    `<out>`'s canonical auto-cache (`cache_path != out_auto_cache`, via inherited auto-cache or
+    explicit `--cache-ref-logprobs`), AND no entry already exists at `<out>`'s canonical auto-cache
+    path (`out_auto_cache.symlink_metadata().is_err()`), it validates lexically normalized `<out>`
+    (refusing symlinks/non-directories with `exit 2`) and atomically copies that validated cache
+    once to `<out>/ref_nlls_<data>_<ref>.safetensors` (zero recompute) before publishing any
+    periodic or root checkpoint. Second-generation forks (`A -> B -> C`) therefore remain
+    self-contained whenever `<out>`'s auto-cache was absent or already valid; an existing entry at
+    `<out>`'s auto-cache path is never overwritten when loading an explicit `--cache-ref-logprobs`.
   - Resuming independently from any periodic snapshot `step-DDDDDD` to `total_steps` is `0-ULP`
     bit-identical (`to_bits()`) to an uninterrupted run on final loss, `adapter_model.safetensors`,
     `optimizer_state.safetensors`, `lr`, and `next_example_idx`.
 
 ## 4. Test Obligations
 
-- `crates/rustymetal/tests/lora_resume/` (T1–T7):
+- `crates/rustymetal/tests/lora_resume/` (T1–T8):
   - T1: `1x6 == 3x2` (`DIR == --out`, GPU & CPU, `checkpoint_every in {0, 1}`) across LoRA, DoRA
     (`loraplus = 8`), IA³, `modules_to_save`, `rslora`, `--peft-experts`, and non-restarting cursor
     wrap (`len = 7, 3x3 = 9` across epoch boundary).

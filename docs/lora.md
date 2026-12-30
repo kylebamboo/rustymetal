@@ -100,12 +100,15 @@ safetensors checkpoint after training on a dense base, [FP_CONTRACT_LORA_MERGE.m
 `--init-adapter DIR` (warm-start from PEFT weights with fresh AdamW, ignoring sidecars),
 `--max-steps-this-run K` (cap one slice at `K >= 1` steps while keeping `--steps N` as the global
 schedule horizon; auto-implies `--save-trainer-state`), `--save-trainer-state` (persist trainer
-sidecars on single-shot runs), `--yield-on-file PATH` / `--min-hold-secs N` (cooperative
+sidecars on single-shot runs), `--save-every N` / `--keep-last-checkpoints K` (save crash-safe
+periodic checkpoints into `<out>/checkpoints/step-DDDDDD/` every `N >= 1` steps without reloading
+the base model, update `<out>/checkpoints/latest.json`, auto-imply `--save-trainer-state`, and
+optionally retain the last `K >= 1` snapshots), `--yield-on-file PATH` / `--min-hold-secs N` (cooperative
 step-boundary GPU yield flushing the checkpoint and exiting `75`; auto-implies
 `--save-trainer-state`), `--loop-depth-eval-jsonl FILE` / `--loop-depth-eval-every N` /
 `--loop-depth-ref K1,K2,...` / `--loop-depth-max-drift F` / `--loop-depth-min-final-gain F`
-(periodic Inkling-2 loop-depth trajectory guard writing `loop_depth_history.jsonl` /
-`loop_depth_abort.json`), `--loop-aux-exit-weight W` (`0.0..=0.5`, stochastic early-pass auxiliary
+(periodic Inkling-2 loop-depth trajectory guard writing `loop_depth_ref.json`,
+`loop_depth_history.jsonl`, and `loop_depth_abort.json`), `--loop-aux-exit-weight W` (`0.0..=0.5`, stochastic early-pass auxiliary
 CE loss on single-span `P >= 2` Inkling-2 / Nanbeige models), `--low-mem` (caps the idle Metal buffer pool at 256 MiB),
 `--skip-preflight`, `--preflight-only`, `--trace-peak-mem` (training memory preflight, [below](#training-memory-preflight)),
 `--cpu` (legacy `--mlp` / `--linear-attn` flags select `q/k/v/o`
@@ -177,7 +180,13 @@ rustymetal lora-train --resume adapter --data train.jsonl --out adapter model.gg
 
 The second invocation continues at step 40 of the original 100-step schedule (`0-ULP` bit-identical
 to an uninterrupted run, including `--loop-aux-exit-weight > 0` and DPO auto ref-cache with zero
-recomputed reference forwards). To train from an existing adapter with a fresh optimizer and
+recomputed reference forwards). For long runs without process restarts, pass `--save-every N`
+(optionally with `--keep-last-checkpoints K`) on `lora-train` or `dpo-train` to save crash-safe
+periodic snapshots under `<out>/checkpoints/step-DDDDDD/` and update `<out>/checkpoints/latest.json`
+in-process (`0-ULP` resumable with `--resume <out>/checkpoints/step-DDDDDD`; `lora-train` also
+stages snapshot-local `loop_depth_ref.json` when `--loop-depth-eval-jsonl` is active, and
+`dpo-train` persists `dpo_ref_meta.json` plus any validated `AttachedInitAdapter` reference cache into `<out>` when absent there).
+To train from an existing adapter with a fresh optimizer and
 schedule, use `--init-adapter DIR` (on `dpo-train --loss dpo`, also pass `--ref-from-init-adapter`
 or `--allow-base-ref`). See the [LoRA resume contract](FP_CONTRACT_LORA_RESUME.md) for the files
 and checks used during resume.

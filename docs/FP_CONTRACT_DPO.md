@@ -222,9 +222,14 @@ init adapter and its saved modules. Both modes include any edits already applied
    in range) and `step_batch` / `step_pair` / `accumulate` / `step_accum` fail closed with
    `Error::InvalidArgument`.
 6. **CLI & auto content-addressed cache.** On `--loss dpo`, reference NLL caching is enabled by default
-   unless `--no-ref-cache` is passed: when `--cache-ref-logprobs FILE` is omitted, the CLI resolves
-   `auto_ref_cache_path(out_dir, &key)` (`<out>/ref_nlls_<data_sha16>_<ref_sha16>.safetensors`, probing
-   `auto_ref_cache_path(resume_dir, &key)` on `--resume` when `--out != --resume`). The cache computes
+   unless `--no-ref-cache` is passed. When `--cache-ref-logprobs FILE` is omitted, auto-cache
+   selection priority (`examples/dpo_train_support/mod.rs`) is: (1) `<out>`'s canonical auto-cache
+   `auto_ref_cache_path(out_dir, &key)` (`<out>/ref_nlls_<data_sha16>_<ref_sha16>.safetensors`) if an
+   entry already exists there (or whenever `--resume` is absent, `--out == --resume`, or
+   `rewrite_ref_logprobs` is set); else (2) `auto_ref_cache_path(resume_dir, &key)` if present; else
+   (3) `auto_ref_cache_path(root, &key)` if `--resume` is a canonical periodic snapshot
+   `<root>/checkpoints/step-DDDDDD` and present; else (4) `<out>`'s canonical auto-cache path. The
+   cache computes
    and atomically saves on a miss, loads on a hit, and never overwrites a mismatch;
    `--rewrite-ref-logprobs` recomputes and atomically replaces an explicit `--cache-ref-logprobs FILE`.
    `--cache-ref-logprobs`, `--rewrite-ref-logprobs`, and `--no-ref-cache` are refused pre-load with
@@ -242,18 +247,28 @@ init adapter and its saved modules. Both modes include any edits already applied
    weights and uses the same snapshot's digest for the cache key. A digest mismatch during capture
    returns `Error::Io`.
 
-   Resumable DPO checkpoints (`DpoTrainer::save_checkpoint` / `DpoTrainer::from_checkpoint` in
-   `crates/rustymetal/src/dpo/checkpoint.rs`, reusing the 4-file `lora::checkpoint` layout)
+   Resumable DPO checkpoints (`DpoTrainer::{save_checkpoint, save_checkpoint_with_reason, from_checkpoint}`
+   in `crates/rustymetal/src/dpo/checkpoint.rs`, reusing the 4-file `lora::checkpoint` layout)
    persist adapter and trainer state; when ref-caching is active, `dpo-train` also atomically
    writes `dpo_ref_meta.json` (`{"pi_ref": ..., "init_adapter_sha256": ...}`) via
-   `save_dpo_ref_meta_atomic` (`examples/dpo_train_support/mod.rs`) alongside
-   `DpoTrainer::save_checkpoint`. On `--resume` with `--loss dpo`, `load_dpo_ref_meta` fails closed
-   (`exit 2`) on unreadable or malformed JSON, missing fields, empty/`none` digest for `init_adapter`,
-   or unknown `pi_ref` (returning `None` only on `NotFound`). When the checkpoint is anchored to
-   `pi_ref = "init_adapter"`, `--resume` refuses `--no-ref-cache`, refuses `--rewrite-ref-logprobs`,
-   probes `auto_ref_cache_path(resume_dir, &key)` when `--cache-ref-logprobs` is omitted and
-   `--out != --resume`, and fails closed (`exit 2`, never recomputing from mid-training step-`k`
-   weights) on a cache miss.
+   `save_dpo_ref_meta_atomic` (`examples/dpo_train_support/mod.rs`) alongside root and periodic
+   (`<out>/checkpoints/step-DDDDDD/`) checkpoints. On `--resume` with `--loss dpo`, `load_dpo_ref_meta`
+   fails closed (`exit 2`) on unreadable or malformed JSON, missing fields, empty/`none` digest for
+   `init_adapter`, or unknown `pi_ref` (returning `None` only on `NotFound`). When the checkpoint is
+   anchored to `pi_ref = "init_adapter"`, `--resume` refuses `--no-ref-cache`, refuses
+   `--rewrite-ref-logprobs`, selects the auto cache using item 6's priority (`<out>`, then
+   `resume_dir`, then periodic snapshot parent `<root>`) when `--cache-ref-logprobs` is omitted, and
+   fails closed (`exit 2`, never recomputing from mid-training step-`k` weights) on a cache miss.
+   Whenever `save_trainer_state` is true, a validated `RefPolicyMode::AttachedInitAdapter` cache is
+   loaded from a path different from `<out>`'s canonical auto-cache (`cache_path != out_auto_cache`,
+   via inherited auto-cache or explicit `--cache-ref-logprobs`), AND no entry already exists at
+   `<out>`'s canonical auto-cache path (`out_auto_cache.symlink_metadata().is_err()`), `dpo-train`
+   verifies lexically normalized `<out>` is not a symlink or non-directory (`exit 2` on violation)
+   and atomically persists the validated cache once to
+   `<out>/ref_nlls_<data_sha16>_<ref_sha16>.safetensors` (zero recomputation). Multi-hop forks
+   (`A -> B -> C`) therefore remain self-contained when `<out>`'s auto-cache was absent or already
+   valid; an existing entry at `<out>`'s auto-cache path is not overwritten when loading an explicit
+   `--cache-ref-logprobs`.
 
    With a positive step count and both dropout and label smoothing set to zero, the CLI
    evaluates the policy loss before the first optimizer update on the first micro-batch with the corresponding
@@ -274,7 +289,7 @@ init adapter and its saved modules. Both modes include any edits already applied
 
 Tests (`crates/rustymetal/tests/train_suite/dpo.rs`, `crates/rustymetal/src/dpo/ref_cache/tests.rs`,
 `crates/rustymetal/tests/train_suite/dpo_ref_cache_and_export_boundaries.rs`,
-`crates/rustymetal/tests/lora_resume/yield_and_loop_guards.rs`, and
+`crates/rustymetal/tests/lora_resume/{yield_and_loop_guards,periodic,periodic_forks}.rs`, and
 `crates/rustymetal/tests/cli_suite/refusals.rs`) cover the 0-ULP round trip and CPU/GPU load,
 training parity, auto ref-cache, SFT->DPO anchor guards, 4-file DPO resume/yield, cache validation,
 and CLI create/hit/rewrite/corrupt cases.
