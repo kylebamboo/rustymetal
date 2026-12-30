@@ -151,4 +151,8 @@ After the close drains, thought-open token IDs defined by that protocol
 receive a negative-infinity logit before sampling. Permissible logits retain
 their exact bits. CPU sampling and GPU presampling validate the selected ID
 before recording or emission. An exhausted row fails the slot with a sampling
-error. Grammar consumes the first answer token with its ordinary PDA state.
+error. While opener bans are active, each grammar singleton is checked against
+its evaluated logit row before emission, even when the scheduler could batch
+the forced run. A singleton with a negative-infinity logit fails before
+emission or a Mirostat update. Grammar consumes the first answer token with
+its ordinary PDA state.

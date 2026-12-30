@@ -331,6 +331,30 @@ fn loop_guard_tool_polling_wire_contract() {
 }
 
 #[test]
+fn ollama_loop_guard_polling_after_missing_result() {
+    let mut cfg = gen_cfg(1, false, true);
+    cfg.persist.context_shift = true;
+    let server = Server::start(cfg, Device::Cpu);
+    let call = r#"{"role":"assistant","content":"","tool_calls":[{"function":{"name":"poll","arguments":{"id":42,"other":0}}}]}"#;
+    for (last_output, expected_calls) in [("ready", 1), ("building", 0)] {
+        let body = format!(r#"{{"messages":[{call},{call},
+            {{"role":"tool","tool_name":"poll","content":"building"}},
+            {call},{{"role":"tool","tool_name":"poll","content":"{last_output}"}},
+            {{"role":"user","content":"@"}}],
+            "tools":{OPENAI_TOOLS},"options":{{"temperature":0,"num_predict":64}},"stream":false}}"#);
+        let (head, body) = request(server.handle.local_addr(), "POST", "/api/chat", &body);
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head} {body}");
+        let reply = json::parse(&body).unwrap();
+        assert_eq!(reply.get("done_reason").and_then(Json::as_str), Some("stop"), "{body}");
+        let calls = reply.get("message").unwrap().get("tool_calls").and_then(Json::as_array).unwrap_or_default();
+        assert_eq!(calls.len(), expected_calls, "{last_output}: {body}");
+        if let Some(call) = calls.first() {
+            assert_eq!(call.get("function").and_then(|f| f.get("name")).and_then(Json::as_str), Some("poll"));
+        }
+    }
+}
+
+#[test]
 fn ollama_loop_guard_effort_precedence() {
     let server = Server::start(gen_cfg(1, false, true), Device::Cpu);
     let addr = server.handle.local_addr();

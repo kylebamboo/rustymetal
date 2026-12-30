@@ -120,15 +120,12 @@ impl ActiveJob {
             }
             return Ok(self.loop_guard.as_mut().map_or_else(Vec::new, |g| g.close_run(remaining, limit)));
         }
-        if limit == 0 || !self.job.stop_strings.is_empty() {
+        // Opener suppression must check each singleton against its evaluated row.
+        if limit == 0 || !self.job.stop_strings.is_empty() || !self.ban_open_ids().is_empty() {
             return Ok(Vec::new());
         }
         let Some((grammar, trie)) = self.grammar_session.as_ref().zip(trie) else { return Ok(Vec::new()) };
-        let mut run = grammar.peek_forced_run(trie, limit)?;
-        if let Some(index) = run.iter().position(|id| self.ban_open_ids().contains(id)) {
-            run.truncate(index);
-        }
-        Ok(run)
+        grammar.peek_forced_run(trie, limit)
     }
 
     /// Whether the grammar is masking this slot now. A lazy `auto` tool grammar stays dormant

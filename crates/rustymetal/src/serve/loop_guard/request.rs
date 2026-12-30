@@ -1,8 +1,9 @@
 //! Request-local effort and history, resolved before enqueue.
 
-use super::{EffortLevel, GuardStatus, HistoricalToolCall, LoopGuardConfig, argument_message, validate_budget_tokens};
+use super::history;
+use super::tool_dedup::ToolHistory;
+use super::{EffortLevel, GuardStatus, LoopGuardConfig, argument_message, validate_budget_tokens};
 use crate::json::Json;
-use std::collections::{HashMap, VecDeque};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::serve) enum Wire {
@@ -16,7 +17,7 @@ pub struct GuardRequest {
     pub(super) config: LoopGuardConfig,
     pub(super) effort: Option<EffortLevel>,
     pub(super) budget_tokens: Option<usize>,
-    pub(super) history: Vec<Vec<HistoricalToolCall>>,
+    history: Option<Box<ToolHistory>>,
     thinking_disabled: Option<bool>,
     pub(in crate::serve) status: GuardStatus,
 }
@@ -42,7 +43,7 @@ impl GuardRequest {
     }
 
     pub(in crate::serve) fn set_history(&mut self, root: &Json, wire: Wire) {
-        self.history = history(root, wire);
+        self.history = history::prepare(root, wire).map(Box::new);
     }
 
     pub(in crate::serve) fn admit(
@@ -52,7 +53,9 @@ impl GuardRequest {
         let mut state = super::LoopGuardState::new(
             self.config, protocol, tok, stop_ids, max_new, self.effort, self.budget_tokens,
         )?;
-        state.seed_tool_history(&self.history);
+        if let Some(history) = self.history {
+            state.tools.history = *history;
+        }
         state.status = Some(self.status);
         Ok(state)
     }
@@ -105,12 +108,8 @@ fn resolve(config: &LoopGuardConfig, root: &Json, wire: Wire) -> Result<GuardReq
         Some(true)
     } else {
         effort.map(EffortLevel::is_disabled).or_else(|| {
-            if explicit_on {
-                Some(false)
-            } else {
-                (config.effort_elasticity && config.default_effort.is_some_and(EffortLevel::is_disabled))
-                    .then_some(true)
-            }
+            (config.effort_elasticity && !explicit_on
+                && config.default_effort.is_some_and(EffortLevel::is_disabled)).then_some(true)
         })
     };
 
@@ -118,89 +117,46 @@ fn resolve(config: &LoopGuardConfig, root: &Json, wire: Wire) -> Result<GuardReq
         config: config.clone(),
         effort,
         budget_tokens: budget.filter(|_| thinking_enabled),
-        history: Vec::new(),
+        history: None,
         thinking_disabled,
         status: GuardStatus::default(),
     })
-}
-
-fn history(root: &Json, wire: Wire) -> Vec<Vec<HistoricalToolCall>> {
-    let Some(messages) = root.get("messages").and_then(Json::as_array) else { return Vec::new() };
-    let mut turns: Vec<Vec<HistoricalToolCall>> = Vec::new();
-    let mut ids = HashMap::new();
-    let mut positional = VecDeque::new();
-    for message in messages {
-        let role = message.get("role").and_then(Json::as_str);
-        let blocks = message.get("content").and_then(Json::as_array).unwrap_or_default();
-        if role == Some("assistant") {
-            let calls = if wire == Wire::Anthropic {
-                blocks
-            } else {
-                message.get("tool_calls").and_then(Json::as_array).unwrap_or_default()
-            };
-            let turn = turns.len();
-            let mut row = Vec::new();
-            for call in calls {
-                let (func, args_key) = if wire == Wire::Anthropic {
-                    if call.get("type").and_then(Json::as_str) != Some("tool_use") {
-                        continue;
-                    }
-                    (call, "input")
-                } else if let Some(func) = call.get("function") {
-                    (func, "arguments")
-                } else {
-                    continue;
-                };
-                let Some(name) = func.get("name").and_then(Json::as_str) else { continue };
-                let Some(args) = func.get(args_key) else { continue };
-                let index = (turn, row.len());
-                if let Some(id) = call.get("id").and_then(Json::as_str) {
-                    ids.insert(id, index);
-                } else {
-                    positional.push_back((index, name));
-                }
-                row.push(HistoricalToolCall {
-                    name: name.to_owned(),
-                    arguments_json: args.as_str().map_or_else(|| args.to_json(), str::to_owned),
-                    output: None,
-                });
-            }
-            turns.push(row);
-        } else {
-            let mut bind = |id: Option<&str>, name: Option<&str>, result: Option<&Json>| {
-                let index = if let Some(id) = id {
-                    ids.remove(id)
-                } else {
-                    positional.iter().position(|(_, tool)| name.is_none_or(|name| *tool == name))
-                        .and_then(|i| positional.remove(i)).map(|(index, _)| index)
-                };
-                if let (Some((turn, call)), Some(result)) = (index, result.filter(|v| !v.is_null())) {
-                    turns[turn][call].output = Some(result.to_canonical_sorted_string());
-                }
-            };
-            if wire == Wire::Anthropic && role == Some("user") {
-                for block in blocks {
-                    if block.get("type").and_then(Json::as_str) == Some("tool_result") {
-                        bind(block.get("tool_use_id").and_then(Json::as_str), None, block.get("content"));
-                    }
-                }
-            } else if role == Some("tool") {
-                bind(
-                    message.get("tool_call_id").and_then(Json::as_str),
-                    message.get("tool_name").or_else(|| message.get("name")).and_then(Json::as_str),
-                    message.get("content"),
-                );
-            }
-        }
-    }
-    turns
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::json::parse;
+    use crate::serve::chat::thinking_disabled_with_defaults;
     use crate::serve::loop_guard::thought_ceiling;
+
+    #[test]
+    fn loop_guard_queued_tool_history_is_prepared_and_keeps_latest_turn() {
+        use crate::serve::chat::ThoughtProtocol;
+        use crate::serve::loop_guard::{HISTORY_HASH_CAP, tests::build_test_tokenizer};
+
+        let config = LoopGuardConfig::default();
+        let calls: Vec<_> = (0..HISTORY_HASH_CAP + 2)
+            .map(|i| format!(r#"{{"function":{{"name":"step","arguments":{{"arg-marker":{i}}}}}}}"#))
+            .collect();
+        let messages = format!(r#"{{"role":"assistant","tool_calls":[{}]}},
+            {{"role":"tool","content":"output-marker"}}"#, calls.join(","));
+        let tok = build_test_tokenizer(&[], &[]).unwrap();
+        for (rest, duplicate) in [("", true), (r#",{"role":"assistant","content":"finished"}"#, false)] {
+            let root = parse(&format!(r#"{{"messages":[{messages}{rest}]}}"#)).unwrap();
+            let guard = GuardRequest::resolve(Some(&config), &root, Wire::Ollama).unwrap().unwrap();
+            let history: &ToolHistory = guard.history.as_deref().unwrap();
+            let queued = format!("{history:?}");
+            assert!(!queued.contains("arg-marker") && !queued.contains("output-marker"));
+            drop(root);
+
+            let mut state = guard.admit(ThoughtProtocol::XmlThink { prefilled_open: false }, &tok, &[], 64).unwrap();
+            assert_eq!(state.tools.history_len(), HISTORY_HASH_CAP);
+            // The second call is outside the history window but still indexed
+            // in the latest turn. An empty assistant turn clears that index.
+            assert_eq!(state.tools.record_call("step", r#"{"arg-marker":1}"#).is_some(), duplicate);
+        }
+    }
 
     #[test]
     fn loop_guard_request_effort_precedence() {
@@ -247,8 +203,16 @@ mod tests {
             (Wire::Anthropic, r#"{"thinking":{"type":"enabled"}}"#),
         ] {
             use crate::serve::{chat::ThoughtProtocol, loop_guard::tests::build_test_tokenizer};
-            let guard = resolve(&default_off, &parse(json).unwrap(), wire).unwrap();
-            assert!(!guard.thinking_disabled(true), "{json}");
+            let root = parse(json).unwrap();
+            let legacy = match wire {
+                Wire::OpenAi => thinking_disabled_with_defaults(&root, &[
+                    ("enable_thinking".into(), Json::Bool(false)),
+                ]),
+                Wire::Ollama | Wire::Anthropic => false,
+                Wire::Responses => unreachable!(),
+            };
+            let guard = resolve(&default_off, &root, wire).unwrap();
+            assert!(!guard.thinking_disabled(legacy), "{json}");
             assert_eq!(guard.effort, None, "{json}");
             let tok = build_test_tokenizer(&["<think>", "</think>"], &[]).unwrap();
             let state = guard.admit(ThoughtProtocol::XmlThink { prefilled_open: false }, &tok, &[], 200).unwrap();
@@ -261,6 +225,18 @@ mod tests {
         assert!(omitted.thinking_disabled(true), "the server ceiling must not override template defaults");
         let unset = LoopGuardConfig { default_effort: None, ..config };
         assert_eq!(resolve(&unset, &parse("{}").unwrap(), Wire::OpenAi).unwrap().effort, None);
+
+        let conflict = parse(r#"{"enable_thinking":true,"chat_template_kwargs":{"reasoning_effort":"off"}}"#).unwrap();
+        let legacy = thinking_disabled_with_defaults(&conflict, &[]);
+        assert!(legacy);
+        for plain in [LoopGuardConfig::default(), LoopGuardConfig {
+            effort_elasticity: false,
+            ..default_off
+        }] {
+            let guard = resolve(&plain, &conflict, Wire::OpenAi).unwrap();
+            assert_eq!(guard.effort, None);
+            assert_eq!(guard.thinking_disabled(legacy), legacy);
+        }
     }
 
     #[test]

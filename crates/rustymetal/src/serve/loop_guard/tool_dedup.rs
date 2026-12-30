@@ -3,7 +3,7 @@
 
 use super::LoopGuardTrigger;
 use crate::sha256::Sha256;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Default maximum identical tool calls allowed within a single assistant turn before tripping.
 pub const DEFAULT_MAX_SAME_TURN_DUPS: usize = 1;
@@ -63,6 +63,50 @@ pub struct CrossTurnCallKey {
     pub prev_output_hash: Option<[u8; 32]>,
 }
 
+pub(super) struct HashedToolCall {
+    pub(super) call_hash: [u8; 32],
+    pub(super) output_hash: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct ToolHistory {
+    last_output_by_call: HashMap<[u8; 32], [u8; 32]>,
+    prev_turn_counts: HashMap<CrossTurnCallKey, usize>,
+    history_keys: VecDeque<CrossTurnCallKey>,
+}
+
+impl ToolHistory {
+    pub(super) fn from_turns(
+        turns: impl IntoIterator<Item = impl IntoIterator<Item = HashedToolCall>>,
+    ) -> Self {
+        let mut history = Self::default();
+        for turn in turns {
+            let mut turn_counts = HashMap::new();
+            for HashedToolCall { call_hash, output_hash } in turn {
+                let prev_output_hash = history.last_output_by_call.get(&call_hash).copied();
+                let key = CrossTurnCallKey { call_hash, prev_output_hash };
+                *turn_counts.entry(key).or_insert(0) += 1;
+                if history.history_keys.len() == HISTORY_HASH_CAP {
+                    history.history_keys.pop_front();
+                }
+                history.history_keys.push_back(key);
+                if let Some(output_hash) = output_hash {
+                    if history.last_output_by_call.len() >= HISTORY_HASH_CAP
+                        && !history.last_output_by_call.contains_key(&call_hash)
+                    {
+                        let retained: HashSet<_> =
+                            history.history_keys.iter().map(|key| key.call_hash).collect();
+                        history.last_output_by_call.retain(|key, _| retained.contains(key));
+                    }
+                    history.last_output_by_call.insert(call_hash, output_hash);
+                }
+            }
+            history.prev_turn_counts = turn_counts;
+        }
+        history
+    }
+}
+
 /// Same-turn and cross-turn duplicate tool-call tracker (§B.2.3 + Addendum §2).
 #[derive(Clone, Debug)]
 pub struct ToolCallDedupTracker {
@@ -70,9 +114,7 @@ pub struct ToolCallDedupTracker {
     max_cross_turn_dups: usize,
     max_history_dups: usize,
     turn_call_counts: HashMap<[u8; 32], usize>,
-    last_output_by_call: HashMap<[u8; 32], [u8; 32]>,
-    prev_turn_keys: Vec<CrossTurnCallKey>,
-    history_keys: VecDeque<CrossTurnCallKey>,
+    pub(super) history: ToolHistory,
 }
 
 impl ToolCallDedupTracker {
@@ -82,9 +124,7 @@ impl ToolCallDedupTracker {
             max_cross_turn_dups: max_cross_turn_dups.max(1),
             max_history_dups: max_history_dups.max(1),
             turn_call_counts: HashMap::new(),
-            last_output_by_call: HashMap::new(),
-            prev_turn_keys: Vec::new(),
-            history_keys: VecDeque::new(),
+            history: ToolHistory::default(),
         }
     }
 
@@ -94,32 +134,12 @@ impl ToolCallDedupTracker {
     /// is the latest tool output hash observed for that same `(name, canonical_args)` before the call.
     /// Changing tool outputs therefore produce distinct keys and never false-trip polling loops.
     pub fn seed_history_turns(&mut self, turns: &[Vec<HistoricalToolCall>]) {
-        self.prev_turn_keys.clear();
-        self.history_keys.clear();
-        self.last_output_by_call.clear();
-        for turn in turns {
-            let mut turn_keys = Vec::with_capacity(turn.len());
-            for call in turn {
-                let call_hash = canonical_tool_call_hash(&call.name, &call.arguments_json);
-                let prev_output_hash = self.last_output_by_call.get(&call_hash).copied();
-                let key = CrossTurnCallKey { call_hash, prev_output_hash };
-                turn_keys.push(key);
-                if self.history_keys.len() >= HISTORY_HASH_CAP {
-                    self.history_keys.pop_front();
-                }
-                self.history_keys.push_back(key);
-                if let Some(output) = &call.output {
-                    if self.last_output_by_call.len() >= HISTORY_HASH_CAP
-                        && !self.last_output_by_call.contains_key(&call_hash)
-                    {
-                        self.last_output_by_call
-                            .retain(|k, _| self.history_keys.iter().any(|hk| hk.call_hash == *k));
-                    }
-                    self.last_output_by_call.insert(call_hash, tool_output_hash(output));
-                }
-            }
-            self.prev_turn_keys = turn_keys;
-        }
+        self.history = ToolHistory::from_turns(turns.iter().map(|turn| {
+            turn.iter().map(|call| HashedToolCall {
+                call_hash: canonical_tool_call_hash(&call.name, &call.arguments_json),
+                output_hash: call.output.as_deref().map(tool_output_hash),
+            })
+        }));
     }
 
     /// Check and record one newly completed tool call emitted in the current turn.
@@ -139,10 +159,10 @@ impl ToolCallDedupTracker {
         }
 
         // 2. Cross-turn loop with unchanged prior tool output (Addendum §2 stateful polling safety).
-        let prev_output_hash = self.last_output_by_call.get(&call_hash).copied();
+        let prev_output_hash = self.history.last_output_by_call.get(&call_hash).copied();
         let key = CrossTurnCallKey { call_hash, prev_output_hash };
-        let prev_turn_hits = self.prev_turn_keys.iter().filter(|&&k| k == key).count();
-        let history_hits = self.history_keys.iter().filter(|&&k| k == key).count();
+        let prev_turn_hits = self.history.prev_turn_counts.get(&key).copied().unwrap_or(0);
+        let history_hits = self.history.history_keys.iter().filter(|&&k| k == key).count();
         if prev_turn_hits >= self.max_cross_turn_dups || history_hits >= self.max_history_dups {
             return Some(LoopGuardTrigger::DuplicateToolCall {
                 name: name.to_string(),
@@ -156,6 +176,6 @@ impl ToolCallDedupTracker {
 
     /// Number of bounded historical cross-turn keys currently stored (`<= 256`).
     pub fn history_len(&self) -> usize {
-        self.history_keys.len()
+        self.history.history_keys.len()
     }
 }

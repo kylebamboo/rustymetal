@@ -207,3 +207,71 @@ fn loop_guard_protocol_close_mirostat_is_chunk_invariant() -> Result<()> {
     assert_eq!(run(32)?, run(1)?);
     Ok(())
 }
+
+#[test]
+fn loop_guard_answer_only_grammar_chain_checks_each_row() -> Result<()> {
+    use crate::grammar::{GrammarActivation, GrammarSession, compile_gbnf};
+
+    let params = SamplerChainParams { temperature: 0.7, mirostat: 2, mirostat_eta: 0.3, ..Default::default() };
+    let grammar = compile_gbnf(r#"root ::= "answer" "model""#)?;
+    let advance = |mu| reference::ops::add(mu, reference::ops::mul(params.mirostat_eta, params.mirostat_tau));
+    for paged in [false, true] {
+        let fixture = Fixture::new(Device::Cpu, 1, paged)?;
+        for chunk in [32, 1] {
+            for exhausted in [true, false] {
+                let ctx = fixture.context(chunk)?;
+                let (mut st, reads) = prefill(&ctx, None, &params)?;
+                assert_eq!(st.paged.is_some(), paged);
+                let read = &reads[0];
+                for _ in read.try_iter() {}
+                let act = st.slots[0].active.as_mut().unwrap();
+                close_pending(&ctx, act)?;
+                assert_eq!(act.loop_guard.as_mut().unwrap().drain_forced_close(2), [3, 2]);
+                assert_eq!(act.ban_open_ids(), [0]);
+                act.decoder = TokenStreamDecoder::new(
+                    ThoughtProtocol::XmlThink { prefilled_open: false }, false, Vec::new(),
+                );
+                let vocab = fixture.model.config.vocab_size;
+                act.grammar_session = Some(GrammarSession::new(
+                    &grammar, GrammarActivation::OnAnswerStart, true, vocab,
+                )?);
+                act.job.ext.n_probs = Some(0);
+                // The second singleton's row is exhausted after bias; the first is finite.
+                if exhausted {
+                    act.job.ext.logit_bias = vec![(2, f32::NEG_INFINITY)];
+                }
+                let before = act.completion_tokens;
+                let mu_once = advance(act.sampler.mirostat_mu);
+                step_decode_pass(&ctx, &mut st, false);
+                let act = st.slots[0].active.as_mut().unwrap();
+                assert_eq!(act.completion_tokens, before + 1, "paged={paged}, chunk={chunk}");
+                assert_eq!(act.sampler.mirostat_mu.to_bits(), mu_once.to_bits());
+                let first: Vec<_> = read.try_iter().collect();
+                assert!(matches!(first.as_slice(), [JobEvent::Delta { logprobs, .. }]
+                    if logprobs.len() == 1 && logprobs[0].id == 1));
+                if exhausted {
+                    // Inspect the state at the sampling seam before the scheduler drops the slot.
+                    let row = act.next_logits.as_ref().unwrap().clone();
+                    let err = act.select_token(ctx.tok, st.vocab_trie.as_ref(), &row).unwrap_err();
+                    assert!(matches!(&err, crate::Error::InvalidArgument(message)
+                        if message == "no token available after suppressing thought openers"));
+                    assert_eq!(act.sampler.mirostat_mu.to_bits(), mu_once.to_bits());
+                    step_decode_pass(&ctx, &mut st, false);
+                    assert!(st.slots[0].active.is_none());
+                    let events: Vec<_> = read.try_iter().collect();
+                    assert!(matches!(events.as_slice(), [JobEvent::Error { message, .. }]
+                        if *message == err.to_string()));
+                } else {
+                    step_decode_pass(&ctx, &mut st, false);
+                    let act = st.slots[0].active.as_ref().unwrap();
+                    assert_eq!(act.completion_tokens, before + 2);
+                    assert_eq!(act.sampler.mirostat_mu.to_bits(), advance(mu_once).to_bits());
+                    let events: Vec<_> = read.try_iter().collect();
+                    assert!(matches!(events.as_slice(), [JobEvent::Delta { logprobs, .. }]
+                        if logprobs.len() == 1 && logprobs[0].id == 2));
+                }
+            }
+        }
+    }
+    Ok(())
+}

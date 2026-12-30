@@ -7,6 +7,7 @@
 //! the engine job), this module performs zero allocations and zero mutations.
 
 mod cycle;
+mod history;
 mod request;
 pub use request::GuardRequest;
 pub(super) use request::Wire;
