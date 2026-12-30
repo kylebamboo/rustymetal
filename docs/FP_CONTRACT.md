@@ -162,7 +162,7 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_deq_t_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm_t_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
   `gguf_q80_t1.metal`, `gguf_nvfp4_t1.metal`, `gguf_fp4_t1.metal`,
   `moe_mm_t1.metal`, `moe_mm_t_t1.metal`, `moe_mm16_t1.metal`, `moe_perm_t1.metal`, `moe_q4k_t1.metal`, `moe_route_partition_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
-  `flash_decode_t1.metal`, `flash_decode_paged_t1.metal`, `flash_attn_paged_t1.metal`, `flash_attn_paged_wide_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `flash_decode_sealed_tq4_t1.metal`, `flash_decode_dyadic_tq4_t1.metal`, `paged_dyadic_route_t1.metal`, `flash_decode_paged_sealed_tq4_t1.metal`, `flash_prefill_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, `qkv_norm_rope_t1.metal`, `mla_dyadic_route_t1.metal`, `mla_dyadic_attn_t1.metal`, and the other attention shaders),
+  `flash_decode_q8_affine_t1.metal`, `flash_decode_t1.metal`, `flash_decode_batch_t1.metal`, `flash_decode_paged_t1.metal`, `flash_attn_paged_t1.metal`, `flash_attn_paged_wide_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `flash_decode_sealed_tq4_t1.metal`, `flash_decode_dyadic_tq4_t1.metal`, `paged_dyadic_route_t1.metal`, `flash_decode_paged_sealed_tq4_t1.metal`, `flash_prefill_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, `qkv_norm_rope_t1.metal`, `mla_dyadic_route_t1.metal`, `mla_dyadic_attn_t1.metal`, and the other attention shaders),
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
   `|v3.2-fast-t1-s8|` (or `CompileOptions::metal4_t1()` / `|v4.0-m5-tensor-t1-s8|` for `Domain::FastM5Tensor`),
   and are mechanically barred from T2 sources by
@@ -409,7 +409,7 @@ index sharing, loop gates, and streaming conversion.
 
 Online softmax over 32-key blocks and 128-key segments (`AttnImpl::Flash`; window/quantised/paged KV combinations in [FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md)): [fp-contract/attention.md](fp-contract/attention.md). Paged T2 online-softmax flash attention (`Prim::FlashAttentionPaged`, `msl/flash_attention_paged.metal`, lazy `Domain::FlashPaged`, `D <= 512`, `0-ULP` GPU == CPU == contiguous `try_flash_attention`): [Exact / CPU paged flash attention](fp-contract/kvcache.md#exact--cpu-paged-flash-attention-primflashattentionpaged).
 
-[Fast split-K FlashDecoding bounds](FP_CONTRACT_FLASH_KV.md#fast-split-k-flashdecoding-bounds) covers causal window arithmetic and packed Q8 input validation.
+[Fast split-K FlashDecoding bounds](FP_CONTRACT_FLASH_KV.md#fast-split-k-flashdecoding-bounds) covers causal window arithmetic, packed Q8 input validation, and the register-resident D = 512 Q8 decode schedule.
 
 ## Quantised matmul family: f32 weights in the chain, pinned K segments
 

@@ -157,6 +157,27 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- T1 `D = 512` packed-Q8 FlashDecoding ordinary-spill cleanup, dense batched shader split, and
+  `bench_flash --q8` (`crates/kernels/src/domains.rs`,
+  `crates/kernels/src/msl/fast/{flash_decode_t1,flash_decode_batch_t1}.metal`,
+  `crates/kernels/tests/fixtures/spillcheck/Apple M3 Ultra__26C62__f16-1_bf16-1_metal4-1_tensor-0.tsv`,
+  `crates/rustymetal/examples/bench_flash.rs`,
+  `crates/rustymetal/tests/fast_t1_moe/{flash_q8_d512,kernels,main}.rs`):
+  - Adds a register-resident `IS_Q8 && D == 512u` branch in `flash_decode_t1.metal` (`t1_q8_code`
+    plus group-64 affine metadata reuse across each lane's two dimensions per group, `unroll_count(4)`
+    K-group loop preserving ordered FMAs, and unrolled V recurrence with fused `fma(s, q, b)`), and
+    extracts the unchanged pointer-array dense batched `t1_attn_flash_decode_batch_*` kernels into
+    `flash_decode_batch_t1.metal` (`Domain::FastAttn`) to stay under the Metal source cap.
+  - Clears ordinary lane-register spills (`0x11 -> 0x10`, `<= 16 KiB` static SRAM) on
+    `t1_attn_flash_decode_q8_d512_{bf16,f16,f32}` in the checked-in Apple M3 Ultra `spillcheck`
+    baseline, and splits the D512 Q8 reflection, direct/split-K dispatch boundary matrix, masked
+    K/V NaN isolation, and fused-affine-value tests into `tests/fast_t1_moe/flash_q8_d512.rs`.
+  - Adds `--q8` to `examples/bench_flash.rs` (requiring `--fast --flash-only`, matching Q/KV input
+    dtypes, `D in {64, 128, 256, 512}`, and `Tq <= 15`, exiting `2` on usage errors including
+    `--q8=...`, and reporting `fast_flash_q8` min/median/p95 microseconds).
+    [Flash KV contract](docs/FP_CONTRACT_FLASH_KV.md#fast-split-k-flashdecoding-bounds) ·
+    [CLI reference](docs/CLI_REFERENCE.md#52-benchmark--diagnostic-tools-rustymetal-subcommand--examples)
+
 - Direct F32 and bucketed F16/BF16 Q6_K MoE gate/up activation spill cleanup
   (`crates/kernels/src/domains.rs`,
   `crates/kernels/src/msl/fast/{moe_qmv_t1,moe_bucket_qmv_t1,moe_bucket_act_spec_t1}.metal`,

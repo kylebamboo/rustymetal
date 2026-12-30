@@ -90,6 +90,26 @@ causal endpoint before the T1 counter limit. `offset + Tq > 2^32 - 1` gives `Err
 Then `max(Tk, offset + Tq) > 2^32 - 1 - 1024` gives `Error::Unsupported`. For unmasked calls the
 T1 limit uses only `Tk`. This leaves room for rounded-up tile and split increments in T1 counters.
 
+At `D = 512`, `t1_attn_flash_decode_q8_d512_{f32,f16,bf16}` (`crates/kernels/src/msl/fast/flash_decode_t1.metal`,
+register-resident `IS_Q8 && D == 512u` branch) keeps each lane's 16 query values (`qv[16]`) and 16
+output accumulators (`o_sg[16]`) in registers across the 8 group-64 affine groups
+(`KvQuant::Q8.affine_params() == Some((8, 64))`, 128 payload `u32` words per row). Each lane owns
+`d0 = lane + 64 * g` and `d1 = d0 + 32` per group `g in 0..8`, reuses `t1_q8_sb<QT>(row, 128u, g, s, b)`
+for both dimensions, unrolls the K-group loop by 4 while preserving ascending ordered FMAs
+(`dot_v = fma(qv[2g], fma(s, q_d0, b), dot_v)` then `d1`), and unrolls the V-group loop with fused
+affine dequantization (`o_sg[2g] = fma(p, fma(s, q_d0, b), o_sg[2g] * a)` then `d1`, pinned on
+single-key F32 output `0x34c0_0000` vs `0x3500_0000` with separate rounding). The 4-simdgroup SRAM
+merge stays within `16 KiB` static threadgroup memory (`>= 128` threads/TG, `32`-lane simdgroups),
+and the checked-in Apple M3 Ultra `spillcheck` baseline records only thread-invariant register spills
+(`0x10`, zero ordinary lane-register spills) on all three `t1_attn_flash_decode_q8_d512_{bf16,f16,f32}`
+pipelines. The unchanged pointer-array dense batched `t1_attn_flash_decode_batch_*` kernels live in
+`crates/kernels/src/msl/fast/flash_decode_batch_t1.metal` (`Domain::FastAttn`). Regression tests
+in `crates/rustymetal/tests/fast_t1_moe/flash_q8_d512.rs` pin reflection (`register_spill == false`),
+direct vs split-K dispatch boundaries (`rows = 16` splits at `Tk = 32`; `rows = 17` splits at `Tk = 128`),
+non-zero offsets and padded head strides, `0-ULP` repeats, Exact parity (`F32 3e-3`, `F16 6e-3`,
+`BF16 2e-2`), canonical empty-window qNaNs (`0x7fc00000`, `0x7e00`, `0x7fc0`), masked K/V metadata
+NaN isolation, and fused F32 affine value rounding.
+
 For wrapped dense SWA, the decode encoder uses `Tk = offset + Tq` for logical bounds. The kernel
 maps retained logical key and value positions `j` to physical rows `j % ring`.
 [Model-defined SWA rings](fp-contract/kvcache.md#model-defined-swa-rings)
