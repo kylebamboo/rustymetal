@@ -10,6 +10,7 @@ use super::canonicalize::{
 };
 use super::{BRACKET_CLOSE, BRACKET_OPEN, ChatMessage, EncodedChat, ThoughtProtocol};
 use crate::json::{self, Json};
+use crate::serve::lora_set::AdapterSetKey;
 use reasoning_cache::{BuiltinHistory, render_with_msgs};
 use crate::serve::tools::{
     ToolChoice, ToolDef, ToolFamily, template_mentions_tools,
@@ -204,7 +205,17 @@ impl ChatRenderConfig {
         family: ToolFamily,
         disable_thinking: bool,
     ) -> Result<EncodedChat> {
-        self.encode_openai_media(tok, root, raw_messages, tool_defs, tool_choice, family, disable_thinking, None)
+        self.encode_openai_media(
+            tok,
+            root,
+            raw_messages,
+            tool_defs,
+            tool_choice,
+            family,
+            disable_thinking,
+            None,
+            &AdapterSetKey::default(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -218,14 +229,15 @@ impl ChatRenderConfig {
         family: ToolFamily,
         disable_thinking: bool,
         tags: Option<&MediaTags<'_>>,
+        scope: &AdapterSetKey,
     ) -> Result<EncodedChat> {
-        let mut enc = self.encode_openai_inner(tok, root, raw_messages, tool_defs, tool_choice, family, disable_thinking, tags)?;
+        let mut enc = self.encode_openai_inner(tok, root, raw_messages, tool_defs, tool_choice, family, disable_thinking, tags, scope)?;
         enc.history_calls = super::history_call_count(root);
         Ok(enc)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_openai_inner(&self, tok: &Tokenizer, root: &Json, raw_messages: &[ChatMessage], tool_defs: &[ToolDef], tool_choice: &ToolChoice, family: ToolFamily, disable_thinking: bool, tags: Option<&MediaTags<'_>>) -> Result<EncodedChat> {
+    fn encode_openai_inner(&self, tok: &Tokenizer, root: &Json, raw_messages: &[ChatMessage], tool_defs: &[ToolDef], tool_choice: &ToolChoice, family: ToolFamily, disable_thinking: bool, tags: Option<&MediaTags<'_>>, scope: &AdapterSetKey) -> Result<EncodedChat> {
         let active_tools = !tool_defs.is_empty() && *tool_choice != ToolChoice::None;
         let chosen_tmpl = if active_tools {
             self.tool_use_template
@@ -237,7 +249,7 @@ impl ChatRenderConfig {
 
         let Some(tmpl) = chosen_tmpl.filter(|_| self.use_jinja) else {
             let clean = tags.map(|tags| tags.strip_messages(raw_messages));
-            return self.reasoning.encode_builtin(self.reasoning_policy, tok, clean.as_deref().unwrap_or(raw_messages), root.get("messages"),
+            return self.reasoning.encode_builtin(scope, self.reasoning_policy, tok, clean.as_deref().unwrap_or(raw_messages), root.get("messages"),
                 BuiltinHistory::new(if active_tools { tool_defs } else { &[] }, tool_choice, family,
                     self.is_qwen4, disable_thinking, effort_word(root)), tags.map(|tags| tags.first_media(raw_messages)));
         };
@@ -255,7 +267,7 @@ impl ChatRenderConfig {
                 tool_choice,
                 family,
             );
-            return self.render_and_encode(tok, tmpl, &json_msgs, &flat, None, Some(root), disable_thinking, tags);
+            return self.render_and_encode(tok, tmpl, &json_msgs, &flat, None, Some(root), disable_thinking, tags, scope);
         }
         let raw_json_msgs = crate::serve::tools::lfm2::maybe_inline_calls(family, raw_json_msgs);
         let tools_val = if active_tools {
@@ -272,6 +284,7 @@ impl ChatRenderConfig {
             Some(root),
             disable_thinking,
             tags,
+            scope,
         )
     }
 
@@ -291,7 +304,19 @@ impl ChatRenderConfig {
         disable_thinking: bool,
         history_calls: usize,
     ) -> Result<EncodedChat> {
-        self.encode_anthropic_media(tok, root, parsed_msgs, extras, tool_defs, tool_choice, family, disable_thinking, history_calls, None)
+        self.encode_anthropic_media(
+            tok,
+            root,
+            parsed_msgs,
+            extras,
+            tool_defs,
+            tool_choice,
+            family,
+            disable_thinking,
+            history_calls,
+            None,
+            &AdapterSetKey::default(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -307,14 +332,15 @@ impl ChatRenderConfig {
         disable_thinking: bool,
         history_calls: usize,
         tags: Option<&MediaTags<'_>>,
+        scope: &AdapterSetKey,
     ) -> Result<EncodedChat> {
-        let mut enc = self.encode_anthropic_inner(tok, root, parsed_msgs, extras, tool_defs, tool_choice, family, disable_thinking, tags)?;
+        let mut enc = self.encode_anthropic_inner(tok, root, parsed_msgs, extras, tool_defs, tool_choice, family, disable_thinking, tags, scope)?;
         enc.history_calls = history_calls;
         Ok(enc)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_anthropic_inner(&self, tok: &Tokenizer, root: &Json, parsed_msgs: &[ChatMessage], extras: &Json, tool_defs: &[ToolDef], tool_choice: &ToolChoice, family: ToolFamily, disable_thinking: bool, tags: Option<&MediaTags<'_>>) -> Result<EncodedChat> {
+    fn encode_anthropic_inner(&self, tok: &Tokenizer, root: &Json, parsed_msgs: &[ChatMessage], extras: &Json, tool_defs: &[ToolDef], tool_choice: &ToolChoice, family: ToolFamily, disable_thinking: bool, tags: Option<&MediaTags<'_>>, scope: &AdapterSetKey) -> Result<EncodedChat> {
         let active_tools = !tool_defs.is_empty() && *tool_choice != ToolChoice::None;
         let chosen_tmpl = if active_tools {
             self.tool_use_template
@@ -326,7 +352,7 @@ impl ChatRenderConfig {
 
         let Some(tmpl) = chosen_tmpl.filter(|_| self.use_jinja) else {
             let clean = tags.map(|tags| tags.strip_messages(parsed_msgs));
-            return self.reasoning.encode_builtin(self.reasoning_policy, tok, clean.as_deref().unwrap_or(parsed_msgs), Some(extras),
+            return self.reasoning.encode_builtin(scope, self.reasoning_policy, tok, clean.as_deref().unwrap_or(parsed_msgs), Some(extras),
                 BuiltinHistory::new(if active_tools { tool_defs } else { &[] }, tool_choice, family,
                     self.is_qwen4, disable_thinking, effort_word(root)), tags.map(|tags| tags.first_media(parsed_msgs)));
         };
@@ -338,7 +364,7 @@ impl ChatRenderConfig {
             } else {
                 polyfill_tools(&[], parsed_msgs, Some(extras), tool_defs, tool_choice, family)
             };
-            return self.render_and_encode(tok, tmpl, &json_msgs, &flat, None, Some(root), disable_thinking, tags);
+            return self.render_and_encode(tok, tmpl, &json_msgs, &flat, None, Some(root), disable_thinking, tags, scope);
         }
         let json_msgs = crate::serve::tools::lfm2::maybe_inline_calls(family, json_msgs);
         let tools_val = if active_tools {
@@ -355,6 +381,7 @@ impl ChatRenderConfig {
             Some(root),
             disable_thinking,
             tags,
+            scope,
         )
     }
 
@@ -369,6 +396,7 @@ impl ChatRenderConfig {
         req_root: Option<&Json>,
         disable_thinking: bool,
         tags: Option<&MediaTags<'_>>,
+        scope: &AdapterSetKey,
     ) -> Result<EncodedChat> {
         let harmony = self.default_harmony && self.default_template.as_ref().is_some_and(|d| std::ptr::eq(d, tmpl));
         let nemotron = self.default_nemotron && self.default_template.as_ref().is_some_and(|d| std::ptr::eq(d, tmpl));
@@ -387,7 +415,7 @@ impl ChatRenderConfig {
                 }
             }
             if policy != ReasoningCachePolicy::Off {
-                self.reasoning.fill_history(tok, tmpl, &base_ctx, &mut msgs[..cutoff]);
+                self.reasoning.fill_history(scope, tok, tmpl, &base_ctx, &mut msgs[..cutoff]);
             }
             if let Some(tagged) = &mut tagged {
                 tagged[..cutoff].clone_from_slice(&msgs[..cutoff]);
@@ -443,7 +471,7 @@ impl ChatRenderConfig {
             .then(|| (family, req_root.map_or(0, super::history_call_count)));
         let reasoning_turn = if tags.is_none() {
             self.reasoning.plan(
-                policy, tok, tmpl, base_ctx, canon_for_prefixes, &tokens, !used_parse_args, inline_tools,
+                scope, policy, tok, tmpl, base_ctx, canon_for_prefixes, &tokens, !used_parse_args, inline_tools,
             )
         } else {
             None

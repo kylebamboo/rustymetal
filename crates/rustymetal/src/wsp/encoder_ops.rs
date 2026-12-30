@@ -75,7 +75,7 @@ fn pending_depends_on_mapped_file(a: &Array) -> bool {
         if let Some((_, ins)) = cur.pending() {
             stack.extend(ins);
         } else if let Some(s) = cur.storage()
-            && s.is_mapped_file()
+            && s.is_immutable_backing()
         {
             return true;
         }
@@ -114,7 +114,7 @@ pub(super) fn check_encoder_exclusivity<M: EncoderWspModel>(model: &M, w: &Array
             ));
         }
     };
-    if target_storage.is_mapped_file() {
+    if target_storage.is_immutable_backing() {
         return Err(Error::Unsupported(MAPPED_ENCODER_ERR.into()));
     }
 

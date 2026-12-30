@@ -29,6 +29,7 @@ pub struct CommandQueue;
 enum BufferBacking {
     Owned(Vec<u8>),
     Host(HostMem),
+    SharedHost(std::sync::Arc<HostMem>),
 }
 
 /// Host-memory-backed buffer with bounds-checked [`Pod`] read/write access.
@@ -162,6 +163,17 @@ impl Device {
         Ok(Buffer { backing: BufferBacking::Host(mem) })
     }
 
+    pub fn new_buffer_no_copy_shared(&self, mem: std::sync::Arc<HostMem>) -> Result<Buffer> {
+        let max = self.max_buffer_length();
+        if mem.len() > max {
+            return Err(Error::InvalidArgument(format!(
+                "buffer length {} exceeds device max_buffer_length ({max})",
+                mem.len()
+            )));
+        }
+        Ok(Buffer { backing: BufferBacking::SharedHost(mem) })
+    }
+
     pub fn new_library_with_source(&self, _source: &str, _opts: &CompileOptions) -> Result<Library> {
         Ok(Library)
     }
@@ -192,13 +204,17 @@ impl Buffer {
         match &self.backing {
             BufferBacking::Owned(v) => v.as_slice(),
             BufferBacking::Host(m) => m.as_slice::<u8>(),
+            BufferBacking::SharedHost(m) => m.as_slice::<u8>(),
         }
     }
 
-    fn bytes_mut(&mut self) -> &mut [u8] {
+    fn bytes_mut(&mut self) -> Result<&mut [u8]> {
         match &mut self.backing {
-            BufferBacking::Owned(v) => v.as_mut_slice(),
-            BufferBacking::Host(m) => m.as_mut_slice::<u8>(),
+            BufferBacking::Owned(v) => Ok(v.as_mut_slice()),
+            BufferBacking::Host(m) => Ok(m.as_mut_slice::<u8>()),
+            BufferBacking::SharedHost(_) => Err(Error::Unsupported(
+                "cannot write to shared read-only host buffer".into(),
+            )),
         }
     }
 
@@ -259,7 +275,7 @@ impl Buffer {
         if bytes == 0 {
             return Ok(());
         }
-        let dst = &mut self.bytes_mut()[off..off + bytes];
+        let dst = &mut self.bytes_mut()?[off..off + bytes];
         // SAFETY: `[off, off + bytes)` is bounds-checked above; `T: Pod` has no padding or
         // uninitialised bytes; `dst` is uniquely borrowed from `&mut self` and cannot alias `src`.
         unsafe {
@@ -280,7 +296,7 @@ impl Buffer {
         if len == 0 {
             return Ok(());
         }
-        let dst = &mut self.bytes_mut()[dst_off..dst_off + len];
+        let dst = &mut self.bytes_mut()?[dst_off..dst_off + len];
         let mut done = 0usize;
         while done < len {
             let off = file_off

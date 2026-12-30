@@ -154,6 +154,7 @@ pub struct HostMem {
     pub(super) ptr: *mut u8,
     pub(super) len: usize,
     pub(super) kind: MemKind,
+    pub(super) read_only: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -192,7 +193,7 @@ impl HostMem {
             return Err(Error::Internal(format!("anonymous mapping at {ptr:p} is not {PAGE_SIZE}-aligned")));
         }
         HOSTMEM_LIVE.fetch_add(1, Ordering::Relaxed);
-        Ok(HostMem { ptr, len, kind: MemKind::Anon })
+        Ok(HostMem { ptr, len, kind: MemKind::Anon, read_only: false })
     }
 
     /// Map a whole file privately (copy-on-write: writes never reach the file), padded to a
@@ -245,7 +246,7 @@ impl HostMem {
         }
         HOSTMEM_LIVE.fetch_add(1, Ordering::Relaxed);
         HOSTMEM_MAPPED_LIVE.fetch_add(1, Ordering::Relaxed);
-        Ok(HostMem { ptr, len, kind: MemKind::Mapped })
+        Ok(HostMem { ptr, len, kind: MemKind::Mapped, read_only: false })
     }
 
     /// Read the first `min(bytes, file length)` bytes of a file into a new allocation; returns it with the number of
@@ -282,6 +283,16 @@ impl HostMem {
         self.len == 0
     }
 
+    /// Hardware write-protect this mapping (`mprotect(PROT_READ)`). Once called, [`Self::as_mut_slice`]
+    /// is refused; wrap in `Arc<HostMem>` for shared read-only views.
+    pub fn protect_read_only(&mut self) -> Result<()> {
+        if !self.read_only {
+            sys::protect_read_only(self.ptr, self.len)?;
+            self.read_only = true;
+        }
+        Ok(())
+    }
+
     pub fn as_slice<T: Pod>(&self) -> &[T] {
         // SAFETY: `ptr` is valid for `len` initialised bytes (zeroed, or file contents and
         // zero padding within the file's last page), PAGE_SIZE-aligned
@@ -291,7 +302,9 @@ impl HostMem {
     }
 
     pub fn as_mut_slice<T: Pod>(&mut self) -> &mut [T] {
-        // SAFETY: as in `as_slice`, and `&mut self` makes this the only reference.
+        assert!(!self.read_only, "HostMem::as_mut_slice called after protect_read_only");
+        // SAFETY: as in `as_slice`, `!self.read_only` guarantees writable pages, and `&mut self`
+        // makes this the only reference.
         unsafe { core::slice::from_raw_parts_mut(self.ptr as *mut T, self.len / size_of::<T>()) }
     }
 }

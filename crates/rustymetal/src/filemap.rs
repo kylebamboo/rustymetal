@@ -98,7 +98,7 @@ const MAX_ELEMENT: usize = u32::MAX as usize;
 /// Immutable host view for [`FileImage::slice`] when `Backing::Shared` owns the Metal `Storage`.
 enum ReadOnlyBytes {
     Mapped(Arc<ReadOnlyMap>),
-    Owned(Box<[u8]>),
+    AlignedHost(Arc<HostMem>, usize),
 }
 
 /// Backing bytes handed to a host-only [`crate::ple::PleTable`] without Metal `MTLBuffer` mapping.
@@ -111,7 +111,7 @@ impl ReadOnlyBytes {
     fn as_bytes(&self) -> &[u8] {
         match self {
             ReadOnlyBytes::Mapped(m) => m.as_bytes(),
-            ReadOnlyBytes::Owned(b) => b,
+            ReadOnlyBytes::AlignedHost(mem, len) => &mem.as_slice::<u8>()[..*len],
         }
     }
 }
@@ -143,6 +143,33 @@ enum Backing {
     },
 }
 
+/// Classification of data-section ranges excluded from Metal weight windows.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BarrierKind {
+    /// Host-only PLE table: excluded from Metal windows; under `--no-mmap`, read into `barriers_owned`.
+    HostPle,
+    /// Skipped multimodal tensor: excluded from Metal windows; under `--no-mmap`, left as an unread hole.
+    Skip,
+}
+
+/// One data-section byte range excluded from Metal weight windows.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenBarrier {
+    pub(crate) begin: usize,
+    pub(crate) end: usize,
+    pub(crate) kind: BarrierKind,
+}
+
+impl OpenBarrier {
+    pub(crate) const fn host_ple(begin: usize, end: usize) -> Self {
+        Self { begin, end, kind: BarrierKind::HostPle }
+    }
+
+    pub(crate) const fn skip(begin: usize, end: usize) -> Self {
+        Self { begin, end, kind: BarrierKind::Skip }
+    }
+}
+
 type BarrierSlot = (usize, usize, Arc<Box<[u8]>>);
 
 /// An opened weight file. Byte ranges below are relative to the data section.
@@ -169,14 +196,15 @@ impl FileImage {
         Self::open_with_barriers(path, max, lazy, |b, tot| parse(b, tot).map(|(ds, t, spans)| (ds, t, spans, Vec::new())))
     }
 
-    /// As [`FileImage::open`], additionally accepting data-section `barriers` (host-only PLE tables)
-    /// whose interior pages `[align_up(b), align_down(e))` never map into Metal windows.
+    /// As [`FileImage::open`], additionally accepting data-section `barriers` (host-only PLE tables
+    /// or skipped multimodal spans) whose interior pages `[align_up(b), align_down(e))` never map
+    /// into Metal windows.
     #[allow(clippy::type_complexity)]
     pub(crate) fn open_with_barriers<T>(
         path: &Path,
         max: usize,
         lazy: bool,
-        parse: impl Fn(&[u8], usize) -> std::result::Result<(usize, T, Vec<(usize, usize)>, Vec<(usize, usize)>), String>,
+        parse: impl Fn(&[u8], usize) -> std::result::Result<(usize, T, Vec<(usize, usize)>, Vec<OpenBarrier>), String>,
     ) -> Result<(FileImage, T)> {
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
         let mut file = std::fs::File::open(path).map_err(io)?;
@@ -207,7 +235,7 @@ impl FileImage {
         file: &mut std::fs::File,
         max: usize,
         mmap_fallback: bool,
-        parse: &impl Fn(&[u8], usize) -> std::result::Result<(usize, T, Vec<(usize, usize)>, Vec<(usize, usize)>), String>,
+        parse: &impl Fn(&[u8], usize) -> std::result::Result<(usize, T, Vec<(usize, usize)>, Vec<OpenBarrier>), String>,
     ) -> Result<(FileImage, T)> {
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
         let mut want = 1usize << 20;
@@ -238,21 +266,30 @@ impl FileImage {
             return Ok((img, parsed));
         }
         drop(prefix);
-        for &(b, e) in &barriers {
-            let (Some(lo), Some(hi)) = (data_start.checked_add(b), data_start.checked_add(e)) else { return Err(past_end(path)) };
+        let mut ple_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut abs_holes: Vec<(usize, usize)> = Vec::with_capacity(barriers.len());
+        for b in barriers {
+            let (Some(lo), Some(hi)) = (data_start.checked_add(b.begin), data_start.checked_add(b.end)) else {
+                return Err(past_end(path));
+            };
             if lo > hi || hi > file_len {
                 return Err(past_end(path));
             }
+            if b.end == b.begin {
+                continue;
+            }
+            match b.kind {
+                BarrierKind::HostPle => ple_ranges.push((b.begin, b.end)),
+                BarrierKind::Skip => abs_holes.push((lo, hi)),
+            }
         }
-        let mut sorted = barriers;
-        sorted.retain(|&(b, e)| e > b);
-        sorted.sort_unstable();
-        let mut disjoint: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
-        for (b, e) in sorted {
-            if let Some(last) = disjoint.last_mut() && b < last.1 { last.1 = last.1.max(e); } else { disjoint.push((b, e)); }
+        ple_ranges.sort_unstable();
+        let mut disjoint_ple: Vec<(usize, usize)> = Vec::with_capacity(ple_ranges.len());
+        for (b, e) in ple_ranges {
+            if let Some(last) = disjoint_ple.last_mut() && b < last.1 { last.1 = last.1.max(e); } else { disjoint_ple.push((b, e)); }
         }
-        let (mut slots, mut abs_holes) = (Vec::with_capacity(disjoint.len()), Vec::with_capacity(disjoint.len()));
-        for (b, e) in disjoint {
+        let mut slots = Vec::with_capacity(disjoint_ple.len());
+        for (b, e) in disjoint_ple {
             let (lo, hi) = (data_start + b, data_start + e);
             let len = hi - lo;
             file.seek(SeekFrom::Start(lo as u64)).map_err(io)?;
@@ -297,6 +334,19 @@ impl FileImage {
     /// `true` if arrays are views of the file mapping itself (zero-copy).
     pub(crate) fn is_mapped(&self) -> bool {
         self.mapped
+    }
+
+    #[cfg(test)]
+    pub(crate) fn barriers_owned_len(&self) -> usize {
+        self.barriers_owned.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn window_ranges(&self) -> Vec<(usize, usize)> {
+        match &self.backing {
+            Backing::Shared { windows, .. } => windows.iter().map(|w| (w.origin, w.len)).collect(),
+            Backing::Host { .. } => Vec::new(),
+        }
     }
 
     /// Whether bytes `[begin, end)` can be viewed in place as elements of `esize` bytes.
@@ -555,9 +605,8 @@ fn map_windows(file: &std::fs::File, plans: &[(usize, usize)]) -> Result<Vec<Win
 
 /// One shared anonymous image when the file cannot be mapped (VM page size other than 16 KiB)
 /// and it fits in `max`; otherwise the host image, copied per tensor.
-fn finish_read(image: HostMem, file_len: usize, max: usize, data_start: usize, mmap_fallback: bool) -> Result<FileImage> {
+fn finish_read(mut image: HostMem, file_len: usize, max: usize, data_start: usize, mmap_fallback: bool) -> Result<FileImage> {
     let shift = (8 - data_start % 8) % 8;
-    let owned = |img: &HostMem| ReadOnlyBytes::Owned(img.as_slice::<u8>()[..file_len].to_vec().into_boxed_slice());
     let share = |windows, ds, raw, ro| FileImage {
         backing: Backing::Shared { windows, data_start: ds, ro, raw_data_start: raw },
         mapped: false,
@@ -565,24 +614,30 @@ fn finish_read(image: HostMem, file_len: usize, max: usize, data_start: usize, m
         barriers_owned: Vec::new(),
     };
     if shift == 0 && image.len() <= max {
-        let (ro, len) = (owned(&image), image.len());
-        return Ok(share(vec![Window { storage: Arc::new(Storage::from_host_mem(image)?), origin: 0, len }], data_start, data_start, ro));
+        image.protect_read_only()?;
+        let len = image.len();
+        let arc = Arc::new(image);
+        let storage = Arc::new(Storage::from_shared_host_mem(Arc::clone(&arc))?);
+        let ro = ReadOnlyBytes::AlignedHost(arc, file_len);
+        return Ok(share(vec![Window { storage, origin: 0, len }], data_start, data_start, ro));
     }
     if let Some(n) = shift.checked_add(file_len) {
         let pages = n.div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE);
         if pages > 0 && pages <= max {
-            let ro = owned(&image);
             let mut copy = HostMem::zeroed(n)?;
             copy.as_mut_slice::<u8>()[shift..shift + file_len].copy_from_slice(&image.as_slice::<u8>()[..file_len]);
-            drop(image);
+            image.protect_read_only()?;
+            copy.protect_read_only()?;
+            let ro = ReadOnlyBytes::AlignedHost(Arc::new(image), file_len);
             let len = copy.len();
-            return Ok(share(vec![Window { storage: Arc::new(Storage::from_host_mem(copy)?), origin: 0, len }], shift + data_start, data_start, ro));
+            let storage = Arc::new(Storage::from_shared_host_mem(Arc::new(copy))?);
+            return Ok(share(vec![Window { storage, origin: 0, len }], shift + data_start, data_start, ro));
         }
     }
     Ok(host_image(image, file_len, data_start, mmap_fallback, Vec::new()))
 }
 
-/// Mapped windows, or a shifted anonymous copy when unaligned (without PLE barriers) and fitting in `max`.
+/// Mapped windows, or a shifted anonymous copy when unaligned (without barriers) and fitting in `max`.
 fn finish_mapped(
     file: &std::fs::File,
     ro: ReadOnlyMap,
@@ -590,7 +645,7 @@ fn finish_mapped(
     max: usize,
     data_start: usize,
     spans: &[(usize, usize)],
-    barriers: &[(usize, usize)],
+    barriers: &[OpenBarrier],
 ) -> Result<FileImage> {
     if spans.is_empty() {
         return Ok(shared(Vec::new(), data_start, data_start, ro, true));
@@ -598,7 +653,8 @@ fn finish_mapped(
     let shift = (8 - data_start % 8) % 8;
     if shift == 0 {
         let abs_spans = absolute_spans(data_start, file_len, spans);
-        let abs_barriers = absolute_spans(data_start, file_len, barriers);
+        let barrier_spans: Vec<(usize, usize)> = barriers.iter().map(|b| (b.begin, b.end)).collect();
+        let abs_barriers = absolute_spans(data_start, file_len, &barrier_spans);
         let plans = plan_windows_with_barriers(file_len, max, &abs_spans, &abs_barriers);
         if !plans.is_empty() {
             return Ok(shared(map_windows(file, &plans)?, data_start, data_start, ro, true));

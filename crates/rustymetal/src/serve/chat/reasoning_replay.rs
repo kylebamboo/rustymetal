@@ -142,6 +142,7 @@ pub(in crate::serve) fn finish_turn(
     }
     let calls = act.tool_parser.completed_calls();
     let may_replay = act.job.cache_prompt
+        && act.job.cache.loop_depth.is_none()
         && ctx.allow_prefix_reuse
         && slot.shifted_keep.is_none()
         && ctx.kv_cfg.window.is_none()
@@ -195,6 +196,7 @@ pub(in crate::serve) fn finish_turn(
         slot.mtp_last_hc = None;
     }
     turn.rewind.take();
+    turn.set_scope(&slot.lora.key);
     turn.remember(calls);
     false
 }

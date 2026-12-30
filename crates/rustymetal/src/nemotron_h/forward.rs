@@ -539,7 +539,7 @@ impl NemotronHExtra {
                     w.ref_count()
                 )));
             }
-            if w.is_mapped_weight() || w.offset() != 0 || w.storage().is_none_or(|s| Arc::strong_count(&s) > 2) {
+            if w.is_immutable_weight() || w.offset() != 0 || w.storage().is_none_or(|s| Arc::strong_count(&s) > 2) {
                 staged.push((slot, w.try_copy()?));
             }
             Ok(())

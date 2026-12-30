@@ -57,9 +57,27 @@ impl Weights {
         Ok((index, paths))
     }
 
-    /// Open the weight shards selected for this model directory.
+    /// Open the weight shards selected for this model directory, skipping indexed shards whose
+    /// tensors are 100% skipped multimodal towers (`is_skipped_multimodal_safetensor`).
     pub fn open_dir(dir: &Path, device: Device) -> Result<Weights> {
-        let (_, paths) = Self::discover_shards(dir)?;
+        let (index, mut paths) = Self::discover_shards(dir)?;
+        if let Some(ref idx) = index
+            && let Some(map) = idx.get("weight_map").and_then(Json::as_object)
+        {
+            let mut needed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for (tensor_name, shard_val) in map {
+                if !crate::safetensors::is_skipped_multimodal_safetensor(tensor_name)
+                    && let Some(shard) = shard_val.as_str()
+                {
+                    needed.insert(shard);
+                }
+            }
+            paths.retain(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| needed.contains(name))
+            });
+        }
         Self::open_shards(&paths, device)
     }
 
@@ -67,7 +85,11 @@ impl Weights {
         let mut files = vec![];
         let mut index = HashMap::new();
         for p in paths {
-            let st = SafeTensors::open(p, device)?;
+            let st = SafeTensors::open_excluding(
+                p,
+                device,
+                crate::safetensors::is_skipped_multimodal_safetensor,
+            )?;
             for name in st.names() {
                 if index.insert(name.to_string(), files.len()).is_some() {
                     return Err(Error::Format(format!("tensor {name:?} appears in more than one file")));

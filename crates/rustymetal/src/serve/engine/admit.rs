@@ -45,12 +45,16 @@ pub(in crate::serve) fn reserve_hint(prompt: usize, max_new: usize, ctx_size: us
 /// Phase 2: admit popped jobs onto idle slots in order, requeueing the remainder once no slot fits.
 pub(in crate::serve) fn admit_jobs(ctx: &EngineCtx<'_>, st: &mut EngineState, admit_jobs: Vec<(GenerationJob, Instant)>) {
     let admit_prompts: Vec<Vec<u32>> = admit_jobs.iter().map(|(j, _)| {
-        if j.cache_prompt { j.prompt_tokens.clone() } else { Vec::new() }
+        if j.cache_prompt && j.cache.loop_depth.is_none() { j.prompt_tokens.clone() } else { Vec::new() }
     }).collect();
     let mut admit_iter = admit_jobs.into_iter().enumerate();
     while let Some((admit_i, (mut job, enqueued_at))) = admit_iter.next() {
         if job.cancelled.load(Ordering::Acquire) {
             continue;
+        }
+        job.lora = job.lora.with_loop_depth(job.cache.loop_depth);
+        if let Some(turn) = job.cache.reasoning.as_mut() {
+            turn.set_scope(&job.lora);
         }
         // images & audio: run the projector(s) for any media not held yet
         if !job.media.is_empty() {
@@ -79,7 +83,11 @@ pub(in crate::serve) fn admit_jobs(ctx: &EngineCtx<'_>, st: &mut EngineState, ad
         if job.cancelled.load(Ordering::Acquire) {
             continue;
         }
-        if (!job.cache_prompt || !ctx.allow_prefix_reuse || job.has_media() || st.paged.is_some())
+        if (!job.cache_prompt
+            || !ctx.allow_prefix_reuse
+            || job.has_media()
+            || st.paged.is_some()
+            || job.cache.loop_depth.is_some())
             && let Some(turn) = job.cache.reasoning.as_mut()
         {
             turn.anchor = None;
@@ -91,7 +99,7 @@ pub(in crate::serve) fn admit_jobs(ctx: &EngineCtx<'_>, st: &mut EngineState, ad
             continue;
         }
         let max_reuse = job.max_prefix_reuse();
-        let radix_reuse = if ctx.allow_prefix_reuse && job.cache_prompt && max_reuse > 0 {
+        let radix_reuse = if ctx.allow_prefix_reuse && job.cache_prompt && job.cache.loop_depth.is_none() && max_reuse > 0 {
             if let Some(paged) = st.paged.as_ref() {
                 paged.radix.best_prefix_len(&job.prompt_tokens, max_reuse, &job.lora)
             } else {
@@ -154,9 +162,13 @@ fn requeue_front(sched: &SharedScheduler, job: (GenerationJob, Instant), rest: i
 /// On any per-request failure the client gets a `JobEvent::Error` and the job is dropped.
 #[allow(clippy::too_many_arguments)]
 fn admit_onto_slot(
-    ctx: &EngineCtx<'_>, st: &mut EngineState, job: GenerationJob, enqueued_at: Instant, slot_idx: usize, max_reuse: usize,
+    ctx: &EngineCtx<'_>, st: &mut EngineState, mut job: GenerationJob, enqueued_at: Instant, slot_idx: usize, max_reuse: usize,
     admit_i: usize, admit_prompts: &[Vec<u32>],
 ) {
+    job.lora = job.lora.with_loop_depth(job.cache.loop_depth);
+    if let Some(turn) = job.cache.reasoning.as_mut() {
+        turn.set_scope(&job.lora);
+    }
     let depth_cache = match job.cache.loop_depth.map(|depth| {
         if st.paged.is_some() || job.is_aux() || job.has_media() {
             return Err(crate::Error::Unsupported("loop_depth requires a contiguous text generation slot".into()));
@@ -357,7 +369,7 @@ fn restore_prefix_kv(
 fn plan_anchors(ctx: &EngineCtx<'_>, job: &GenerationJob, reused: usize, max_reuse: usize, prev_lcp: usize) -> AnchorPlan {
     #[cfg(test)]
     crate::serve::http_audio_exact::observe_cache_boundary(job.explicit_prefix_len);
-    let reuse_ok = ctx.allow_prefix_reuse && job.cache_prompt;
+    let reuse_ok = ctx.allow_prefix_reuse && job.cache_prompt && job.cache.loop_depth.is_none();
     let sys = (reuse_ok && job.system_prefix_len > reused && job.system_prefix_len <= max_reuse)
         .then_some(job.system_prefix_len);
     let explicit_at = job.explicit_prefix_len.filter(|&n| reuse_ok && n > reused && n <= max_reuse);
@@ -460,5 +472,72 @@ mod tests {
             assert!(cfg.rows_at(reserve_hint(prompt, unbounded, ctx)) > prompt, "2^{k}");
             assert!(cfg.rows_at(reserve_hint(prompt, unbounded, ctx)) <= cfg.rows_at(prompt + 1) + crate::kvcache::KV_GROWTH_STEP, "2^{k}");
         }
+    }
+
+    #[test]
+    fn direct_loop_depth_job_cannot_leak_into_or_match_full_depth_prefix_cache() {
+        use crate::serve::chat::ChatRenderConfig;
+        use crate::serve::engine::tick::{EngineCtx, EngineState, run_admit_phase, step_one_prefill};
+        use crate::serve::lora_set::AdapterSetKey;
+        use crate::serve::profile::ServeProfile;
+        use crate::serve::radix::reuse::tests::dummy_job;
+        use std::sync::Arc;
+
+        assert!(!AdapterSetKey::default().with_loop_depth(Some(2)).is_static_model_key());
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/nanbeige_tiny/model.gguf");
+        let gguf = crate::gguf::Gguf::open(&fixture, crate::Device::Cpu).unwrap();
+        let model = gguf.load_model().unwrap();
+        let tok = crate::tokenizer::Tokenizer::from_json(
+            &crate::json::parse(
+                r###"{"pre_tokenizer":{"type":"WhitespaceSplit"},"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","vocab":{"[UNK]":0,"a":1,"b":2,"c":3}}}"###,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let render = Arc::new(ChatRenderConfig::build(&tok, false, false, None, None).unwrap());
+        let sched = SharedScheduler::new(
+            "nanbeige".into(), 64, 1, 8, false, None, false, crate::ExecMode::Exact, render,
+        );
+        let ctx = EngineCtx::new(
+            &model, &tok, &sched, KvCacheConfig::default(), 32, ServeProfile::Auto, None, 0, 0.0, 0.0,
+        ).unwrap();
+        let mut state = EngineState::new(&ctx).unwrap();
+
+        // Direct GenerationJob with `cache_prompt: true` and `loop_depth: Some(1)` (bypasses HTTP routes).
+        let vocab = model.config.vocab_size as u32;
+        let prompt: Vec<u32> = (1u32..=20).map(|i| i % vocab).collect();
+        let mut depth_job = dummy_job(prompt.clone());
+        depth_job.req_id = 1;
+        depth_job.cache_prompt = true;
+        depth_job.system_prefix_len = 8;
+        depth_job.explicit_prefix_len = Some(16);
+        depth_job.max_new = 0;
+        depth_job.cache.loop_depth = Some(1);
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        depth_job.tx = tx1;
+
+        run_admit_phase(&ctx, &mut state, Vec::new(), vec![(depth_job, Instant::now())]);
+        assert_eq!(state.slots[0].lora.key, AdapterSetKey::default().with_loop_depth(Some(1)));
+        assert!(state.slots[0].active.as_ref().unwrap().sys_anchor_at.is_none());
+        assert!(state.slots[0].active.as_ref().unwrap().shared_anchor_at.is_none());
+        assert!(step_one_prefill(&ctx, &mut state, None) > 0);
+        assert!(state.slots[0].active.is_none());
+        assert!(rx1.try_iter().any(|ev| matches!(ev, JobEvent::Done { reused_tokens: 0, .. })));
+
+        // Neither radix nor slot prefix lookup for a full-depth request may hit the reduced-depth KV.
+        assert_eq!(state.radix.best_prefix_len(&prompt, prompt.len() - 1, &AdapterSetKey::default()), 0);
+        let mut full_job = dummy_job(prompt.clone());
+        full_job.req_id = 2;
+        full_job.cache_prompt = true;
+        full_job.max_new = 0;
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        full_job.tx = tx2;
+        assert_eq!(plan_slot_reuse(&state.slots[0], &full_job, true).tokens(), 0);
+        run_admit_phase(&ctx, &mut state, Vec::new(), vec![(full_job, Instant::now())]);
+        assert_eq!(state.slots[0].active.as_ref().unwrap().reused_tokens, 0);
+        assert!(step_one_prefill(&ctx, &mut state, None) > 0);
+        assert!(rx2.try_iter().any(|ev| matches!(ev, JobEvent::Done { reused_tokens: 0, .. })));
     }
 }

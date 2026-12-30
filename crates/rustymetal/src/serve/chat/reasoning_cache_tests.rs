@@ -1,6 +1,110 @@
 use super::*;
 
 #[test]
+fn reasoning_cache_isolates_identical_prefix_and_assistant_across_adapter_and_loop_depth_scopes() {
+    let cache = ReasoningCache::default();
+    let base_scope = scope_hash(&AdapterSetKey::default());
+    let lowrank_scope = scope_hash(&AdapterSetKey::from_lowrank([0x42; 32], [1.0f32.to_bits(); 3]));
+    let depth_scope = scope_hash(&AdapterSetKey::default().with_loop_depth(Some(2)));
+    assert_ne!(base_scope, lowrank_scope);
+    assert_ne!(base_scope, depth_scope);
+    assert_ne!(lowrank_scope, depth_scope);
+
+    let prefix = prefix_hash(&[1, 2, 3, 4]);
+    let assistant = visible_hash("same visible answer", []);
+    cache.insert(base_scope, prefix, assistant, "base trace".into());
+    assert!(cache.contains_visible(base_scope, assistant));
+    assert!(!cache.contains_visible(lowrank_scope, assistant));
+    assert!(!cache.contains_visible(depth_scope, assistant));
+    assert_eq!(cache.get(base_scope, prefix, assistant).as_deref(), Some("base trace"));
+    assert_eq!(cache.get(lowrank_scope, prefix, assistant), None);
+    assert_eq!(cache.get(depth_scope, prefix, assistant), None);
+
+    cache.insert(depth_scope, prefix, assistant, "depth trace".into());
+    assert_eq!(cache.get(base_scope, prefix, assistant).as_deref(), Some("base trace"));
+    assert_eq!(cache.get(depth_scope, prefix, assistant).as_deref(), Some("depth trace"));
+    assert_eq!(cache.get(lowrank_scope, prefix, assistant), None);
+}
+
+#[test]
+fn reasoning_rehydrate_isolates_adapter_and_loop_depth_scopes_across_render_paths() {
+    use crate::serve::chat::{self, ChatRenderConfig};
+    use crate::serve::tools::{ToolChoice, ToolFamily};
+
+    let tok = Tokenizer::from_json(
+        &json::parse(
+            r###"{
+        "added_tokens":[
+            {"id":10,"content":"<|im_start|>","special":true},
+            {"id":11,"content":"<|im_end|>","special":true},
+            {"id":12,"content":"<think>","special":true},
+            {"id":13,"content":"</think>","special":true}
+        ],
+        "pre_tokenizer":{"type":"WhitespaceSplit"},
+        "model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##",
+            "vocab":{
+                "[UNK]":0,"user":1,"assistant":2,"hello":3,"world":4,"next":5,
+                "secretbase":6,"secretdepth":7
+            }}
+    }"###,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let template = concat!(
+        "{% for m in messages %}{{ m.role }} ",
+        "{% if m.reasoning_content %}{{ m.reasoning_content }} {% endif %}",
+        "{{ m.content }} {% endfor %}assistant "
+    );
+    let base_key = AdapterSetKey::default();
+    let lowrank_key = AdapterSetKey::from_lowrank([0x19; 32], [1.0f32.to_bits(); 3]);
+    let depth_key = AdapterSetKey::default().with_loop_depth(Some(2));
+
+    for jinja in [false, true] {
+        let mut cfg = ChatRenderConfig::build(&tok, false, jinja, Some(template), None).unwrap();
+        cfg.reasoning_policy = ReasoningCachePolicy::Rehydrate;
+
+        let turn1 = json::parse(r#"{"messages":[{"role":"user","content":"hello"}]}"#).unwrap();
+        let msgs1 = chat::parse_messages(&turn1).unwrap();
+        let mut t_base = cfg
+            .encode_openai_media(&tok, &turn1, &msgs1, &[], &ToolChoice::Auto, ToolFamily::Generic, false, None, &base_key)
+            .unwrap()
+            .reasoning_turn
+            .unwrap();
+        t_base.observe("secretbase", "world", false);
+        t_base.remember(&[]);
+
+        let mut t_depth = cfg
+            .encode_openai_media(&tok, &turn1, &msgs1, &[], &ToolChoice::Auto, ToolFamily::Generic, false, None, &depth_key)
+            .unwrap()
+            .reasoning_turn
+            .unwrap();
+        t_depth.observe("secretdepth", "world", false);
+        t_depth.remember(&[]);
+
+        let turn2 = json::parse(r#"{"messages":[
+            {"role":"user","content":"hello"},
+            {"role":"assistant","content":"world"},
+            {"role":"user","content":"next"}
+        ]}"#).unwrap();
+        let msgs2 = chat::parse_messages(&turn2).unwrap();
+
+        let toks = |key: &AdapterSetKey| {
+            cfg.encode_openai_media(&tok, &turn2, &msgs2, &[], &ToolChoice::Auto, ToolFamily::Generic, false, None, key)
+                .unwrap()
+                .tokens
+        };
+        let t_b = toks(&base_key);
+        let t_d = toks(&depth_key);
+        let t_lr = toks(&lowrank_key);
+        // Token 6 = "secretbase", token 7 = "secretdepth".
+        assert!(t_b.contains(&6) && !t_b.contains(&7), "jinja={jinja}: {t_b:?}");
+        assert!(t_d.contains(&7) && !t_d.contains(&6), "jinja={jinja}: {t_d:?}");
+        assert!(!t_lr.contains(&6) && !t_lr.contains(&7), "jinja={jinja}: {t_lr:?}");
+    }
+}
+
+#[test]
 fn reasoning_lru_distinguishes_identical_calls_on_different_prefixes() {
     let cache = ReasoningCache::default();
     let call = || {
@@ -10,17 +114,18 @@ fn reasoning_lru_distinguishes_identical_calls_on_different_prefixes() {
         )
     };
     let assistant = visible_hash("", [call()]);
+    let scope = scope_hash(&AdapterSetKey::default());
     let turn_three = prefix_hash(&[1, 2, 3]);
     let turn_eleven = prefix_hash(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
-    cache.insert(turn_three, assistant, "first trace".into());
-    assert_eq!(cache.get(turn_eleven, assistant), None);
-    cache.insert(turn_eleven, assistant, "later trace".into());
+    cache.insert(scope, turn_three, assistant, "first trace".into());
+    assert_eq!(cache.get(scope, turn_eleven, assistant), None);
+    cache.insert(scope, turn_eleven, assistant, "later trace".into());
     assert_eq!(
-        cache.get(turn_three, assistant).as_deref(),
+        cache.get(scope, turn_three, assistant).as_deref(),
         Some("first trace")
     );
     assert_eq!(
-        cache.get(turn_eleven, assistant).as_deref(),
+        cache.get(scope, turn_eleven, assistant).as_deref(),
         Some("later trace")
     );
 }
@@ -28,17 +133,18 @@ fn reasoning_lru_distinguishes_identical_calls_on_different_prefixes() {
 #[test]
 fn reasoning_lru_enforces_entry_and_byte_caps() {
     let cache = ReasoningCache::default();
+    let scope = scope_hash(&AdapterSetKey::default());
     let assistant = visible_hash("answer", []);
     for index in 0..=MAX_ENTRIES as u32 {
-        cache.insert(prefix_hash(&[index]), assistant, "thought".into());
+        cache.insert(scope, prefix_hash(&[index]), assistant, "thought".into());
     }
-    assert_eq!(cache.get(prefix_hash(&[0]), assistant), None);
+    assert_eq!(cache.get(scope, prefix_hash(&[0]), assistant), None);
     let large = prefix_hash(&[99]);
-    cache.insert(large, assistant, "a".repeat(MAX_BYTES));
-    assert_eq!(cache.get(prefix_hash(&[1]), assistant), None);
-    cache.insert(large, assistant, "a".repeat(MAX_BYTES + 1));
+    cache.insert(scope, large, assistant, "a".repeat(MAX_BYTES));
+    assert_eq!(cache.get(scope, prefix_hash(&[1]), assistant), None);
+    cache.insert(scope, large, assistant, "a".repeat(MAX_BYTES + 1));
     assert_eq!(
-        cache.get(large, assistant).map(|trace| trace.len()),
+        cache.get(scope, large, assistant).map(|trace| trace.len()),
         Some(MAX_BYTES)
     );
 }
@@ -119,7 +225,9 @@ fn reasoning_anchor_is_the_first_divergent_token_for_each_thought_protocol() {
         let user = message("user", "question", "", Vec::new());
         let live = render_with_msgs(&tpl, &base, std::slice::from_ref(&user), true).unwrap();
         let prompt = encode_rendered_cached(&tok, &live).unwrap();
+        let base_scope = AdapterSetKey::default();
         let mut turn = state.plan(
+            &base_scope,
             ReasoningCachePolicy::Excise, &tok, &tpl, base.clone(), vec![user.clone()],
             &prompt, false, None,
         ).unwrap();
@@ -165,7 +273,9 @@ fn qwen_multistep_tool_loop_uses_rehydrate_when_history_changes() {
     assert!(live.contains("<tool_call>read</tool_call>"));
     let prompt = encode_rendered_cached(&tok, &live).unwrap();
     let state = ReasoningState::default();
+    let base_scope = AdapterSetKey::default();
     let mut turn = state.plan(
+        &base_scope,
         ReasoningCachePolicy::Excise, &tok, &tpl, base, prior, &prompt, false, None,
     ).unwrap();
     assert!(turn.anchor.is_none());
@@ -173,7 +283,7 @@ fn qwen_multistep_tool_loop_uses_rehydrate_when_history_changes() {
     assert!(turn.clean_tokens(&tok, &[]).is_none());
     turn.remember(&[]);
     assert_eq!(
-        state.cache.get(turn.prefix, visible_hash("answer", [])).as_deref(),
+        state.cache.get(scope_hash(&base_scope), turn.prefix, visible_hash("answer", [])).as_deref(),
         Some("second thought"),
     );
 }
@@ -193,13 +303,14 @@ fn historical_tool_turn_that_preserves_reasoning_falls_back() {
     let base = HashMap::new();
     let prompt = encode_rendered_cached(&tok, &render_with_msgs(&tpl, &base, &prior, true).unwrap()).unwrap();
     let state = ReasoningState::default();
-    let mut turn = state.plan(ReasoningCachePolicy::Excise, &tok, &tpl, base, prior, &prompt, false, None).unwrap();
+    let base_scope = AdapterSetKey::default();
+    let mut turn = state.plan(&base_scope, ReasoningCachePolicy::Excise, &tok, &tpl, base, prior, &prompt, false, None).unwrap();
     let call = ParsedToolCall { id: "call-1".into(), name: "read".into(), arguments_json: "{}".into() };
     turn.observe("thought", "answer", false);
     assert!(turn.clean_tokens(&tok, std::slice::from_ref(&call)).is_none());
     turn.remember(std::slice::from_ref(&call));
     let key = visible_hash("answer", [(call.name, Json::String(call.arguments_json))]);
-    assert_eq!(state.cache.get(turn.prefix, key).as_deref(), Some("thought"));
+    assert_eq!(state.cache.get(scope_hash(&base_scope), turn.prefix, key).as_deref(), Some("thought"));
 }
 
 #[test]
@@ -207,8 +318,10 @@ fn reasoning_interleaved_after_tool_uses_rehydrate_fallback() {
     let template = ChatTemplate::parse("{% for m in messages %}{{m.content}}{% endfor %}").unwrap();
     let tok = byte_tokenizer();
     let state = ReasoningState::default();
+    let base_scope = AdapterSetKey::default();
     let mut turn = state
         .plan(
+            &base_scope,
             ReasoningCachePolicy::Excise,
             &tok,
             &template,
@@ -226,7 +339,7 @@ fn reasoning_interleaved_after_tool_uses_rehydrate_fallback() {
     turn.remember(&[]);
     let key = visible_hash("", []);
     assert_eq!(
-        state.cache.get(turn.prefix, key).as_deref(),
+        state.cache.get(scope_hash(&base_scope), turn.prefix, key).as_deref(),
         Some("first thoughtanother thought")
     );
 }
@@ -260,7 +373,7 @@ fn reasoning_jobs_batch_decode_and_publish_clean_cache_before_done() -> Result<(
         let clean = vec![id + 1, 8, 9, 28, 29];
         let expected = clean.clone();
         let mut turn = ReasoningTurn::new(
-            Arc::default(), prefix_hash(&job.prompt_tokens), Some(3),
+            Arc::default(), scope_hash(&AdapterSetKey::default()), prefix_hash(&job.prompt_tokens), Some(3),
             Some(Box::new(move |_, _, _| Some(clean.clone()))),
         );
         turn.observe("thought", "", false);

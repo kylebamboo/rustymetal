@@ -221,7 +221,7 @@ impl Array {
         self.offset() == 0
             && self.is_row_major()
             && Arc::strong_count(&self.0) == holders
-            && matches!(&*self.0.state(), State::Ready(st) if Arc::strong_count(st) == storage_holders)
+            && matches!(&*self.0.state(), State::Ready(st) if Arc::strong_count(st) == storage_holders && !st.is_immutable_backing())
     }
 
     /// Whether `self` (a pool's committed plane) and `pending` (the transaction's staged plane)

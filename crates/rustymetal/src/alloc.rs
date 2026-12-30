@@ -283,6 +283,8 @@ enum StorageKind {
     Unpooled,
     /// A weight file's mapping (counted in [`mapped_bytes`]).
     Mapped,
+    /// Read-only shared host weight window (`Arc<HostMem>` shared with `FileImage`).
+    SharedHostReadOnly,
     PrefillScratch,
 }
 
@@ -366,6 +368,21 @@ impl Storage {
         Ok(Storage { buf: Some(buf), kind: StorageKind::Unpooled, bypass_pool: AtomicBool::new(false) })
     }
 
+    /// Zero-copy wrap of shared read-only host memory (`Arc<HostMem>` retained by both Metal
+    /// and `FileImage`). Counted under owned bytes (`is_mapped_file() == false`) and strictly
+    /// immutable (`is_immutable_backing() == true`).
+    pub(crate) fn from_shared_host_mem(mem: std::sync::Arc<HostMem>) -> Result<Storage> {
+        check_buffer_bytes(mem.len())?;
+        let buf = context()?.device.new_buffer_no_copy_shared(mem)?;
+        LIVE.fetch_add(1, Ordering::Relaxed);
+        count_bytes(isize::try_from(buf.len()).unwrap_or(isize::MAX));
+        Ok(Storage {
+            buf: Some(buf),
+            kind: StorageKind::SharedHostReadOnly,
+            bypass_pool: AtomicBool::new(false),
+        })
+    }
+
     /// Zero-copy wrap of a weight file's private mapping: like [`Storage::from_host_mem`], but
     /// its bytes are counted in [`mapped_bytes`] (still part of [`live_bytes`]), not in
     /// [`owned_bytes`].
@@ -380,6 +397,12 @@ impl Storage {
     /// Whether this is a weight file's mapping ([`Storage::from_mapped_file`]).
     pub(crate) fn is_mapped_file(&self) -> bool {
         self.kind == StorageKind::Mapped
+    }
+
+    /// Whether this storage backs a strictly read-only weight window that must never be mutated
+    /// in place or donated ([`Storage::from_mapped_file`] or [`Storage::from_shared_host_mem`]).
+    pub(crate) fn is_immutable_backing(&self) -> bool {
+        matches!(self.kind, StorageKind::Mapped | StorageKind::SharedHostReadOnly)
     }
 
     /// Release this buffer straight back to Metal on drop instead of caching it in `POOL`
@@ -398,6 +421,11 @@ impl Storage {
 
     /// Exclusive write access (only possible before the storage is shared via Arc).
     pub(crate) fn write<T: Pod>(&mut self, offset: usize, src: &[T]) -> Result<()> {
+        if self.is_immutable_backing() {
+            return Err(kernels::metal::Error::Unsupported(
+                "cannot write to read-only weight backing storage".into(),
+            ));
+        }
         match &mut self.buf {
             Some(b) => b.write(offset, src),
             None => unreachable!("Storage buffer taken before drop"),
@@ -413,6 +441,11 @@ impl Storage {
         file_off: u64,
         len: usize,
     ) -> Result<()> {
+        if self.is_immutable_backing() {
+            return Err(kernels::metal::Error::Unsupported(
+                "cannot write to read-only weight backing storage".into(),
+            ));
+        }
         match &mut self.buf {
             Some(b) => b.read_exact_from_file_at(dst_off, file, file_off, len),
             None => unreachable!("Storage buffer taken before drop"),
@@ -454,7 +487,7 @@ impl Drop for Storage {
             LIVE_BYTES.fetch_sub(len, Ordering::Relaxed);
         }
         match self.kind {
-            StorageKind::Unpooled | StorageKind::Mapped => {}
+            StorageKind::Unpooled | StorageKind::Mapped | StorageKind::SharedHostReadOnly => {}
             StorageKind::Pooled => {
                 if self.bypass_pool.load(Ordering::Acquire) {
                     drop(buf);

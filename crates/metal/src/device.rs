@@ -118,6 +118,38 @@ impl Device {
         Ok(Buffer(buf))
     }
 
+    /// Zero-copy wrap of shared page-aligned host memory (`Arc<HostMem>`). Metal retains one
+    /// `Arc<HostMem>` clone until the last reference to the buffer (including in-flight command
+    /// buffers) is released, allowing read-only host views and GPU weight windows to share one
+    /// backing allocation without copying. Callers must treat the returned buffer as read-only.
+    pub fn new_buffer_no_copy_shared(&self, mem: std::sync::Arc<HostMem>) -> Result<Buffer> {
+        let (ptr, len) = (mem.ptr, mem.len);
+        let max = self.max_buffer_length();
+        if len > max {
+            return Err(Error::InvalidArgument(format!("buffer length {len} exceeds device max_buffer_length ({max})")));
+        }
+        block::register_shared_hostmem(ptr, std::sync::Arc::clone(&mem));
+        // SAFETY: live MTLDevice. `ptr` is PAGE_SIZE-aligned and `len` a multiple of PAGE_SIZE
+        // (`HostMem` invariant). An `Arc<HostMem>` clone was registered under `ptr` above before
+        // calling Metal so `ptr` stays valid until `HOSTMEM_RELEASE_SHARED` runs (or until we
+        // unregister on nil/error below). Returns +1 or nil.
+        let res = unsafe {
+            owned(msg!(id; self.as_ptr(), "newBufferWithBytesNoCopy:length:options:deallocator:",
+                ptr as *mut c_void => *mut c_void,
+                len => NSUInteger,
+                ResourceOptions::SHARED.0 => NSUInteger,
+                (&raw const block::HOSTMEM_RELEASE_SHARED) as id => id),
+                "newBufferWithBytesNoCopy")
+        };
+        match res {
+            Ok(buf) => Ok(Buffer(buf)),
+            Err(e) => {
+                block::unregister_shared_hostmem(ptr);
+                Err(e)
+            }
+        }
+    }
+
     /// Compile MSL source. Bounds concurrent `MTLCompilerService` XPC calls to prevent daemon
     /// memory resets under heavy multi-threaded test suites, retrying once on transient XPC drops.
     pub fn new_library_with_source(&self, source: &str, opts: &CompileOptions) -> Result<Library> {

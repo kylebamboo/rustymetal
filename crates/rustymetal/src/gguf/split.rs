@@ -92,7 +92,7 @@ fn open_shard_image(path: &Path, max: usize, header_only: bool) -> Result<(FileI
         for t in &h.tensors {
             let r = (t.offset, t.offset.saturating_add(t.nbytes));
             if crate::ple_store::is_ple_table_tensor_name(&t.name) {
-                barriers.push(r);
+                barriers.push(crate::filemap::OpenBarrier::host_ple(r.0, r.1));
             } else {
                 spans.push(r);
             }

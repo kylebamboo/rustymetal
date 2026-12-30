@@ -248,7 +248,7 @@ fn audio_history_tool_breakpoints_follow_rendered_order() {
             let flat = flatten_tagged_media(&root, None, "audio ", true, &tags);
             let enc = render.encode_anthropic_media(
                 &tok, &flat, &msgs, &Json::Array(extras), &[], &ToolChoice::Auto, ToolFamily::Generic,
-                false, history_calls, Some(&tags),
+                false, history_calls, Some(&tags), &crate::serve::AdapterSetKey::default(),
             ).unwrap();
             let mut expected = if jinja { vec![1, 4] } else { vec![6, 4] };
             expected.extend(match (jinja, leading.is_empty(), enclosing.is_empty()) {
@@ -290,7 +290,7 @@ fn tagged_audio_requires_clean_jinja_prompt_and_clean_prefix_renders() {
         let cfg = crate::serve::chat::ChatRenderConfig::build(&tok, false, true, Some(&template), None).unwrap();
         cfg.encode_anthropic_media(
             &tok, &flat, &msgs, &Json::Array(extras.clone()), &[], &ToolChoice::Auto,
-            ToolFamily::Generic, false, calls, Some(&tags),
+            ToolFamily::Generic, false, calls, Some(&tags), &crate::serve::AdapterSetKey::default(),
         )
     };
     let err = render("").err().unwrap();
@@ -328,7 +328,7 @@ fn tool_audio_error_status_changes_builtin_and_polyfilled_framing() {
             let flat = flatten_tagged_media(&root, None, "audio ", true, &tags);
             cfg.encode_anthropic_media(
                 &tok, &flat, &msgs, &Json::Array(extras), &tools, &choice,
-                ToolFamily::Generic, false, calls, Some(&tags),
+                ToolFamily::Generic, false, calls, Some(&tags), &crate::serve::AdapterSetKey::default(),
             ).unwrap().tokens
         };
         let error = encode(true);
@@ -369,7 +369,7 @@ fn audio_history_rehydrates_only_media_free_assistant_prefixes() {
             let flat = tags.map(|t| flatten_tagged_media(root, None, "audio ", false, t));
             cfg.encode_openai_media(
                 &tok, flat.as_ref().unwrap_or(root), &msgs, &[], &ToolChoice::Auto,
-                ToolFamily::Generic, false, tags,
+                ToolFamily::Generic, false, tags, &crate::serve::AdapterSetKey::default(),
             ).unwrap()
         };
         let text = |history: &str| crate::json::parse(&format!(r#"{{"messages":[{history}]}}"#)).unwrap();

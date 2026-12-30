@@ -49,12 +49,13 @@ pub const LOWRANK_PER_REQUEST_LORA_HTTP_ERR: &str =
     "serve: per-request \"lora\" cannot be combined with a wsp-lowrank-edit-v1 --wsp-patch overlay";
 
 /// Canonical adapter set: `(id, scale bits)` for every runtime `--lora` adapter with a non-zero
-/// scale, plus an optional static server-wide `wsp-lowrank-edit-v1` `(file_sha256, scale_bits)`.
-/// Empty: the unadapted base model.
+/// scale, plus an optional static server-wide `wsp-lowrank-edit-v1` `(file_sha256, scale_bits)`,
+/// plus an optional request-local Nanbeige `loop_depth`. Empty: the unadapted base model.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct AdapterSetKey {
     lora: Vec<(u32, u32)>,
     lowrank: Option<([u8; 32], [u32; 3])>,
+    loop_depth: Option<u16>,
 }
 
 impl AdapterSetKey {
@@ -68,12 +69,20 @@ impl AdapterSetKey {
                 .map(|(i, s)| (i as u32, s.to_bits()))
                 .collect(),
             lowrank: None,
+            loop_depth: None,
         }
     }
 
     /// Key for a static server-wide `wsp-lowrank-edit-v1` overlay.
     pub fn from_lowrank(file_sha256: [u8; 32], scale_bits: [u32; 3]) -> Self {
-        AdapterSetKey { lora: Vec::new(), lowrank: Some((file_sha256, scale_bits)) }
+        AdapterSetKey { lora: Vec::new(), lowrank: Some((file_sha256, scale_bits)), loop_depth: None }
+    }
+
+    /// Salt this key with a request-local `loop_depth` (saturating to `u16::MAX`, never collapsing
+    /// `Some(d)` to `None`).
+    pub fn with_loop_depth(mut self, d: Option<usize>) -> Self {
+        self.loop_depth = d.map(|v| u16::try_from(v).unwrap_or(u16::MAX));
+        self
     }
 
     pub fn lowrank(&self) -> Option<([u8; 32], [u32; 3])> {
@@ -85,9 +94,40 @@ impl AdapterSetKey {
     }
 
     /// True for keys that match the server's static persisted `model_fingerprint` (either base
-    /// model or a static server-wide `wsp-lowrank-edit-v1` overlay, with no per-request `--lora`).
+    /// model or a static server-wide `wsp-lowrank-edit-v1` overlay, with no per-request `--lora`
+    /// and no request-local `loop_depth`).
     pub fn is_static_model_key(&self) -> bool {
-        self.lora.is_empty()
+        self.lora.is_empty() && self.loop_depth.is_none()
+    }
+
+    /// Domain-separated SHA-256 digest of this canonical key (including `lora`, `lowrank`, and
+    /// `loop_depth`) for scoping caches such as `ReasoningCache`.
+    pub(in crate::serve) fn scope_hash(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(32 + self.lora.len() * 8 + 48);
+        buf.extend_from_slice(b"rustymetal-adapter-scope-v1\0");
+        buf.extend_from_slice(&(self.lora.len() as u64).to_le_bytes());
+        for &(id, scale_bits) in &self.lora {
+            buf.extend_from_slice(&id.to_le_bytes());
+            buf.extend_from_slice(&scale_bits.to_le_bytes());
+        }
+        match self.lowrank {
+            None => buf.push(0),
+            Some((sha, scales)) => {
+                buf.push(1);
+                buf.extend_from_slice(&sha);
+                for s in scales {
+                    buf.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+        }
+        match self.loop_depth {
+            None => buf.push(0),
+            Some(d) => {
+                buf.push(1);
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+        }
+        crate::sha256::sha256(&buf)
     }
 
     fn entries(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
@@ -261,6 +301,9 @@ impl LoraBank {
     /// The adapter of set `key` (engine thread; `None` for the base set). Builds and caches the
     /// combined adapter on first use.
     pub(crate) fn resolve(&self, key: &AdapterSetKey) -> Result<Option<Arc<LoraAdapter>>> {
+        let mut normalized = key.clone();
+        normalized.loop_depth = None;
+        let key = &normalized;
         let patch = match (self.lowrank_overlay.get(), key.lowrank) {
             (Some((lr_key, ov)), Some(_)) if key == lr_key => return Ok(Some(Arc::clone(&ov.adapter))),
             (Some((lr_key, ov)), Some(_)) if key.lowrank == lr_key.lowrank && self.entries.get().is_some() => Some(&*ov.adapter),
@@ -521,5 +564,51 @@ mod tests {
         // POST /lora-adapters is refused with exact pinned string.
         let body = json::parse(r#"[{"id":0,"scale":1.0}]"#).unwrap();
         assert_eq!(bank.set_global(&body).unwrap_err(), LOWRANK_LORA_ADAPTERS_HTTP_ERR);
+
+        // `loop_depth` salting: static key becomes false, saturates to u16::MAX (never collapses
+        // to None), and `LoraBank::resolve` normalizes `loop_depth: None` without duplicating or
+        // rejecting the overlay.
+        let base_salted = AdapterSetKey::default().with_loop_depth(Some(2));
+        assert!(!base_salted.is_static_model_key());
+        assert_ne!(base_salted, AdapterSetKey::default());
+        let saturated = AdapterSetKey::default().with_loop_depth(Some(usize::MAX));
+        assert!(!saturated.is_static_model_key());
+        assert_eq!(saturated, AdapterSetKey::default().with_loop_depth(Some(u16::MAX as usize)));
+        let lr_salted = key.clone().with_loop_depth(Some(2));
+        assert!(!lr_salted.is_static_model_key());
+        let a_base = bank.resolve(&key).unwrap().unwrap();
+        let a_salted = bank.resolve(&lr_salted).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&a_base, &a_salted));
+        let slot_salted = bank.resolve_slot(&lr_salted).unwrap();
+        assert_eq!(slot_salted.key, lr_salted);
+    }
+
+    #[test]
+    fn lora_bank_resolve_normalizes_loop_depth_without_duplicating_cache_entries() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/nanbeige_tiny/model.gguf");
+        let model = crate::gguf::Gguf::open(&fixture, crate::Device::Cpu)
+            .unwrap()
+            .load_model()
+            .unwrap();
+        let layers = (0..model.adapter_config().num_layers)
+            .map(|_| Default::default())
+            .collect();
+        let ad = LoraAdapter::from_lowrank_layers(&model, layers);
+        let bank = LoraBank::default();
+        bank.install(
+            vec![LoadedLora { path: "dummy".into(), adapter: Arc::new(ad) }],
+            vec![0.5],
+        )
+        .unwrap();
+        let base = AdapterSetKey::from_scales(&[0.5]);
+        let d1 = base.clone().with_loop_depth(Some(1));
+        let d2 = base.clone().with_loop_depth(Some(2));
+        let r0 = bank.resolve(&base).unwrap().unwrap();
+        let r1 = bank.resolve(&d1).unwrap().unwrap();
+        let r2 = bank.resolve(&d2).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&r0, &r1));
+        assert!(Arc::ptr_eq(&r0, &r2));
+        assert_eq!(bank.resolved.lock().unwrap().len(), 1);
     }
 }

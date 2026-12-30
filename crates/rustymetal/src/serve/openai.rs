@@ -45,9 +45,10 @@ pub(super) fn handle_chat_completions(
     } else {
         root
     };
+    let reasoning_scope = opts.lora.clone().with_loop_depth(loop_depth);
     let enc = sched
         .chat_render
-        .encode_openai_request(
+        .encode_openai_media(
             tok,
             &root,
             &raw_messages,
@@ -55,6 +56,8 @@ pub(super) fn handle_chat_completions(
             &tool_choice,
             family,
             disable_think,
+            None,
+            &reasoning_scope,
         )
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
     let grammar_pair = match opts.grammar {

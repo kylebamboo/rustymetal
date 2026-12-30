@@ -192,9 +192,26 @@ pub fn handle_count_tokens(
         Some(v) if media.as_ref().is_some_and(|m| !m.files.is_empty()) => super::media::flatten_media(&root, &v.marker),
         _ => root,
     };
+    let reasoning_scope = sched
+        .lora
+        .request_key(&root)
+        .unwrap_or_default()
+        .with_loop_depth(super::loop_depth::parse(&root, sched).ok().flatten());
     let mut enc = sched
         .chat_render
-        .encode_anthropic_request(tok, &root, &msgs, &Json::Array(extras), &tools, &choice, family, disable_think, history_calls)
+        .encode_anthropic_media(
+            tok,
+            &root,
+            &msgs,
+            &Json::Array(extras),
+            &tools,
+            &choice,
+            family,
+            disable_think,
+            history_calls,
+            None,
+            &reasoning_scope,
+        )
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
     let files = media.map(|m| m.files).unwrap_or_default();
     super::media::apply_images(sched, &files, &mut enc).map_err(|e| (400, "invalid_request_error", e.to_string()))?;
@@ -250,6 +267,7 @@ pub fn handle_messages(
 
     let family = ToolFamily::detect(tok, sched.is_qwen4);
     let (tools, choice) = parse_anthropic_tools(&root, sched.chat_render.sort_tools)?;
+    let reasoning_scope = opts.lora.clone().with_loop_depth(loop_depth);
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
     let (mut enc, active, clips) = if let Some(a) = sched.audio().filter(|_| !wavs.is_empty()) {
         let active = audio_parts::ActiveWav::acquire(wav_len)?;
@@ -260,7 +278,7 @@ pub fn handle_messages(
         let (msgs, extras, _, history_calls) = parse::parse_messages(&root, family, media.as_mut(), None, Some(&tags))?;
         let flat = super::media::flatten_tagged_media(&root, img_marker, &a.marker, true, &tags);
         let enc = sched.chat_render.encode_anthropic_media(
-            tok, &flat, &msgs, &Json::Array(extras), &tools, &choice, family, disable_think, history_calls, Some(&tags),
+            tok, &flat, &msgs, &Json::Array(extras), &tools, &choice, family, disable_think, history_calls, Some(&tags), &reasoning_scope,
         ).map_err(super::media::tags::render_error)?;
         let clips = wavs.iter().map(audio_parts::WavPayload::decode).collect::<std::result::Result<Vec<_>, _>>()?;
         (enc, Some(active), clips)
@@ -268,8 +286,8 @@ pub fn handle_messages(
         let (msgs, extras, _, history_calls) = parse_anthropic_messages(&root, family, media.as_mut(), None)?;
         let flat = media.as_ref().filter(|m| !m.files.is_empty())
             .map(|m| super::media::flatten_media(&root, &m.marker));
-        let enc = sched.chat_render.encode_anthropic_request(
-            tok, flat.as_ref().unwrap_or(&root), &msgs, &Json::Array(extras), &tools, &choice, family, disable_think, history_calls,
+        let enc = sched.chat_render.encode_anthropic_media(
+            tok, flat.as_ref().unwrap_or(&root), &msgs, &Json::Array(extras), &tools, &choice, family, disable_think, history_calls, None, &reasoning_scope,
         ).map_err(|e| audio_parts::invalid(e.to_string()))?;
         (enc, None, Vec::new())
     };

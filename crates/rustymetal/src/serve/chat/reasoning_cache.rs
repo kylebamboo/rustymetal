@@ -13,6 +13,7 @@ use crate::json::{self, Json};
 use crate::nn::LlamaModel;
 use crate::serve::chat::canonicalize::inline_assistant_calls;
 use crate::serve::engine::SharedScheduler;
+use crate::serve::lora_set::AdapterSetKey;
 use crate::serve::radix::{EngineSlot, RewindRingConfig};
 use crate::serve::tools::ToolFamily;
 use crate::tokenizer::Tokenizer;
@@ -53,6 +54,7 @@ type Hash = [u8; 32];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Key {
+    scope: Hash,
     prefix: Hash,
     assistant: Hash,
 }
@@ -66,19 +68,23 @@ struct Entries {
 #[derive(Debug, Default)]
 pub(super) struct ReasoningCache(Mutex<Entries>);
 
+pub(super) fn scope_hash(scope: &AdapterSetKey) -> Hash {
+    scope.scope_hash()
+}
+
 impl ReasoningCache {
-    fn contains_visible(&self, assistant: Hash) -> bool {
+    fn contains_visible(&self, scope: Hash, assistant: Hash) -> bool {
         self.0.lock().is_ok_and(|entries| {
             entries
                 .traces
                 .iter()
-                .any(|(key, _)| key.assistant == assistant)
+                .any(|(key, _)| key.scope == scope && key.assistant == assistant)
         })
     }
 
-    pub(super) fn get(&self, prefix: Hash, assistant: Hash) -> Option<String> {
+    pub(super) fn get(&self, scope: Hash, prefix: Hash, assistant: Hash) -> Option<String> {
         let mut entries = self.0.lock().ok()?;
-        let key = Key { prefix, assistant };
+        let key = Key { scope, prefix, assistant };
         let index = entries
             .traces
             .iter()
@@ -89,14 +95,14 @@ impl ReasoningCache {
         Some(result)
     }
 
-    pub(super) fn insert(&self, prefix: Hash, assistant: Hash, trace: String) {
+    pub(super) fn insert(&self, scope: Hash, prefix: Hash, assistant: Hash, trace: String) {
         if trace.is_empty() || trace.len() > MAX_BYTES {
             return;
         }
         let Ok(mut entries) = self.0.lock() else {
             return;
         };
-        let key = Key { prefix, assistant };
+        let key = Key { scope, prefix, assistant };
         if let Some(index) = entries
             .traces
             .iter()
@@ -204,11 +210,13 @@ impl ReasoningState {
 
     pub(super) fn fill_history(
         &self,
+        scope: &AdapterSetKey,
         tok: &Tokenizer,
         tmpl: &ChatTemplate,
         base: &HashMap<String, Value>,
         msgs: &mut [Value],
     ) {
+        let scope = scope_hash(scope);
         let mut previous = Vec::new();
         for msg in msgs {
             if let Value::Map(fields) = msg
@@ -227,9 +235,9 @@ impl ReasoningState {
                     _ => Vec::new(),
                 };
                 let visible = visible_hash(content, calls);
-                if self.cache.contains_visible(visible)
+                if self.cache.contains_visible(scope, visible)
                     && let Some(prefix) = history_prefix(tok, tmpl, base, &previous)
-                    && let Some(trace) = self.cache.get(prefix, visible)
+                    && let Some(trace) = self.cache.get(scope, prefix, visible)
                 {
                     for key in ["reasoning_content", "thinking"] {
                         if let Some((_, value)) = fields.iter_mut().find(|(name, _)| name == key) {
@@ -247,6 +255,7 @@ impl ReasoningState {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plan(
         &self,
+        scope: &AdapterSetKey,
         policy: ReasoningCachePolicy,
         tok: &Tokenizer,
         tmpl: &ChatTemplate,
@@ -304,7 +313,13 @@ impl ReasoningState {
         } else {
             None
         };
-        let mut turn = ReasoningTurn::new(Arc::clone(&self.cache), prefix, anchor, render_clean);
+        let mut turn = ReasoningTurn::new(
+            Arc::clone(&self.cache),
+            scope_hash(scope),
+            prefix,
+            anchor,
+            render_clean,
+        );
         turn.inline_tools = inline_tools;
         Some(turn)
     }
@@ -467,6 +482,7 @@ fn tool_call_json(call: &ParsedToolCall, raw_arguments: bool) -> Json {
 
 pub(in crate::serve) struct ReasoningTurn {
     cache: Arc<ReasoningCache>,
+    scope: Hash,
     prefix: Hash,
     pub(in crate::serve) anchor: Option<usize>,
     render_clean: Option<CleanTurnRender>,
@@ -482,12 +498,14 @@ pub(in crate::serve) struct ReasoningTurn {
 impl ReasoningTurn {
     fn new(
         cache: Arc<ReasoningCache>,
+        scope: Hash,
         prefix: Hash,
         anchor: Option<usize>,
         render_clean: Option<CleanTurnRender>,
     ) -> Self {
         Self {
             cache,
+            scope,
             prefix,
             anchor,
             render_clean,
@@ -499,6 +517,10 @@ impl ReasoningTurn {
             tool_seen: false,
             overflowed: false,
         }
+    }
+
+    pub(in crate::serve) fn set_scope(&mut self, scope: &AdapterSetKey) {
+        self.scope = scope_hash(scope);
     }
 
     pub(in crate::serve) fn needs_rewind_checkpoint(&self, prefill_pos: usize) -> bool {
@@ -534,7 +556,7 @@ impl ReasoningTurn {
                         .map(|call| (call.name.clone(), Json::String(call.arguments_json.clone()))),
                 )
             };
-            self.cache.insert(self.prefix, visible, self.trace.clone());
+            self.cache.insert(self.scope, self.prefix, visible, self.trace.clone());
         }
     }
 

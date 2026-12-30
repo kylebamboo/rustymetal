@@ -25,6 +25,7 @@ pub(super) struct Prepared {
 pub(super) fn prepare(
     linked: &store::Resolved,
     audio: &AudioHistory,
+    loop_depth: Option<usize>,
     sched: &SharedScheduler,
     tok: &Tokenizer,
 ) -> Result<Prepared, HttpErr> {
@@ -49,6 +50,7 @@ pub(super) fn prepare(
     let (tool_defs, tool_choice) =
         tools::parse_tools_and_choice_sorted(&chat_root, sched.chat_render.sort_tools)
             .map_err(|e| bad(e.to_string()))?;
+    let reasoning_scope = opts.lora.clone().with_loop_depth(loop_depth);
     let mut chat_root = chat_root;
     let mut enc = if !audio.is_empty() {
         let a = sched
@@ -77,6 +79,7 @@ pub(super) fn prepare(
                 family,
                 disable_think,
                 Some(&tags),
+                &reasoning_scope,
             )
             .map_err(render_error)?;
         chat_root = media::flatten_media_with_audio(&chat_root, img_marker, Some(&a.marker));
@@ -88,7 +91,7 @@ pub(super) fn prepare(
         &chat_root,
         family,
         disable_think,
-        &opts.lora,
+        &reasoning_scope,
     ) {
         enc
     } else {
@@ -99,7 +102,7 @@ pub(super) fn prepare(
         }
         sched
             .chat_render
-            .encode_openai_request(
+            .encode_openai_media(
                 tok,
                 &chat_root,
                 &raw,
@@ -107,6 +110,8 @@ pub(super) fn prepare(
                 &tool_choice,
                 family,
                 disable_think,
+                None,
+                &reasoning_scope,
             )
             .map_err(|e| bad(e.to_string()))?
     };

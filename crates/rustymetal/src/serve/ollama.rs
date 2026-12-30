@@ -250,18 +250,10 @@ pub fn handle_chat(
         Some(v) if media.as_ref().is_some_and(|m| !m.files.is_empty()) => super::media::flatten_media(&root, &v.marker),
         _ => root,
     };
-    let enc = sched
-        .chat_render
-        .encode_openai_request(
-            tok,
-            &root,
-            &raw_messages,
-            &tool_defs,
-            &tool_choice,
-            family,
-            disable_think,
-        )
-        .map_err(|e| (400u16, e.to_string()))?;
+    let reasoning_scope = opts.lora.clone().with_loop_depth(loop_depth);
+    let enc = sched.chat_render.encode_openai_media(
+        tok, &root, &raw_messages, &tool_defs, &tool_choice, family, disable_think, None, &reasoning_scope,
+    ).map_err(|e| (400u16, e.to_string()))?;
     if enc.tokens.is_empty() {
         return Err((400u16, "encoded prompt is empty".into()));
     }
@@ -392,18 +384,10 @@ pub fn handle_generate(
             cache_prefix_bytes: None,
         });
         let family = ToolFamily::detect(tok, sched.is_qwen4);
-        let enc = sched
-            .chat_render
-            .encode_openai_request(
-                tok,
-                &root,
-                &msgs,
-                &[],
-                &ToolChoice::None,
-                family,
-                disable_think,
-            )
-            .map_err(|e| (400u16, e.to_string()))?;
+        let reasoning_scope = opts.lora.clone().with_loop_depth(loop_depth);
+        let enc = sched.chat_render.encode_openai_media(
+            tok, &root, &msgs, &[], &ToolChoice::None, family, disable_think, None, &reasoning_scope,
+        ).map_err(|e| (400u16, e.to_string()))?;
         let mut enc = enc;
         let files = media.take().map(|m| m.files).unwrap_or_default();
         images = super::media::apply_images(sched, &files, &mut enc).map_err(|e| (400u16, e.to_string()))?;

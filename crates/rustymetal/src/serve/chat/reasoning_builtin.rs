@@ -2,11 +2,13 @@
 
 use super::{
     CleanTurnRender, Hash, Json, ParsedToolCall, ReasoningCachePolicy, ReasoningState,
-    ReasoningTurn, Result, Tokenizer, prefix_hash, rewind_anchor, tool_call_json, visible_hash,
+    ReasoningTurn, Result, Tokenizer, prefix_hash, rewind_anchor, scope_hash, tool_call_json,
+    visible_hash,
 };
 use crate::serve::chat::{
     ChatMessage, EncodedChat, encode_chat_messages_with, template::encode_history,
 };
+use crate::serve::lora_set::AdapterSetKey;
 use crate::serve::tools::{ToolChoice, ToolDef, ToolFamily, apply_tools_to_messages};
 use std::sync::Arc;
 
@@ -75,6 +77,7 @@ impl ReasoningState {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::serve::chat::render) fn encode_builtin(
         &self,
+        scope: &AdapterSetKey,
         policy: ReasoningCachePolicy,
         tok: &Tokenizer,
         messages: &[ChatMessage],
@@ -82,6 +85,7 @@ impl ReasoningState {
         renderer: BuiltinHistory,
         first_media: Option<usize>,
     ) -> Result<EncodedChat> {
+        let scope = scope_hash(scope);
         let policy = if policy == ReasoningCachePolicy::Auto {
             *self.default_policy.get_or_init(|| {
                 if renderer.preserves_thought(tok) {
@@ -102,14 +106,14 @@ impl ReasoningState {
                     continue;
                 }
                 let visible = visible_hash(&msg.content, calls_at(extras.get(i)));
-                if self.cache.contains_visible(visible)
+                if self.cache.contains_visible(scope, visible)
                     && let Some(prefix) = builtin_prefix(
                         &renderer,
                         tok,
                         &messages[..i],
                         &extras[..i.min(extras.len())],
                     )
-                    && let Some(trace) = self.cache.get(prefix, visible)
+                    && let Some(trace) = self.cache.get(scope, prefix, visible)
                 {
                     messages[i].reasoning = trace;
                 }
@@ -181,6 +185,7 @@ impl ReasoningState {
             };
             enc.reasoning_turn = Some(ReasoningTurn::new(
                 Arc::clone(&self.cache),
+                scope,
                 prefix,
                 anchor,
                 render_clean,

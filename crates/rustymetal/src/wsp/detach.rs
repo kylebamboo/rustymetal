@@ -226,7 +226,7 @@ pub fn detach_mapped_float_wsp_targets_for(
                 w.ref_count()
             )));
         }
-        let needs_detach = w.is_mapped_weight()
+        let needs_detach = w.is_immutable_weight()
             || w.offset() != 0
             || w.storage().is_none_or(|s| Arc::strong_count(&s) > 2);
         if needs_detach {

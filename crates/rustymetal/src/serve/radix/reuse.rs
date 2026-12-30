@@ -182,6 +182,7 @@ pub(in crate::serve) fn plan_slot_reuse(
     let cached = reusable_cached_tokens(slot);
     if !allow_prefix_reuse
         || !job.cache_prompt
+        || job.cache.loop_depth.is_some()
         || job.prompt_tokens.len() <= 1
         || cached.is_empty()
         || slot.lora.key != job.lora

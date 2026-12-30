@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn sysconf(name: c_int) -> c_long;
     fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
     fn epoll_create1(flags: c_int) -> c_int;
     fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut EpollEvent) -> c_int;
@@ -376,6 +377,19 @@ pub(crate) fn release_readonly(ptr: *const u8, map_len: usize, file: &File, off:
         mmap(ptr.add(aligned_off) as *mut c_void, span, PROT_READ, MAP_PRIVATE | MAP_FIXED, file.as_raw_fd(), file_off)
     };
     if p == MAP_FAILED || p as *const u8 != ptr.wrapping_add(aligned_off) { 0 } else { span }
+}
+
+pub(crate) fn protect_read_only(ptr: *mut u8, len: usize) -> Result<()> {
+    // SAFETY: `(ptr, len)` is an owned live page-aligned `mmap` mapping; restricting it to
+    // `PROT_READ` preserves all bytes and hardware-enforces immutability.
+    let r = unsafe { mprotect(ptr.cast(), len, PROT_READ) };
+    if r != 0 {
+        return Err(Error::Io(format!(
+            "mprotect(PROT_READ) of {len} bytes: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn unmap(ptr: *mut u8, len: usize) {

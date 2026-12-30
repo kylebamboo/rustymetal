@@ -76,7 +76,7 @@ pub fn detach_mapped_float_encoder_targets<M: EncoderWspModel>(model: &mut M) ->
         for kind in [EncoderWspTargetKind::AttnOut, EncoderWspTargetKind::DenseMlp] {
             if let Ok((Linear::Dense { w, .. }, _)) = model.wsp_target_linear(l, kind)
                 && w.dtype().is_float()
-                && (w.is_mapped_weight() || w.storage().is_none() || !w.is_row_major())
+                && (w.is_immutable_weight() || w.storage().is_none() || !w.is_row_major())
             {
                 staged.push((l, kind, w.try_copy()?));
             }

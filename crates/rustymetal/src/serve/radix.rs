@@ -489,7 +489,7 @@ pub(super) fn step_slot(
 ) -> Result<bool> {
     let allow_spec_lookup = allow_spec_lookup && act.job.allow_spec();
     let sidecar = act.job.allow_spec() && spec.sidecar.is_some();
-    let allow_prefix_reuse = allow_prefix_reuse && !act.job.is_aux();
+    let allow_prefix_reuse = allow_prefix_reuse && !act.job.is_aux() && act.job.cache.loop_depth.is_none();
     if let Some(head) = spec.sidecar.filter(|_| act.job.allow_spec())
         && !act.spec_stats.sidecar_checked
     {

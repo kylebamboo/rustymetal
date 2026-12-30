@@ -391,17 +391,7 @@ pub fn probe_cpu() -> Facts {
     }
 }
 
-pub(crate) fn is_skipped_multimodal_safetensor(name: &str) -> bool {
-    const PREFIXES: [&str; 5] = [
-        "audio_tower.",
-        "embed_audio.",
-        "vision_tower.",
-        "embed_vision.",
-        "multi_modal_projector.",
-    ];
-    let rel = name.strip_prefix("model.").unwrap_or(name);
-    PREFIXES.iter().any(|p| name.starts_with(p) || rel.starts_with(p))
-}
+pub(crate) use crate::safetensors::is_skipped_multimodal_safetensor;
 
 fn safetensors_bytes_split(path: &Path) -> Option<(u64, u64)> {
     use std::io::Read;

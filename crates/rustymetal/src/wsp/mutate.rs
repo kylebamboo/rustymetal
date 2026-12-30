@@ -151,7 +151,7 @@ pub(crate) fn check_exclusivity(model: &LlamaModel, w: &Array) -> Result<Arc<Sto
     let target_storage = w.storage().ok_or_else(|| {
         Error::Unsupported("WSP in-place edit requires a materialized (State::Ready) weight".into())
     })?;
-    if target_storage.is_mapped_file() {
+    if target_storage.is_immutable_backing() {
         return Err(Error::Unsupported(
             "WSP in-place edit refused: weight Storage is file-mapped (call detach_mapped_float_wsp_targets before WeightEditSession::new)".into(),
         ));

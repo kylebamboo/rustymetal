@@ -192,6 +192,7 @@ pub(super) fn finish_prefill_chunk(
         });
         if allow_prefix_reuse
             && act.job.cache_prompt
+            && act.job.cache.loop_depth.is_none()
             && let Ok(shared) = cache.export_shared_prefix()
         {
             radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock, &slot.lora.key);
@@ -206,6 +207,7 @@ pub(super) fn finish_prefill_chunk(
         });
         if allow_prefix_reuse
             && act.job.cache_prompt
+            && act.job.cache.loop_depth.is_none()
             && let Ok(shared) = cache.export_shared_prefix()
         {
             radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock, &slot.lora.key);
@@ -229,6 +231,7 @@ pub(super) fn finish_prefill_chunk(
     }
     let pin_anchor = allow_prefix_reuse
         && act.job.cache_prompt
+        && act.job.cache.loop_depth.is_none()
         && slot.cache.has_recurrent_state()
         && slot.shifted_keep.is_none()
         && (act.sys_anchor_at == Some(end)
@@ -237,6 +240,7 @@ pub(super) fn finish_prefill_chunk(
     if end == prompt_len
         && allow_prefix_reuse
         && act.job.cache_prompt
+        && act.job.cache.loop_depth.is_none()
         && prompt_len >= MIN_LEARNED_PREFIX_TOKENS
     {
         radix.record_prompt(slot.cached_tokens.clone());
@@ -297,7 +301,7 @@ pub(super) fn complete_slot(
     let excised = crate::serve::chat::render::reasoning_cache::finish_turn(ctx, radix, &mut slots[slot_idx], act, *clock);
     if excised {
         act.spec_stats.sidecar = None;
-    } else if ctx.allow_prefix_reuse && act.job.cache_prompt {
+    } else if ctx.allow_prefix_reuse && act.job.cache_prompt && act.job.cache.loop_depth.is_none() {
         publish_completed_anchors(
             &slots[slot_idx],
             radix,
@@ -334,7 +338,10 @@ fn record_response_anchor(
     anchor: &super::responses::store::PendingAnchor, clock: u64, allow_prefix_reuse: bool,
 ) {
     use super::responses::store::WeakKvAnchor;
-    if slot.shifted_keep.is_some() || !allow_prefix_reuse || !act.job.cache_prompt
+    if slot.shifted_keep.is_some()
+        || !allow_prefix_reuse
+        || !act.job.cache_prompt
+        || act.job.cache.loop_depth.is_some()
         || act.job.cancelled.load(Ordering::Relaxed)
     {
         return;

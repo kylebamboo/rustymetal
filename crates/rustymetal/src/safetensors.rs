@@ -31,7 +31,7 @@ fn not_mapped_warning(path: &Path) -> String {
     )
 }
 
-use crate::filemap::FileImage;
+use crate::filemap::{FileImage, OpenBarrier};
 use crate::json::{self, Json};
 use crate::{Array, Device, Dtype, Error, Result};
 use std::collections::HashMap;
@@ -104,6 +104,18 @@ pub(crate) fn is_host_only_ple_safetensor(name: &str) -> bool {
     name == "embed_tokens_per_layer.weight" || name.ends_with(".embed_tokens_per_layer.weight")
 }
 
+pub(crate) fn is_skipped_multimodal_safetensor(name: &str) -> bool {
+    const PREFIXES: [&str; 5] = [
+        "audio_tower.",
+        "embed_audio.",
+        "vision_tower.",
+        "embed_vision.",
+        "multi_modal_projector.",
+    ];
+    let rel = name.strip_prefix("model.").unwrap_or(name);
+    PREFIXES.iter().any(|p| name.starts_with(p) || rel.starts_with(p))
+}
+
 impl SafeTensors {
     /// Open `path` and parse its header. Arrays from [`SafeTensors::get`] are on `device`.
     ///
@@ -119,14 +131,39 @@ impl SafeTensors {
     /// (tests the per-tensor path without a huge file).
     #[doc(hidden)]
     pub fn open_with_buffer_limit(path: impl AsRef<Path>, device: Device, max: usize) -> Result<SafeTensors> {
+        Self::open_excluding_with_buffer_limit(path, device, max, |_| false)
+    }
+
+    /// Open `path`, placing tensors matching `skip` into `Skip` barriers (excluded from Metal
+    /// windows and left unread under `--no-mmap`). Used by [`crate::nn::Weights`] to avoid mapping
+    /// or reading skipped multimodal towers while keeping public [`SafeTensors::open`] intact for
+    /// converters such as `hf_to_gguf`.
+    pub(crate) fn open_excluding(
+        path: impl AsRef<Path>,
+        device: Device,
+        skip: impl Fn(&str) -> bool,
+    ) -> Result<SafeTensors> {
+        let max = crate::context()?.device.max_buffer_length();
+        Self::open_excluding_with_buffer_limit(path, device, max, skip)
+    }
+
+    /// [`SafeTensors::open_excluding`] with an explicit buffer-size limit (tests).
+    pub(crate) fn open_excluding_with_buffer_limit(
+        path: impl AsRef<Path>,
+        device: Device,
+        max: usize,
+        skip: impl Fn(&str) -> bool,
+    ) -> Result<SafeTensors> {
         let p = path.as_ref();
         let (image, (data_start, tensors, metadata)) = FileImage::open_with_barriers(p, max, false, |file, total| {
             let (data_start, tensors, metadata) = parse_header(file, total)?;
             let mut spans = Vec::with_capacity(tensors.len());
             let mut barriers = Vec::new();
             for t in &tensors {
-                if is_host_only_ple_safetensor(&t.name) {
-                    barriers.push((t.begin, t.end));
+                if skip(&t.name) {
+                    barriers.push(OpenBarrier::skip(t.begin, t.end));
+                } else if is_host_only_ple_safetensor(&t.name) {
+                    barriers.push(OpenBarrier::host_ple(t.begin, t.end));
                 } else {
                     spans.push((t.begin, t.end));
                 }
@@ -602,56 +639,4 @@ pub fn rewrite_file_streaming(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn file(header: &str, data: &[u8]) -> Vec<u8> {
-        let mut f = (header.len() as u64).to_le_bytes().to_vec();
-        f.extend_from_slice(header.as_bytes());
-        f.extend_from_slice(data);
-        f
-    }
-
-    #[test]
-    fn not_mapped_warning_names_the_file_and_says_copied() {
-        assert_eq!(
-            not_mapped_warning(Path::new("/models/x.safetensors")),
-            "warning: /models/x.safetensors: safetensors weights are not mapped (unpadded header, no window fit, or --no-mmap); copied into anonymous memory instead of viewed zero-copy"
-        );
-    }
-
-    #[test]
-    fn header_validation() {
-        let ok = file(r#"{"__metadata__":{"format":"pt"},"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"b":{"dtype":"I64","shape":[],"data_offsets":[8,16]}}"#, &[0; 16]);
-        let (start, t, m) = parse_header(&ok, ok.len()).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!((start, t.len(), m), (ok.len() - 16, 2, vec![("format".to_string(), "pt".to_string())]));
-        let bad = [
-            (r#"{"a":{"dtype":"F32","shape":[3],"data_offsets":[0,8]}}"#, "data_offsets span 8"),
-            (r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[8,16]}}"#, "outside the data section of 8 bytes"),
-            (r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[8,0]}}"#, "outside the data section of 8 bytes"),
-            (r#"{"a":{"dtype":"Q4","shape":[2],"data_offsets":[0,8]}}"#, "unknown dtype \"Q4\""),
-            (r#"{"a":{"dtype":"F32","shape":[2.0],"data_offsets":[0,8]}}"#, "shape entries must be non-negative integers"),
-            (r#"{"a":{"dtype":"F32","shape":[-2],"data_offsets":[0,8]}}"#, "shape entries must be non-negative integers"),
-            (r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8],"x":1}}"#, "unknown field \"x\""),
-            (r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0]}}"#, "data_offsets must have two entries"),
-            (r#"{"a":{"dtype":"F16","shape":[2],"data_offsets":[0,4]},"b":{"dtype":"F16","shape":[2],"data_offsets":[2,6]}}"#, "overlap"),
-            (r#"{"__metadata__":{"k":1}}"#, "__metadata__.k is not a string"),
-            (r#"[]"#, "header does not start with `{`"),
-            (r#"{"a":{"dtype":"F32","shape":[18446744073709551615,2],"data_offsets":[0,8]}}"#, "size overflows"),
-        ];
-        for (h, want_err) in bad {
-            let f = file(h, &[0; 8]);
-            let err = parse_header(&f, f.len()).expect_err(&format!("accepted {h}"));
-            assert!(err.contains(want_err), "header {h}: got {err:?}, expected substring {want_err:?}");
-        }
-        let mut long = file("{}", &[]);
-        long[..8].copy_from_slice(&1000u64.to_le_bytes());
-        let err_long = parse_header(&long, long.len()).expect_err("header past EOF");
-        assert!(err_long.contains("header extends past the end of the file"), "got {err_long:?}");
-        let err_short = parse_header(&[1, 2, 3], 3).expect_err("short file");
-        assert!(err_short.contains("file shorter than the 8-byte header length"), "got {err_short:?}");
-        // trailing spaces (padding) in the header are fine
-        let padded = file("{}      ", &[]);
-        assert!(parse_header(&padded, padded.len()).is_ok());
-    }
-}
+mod tests;

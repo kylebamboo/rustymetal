@@ -404,7 +404,7 @@ impl Projections {
         // copying tens of GB of dense BF16 weights. Keep the mapped parts separate: the three
         // projection forms are 0-ULP identical.
         if parts.iter().all(|p| matches!(p, Linear::Dense { .. }))
-            && parts.iter().any(|p| matches!(p, Linear::Dense { w, .. } if w.is_mapped_weight()))
+            && parts.iter().any(|p| matches!(p, Linear::Dense { w, .. } if w.is_immutable_weight()))
         {
             return Ok(Projections::Separate(parts));
         }

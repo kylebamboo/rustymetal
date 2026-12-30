@@ -42,7 +42,7 @@ fn view_at_keeps_bfloat16_elements_in_u32_past_8_gib() {
         backing: Backing::Shared {
             windows: vec![window(0), window(cap)],
             data_start: 0,
-            ro: ReadOnlyBytes::Owned(Vec::new().into_boxed_slice()),
+            ro: ReadOnlyBytes::AlignedHost(Arc::new(HostMem::zeroed(1).unwrap()), 0),
             raw_data_start: 0,
         },
         mapped: true,
@@ -146,7 +146,7 @@ fn unmapped_barriers_preserve_slices_and_reject_partial_overlap() {
     for fallback in [false, true] {
         let mut f = std::fs::File::open(&path).unwrap();
         let (img, ()) = FileImage::open_unmapped(&path, &mut f, usize::MAX, fallback, &|_, _| {
-            Ok((ds, (), vec![(0, 128), (384, 512)], vec![(128, 384)]))
+            Ok((ds, (), vec![(0, 128), (384, 512)], vec![OpenBarrier::host_ple(128, 384)]))
         })
         .unwrap();
         assert!(!img.is_mapped());
@@ -160,6 +160,12 @@ fn unmapped_barriers_preserve_slices_and_reject_partial_overlap() {
         for (lo, hi) in [(64, 129), (0, 384), (383, 400), (128, 512), (64, 448), (200, 160)] {
             assert!(img.slice(lo, hi).is_err(), "expected error on [{lo}, {hi})");
         }
+        // Out-of-bounds Skip barriers are rejected before any read/allocation.
+        let mut f_oob = std::fs::File::open(&path).unwrap();
+        assert!(FileImage::open_unmapped(&path, &mut f_oob, usize::MAX, fallback, &|_, _| {
+            Ok((ds, (), vec![(0, 128)], vec![OpenBarrier::skip(128, 1024)]))
+        })
+        .is_err());
     }
     std::fs::remove_file(&path).ok();
 }
@@ -190,4 +196,95 @@ fn zero_tensor_unaligned_shard_stays_mapped_with_zero_windows() {
         }
         _ => panic!("expected zero-window mapped Backing::Shared"),
     }
+}
+
+#[test]
+fn finish_read_zero_clone_alignment_immutability_and_drop_order() {
+    use crate::alloc::fault::GPU_COUNTERS as SERIAL;
+    use kernels::metal::HOSTMEM_LIVE;
+    use std::sync::atomic::Ordering;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let file_len = PAGE_SIZE + 128;
+    let payload: Vec<u8> = (0..file_len).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+
+    for (data_start, expect_zero_shift) in [(64usize, true), (67usize, false)] {
+        // Test both drop orders: (a) FileImage before Array/Storage, (b) Array/Storage before FileImage.
+        for drop_image_first in [true, false] {
+            let mut mem = HostMem::zeroed(file_len).unwrap();
+            mem.as_mut_slice::<u8>()[..file_len].copy_from_slice(&payload);
+            let orig_base = mem.as_slice::<u8>().as_ptr() as usize;
+            assert_eq!(orig_base % PAGE_SIZE, 0);
+
+            let live_before = HOSTMEM_LIVE.load(Ordering::SeqCst);
+            let img = finish_read(mem, file_len, usize::MAX, data_start, true).unwrap();
+            assert!(!img.is_mapped());
+
+            // Check exact bytes and PAGE_SIZE alignment of ReadOnlyBytes::AlignedHost base.
+            let slice = img.slice(0, file_len - data_start).unwrap();
+            assert_eq!(slice, &payload[data_start..file_len]);
+            let ro_base = match &img.backing {
+                Backing::Shared { ro: ReadOnlyBytes::AlignedHost(m, n), .. } => {
+                    assert_eq!(*n, file_len);
+                    m.as_slice::<u8>().as_ptr() as usize
+                }
+                _ => panic!("expected Backing::Shared with ReadOnlyBytes::AlignedHost"),
+            };
+            assert_eq!(ro_base % PAGE_SIZE, 0, "AlignedHost backing must stay PAGE_SIZE-aligned");
+            assert_eq!(ro_base, orig_base, "ReadOnlyBytes::AlignedHost must reuse original HostMem without heap clone");
+
+            // Check shared array view: `is_mapped_file() == false`, `is_immutable_backing() == true`,
+            // non-donatable, and bit-exact GPU read.
+            let tensor_bytes = 64usize; // 16 f32s
+            let arr = img.array(Dtype::U32, &[tensor_bytes / 4], 0, tensor_bytes, Device::Gpu).unwrap();
+            let st = arr.storage().unwrap();
+            assert!(!st.is_mapped_file());
+            assert!(st.is_immutable_backing());
+            assert!(arr.is_immutable_weight());
+            assert!(!arr.is_mapped_weight());
+            assert!(!arr.donatable(1, 2));
+            let expected_u32: Vec<u32> = payload[data_start..data_start + tensor_bytes]
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            assert_eq!(arr.to_bits().unwrap(), expected_u32);
+            if expect_zero_shift {
+                assert_eq!(
+                    HOSTMEM_LIVE.load(Ordering::SeqCst),
+                    live_before,
+                    "shift == 0 must not allocate a second HostMem"
+                );
+            }
+
+            if drop_image_first {
+                drop(img);
+                assert_eq!(arr.to_bits().unwrap(), expected_u32);
+                drop(st);
+                drop(arr);
+            } else {
+                drop(st);
+                drop(arr);
+                assert_eq!(img.slice(0, file_len - data_start).unwrap(), &payload[data_start..file_len]);
+                drop(img);
+            }
+            // Wait boundedly for Metal's async deallocator block to drop its Arc<HostMem>.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while HOSTMEM_LIVE.load(Ordering::SeqCst) >= live_before {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "HostMem was not released after dropping Storage and FileImage (live={}, before={})",
+                    HOSTMEM_LIVE.load(Ordering::SeqCst),
+                    live_before
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    // Direct write on `StorageKind::SharedHostReadOnly` fails closed.
+    let mut ro_mem = HostMem::zeroed(PAGE_SIZE).unwrap();
+    ro_mem.protect_read_only().unwrap();
+    let mut ro_st = Storage::from_shared_host_mem(Arc::new(ro_mem)).unwrap();
+    assert!(ro_st.write(0, &[1u8, 2, 3, 4]).is_err());
+    drop(ro_st);
 }

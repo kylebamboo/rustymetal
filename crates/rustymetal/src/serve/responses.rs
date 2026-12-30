@@ -291,8 +291,9 @@ pub(super) fn handle_input_tokens(
     tok: &Tokenizer,
 ) -> Result<(), HttpErr> {
     let root = parse_json_body(req)?;
+    let loop_depth = super::loop_depth::parse(&root, sched).ok().flatten();
     let linked = audio_history::resolve_for_count(&root, &sched.responses)?;
-    let p = prepare(&linked, &audio_history::AudioHistory::default(), sched, tok)?;
+    let p = prepare(&linked, &audio_history::AudioHistory::default(), loop_depth, sched, tok)?;
     let body = format!("{{\"object\":\"response.input_tokens\",\"input_tokens\":{}}}", p.enc.tokens.len());
     let _ = write_json(stream, 200, &body);
     Ok(())
@@ -310,7 +311,7 @@ pub(super) fn handle_responses(
     let mut input = audio_history::resolve_for_generation(&root, &sched.responses, sched.audio().is_some())?;
     let has_audio = !input.audio.is_empty();
     let Prepared { chat_root, opts, mut enc, grammar, tools, ext, images, audio } =
-        prepare(&input.linked, &input.audio, sched, tok)?;
+        prepare(&input.linked, &input.audio, loop_depth, sched, tok)?;
     let escalate_exact = audio_parts::spill_requested(&root)?;
     if escalate_exact && input.linked.previous.is_none() {
         return Err(bad("kv_spill_escalate_exact requires previous_response_id"));

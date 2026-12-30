@@ -405,6 +405,9 @@ unsafe impl Sync for Buffer {}
 // SAFETY: (Send audit) HostMem uniquely owns its allocation (no aliases exist), so moving
 // it to another thread transfers exclusive ownership.
 unsafe impl Send for HostMem {}
+// SAFETY: (Sync audit) HostMem has no interior mutability: `&HostMem` only reads immutable Pod
+// slices via `as_slice`, while mutation requires `&mut HostMem` (impossible once shared in `Arc`).
+unsafe impl Sync for HostMem {}
 // SAFETY: (Send/Sync audit) ReadOnlyMap owns a hardware `PROT_READ` `MAP_PRIVATE` mapping that is
 // never writable by CPU or bound to GPU, so moving or sharing read-only views across threads is race-free.
 unsafe impl Send for ReadOnlyMap {}
@@ -625,6 +628,69 @@ mod tests {
         let fn_err = lib.function("k").unwrap_err();
         assert_eq!(fn_err, Error::NoDevice);
         assert_eq!(fn_err.to_string(), "no Metal device available");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn shared_hostmem_no_copy_drop_order_and_prot_read_probe() {
+        let _serial = HOSTMEM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = Device::system_default().unwrap();
+        let live0 = HOSTMEM_LIVE.load(Ordering::SeqCst);
+
+        // Order A: drop Arc holder before Metal Buffer.
+        let mut m1 = HostMem::zeroed(PAGE_SIZE).unwrap();
+        m1.as_mut_slice::<u8>()[0] = 0x5A;
+        m1.as_mut_slice::<u8>()[PAGE_SIZE - 1] = 0xC3;
+        let arc1 = std::sync::Arc::new(m1);
+        let buf1 = dev.new_buffer_no_copy_shared(std::sync::Arc::clone(&arc1)).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&arc1), 2);
+        drop(arc1);
+        assert_eq!(buf1.to_vec::<u8>(0, 1).unwrap(), [0x5A]);
+        assert_eq!(buf1.to_vec::<u8>(PAGE_SIZE - 1, 1).unwrap(), [0xC3]);
+        drop(buf1);
+        assert_eq!(HOSTMEM_LIVE.load(Ordering::SeqCst), live0);
+
+        // Order B: drop Metal Buffer before Arc holder.
+        let mut m2 = HostMem::zeroed(PAGE_SIZE).unwrap();
+        m2.as_mut_slice::<u8>()[17] = 0x7E;
+        let arc2 = std::sync::Arc::new(m2);
+        let buf2 = dev.new_buffer_no_copy_shared(std::sync::Arc::clone(&arc2)).unwrap();
+        drop(buf2);
+        assert_eq!(std::sync::Arc::strong_count(&arc2), 1);
+        assert_eq!(arc2.as_slice::<u8>()[17], 0x7E);
+        drop(arc2);
+        assert_eq!(HOSTMEM_LIVE.load(Ordering::SeqCst), live0);
+
+        // Hardware-enforced PROT_READ HostMem is accepted by Metal newBufferWithBytesNoCopy
+        // and readable by GPU compute kernels.
+        let mut m3 = HostMem::zeroed(PAGE_SIZE).unwrap();
+        m3.as_mut_slice::<u32>()[0] = 0x1234_5678;
+        m3.protect_read_only().unwrap();
+        let arc3 = std::sync::Arc::new(m3);
+        let buf3 = dev.new_buffer_no_copy_shared(std::sync::Arc::clone(&arc3)).unwrap();
+        assert_eq!(buf3.len(), PAGE_SIZE);
+        let lib = dev
+            .new_library_with_source(
+                "kernel void copy1(device const uint* a [[buffer(0)]], device uint* b [[buffer(1)]], uint tid [[thread_position_in_grid]]) { if (tid == 0) b[0] = a[0] + 1u; }",
+                &CompileOptions::bit_exact().unwrap(),
+            )
+            .unwrap();
+        let f = lib.function("copy1").unwrap();
+        let ps = dev.new_compute_pipeline(&f).unwrap();
+        let out = dev.new_buffer(4, ResourceOptions::SHARED).unwrap();
+        let q = dev.new_command_queue().unwrap();
+        let cb = q.command_buffer().unwrap();
+        let enc = cb.compute_encoder().unwrap();
+        enc.set_pipeline(&ps);
+        enc.set_buffer(0, &buf3, 0);
+        enc.set_buffer(1, &out, 0);
+        enc.dispatch_threads(MTLSize::x(1), MTLSize::x(1));
+        enc.end_encoding();
+        cb.commit_and_wait().unwrap();
+        assert_eq!(out.to_vec::<u32>(0, 1).unwrap(), [0x1234_5679]);
+        drop(buf3);
+        drop(arc3);
+        assert_eq!(HOSTMEM_LIVE.load(Ordering::SeqCst), live0);
     }
 
     #[test]
