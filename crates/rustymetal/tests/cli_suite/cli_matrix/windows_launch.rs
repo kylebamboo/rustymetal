@@ -3,9 +3,10 @@
 use crate::TmpPath;
 use rustymetal::json::{self, Json};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
+#[cfg(windows)]
 const EXPECTED_OPENCODE_ERR: &str = "launch opencode: cannot determine config directory (set XDG_CONFIG_HOME, HOME, or USERPROFILE to an absolute path, or pass --config-dir <DIR>)";
 
 fn run_launch_isolated(cwd: &Path, envs: &[(&str, &str)], args: &[&str]) -> (Option<i32>, String, String) {
@@ -31,6 +32,7 @@ fn run_launch_isolated(cwd: &Path, envs: &[(&str, &str)], args: &[&str]) -> (Opt
     )
 }
 
+#[cfg(windows)]
 fn assert_list_config_paths_null(stdout: &str) {
     let doc = json::parse(stdout).unwrap();
     let tools = doc.get("tools").and_then(Json::as_array).unwrap();
@@ -51,7 +53,9 @@ fn assert_list_config_paths_null(stdout: &str) {
     }
 }
 
+#[cfg(windows)]
 pub fn run_windows_launch_refuses_implicit_cwd_config() {
+    use std::path::PathBuf;
     let work = TmpPath::dir("cli_win_launch_cwd", "root");
     let cwd = work.join("cwd");
     let other_cwd = work.join("other-cwd");
@@ -213,4 +217,136 @@ pub fn run_windows_launch_refuses_implicit_cwd_config() {
     assert_eq!(code, Some(0), "disconnect anchored from other cwd stderr={err}");
     assert!(!rel_cline.join("settings.json").exists());
     assert_sentinels_unchanged();
+}
+
+#[cfg(not(windows))]
+pub fn run_windows_launch_refuses_implicit_cwd_config() {
+    let work = TmpPath::dir("cli_unix_launch_rel_xdg", "root");
+    let cwd = work.join("cwd");
+    let abs_home = work.join("abs-home");
+    let abs_prof = work.join("abs-prof");
+    let state_root = work.join("state");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&abs_home).unwrap();
+    fs::create_dir_all(&abs_prof).unwrap();
+
+    // Distinct synthetic targets for relative XDG project config, absolute HOME config, and legacy "." fallback.
+    let project_file = cwd.join("rel-xdg").join("opencode").join("opencode.json");
+    let home_file = abs_home.join(".config").join("opencode").join("opencode.json");
+    let dot_file = cwd.join(".config").join("opencode").join("opencode.json");
+    let project_orig = "{\"sentinel\":\"rel-xdg-project\"}\n";
+    let home_orig = "{\"sentinel\":\"abs-home-user\"}\n";
+    let dot_orig = "{\"sentinel\":\"cwd-dot-legacy\"}\n";
+    for (path, body) in [
+        (&project_file, project_orig),
+        (&home_file, home_orig),
+        (&dot_file, dot_orig),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    let home_s = abs_home.to_str().unwrap();
+    let prof_s = abs_prof.to_str().unwrap();
+    let state_s = state_root.to_str().unwrap();
+    let rel_xdg_env = [
+        ("XDG_CONFIG_HOME", "rel-xdg"),
+        ("HOME", home_s),
+        ("USERPROFILE", prof_s),
+        ("XDG_STATE_HOME", state_s),
+    ];
+
+    // 1. Unix control: relative XDG_CONFIG_HOME + absolute HOME selects the relative project config in `launch list`.
+    let (code, out, err) = run_launch_isolated(&cwd, &rel_xdg_env, &["launch", "list", "--json"]);
+    assert_eq!(code, Some(0), "unix list stderr={err}");
+    let doc = json::parse(&out).unwrap();
+    let tools = doc.get("tools").and_then(Json::as_array).unwrap();
+    let opencode = tools
+        .iter()
+        .find(|t| t.get("id").and_then(Json::as_str) == Some("opencode"))
+        .unwrap();
+    assert_eq!(
+        opencode.get("config_dir").and_then(Json::as_str),
+        Some("rel-xdg/opencode"),
+        "unix list must keep relative XDG_CONFIG_HOME over absolute HOME: {opencode:?}"
+    );
+    assert_eq!(opencode.get("config_dir_exists").and_then(Json::as_bool), Some(true));
+
+    // 2. Dry-run selects relative XDG target and leaves all files untouched.
+    let (code, out, err) = run_launch_isolated(
+        &cwd,
+        &rel_xdg_env,
+        &["launch", "opencode", "--dry-run", "--json"],
+    );
+    assert_eq!(code, Some(0), "unix dry-run stderr={err}");
+    let dry_doc = json::parse(&out).unwrap();
+    assert_eq!(
+        dry_doc.get("target_path").and_then(Json::as_str),
+        Some("rel-xdg/opencode/opencode.json")
+    );
+    assert_eq!(fs::read_to_string(&project_file).unwrap(), project_orig);
+    assert_eq!(fs::read_to_string(&home_file).unwrap(), home_orig);
+    assert_eq!(fs::read_to_string(&dot_file).unwrap(), dot_orig);
+
+    // 3. Live launch patches ONLY the relative XDG project file, preserving absolute HOME untouched.
+    let (code, out, err) = run_launch_isolated(
+        &cwd,
+        &rel_xdg_env,
+        &["launch", "opencode", "--api-key", "sk-unix-project", "--json"],
+    );
+    assert_eq!(code, Some(0), "unix live stderr={err}");
+    let live_doc = json::parse(&out).unwrap();
+    assert_eq!(
+        live_doc.get("target_path").and_then(Json::as_str),
+        Some("rel-xdg/opencode/opencode.json")
+    );
+    assert_eq!(live_doc.get("preserved_existing_backup").and_then(Json::as_bool), Some(false));
+    let patched = fs::read_to_string(&project_file).unwrap();
+    assert!(patched.contains("sk-unix-project") && patched.contains("\"sentinel\": \"rel-xdg-project\""));
+    assert_eq!(fs::read_to_string(&home_file).unwrap(), home_orig, "absolute HOME config must stay untouched");
+    assert_eq!(fs::read_to_string(&dot_file).unwrap(), dot_orig);
+
+    // 4. Relaunch with the same relative target preserves the existing relative Unix manifest entry.
+    let (code, out, err) = run_launch_isolated(
+        &cwd,
+        &rel_xdg_env,
+        &["launch", "opencode", "--api-key", "sk-unix-relaunch", "--json"],
+    );
+    assert_eq!(code, Some(0), "unix relaunch stderr={err}");
+    let relaunch_doc = json::parse(&out).unwrap();
+    assert_eq!(relaunch_doc.get("preserved_existing_backup").and_then(Json::as_bool), Some(true));
+    assert_eq!(fs::read_to_string(&home_file).unwrap(), home_orig);
+
+    let (code, _, err) = run_launch_isolated(&cwd, &rel_xdg_env, &["disconnect", "opencode", "--json"]);
+    assert_eq!(code, Some(0), "unix disconnect stderr={err}");
+    assert_eq!(fs::read_to_string(&project_file).unwrap(), project_orig);
+    assert_eq!(fs::read_to_string(&home_file).unwrap(), home_orig);
+
+    // 5. Legacy Unix fallback: with both XDG_CONFIG_HOME and HOME unset (even with USERPROFILE set),
+    //    Unix preserves "." fallback and ignores USERPROFILE.
+    let unset_env = [("USERPROFILE", prof_s)];
+    let (code, out, err) = run_launch_isolated(&cwd, &unset_env, &["launch", "list", "--json"]);
+    assert_eq!(code, Some(0), "unix unset list stderr={err}");
+    let udoc = json::parse(&out).unwrap();
+    let uopencode = udoc
+        .get("tools")
+        .and_then(Json::as_array)
+        .unwrap()
+        .iter()
+        .find(|t| t.get("id").and_then(Json::as_str) == Some("opencode"))
+        .unwrap();
+    assert_eq!(uopencode.get("config_dir").and_then(Json::as_str), Some("./.config/opencode"));
+    assert_eq!(uopencode.get("config_dir_exists").and_then(Json::as_bool), Some(true));
+
+    let (code, out, err) = run_launch_isolated(
+        &cwd,
+        &unset_env,
+        &["launch", "opencode", "--dry-run", "--json"],
+    );
+    assert_eq!(code, Some(0), "unix unset dry-run stderr={err}");
+    let udry = json::parse(&out).unwrap();
+    assert_eq!(udry.get("target_path").and_then(Json::as_str), Some("./.config/opencode/opencode.json"));
+    assert_eq!(fs::read_to_string(&project_file).unwrap(), project_orig);
+    assert_eq!(fs::read_to_string(&home_file).unwrap(), home_orig);
+    assert_eq!(fs::read_to_string(&dot_file).unwrap(), dot_orig);
 }

@@ -307,11 +307,16 @@ pub fn apply_config_launch(
 
     ensure_dir_0700(backups)?;
     let mut manifest = load_manifest(backups)?;
-    let anchored_target = anchor_path(&target_path).map_err(|e| format!("launch {tool}: {e}"))?;
-    if !anchored_target.is_absolute() {
-        return Err(format!("launch {tool}: refusing relative manifest target {}", anchored_target.display()));
-    }
-    let target_str = anchored_target.display().to_string();
+    let target_path = if cfg!(windows) {
+        let anchored = anchor_path(&target_path).map_err(|e| format!("launch {tool}: {e}"))?;
+        if !anchored.is_absolute() {
+            return Err(format!("launch {tool}: refusing relative manifest target {}", anchored.display()));
+        }
+        anchored
+    } else {
+        target_path
+    };
+    let target_str = target_path.display().to_string();
     let backup_file = format!("{tool}.orig.json");
     let backup_path = backups.join(&backup_file);
 
@@ -338,10 +343,10 @@ pub fn apply_config_launch(
 
     save_manifest(backups, &manifest)?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    atomic_write_mode(&anchored_target, &format!(".{filename}.tmp.{}.{seq}", std::process::id()), patched_json.as_bytes(), write_mode)?;
+    atomic_write_mode(&target_path, &format!(".{filename}.tmp.{}.{seq}", std::process::id()), patched_json.as_bytes(), write_mode)?;
 
     Ok(ConfigLaunchResult {
-        tool: tool.into(), target_path: anchored_target, backup_path: Some(backup_path), patched_json,
+        tool: tool.into(), target_path, backup_path: Some(backup_path), patched_json,
         patched_sha256, existed, preserved_existing_backup, dry_run: false,
     })
 }
@@ -689,5 +694,18 @@ mod tests {
         assert_eq!(recs[0].action, "removed");
         assert!(!target.exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn anchor_path_makes_relative_targets_absolute_and_preserves_absolute() {
+        let cwd = std::env::current_dir().unwrap_or_else(|e| panic!("cwd: {e}"));
+        let rel = anchor_path(Path::new("rel-cline/settings.json"))
+            .unwrap_or_else(|e| panic!("anchor rel: {e}"));
+        assert!(rel.is_absolute());
+        assert_eq!(rel, cwd.join("rel-cline").join("settings.json"));
+
+        let abs_in = cwd.join("abs-opencode").join("opencode.json");
+        let abs_out = anchor_path(&abs_in).unwrap_or_else(|e| panic!("anchor abs: {e}"));
+        assert_eq!(abs_out, abs_in);
     }
 }

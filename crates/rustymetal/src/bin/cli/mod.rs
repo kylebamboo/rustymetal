@@ -659,7 +659,7 @@ mod windows_cli_tests {
             Some(profile.join(".continue"))
         );
 
-        // Absent or relative roots never fall back to CWD (".").
+        // Absent or relative roots never fall back to CWD (".") on Windows.
         for tool in ["opencode", "cline", "open-webui", "editor"] {
             assert_eq!(
                 launch_agents::resolve_default_config_dir_from(true, tool, None, None, None),
@@ -672,6 +672,60 @@ mod windows_cli_tests {
                     Some(Path::new("rel-xdg")),
                     Some(Path::new("rel-home")),
                     Some(Path::new("rel-prof")),
+                ),
+                None
+            );
+        }
+
+        // Unix (`windows = false`) preserves relative XDG_CONFIG_HOME > HOME > "." and ignores USERPROFILE.
+        assert_eq!(
+            launch_agents::resolve_default_config_dir_from(
+                false,
+                "opencode",
+                Some(Path::new("rel-xdg")),
+                Some(&home),
+                Some(&profile),
+            ),
+            Some(PathBuf::from("rel-xdg").join("opencode"))
+        );
+        assert_eq!(
+            launch_agents::resolve_default_config_dir_from(
+                false,
+                "cline",
+                Some(Path::new("rel-xdg")),
+                Some(&home),
+                Some(&profile),
+            ),
+            Some(PathBuf::from("rel-xdg").join("cline"))
+        );
+        assert_eq!(
+            launch_agents::resolve_default_config_dir_from(
+                false,
+                "opencode",
+                None,
+                Some(Path::new("rel-home")),
+                Some(&profile),
+            ),
+            Some(PathBuf::from("rel-home").join(".config").join("opencode"))
+        );
+        assert_eq!(
+            launch_agents::resolve_default_config_dir_from(
+                false,
+                "opencode",
+                None,
+                None,
+                Some(&profile),
+            ),
+            Some(PathBuf::from(".").join(".config").join("opencode"))
+        );
+        for windows in [true, false] {
+            assert_eq!(
+                launch_agents::resolve_default_config_dir_from(
+                    windows,
+                    "claude",
+                    Some(&xdg),
+                    Some(&home),
+                    Some(&profile),
                 ),
                 None
             );

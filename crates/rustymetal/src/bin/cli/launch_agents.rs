@@ -214,9 +214,12 @@ pub fn masked_env_for_display(spec: &EnvLaunchSpec) -> Vec<(String, String)> {
 /// Resolve an implicit default config directory for a config-backed tool
 /// (`opencode`, `cline`, `open-webui`, `editor`).
 ///
-/// Accepts only non-empty absolute roots (`XDG_CONFIG_HOME` > `HOME`, plus `USERPROFILE` on
-/// Windows) and returns `None` instead of falling back to `"."` so implicit resolution never
-/// reads or writes CWD-relative client configs.
+/// On Windows (`windows = true`), accepts only non-empty absolute roots (`XDG_CONFIG_HOME` >
+/// `HOME` > `USERPROFILE`) and returns `None` instead of falling back to `"."` so implicit
+/// resolution never reads or writes CWD-relative client configs.
+///
+/// On Unix (`windows = false`), preserves existing `XDG_CONFIG_HOME` > `HOME` > `"."` selection
+/// (including relative `XDG_CONFIG_HOME` / `HOME` roots) and ignores `USERPROFILE`.
 pub fn resolve_default_config_dir_from(
     windows: bool,
     tool: &str,
@@ -224,11 +227,13 @@ pub fn resolve_default_config_dir_from(
     home: Option<&Path>,
     user_profile: Option<&Path>,
 ) -> Option<PathBuf> {
-    let valid = |p: &Path| !p.as_os_str().is_empty() && p.is_absolute();
+    let valid = |p: &Path| !p.as_os_str().is_empty() && (!windows || p.is_absolute());
     let xdg = xdg_config_home.filter(|p| valid(p));
-    let home_root = home
-        .filter(|p| valid(p))
-        .or_else(|| if windows { user_profile.filter(|p| valid(p)) } else { None });
+    let home_root = if windows {
+        home.filter(|p| valid(p)).or_else(|| user_profile.filter(|p| valid(p)))
+    } else {
+        Some(home.filter(|p| valid(p)).unwrap_or_else(|| Path::new(".")))
+    };
     match tool.to_ascii_lowercase().as_str() {
         "opencode" => xdg
             .map(|x| x.join("opencode"))
