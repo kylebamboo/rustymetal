@@ -242,6 +242,66 @@ pub(crate) fn swa_attend_slot(
     }
 }
 
+/// True when `B` slots with spans `spans` and head width `head_dim` can execute a single fused
+/// GPU `FastFlashDecodeBatch` over their per-slot SWA rings.
+pub(crate) fn can_swa_fast_decode_batch(
+    fast: bool,
+    dev: Device,
+    b: usize,
+    head_dim: usize,
+    spans: &[(usize, usize, usize)],
+) -> bool {
+    fast
+        && dev == Device::Gpu
+        && (2..=crate::eval::fast_attn_batch::MAX_FLASH_DECODE_BATCH).contains(&b)
+        && matches!(head_dim, 64 | 128 | 256 | 512)
+        && spans.iter().all(|&(_, _, m)| m <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ)
+}
+
+/// Append `k_all`/`v_all` into per-slot SWA rings and attend all `B` slots in one GPU
+/// `try_fast_flash_decode_batch` call (called only when [`can_swa_fast_decode_batch`] holds).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn swa_attend_fast_decode_batch(
+    tx: &mut super::PagedBatchWriteTx<'_>,
+    swa_idx: usize,
+    q_all: &Array,
+    k_all: &Array,
+    v_all: &Array,
+    spans: &[(usize, usize, usize)],
+    start_lens: &[usize],
+    swa_w: u32,
+    store_dt: Dtype,
+    scale: f32,
+) -> Result<Array> {
+    crate::alloc::clear_prefill_scratch();
+    let b = spans.len();
+    let m_tot: usize = spans.iter().map(|&(_, _, m)| m).sum();
+    let mut ks = Vec::with_capacity(b);
+    let mut vs = Vec::with_capacity(b);
+    let mut meta_u32 = Vec::with_capacity(m_tot * 4);
+    let mut max_vis = 0u32;
+    for (s, (&(lo, hi, m_s), &off)) in spans.iter().zip(start_lens).enumerate() {
+        let k_s = k_all.try_slice(2, lo, hi)?;
+        let v_s = v_all.try_slice(2, lo, hi)?;
+        let (swa_slot, _) = tx
+            .swa_slot(s, swa_idx)
+            .ok_or_else(|| Error::Internal(format!("missing SWA ring slot ({s}, {swa_idx})")))?;
+        let ring = swa_slot.ring;
+        let (kb, vb) = swa_append_raw(swa_slot, off, store_dt, &k_s, &v_s)?;
+        crate::eval::fast_attn::check_t1_logical_endpoint(off as u64 + m_s as u64)?;
+        for q_i in 0..m_s {
+            let k_end = (off + q_i + 1) as u32;
+            let k_start = if swa_w > 0 && k_end > swa_w { k_end - swa_w } else { 0 };
+            max_vis = max_vis.max(k_end - k_start);
+            meta_u32.extend_from_slice(&[s as u32, ring, k_start, k_end]);
+        }
+        tx.set_swa_layer(s, swa_idx, kb.clone(), vb.clone())?;
+        ks.push(kb);
+        vs.push(vb);
+    }
+    Array::try_fast_flash_decode_batch(q_all, &meta_u32, &ks, &vs, scale, max_vis)
+}
+
 pub(super) struct SwaPre {
     buf: Weak<Storage>,
     dtype: Dtype,

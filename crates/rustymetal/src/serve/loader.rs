@@ -234,6 +234,7 @@ impl ModelEntryConfig {
         match self.path.as_deref() {
             Some(path) => {
                 super::paged::validate_path_paged_kv_gemma4(path, &self.serve)?;
+                super::paged::validate_path_paged_kv_muse(path, &self.serve)?;
                 super::paged::validate_path_paged_kv_nemotron_h(
                     path, &self.serve, self.exec_mode, self.draft_path.is_some(), false, !self.mmproj.is_empty(),
                 )
@@ -260,6 +261,7 @@ pub(crate) fn load_model_bundle(
     })?;
     super::fuse_adapter::precheck_entry_fuse(cfg, path)?;
     super::paged::validate_path_paged_kv_gemma4(path, &cfg.serve)?;
+    super::paged::validate_path_paged_kv_muse(path, &cfg.serve)?;
     let auto_sidecar = cfg.draft_path.as_deref().map(crate::mtp::sidecar::SidecarDraftHead::recognizes)
         .transpose()?.unwrap_or(false);
     if cfg.serve.fuse_adapter.is_some() && auto_sidecar {

@@ -46,7 +46,7 @@ pub(crate) fn check_gemma4_paged_kv_rules(
     Ok(())
 }
 
-fn hdr_get<'a>(h: &'a Header, key: &str) -> Option<&'a Value> {
+pub(super) fn hdr_get<'a>(h: &'a Header, key: &str) -> Option<&'a Value> {
     h.metadata.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
@@ -54,7 +54,7 @@ fn hdr_has_tensor(h: &Header, name: &str) -> bool {
     h.tensors.iter().any(|t| t.name == name)
 }
 
-fn hdr_emb_dt(h: &Header, path: &Path) -> Dtype {
+pub(super) fn hdr_emb_dt(h: &Header, path: &Path) -> Dtype {
     let from_hdr = |hdr: &Header| {
         hdr.tensors.iter().find(|t| t.name == "token_embd.weight").map(|t| match t.ty {
             crate::gguf::GgmlType::F16 => Dtype::F16,
@@ -174,7 +174,7 @@ fn inspect_gemma4_paged_header(path: &Path) -> Option<(bool, bool)> {
 /// so generic `validate_paged_kv_config` accepts it while preserving non-Gemma4 `Auto` refusal.
 #[doc(hidden)]
 pub fn resolve_path_paged_kv_auto(path: &Path, cfg: &mut super::ServeConfig) {
-    if cfg.paged_kv && cfg.kv_config.quant == Some(KvQuant::Auto) && inspect_gemma4_paged_header(path).is_some() {
+    if cfg.paged_kv && cfg.kv_config.quant == Some(KvQuant::Auto) && (inspect_gemma4_paged_header(path).is_some() || super::muse::is_muse_paged_header(path)) {
         cfg.kv_config.quant = None;
     }
 }
@@ -514,6 +514,11 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
         let dt = g4_kv.store_dt(hdr_emb_dt(&h, path));
         let (n_glo, hkv_glo, hd_glo, swa_per_slot) = gemma4_gguf_header_paged_dims(&h, &g4_kv, dt)?;
         return Ok(Some(estimate_pool_bytes(n_glo, hkv_glo, hd_glo, dt, swa_per_slot, ctx_size, slots, &g4_kv, fast_gpu, radix_cap)));
+    }
+    if arch == Some("muse-glimmer") {
+        return super::muse::estimate_muse_header_paged_bytes(
+            &h, path, ctx_size, slots, kv_cfg, false, serve_prefill_chunk, radix_cap,
+        );
     }
     if let Some(arch @ ("nemotron_h" | "nemotron_h_moe")) = arch {
         crate::gguf::validate_primary_header(path, &h)?;

@@ -23,7 +23,12 @@ pub(crate) mod swa;
 pub use batch::{PagedBatchWriteTx, SlotQkv};
 pub(crate) use batch::PagedSpillRouteLayer;
 pub use geom::{PagedPoolGeometry, SwaLayerSpec, paged_swa_ring_rows};
-pub(crate) use geom::{ERR_GEMMA4_DENSE_ONLY, ERR_GEMMA4_PLE_OR_KV_SHARING, check_nemotron_h_paged_mode, gdn_recurrent_bytes, shortconv_recurrent_bytes, swa_ring_layer_bytes};
+pub(crate) use geom::{
+    ERR_GEMMA4_DENSE_ONLY, ERR_GEMMA4_PLE_OR_KV_SHARING, ERR_LOCAL_KV_BUDGET_OVERFLOW,
+    ERR_MUSE_DENSE_ONLY, ERR_MUSE_LLAMA4_DYNAMIC_ROPE, ERR_MUSE_NO_GLOBAL_NOPE,
+    check_and_resolve_muse_paged_kv, check_nemotron_h_paged_mode, gdn_recurrent_bytes,
+    muse_paged_local_bytes_checked, shortconv_recurrent_bytes, swa_ring_layer_bytes,
+};
 pub use swa::SwaRingSlot;
 
 use super::pool_alloc::lock_alloc;

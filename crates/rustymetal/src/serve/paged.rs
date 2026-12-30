@@ -3,6 +3,7 @@
 
 pub(crate) mod batch;
 mod estimate;
+mod muse;
 pub(crate) mod radix;
 pub(crate) mod spill;
 pub(crate) mod step;
@@ -10,10 +11,9 @@ pub(crate) mod step;
 #[cfg(test)]
 pub(crate) use self::estimate::estimate_path_paged_kv_bytes;
 pub(crate) use self::estimate::estimate_path_paged_kv_bytes_checked;
-pub use self::estimate::{
-    resolve_path_paged_kv_auto, validate_and_resolve_path_paged_kv_gemma4,
-    validate_path_paged_kv_gemma4, validate_path_paged_kv_nemotron_h,
-};
+pub(crate) use self::muse::estimate_path_paged_kv_bytes_muse_checked;
+pub use self::estimate::{resolve_path_paged_kv_auto, validate_and_resolve_path_paged_kv_gemma4, validate_path_paged_kv_gemma4, validate_path_paged_kv_nemotron_h};
+pub use self::muse::{validate_and_resolve_path_paged_kv_muse, validate_path_paged_kv_muse};
 use self::radix::PagedRadixCache;
 use super::ServeConfig;
 use super::engine::SharedScheduler;
@@ -166,7 +166,8 @@ impl PagedEngineState {
         kv_cfg.validate(PagedKvPool::validation_dim(geom.head_dim, kv_cfg.quant))?;
         kv_cfg.check_activation(model.activation_dtype())?;
         kv_spill.validate(true, sealed && model.exec_mode == ExecMode::Fast && model.device == Device::Gpu)?;
-        let raw = paged_raw_bytes(model, &kv_cfg, num_slots, radix_cap_override);
+        let raw = muse::muse_paged_raw_bytes_checked(model, &kv_cfg, num_slots, radix_cap_override)?
+            .unwrap_or_else(|| paged_raw_bytes(model, &kv_cfg, num_slots, radix_cap_override));
         let resident = paged_resident_weight_bytes(model, model.weight_bytes() as u64);
         check_paged_pool_budget(model, &kv_cfg, num_blocks, resident.saturating_add(raw as u64), None)?;
         let pool = PagedKvPool::for_model(model, num_blocks, block, &kv_cfg)?;
@@ -242,6 +243,7 @@ pub fn paged_raw_bytes(model: &LlamaModel, kv: &KvCacheConfig, slots: usize, rad
         return nh.paged_mamba_bytes(kv.prefill_chunk.unwrap_or_default().max(1))
             .and_then(|mamba| mamba.budget(slots, radix)).unwrap_or(usize::MAX);
     }
+    if model.muse.is_some() { return muse::muse_paged_raw_bytes_checked(model, kv, slots, radix_cap).ok().flatten().unwrap_or(usize::MAX); }
     let per_slot_extra = PagedPoolGeometry::recurrent_slot_bytes(model)
         .saturating_add(PagedPoolGeometry::swa_slot_bytes(model, kv));
     let extra = per_slot_extra.saturating_mul(slots.saturating_add(radix));
@@ -336,9 +338,8 @@ pub(crate) fn precheck_loaded_paged_kv_model(
     if !cfg.paged_kv {
         return Ok(cfg.kv_config);
     }
-    let Some(g4) = &model.gemma4 else {
-        return Ok(cfg.kv_config);
-    };
+    if let Some(kv) = muse::precheck_loaded_muse_paged_kv(model, cfg)? { return Ok(kv); }
+    let Some(g4) = &model.gemma4 else { return Ok(cfg.kv_config); };
     let shared_k_eq_v = crate::kvcache::KvModelTopology::from_model(model).has_shared_k_eq_v_global();
     estimate::check_gemma4_paged_kv_rules(
         g4.config.has_ple_or_kv_sharing(),

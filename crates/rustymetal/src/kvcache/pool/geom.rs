@@ -33,6 +33,39 @@ pub(crate) const ERR_GEMMA4_PLE_OR_KV_SHARING: &str =
 /// Pinned refusal string for quantised or sealed Gemma 4 paged global KV.
 pub(crate) const ERR_GEMMA4_DENSE_ONLY: &str =
     "--paged-kv: Gemma 4 paged KV supports dense unquantised global KV only";
+/// Pinned refusal string for quantised, sealed, or sparse Muse-Glimmer paged global KV.
+pub(crate) const ERR_MUSE_DENSE_ONLY: &str =
+    "--paged-kv: Muse-Glimmer paged KV supports dense unquantised global KV only";
+/// Pinned refusal string for dynamic RoPE scaling on Muse-Glimmer or Llama 4 paged KV.
+pub(crate) const ERR_MUSE_LLAMA4_DYNAMIC_ROPE: &str =
+    "--paged-kv: dynamic RoPE is not supported for Muse-Glimmer or Llama 4";
+/// Pinned refusal string for all-SWA Muse-Glimmer models with no global NoPE layer.
+pub(crate) const ERR_MUSE_NO_GLOBAL_NOPE: &str =
+    "--paged-kv: Muse-Glimmer requires at least one global NoPE layer";
+/// Pinned refusal string when local KV memory budget arithmetic overflows.
+pub(crate) const ERR_LOCAL_KV_BUDGET_OVERFLOW: &str =
+    "--paged-kv: local KV memory budget overflows";
+
+/// Validate a loaded Muse-Glimmer model and resolve `KvQuant::Auto -> None` for paged KV.
+pub(crate) fn check_and_resolve_muse_paged_kv(model: &LlamaModel, cfg: KvCacheConfig) -> Result<KvCacheConfig> {
+    let Some(mu) = &model.muse else {
+        return Ok(cfg);
+    };
+    if matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. }) {
+        return Err(Error::Unsupported(ERR_MUSE_LLAMA4_DYNAMIC_ROPE.into()));
+    }
+    if !mu.config.is_swa.iter().any(|&s| !s) {
+        return Err(Error::Unsupported(ERR_MUSE_NO_GLOBAL_NOPE.into()));
+    }
+    if cfg.dyadic_sparse.is_some() || cfg.quant.is_some_and(|q| q != KvQuant::Auto) {
+        return Err(Error::Unsupported(ERR_MUSE_DENSE_ONLY.into()));
+    }
+    if cfg.quant == Some(KvQuant::Auto) {
+        Ok(KvCacheConfig { quant: None, ..cfg })
+    } else {
+        Ok(cfg)
+    }
+}
 
 /// Physical rows of a paged-serve per-slot SWA ring: `W + prefill_chunk` rounded up to a
 /// 64-row multiple, defaulting `prefill_chunk` to `1024` when unset or `0` (independent of
@@ -130,17 +163,31 @@ impl PagedPoolGeometry {
                 return Err(Error::Unsupported("paged_kv: only full-mode non-quantised KV is supported".into()));
             }
         }
+        if let Some(mu) = &model.muse {
+            if matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. }) {
+                return Err(Error::Unsupported(ERR_MUSE_LLAMA4_DYNAMIC_ROPE.into()));
+            }
+            if !mu.config.is_swa.iter().any(|&s| !s) {
+                return Err(Error::Unsupported(ERR_MUSE_NO_GLOBAL_NOPE.into()));
+            }
+            if cfg.quant.is_some() || cfg.dyadic_sparse.is_some() {
+                return Err(Error::Unsupported(ERR_MUSE_DENSE_ONLY.into()));
+            }
+            if cfg.window.is_some() || cfg.sinks > 0 || model.config.sliding_window.is_some() {
+                return Err(Error::Unsupported("paged_kv: only full-mode non-quantised KV is supported".into()));
+            }
+        }
         if let Some(nh) = &model.nemotron_h
             && nh.is_mamba_stack()
         {
             check_nemotron_h_paged_mode(nh.layers.iter().any(|b| b.attn_ref().is_some()), model.exec_mode, cfg)?;
         }
         let is_gemma4 = model.gemma4.is_some();
-        let non_full_model = !is_gemma4
+        let is_muse = model.muse.is_some();
+        let non_full_model = !(is_gemma4 || is_muse)
             && (model.config.sliding_window.is_some()
                 || model.config.layer_attn.is_some()
                 || model.gpt_oss.is_some()
-                || model.muse.is_some()
                 || model.deepseek2.is_some()
                 || model.nanbeige.is_some());
         if cfg.dyadic_sparse.is_some()
@@ -190,7 +237,7 @@ impl PagedPoolGeometry {
                     layer_to_swa.push(None);
                 }
                 KvSpanKind::SlidingWindow(window) => {
-                    if !is_gemma4 {
+                    if !(is_gemma4 || is_muse) {
                         return Err(Error::Unsupported("paged_kv: only full-mode non-quantised KV is supported".into()));
                     }
                     let ring = paged_swa_ring_rows(window, cfg.prefill_chunk);
@@ -215,7 +262,9 @@ impl PagedPoolGeometry {
         };
         let has_recurrent = !recurrent_layers.is_empty();
         if paged_layers == 0 {
-            let msg = if is_gemma4 {
+            let msg = if is_muse {
+                ERR_MUSE_NO_GLOBAL_NOPE
+            } else if is_gemma4 {
                 "paged_kv: only full-mode non-quantised KV is supported"
             } else {
                 ERR_RECURRENT_UNSUPPORTED
@@ -282,6 +331,21 @@ impl PagedPoolGeometry {
     /// Stored per-slot bounded dense SWA ring bytes for `model` (`0` for non-SWA models).
     /// Counts `2 * bucket(hkv * ring * head_dim * dt.size())` per SWA donor layer.
     pub fn swa_slot_bytes(model: &LlamaModel, kv: &KvCacheConfig) -> usize {
+        if let Some(mu) = &model.muse {
+            if mu.config.sliding_window == 0 {
+                return 0;
+            }
+            let n_swa = mu.config.is_swa.iter().filter(|&&s| s).count();
+            if n_swa == 0 {
+                return 0;
+            }
+            let dt = kv.store_dt(model.activation_dtype());
+            let ring = paged_swa_ring_rows(mu.config.sliding_window, kv.prefill_chunk);
+            return swa_ring_layer_bytes_checked(
+                n_swa, model.config.num_kv_heads, ring, model.config.head_dim, dt,
+            )
+            .unwrap_or(usize::MAX);
+        }
         let Some(g4) = &model.gemma4 else {
             return 0;
         };
@@ -342,4 +406,81 @@ pub(crate) fn swa_ring_layer_bytes(
         hkv.saturating_mul(ring).saturating_mul(head_dim).saturating_mul(store_dt.size()),
     );
     swa_layers.saturating_mul(side.saturating_mul(2))
+}
+
+/// Checked per-slot bounded dense SWA ring bytes for `swa_layers` layers (`K` and `V` buffers,
+/// each `alloc::bucket`-rounded `[1, hkv, ring, head_dim]` in `store_dt`).
+pub(crate) fn swa_ring_layer_bytes_checked(
+    swa_layers: usize, hkv: usize, ring: usize, head_dim: usize, store_dt: Dtype,
+) -> Result<usize> {
+    if swa_layers == 0 || ring == 0 {
+        return Ok(0);
+    }
+    let ov = || Error::InvalidArgument(ERR_LOCAL_KV_BUDGET_OVERFLOW.into());
+    let raw_side = hkv
+        .checked_mul(ring)
+        .and_then(|v| v.checked_mul(head_dim))
+        .and_then(|v| v.checked_mul(store_dt.size()))
+        .ok_or_else(ov)?;
+    let side = crate::alloc::bucket(raw_side);
+    if side < raw_side || side == usize::MAX {
+        return Err(ov());
+    }
+    side.checked_mul(2)
+        .and_then(|layer| swa_layers.checked_mul(layer))
+        .ok_or_else(ov)
+}
+
+/// Checked Muse-Glimmer local KV + active Exact staging/scratch byte budget, shared verbatim by
+/// header-only pre-load estimation (`serve/paged/muse.rs`) and live serving (`serve/paged.rs`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn muse_paged_local_bytes_checked(
+    n_swa: usize,
+    heads: usize,
+    hkv: usize,
+    head_dim: usize,
+    window: usize,
+    prefill_chunk: Option<usize>,
+    store_dt: Dtype,
+    act_dt: Dtype,
+    slots: usize,
+    radix: usize,
+) -> Result<usize> {
+    if n_swa == 0 || window == 0 {
+        return Ok(0);
+    }
+    let ov = || Error::InvalidArgument(ERR_LOCAL_KV_BUDGET_OVERFLOW.into());
+    let eff_chunk = prefill_chunk.filter(|&c| c > 0).unwrap_or(1024);
+    let ring = window
+        .checked_add(eff_chunk)
+        .and_then(|v| v.checked_add(63))
+        .map(|v| v & !63)
+        .ok_or_else(ov)?;
+    if u32::try_from(window).is_err() || u32::try_from(ring).is_err() {
+        return Err(ov());
+    }
+    let per_slot = swa_ring_layer_bytes_checked(n_swa, hkv, ring, head_dim, store_dt)?;
+    let total_slots = slots.checked_add(radix).ok_or_else(ov)?;
+    let persistent = per_slot.checked_mul(total_slots).ok_or_else(ov)?;
+    if slots == 0 {
+        return Ok(persistent);
+    }
+    let staging_store = swa_ring_layer_bytes_checked(1, hkv, ring, head_dim, store_dt)?;
+    let staging_act = if store_dt != act_dt {
+        swa_ring_layer_bytes_checked(1, hkv, ring, head_dim, act_dt)?
+    } else {
+        0
+    };
+    let _row_check = heads
+        .checked_mul(ring)
+        .and_then(|v| v.checked_mul(act_dt.size()))
+        .ok_or_else(ov)?;
+    let attn_scratch = crate::eval::attention_scratch_bound(
+        heads, eff_chunk.max(1), ring.max(1), act_dt.size(), usize::MAX,
+    );
+    persistent
+        .checked_add(staging_store)
+        .and_then(|v| v.checked_add(staging_act))
+        .and_then(|v| v.checked_add(attn_scratch))
+        .ok_or_else(ov)
 }

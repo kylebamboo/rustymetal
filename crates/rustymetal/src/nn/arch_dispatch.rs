@@ -61,7 +61,7 @@ impl LlamaModel {
         }
         if self.config.sliding_window.is_some() || self.config.layer_attn.is_some() {
             caps.kv.supports_context_shift = false;
-            if self.gemma4.is_none() || self.config.sliding_window.is_some() { caps.kv.supports_paged_kv = false; }
+            if (self.gemma4.is_none() && self.muse.is_none()) || self.config.sliding_window.is_some() { caps.kv.supports_paged_kv = false; }
         }
         if self.config.attn_temp_scale.is_some()
             || matches!(self.config.rope_scaling, crate::rope::Scaling::Dynamic { .. })
@@ -75,7 +75,7 @@ impl LlamaModel {
         } else if self.steer.is_some() || (self.qwen4.is_some() && self.attn_impl == crate::AttnImpl::Flash) {
             caps.depth.native_batch_decode = NativeBatchKind::FallbackPerSlot;
         }
-        if self.gemma4.as_ref().is_some_and(|g4| !g4.config.is_swa.iter().any(|&s| !s)) { caps.kv.supports_paged_kv = false; }
+        if self.gemma4.as_ref().is_some_and(|g4| !g4.config.is_swa.iter().any(|&s| !s)) || self.muse.as_ref().is_some_and(|mu| !mu.config.is_swa.iter().any(|&s| !s) || matches!(self.config.rope_scaling, crate::rope::Scaling::Dynamic { .. })) { caps.kv.supports_paged_kv = false; }
         if let Some(nh) = &self.nemotron_h {
             caps.kv.supports_paged_kv &= nh.config.lfm2.is_some() || nh.layers.iter().any(|block| block.attn_ref().is_some());
         }

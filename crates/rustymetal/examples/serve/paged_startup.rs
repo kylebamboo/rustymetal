@@ -12,8 +12,11 @@ pub(super) fn check_paged_startup(
     elapsed: std::time::Duration,
 ) -> rustymetal::Result<()> {
     use rustymetal::{kvcache::PagedKvPool, serve::paged};
-    let nemotron = model.arch_id() == rustymetal::nn::ArchId::NemotronH;
-    let user_limit = if nemotron { mem_budget_mib.map(|mib| mib.saturating_mul(1 << 20)) } else { None };
+    let enforce_mem_budget = matches!(
+        model.arch_id(),
+        rustymetal::nn::ArchId::NemotronH | rustymetal::nn::ArchId::MuseGlimmer
+    );
+    let user_limit = if enforce_mem_budget { mem_budget_mib.map(|mib| mib.saturating_mul(1 << 20)) } else { None };
     let resident_bytes = paged::paged_resident_weight_bytes(model, weight_bytes);
     let radix_cap = rustymetal::serve::profile::effective_radix_cap(cfg.profile);
     cfg.kv_config = rustymetal::offload::cli::resolve_kv_at_load_for_paged(

@@ -178,6 +178,7 @@ fn paged_kv_caps_and_model_refusals_and_budget() {
     assert!(ArchId::Qwen35Hybrid.base_caps().kv.supports_paged_kv);
     assert!(ArchId::Lfm2.base_caps().kv.supports_paged_kv);
     assert!(ArchId::NemotronH.base_caps().kv.supports_paged_kv);
+    assert!(ArchId::MuseGlimmer.base_caps().kv.supports_paged_kv);
     assert!(!ArchId::Qwen4.base_caps().kv.supports_paged_kv);
 
     // Budget refusal string check on a tiny synthetic model with tight usable override.
@@ -520,5 +521,92 @@ fn paged_flash_refuses_head_dim_over_512() {
     assert_eq!(
         err,
         rustymetal::Error::Unsupported("paged_kv: --attn flash requires head_dim <= 512 (got 576)".into())
+    );
+}
+
+#[test]
+fn cli_serve_muse_paged_kv_refusals_auto_and_budget() {
+    use rustymetal::gguf::{ArrayValue, GgmlType, Value};
+    use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+
+    let dir = crate::TmpPath::dir("paged-muse-cli", "cases");
+    let write_hdr = |name: &str, md: &[(String, Value)], with_emb: bool| -> String {
+        let p = dir.join(name);
+        let specs = if with_emb {
+            vec![TensorSpec { name: "token_embd.weight".into(), ty: GgmlType::BF16, dims: vec![32, 64] }]
+        } else {
+            vec![]
+        };
+        let mut w = GgufWriter::new(std::fs::File::create(&p).unwrap(), md, specs).unwrap();
+        if with_emb {
+            w.write_tensor(&vec![0u8; 32 * 64 * 2]).unwrap();
+        }
+        w.finish().unwrap();
+        p.to_str().unwrap().to_string()
+    };
+
+    let base_md = vec![
+        ("general.architecture".into(), Value::String("muse-glimmer".into())),
+        ("muse-glimmer.block_count".into(), Value::U32(4)),
+        ("muse-glimmer.embedding_length".into(), Value::U32(32)),
+        ("muse-glimmer.attention.head_count".into(), Value::U32(4)),
+        ("muse-glimmer.attention.head_count_kv".into(), Value::U32(2)),
+        ("muse-glimmer.attention.key_length".into(), Value::U32(16)),
+        ("muse-glimmer.attention.sliding_window".into(), Value::U32(4)),
+        ("muse-glimmer.attention.sliding_window_pattern".into(), Value::U32(4)),
+    ];
+    let p_ok = write_hdr("muse_ok.gguf", &base_md, true);
+
+    let mut dyn_md = base_md.clone();
+    dyn_md.push(("muse-glimmer.rope.scaling.type".into(), Value::String("dynamic".into())));
+    let p_dyn = write_hdr("muse_dyn.gguf", &dyn_md, false);
+
+    let mut allswa_md = base_md.clone();
+    allswa_md.pop();
+    allswa_md.push((
+        "muse-glimmer.attention.sliding_window_pattern".into(),
+        Value::Array(ArrayValue::Bool(vec![true, true, true, true])),
+    ));
+    let p_allswa = write_hdr("muse_allswa.gguf", &allswa_md, false);
+
+    let mut bad_md = base_md.clone();
+    bad_md.pop();
+    bad_md.push((
+        "muse-glimmer.attention.sliding_window_pattern".into(),
+        Value::Array(ArrayValue::Bool(vec![true, false])),
+    ));
+    let p_bad = write_hdr("muse_bad.gguf", &bad_md, false);
+
+    let want_dense = "--paged-kv: Muse-Glimmer paged KV supports dense unquantised global KV only";
+    let want_dyn = "--paged-kv: dynamic RoPE is not supported for Muse-Glimmer or Llama 4";
+    let want_allswa = "--paged-kv: Muse-Glimmer requires at least one global NoPE layer";
+
+    for (args, want) in [
+        (vec!["serve", "--paged-kv", "--kv-quant", "tq4", p_ok.as_str()], want_dense),
+        (vec!["serve", "--paged-kv", "--kv-quant", "q8", p_ok.as_str()], want_dense),
+        (vec!["serve", "--paged-kv", "--kv-sparse-top-k", "8", p_ok.as_str()], want_dense),
+        (vec!["serve", "--paged-kv", p_dyn.as_str()], want_dyn),
+        (vec!["serve", "--paged-kv", p_allswa.as_str()], want_allswa),
+        (vec!["serve", "--paged-kv", p_bad.as_str()], "Muse-Glimmer paged KV geometry: "),
+    ] {
+        let (code, _, stderr) = run_code(&args);
+        assert_eq!(code, Some(2), "{args:?}: expected exit 2, got {code:?}, stderr={stderr}");
+        assert!(stderr.trim().starts_with(want), "{args:?}: want prefix {want:?}, got {stderr:?}");
+    }
+
+    // `--kv-quant auto` resolves to dense on Muse-Glimmer (passes pre-load CLI validation -> exit 1 at load).
+    let (code, _, stderr) = run_code(&["serve", "--paged-kv", "--kv-quant", "auto", p_ok.as_str()]);
+    assert_eq!(code, Some(1), "--kv-quant auto should pass CLI validation and fail at weight load: {stderr}");
+    assert!(!stderr.contains("supports dense unquantised global KV only"), "{stderr}");
+
+    // Standalone pre-weight admission budget exceeded -> exit 2 with pinned format.
+    let (code, _, stderr) = run_code(&[
+        "serve", "--paged-kv", "--ctx-size", "65536", "--slots", "4", "--mem-budget", "1M", p_ok.as_str(),
+    ]);
+    assert_eq!(code, Some(2), "pre-weight budget check must exit 2: {stderr}");
+    assert!(
+        stderr.trim().starts_with("--paged-kv: working set requires ")
+            && stderr.contains(" bytes, exceeding admission budget "),
+        "unexpected budget stderr: {stderr:?}"
     );
 }

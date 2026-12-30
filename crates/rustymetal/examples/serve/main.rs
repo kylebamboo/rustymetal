@@ -550,7 +550,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
     let device = if cpu { Device::Cpu } else { Device::Gpu };
-    rustymetal::serve::admission::precheck_nemotron_paged(path, device, &cfg, &offload, explicit.slots_auto)?;
+    args::precheck_paged_admission(path, device, &cfg, f32_residual, &offload, explicit.slots_auto)?;
 
     // Bind immediately and serve `503 Loading model` through weight load and warmup.
     // This matches reference-server readiness probing and avoids ECONNREFUSED.

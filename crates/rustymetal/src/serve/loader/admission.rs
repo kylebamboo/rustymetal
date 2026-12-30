@@ -64,15 +64,26 @@ pub(crate) fn estimate_model_bytes(
         // Paged serving ignores cached serve knobs, including the tuned prefill chunk.
         let mut kv_est = cfg.serve.kv_config;
         kv_est.prefill_chunk = kv_est.prefill_chunk.or(Some(cfg.serve.prefill_chunk.max(1)));
-        match crate::serve::paged::estimate_path_paged_kv_bytes_checked(
-            path,
-            cfg.serve.ctx_size,
-            cfg.serve.slots,
-            &kv_est,
-            cfg.exec_mode == crate::ExecMode::Fast && cfg.device == crate::Device::Gpu,
-            cfg.serve.prefill_chunk,
-            crate::serve::profile::effective_radix_cap(cfg.serve.profile),
-        )? {
+        let radix_cap = crate::serve::profile::effective_radix_cap(cfg.serve.profile);
+        let muse_est = if cfg.f32_residual {
+            crate::serve::paged::estimate_path_paged_kv_bytes_muse_checked(
+                path, cfg.serve.ctx_size, cfg.serve.slots, &kv_est, true, cfg.serve.prefill_chunk, radix_cap,
+            )?
+        } else {
+            None
+        };
+        match match muse_est {
+            Some(bytes) => Some(bytes),
+            None => crate::serve::paged::estimate_path_paged_kv_bytes_checked(
+                path,
+                cfg.serve.ctx_size,
+                cfg.serve.slots,
+                &kv_est,
+                cfg.exec_mode == crate::ExecMode::Fast && cfg.device == crate::Device::Gpu,
+                cfg.serve.prefill_chunk,
+                radix_cap,
+            )?,
+        } {
             Some(bytes) => bytes,
             None => {
                 let block = crate::kvcache::KV_BLOCK_SIZE;

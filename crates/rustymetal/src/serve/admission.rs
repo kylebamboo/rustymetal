@@ -136,3 +136,50 @@ pub fn precheck_nemotron_paged(
     }
     Ok(())
 }
+
+/// Check the standalone Muse-Glimmer paged working set before opening model weight mappings.
+#[doc(hidden)]
+pub fn precheck_muse_paged(
+    path: &Path,
+    device: Device,
+    cfg: &super::ServeConfig,
+    f32_residual: bool,
+    offload: &crate::offload::OffloadOptions,
+    slots_auto: bool,
+) -> Result<()> {
+    if !cfg.paged_kv || cfg.embeddings_only || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) {
+        return Ok(());
+    }
+    let Ok(header) = crate::gguf::parse_header_from_file(path) else {
+        return Ok(());
+    };
+    let arch = header
+        .metadata
+        .iter()
+        .find(|(key, _)| key == "general.architecture")
+        .and_then(|(_, value)| value.as_str());
+    if arch != Some("muse-glimmer") {
+        return Ok(());
+    }
+    let slots = if slots_auto { 1 } else { cfg.slots };
+    let radix_cap = super::profile::effective_radix_cap(cfg.profile);
+    let cache = super::paged::estimate_path_paged_kv_bytes_muse_checked(
+        path, cfg.ctx_size, slots, &cfg.kv_config, f32_residual, cfg.prefill_chunk, radix_cap,
+    )?
+    .ok_or_else(|| Error::Format("Muse-Glimmer paged KV geometry: missing geometry".into()))?;
+    let weights = crate::preflight::estimate_weight_bytes_with(path, crate::filemap::map_weight_files())?;
+    let total = weights
+        .checked_add(cache)
+        .ok_or_else(|| Error::InvalidArgument(crate::kvcache::pool::ERR_LOCAL_KV_BUDGET_OVERFLOW.into()))?;
+    let facts = if device == Device::Cpu { crate::preflight::probe_cpu() } else { crate::preflight::probe() };
+    let host_limit = super::slots::usable_memory(facts.physical_memory, facts.effective_wired_limit());
+    let user_limit = offload.mem_budget_mib.map(|mib| mib.saturating_mul(1 << 20));
+    if let Some(limit) = host_limit.into_iter().chain(user_limit).min()
+        && total > limit
+    {
+        return Err(Error::InvalidArgument(format!(
+            "--paged-kv: working set requires {total} bytes, exceeding admission budget {limit} bytes"
+        )));
+    }
+    Ok(())
+}

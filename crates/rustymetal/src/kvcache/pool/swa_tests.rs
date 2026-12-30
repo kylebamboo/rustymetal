@@ -416,3 +416,128 @@ fn swa_pre_restore_walks_evaluated_write_slice_intermediate() -> Result<()> {
     assert_eq!(restored.to_vec()?, vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0]);
     Ok(())
 }
+
+#[test]
+fn muse_paged_alloc_fault_donated_wrap_rollback_0ulp_retry_and_swa_bytes() -> Result<()> {
+    use crate::gguf::{ArrayValue, GgmlType, Gguf, Value};
+    use crate::gguf_write::{GgufWriter, TensorSpec};
+    use std::collections::HashMap;
+
+    let _fault_guard = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let path = crate::tmp_path::TmpPath::new("rmx-muse-fault", "model.gguf");
+    let (d, im, h, hkv, hd, win, layers, vocab) = (32usize, 64, 4, 2, 16, 4, 4, 64);
+    let k = |s: &str| format!("muse-glimmer.{s}");
+    let md = vec![
+        ("general.architecture".into(), Value::String("muse-glimmer".into())),
+        (k("block_count"), Value::U32(layers as u32)),
+        (k("context_length"), Value::U32(4096)),
+        (k("embedding_length"), Value::U32(d as u32)),
+        (k("feed_forward_length"), Value::U32(im as u32)),
+        (k("attention.head_count"), Value::U32(h as u32)),
+        (k("attention.head_count_kv"), Value::U32(hkv as u32)),
+        (k("attention.key_length"), Value::U32(hd as u32)),
+        (k("attention.value_length"), Value::U32(hd as u32)),
+        (k("attention.layer_norm_rms_epsilon"), Value::F32(1e-5)),
+        (k("rope.freq_base"), Value::F32(500_000.0)),
+        (k("rope.freq_base_swa"), Value::F32(10_000.0)),
+        (k("attention.sliding_window"), Value::U32(win as u32)),
+        (k("attention.sliding_window_pattern"), Value::Array(ArrayValue::Bool(vec![true, true, true, false]))),
+        (k("vocab_size"), Value::U32(vocab as u32)),
+    ];
+    let (mut specs, mut blobs): (Vec<TensorSpec>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+    let mut seed = 0x5150_3333u64;
+    let mut add = |name: String, dims: &[usize], scale: f32, center: f32| {
+        seed += 1;
+        let n: usize = dims.iter().product();
+        let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let bytes: Vec<u8> = (0..n)
+            .flat_map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (center + ((x as f32 / u64::MAX as f32) * 2.0 - 1.0) * scale).to_le_bytes()
+            })
+            .collect();
+        blobs.push(bytes);
+        specs.push(TensorSpec { name, ty: GgmlType::F32, dims: dims.to_vec() });
+    };
+    add("token_embd.weight".into(), &[d, vocab], 0.3, 0.0);
+    add("output_norm.weight".into(), &[d], 0.2, 1.0);
+    add("output.weight".into(), &[d, vocab], 0.4, 0.0);
+    for i in 0..layers {
+        let p = |s: &str| format!("blk.{i}.{s}");
+        add(p("attn_norm.weight"), &[d], 0.2, 1.0);
+        add(p("attn_q.weight"), &[d, h * hd], 0.2, 0.0);
+        add(p("attn_k.weight"), &[d, hkv * hd], 0.2, 0.0);
+        add(p("attn_v.weight"), &[d, hkv * hd], 0.2, 0.0);
+        add(p("attn_output.weight"), &[h * hd, d], 0.2, 0.0);
+        add(p("attn_q_norm.weight"), &[hd], 0.2, 1.0);
+        add(p("attn_k_norm.weight"), &[hd], 0.2, 1.0);
+        add(p("attn_gate.weight"), &[d, h * hd], 0.3, 0.0);
+        add(p("post_attention_norm.weight"), &[d], 0.2, 1.0);
+        add(p("ffn_norm.weight"), &[d], 0.2, 1.0);
+        add(p("ffn_gate.weight"), &[d, im], 0.2, 0.0);
+        add(p("ffn_up.weight"), &[d, im], 0.2, 0.0);
+        add(p("ffn_down.weight"), &[im, d], 0.2, 0.0);
+        add(p("post_ffw_norm.weight"), &[d], 0.2, 1.0);
+    }
+    let mut w = GgufWriter::new(std::fs::File::create(&path).map_err(|e| Error::Io(e.to_string()))?, &md, specs)?;
+    for b in &blobs {
+        w.write_tensor(b)?;
+    }
+    w.finish()?;
+
+    let model = Gguf::open(&path, Device::Gpu)?.load_model()?;
+    let cfg = super::super::KvCacheConfig { prefill_chunk: Some(60), ..Default::default() };
+    let ring = paged_swa_ring_rows(win, cfg.prefill_chunk);
+    assert_eq!(ring, 64);
+
+    let mut pool = PagedKvPool::for_model(&model, 32, 16, &cfg)?;
+    let mut ctrl_pool = PagedKvPool::for_model(&model, 32, 16, &cfg)?;
+    let (mut seq, mut ctrl) = (pool.new_seq(), ctrl_pool.new_seq());
+    let toks: Vec<u32> = (0..64).map(|i| ((i * 5 + 1) % 58) as u32).collect();
+    for chunk in [&toks[..32], &toks[32..64]] {
+        let _ = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[chunk], &[false])?;
+        let _ = model.forward_batch_tokens_paged(&mut ctrl_pool, &mut [&mut ctrl], &[chunk], &[false])?;
+    }
+
+    let mut seen = HashMap::<usize, usize>::new();
+    for swa in seq.swa_rings() {
+        let (k, v) = swa.stores().expect("populated SWA ring");
+        assert_eq!(k.shape()[2], ring);
+        for arr in [k, v] {
+            let stg = arr.storage().expect("evaluated GPU SWA Storage");
+            seen.entry(Arc::as_ptr(&stg) as usize).or_insert_with(|| stg.buffer().len());
+        }
+    }
+    let retained: usize = seen.values().sum();
+    let budgeted = PagedPoolGeometry::swa_slot_bytes(&model, &cfg);
+    assert_eq!(seen.len(), 6, "3 SWA layers retain 3 K + 3 V buffers");
+    assert!(retained > 0 && retained <= budgeted, "retained {retained} > budgeted {budgeted}");
+
+    let free0 = pool.num_free();
+    let blks0 = seq.blocks().to_vec();
+    let wrap_step = [10u32, 11, 12, 13];
+    let mut saw_err = false;
+    for k in [0usize, 1, 2, 5, 10] {
+        fault::fail_after(k);
+        let res = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&wrap_step], &[true]);
+        fault::clear();
+        if res.is_err() {
+            saw_err = true;
+            assert_eq!((seq.len(), pool.num_free(), seq.blocks()), (64, free0, blks0.as_slice()));
+        } else {
+            break;
+        }
+    }
+    assert!(saw_err, "expected at least one injected alloc::fault error");
+    if seq.len() == 64 {
+        let retry = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&wrap_step], &[true])?;
+        let want = model.forward_batch_tokens_paged(&mut ctrl_pool, &mut [&mut ctrl], &[&wrap_step], &[true])?;
+        assert_eq!(retry[0].to_bits()?, want[0].to_bits()?, "post-fault retry != clean control");
+    }
+    drop(seq);
+    drop(ctrl);
+    assert_eq!(pool.num_free(), pool.num_blocks(), "zero block leak after Drop");
+    Ok(())
+}

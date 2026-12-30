@@ -2,6 +2,8 @@
 //! 4-norm sandwich, 3:1 SWA + interleaved-RoPE / NoPE schedule, pre-`o_proj` attention output gate,
 //! and scaled + `tanh` softcapped vocabulary logits (`docs/FP_CONTRACT_MUSE_GLIMMER.md`).
 
+pub(crate) mod paged_forward;
+
 use crate::linear::sigmoid_f32;
 use crate::nn::{KvCache, Linear, LlamaModel, Mixer, RmsNorm};
 use crate::steer;

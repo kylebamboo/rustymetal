@@ -198,6 +198,14 @@ impl LlamaModel {
                     self, g4, &geom, pool, seqs, slot_tokens, all_rows_per_slot,
                 );
             }
+            ArchId::MuseGlimmer => {
+                let Some(mu) = self.muse.as_deref() else {
+                    return Err(Error::Internal("Muse-Glimmer model missing muse extra".into()));
+                };
+                return crate::muse::paged_forward::forward_batch_tokens_paged_muse(
+                    self, mu, &geom, pool, seqs, slot_tokens, all_rows_per_slot,
+                );
+            }
             _ => {
                 return Err(Error::Unsupported(
                     "paged_kv: only full-mode non-quantised KV is supported".into(),

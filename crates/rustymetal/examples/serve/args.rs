@@ -320,10 +320,15 @@ pub fn validate_path_paged_kv_cli(
     has_draft: bool, low_mem: bool, has_mmproj: bool,
 ) {
     let result = rustymetal::serve::paged::validate_and_resolve_path_paged_kv_gemma4(path, cfg)
+        .and_then(|_| rustymetal::serve::paged::validate_and_resolve_path_paged_kv_muse(path, cfg))
         .and_then(|_| rustymetal::serve::paged::validate_path_paged_kv_nemotron_h(path, cfg, mode, has_draft, low_mem, has_mmproj));
     match result {
         Ok(()) => {}
-        Err(rustymetal::Error::Unsupported(msg) | rustymetal::Error::InvalidArgument(msg)) => {
+        Err(
+            rustymetal::Error::Unsupported(msg)
+            | rustymetal::Error::InvalidArgument(msg)
+            | rustymetal::Error::Format(msg),
+        ) => {
             eprintln!("{msg}");
             std::process::exit(2);
         }
@@ -369,4 +374,29 @@ pub fn validate_paged_kv_startup_cli(
             super::cli::validate_kv_flags(&probe, tq4_protect_explicit, cpu || exact_t2);
         }
     }
+}
+
+pub(super) fn precheck_paged_admission(
+    path: &std::path::Path,
+    device: rustymetal::Device,
+    cfg: &rustymetal::serve::ServeConfig,
+    f32_residual: bool,
+    offload: &rustymetal::offload::OffloadOptions,
+    slots_auto: bool,
+) -> rustymetal::Result<()> {
+    rustymetal::serve::admission::precheck_nemotron_paged(path, device, cfg, offload, slots_auto)?;
+    if let Err(err) = rustymetal::serve::admission::precheck_muse_paged(
+        path, device, cfg, f32_residual, offload, slots_auto,
+    ) {
+        match err {
+            rustymetal::Error::InvalidArgument(msg)
+            | rustymetal::Error::Unsupported(msg)
+            | rustymetal::Error::Format(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(2);
+            }
+            other => return Err(other),
+        }
+    }
+    Ok(())
 }
