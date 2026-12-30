@@ -1,6 +1,7 @@
 use super::*;
+use crate::eval::fast_quant::FastGgufActSchedule;
 use crate::lora::{LoraLayer, feed_forward_batch, has_batch_adapter};
-use crate::nn::{Config, Weights};
+use crate::nn::{Config, Linear, Projections, Weights};
 use crate::serve::radix::{RewindRingConfig, SlotRewindRing};
 use crate::{GgufFormat, GgufWeight, MatmulImpl};
 use std::collections::HashMap;
@@ -47,6 +48,25 @@ fn adapter(model: &LlamaModel, module: Module, projection: LoraLayer) -> Arc<Lor
     let mut layer: [Option<LoraLayer>; Module::COUNT] = Default::default();
     layer[module.index()] = Some(projection);
     Arc::new(LoraAdapter::from_lowrank_layers(model, vec![layer]))
+}
+
+fn gguf_gate_up(model: &mut LlamaModel, width: usize) -> Result<()> {
+    let mut blocks = vec![0u8; 2 * width * 34];
+    for (row, value) in [(0, -81i8), (width, 1)] {
+        blocks[row * 34..row * 34 + 3].copy_from_slice(&[0, 0x3c, value as u8]);
+    }
+    let w = GgufWeight::from_blocks(&blocks, GgufFormat::Q8_0, &[2 * width, 32], Device::Gpu)?;
+    let FeedForward::Dense(mlp) = &mut model.layers[0].mlp else {
+        panic!("fixture must have a dense FFN");
+    };
+    mlp.gate_up = Projections::Fused { layer: Linear::Gguf { w, bias: None }, sizes: vec![width; 2] };
+    let mut down = vec![0.0; 32 * width];
+    for i in 0..32 {
+        down[i * (width + 1)] = 1.0;
+    }
+    let w = Array::from_slice(&down, &[32, width], Device::Gpu)?;
+    mlp.down = Linear::Dense { w, bias: None };
+    Ok(())
 }
 
 #[test]
@@ -106,15 +126,7 @@ fn serving_bank_retains_native_bf16_only_when_both_weights_are_bf16() -> Result<
 #[test]
 fn serving_bank_skips_homogeneous_masked_and_unused_gguf_gate_heads() -> Result<()> {
     let mut model = model()?;
-    let mut blocks = [0u8; 64 * 34];
-    for (row, value) in [(0, -81i8), (32, 1)] {
-        blocks[row * 34..row * 34 + 3].copy_from_slice(&[0, 0x3c, value as u8]);
-    }
-    let w = GgufWeight::from_blocks(&blocks, GgufFormat::Q8_0, &[64, 32], Device::Gpu)?;
-    let FeedForward::Dense(mlp) = &mut model.layers[0].mlp else {
-        panic!("fixture must have a dense FFN");
-    };
-    mlp.gate_up = Projections::Fused { layer: Linear::Gguf { w, bias: None }, sizes: vec![32, 32] };
+    gguf_gate_up(&mut model, 32)?;
     let bank = LoraBank::default();
     let projection = || -> Result<LoraLayer> {
         let weights = Array::from_slice(&[0.125; 32], &[1, 32], Device::Gpu)?;
@@ -137,8 +149,12 @@ fn serving_bank_skips_homogeneous_masked_and_unused_gguf_gate_heads() -> Result<
     let masked_slot = slot(&model, 0, masked.clone());
     let second_masked = slot(&model, 1, masked);
     let value_slot = slot(&model, 1, value);
+    let base_slot = slot(&model, 0, SlotLora::default());
     let tokens: [&[u32]; 2] = [&[0], &[1]];
     assert!(!bank.can_pack_decode(&model, &[&masked_slot, &second_masked], &tokens)?);
+    assert_ne!(base_slot.lora.key, masked_slot.lora.key);
+    assert!(same_slot_lora(&base_slot.lora, &masked_slot.lora));
+    assert!(!bank.can_pack_decode(&model, &[&base_slot, &masked_slot], &tokens)?);
     assert!(bank.packed.get().is_none());
     let mixed = [&masked_slot, &value_slot];
     assert!(bank.can_pack_decode(&model, &mixed, &tokens)?);
@@ -150,6 +166,17 @@ fn serving_bank_skips_homogeneous_masked_and_unused_gguf_gate_heads() -> Result<
     let FeedForward::Dense(mlp) = &model.layers[0].mlp else {
         panic!("fixture must have a dense FFN");
     };
+    let five_slots = [&masked_slot, &masked_slot, &masked_slot, &masked_slot, &value_slot];
+    let five_tokens: [&[u32]; 5] = [&[0]; 5];
+    let schedule = |rows| mlp.gate_up.fast_gguf_act_schedule(rows, MatmulImpl::Fast, Device::Gpu);
+    assert_eq!(schedule(4)?, Some(FastGgufActSchedule::Qmv));
+    let five_row_schedule = if crate::context()?.caps.simdgroup_f16_f32 {
+        Some(FastGgufActSchedule::Mm16)
+    } else {
+        None
+    };
+    assert_eq!(schedule(5)?, five_row_schedule);
+    assert!(!bank.can_pack_decode(&model, &five_slots, &five_tokens)?);
     let fused = mlp.gate_up.try_fast_gguf_act(&x, false, MatmulImpl::Fast)?
         .ok_or_else(|| Error::Internal("fixture must use fused GGUF activation".into()))?;
     let separate = mlp.gate_up.forward_with(&x, MatmulImpl::Fast)?;
@@ -167,7 +194,7 @@ fn serving_bank_skips_homogeneous_masked_and_unused_gguf_gate_heads() -> Result<
     let adapted = bank.resolve_slot(&vision_gate.with_turn_modality(true, false))?;
     let adapted_slot = slot(&model, 1, adapted.clone());
     assert!(!bank.can_pack_decode(&model, &[&masked_slot, &adapted_slot], &tokens)?);
-    assert!(!bank.can_pack_decode(&model, &[&slot(&model, 0, SlotLora::default()), &adapted_slot], &tokens)?);
+    assert!(!bank.can_pack_decode(&model, &[&base_slot, &adapted_slot], &tokens)?);
     let mut caches = [model.new_cache(), model.new_cache()];
     let partitioned = forward_batch_by_adapter(
         &model, &[masked_slot.lora, adapted], &tokens,
@@ -175,5 +202,56 @@ fn serving_bank_skips_homogeneous_masked_and_unused_gguf_gate_heads() -> Result<
     )?;
     let base = model.forward_batch_tokens_selected(&tokens[..1], &mut [&mut model.new_cache()], false, &[false])?;
     assert_eq!(partitioned.try_slice(0, 0, 1)?.to_bits()?, base.to_bits()?);
+    Ok(())
+}
+
+#[test]
+fn serving_bank_partitions_wide_gguf_when_base_and_value_slots_lose_qmv_activation() -> Result<()> {
+    let mut model = model()?;
+    gguf_gate_up(&mut model, 2080)?;
+    let bank = LoraBank::default();
+    let weights = Array::from_slice(&[0.125; 32], &[1, 32], Device::Gpu)?;
+    let v = LoraLayer::new(weights.clone(), weights.try_t()?, 1.0);
+    bank.install(vec![LoadedLora::new("value".into(), adapter(&model, Module::V, v))], vec![1.0])?;
+    let value_key = bank.request_key(&json::parse("{}")?)
+        .map_err(|(_, _, message)| Error::Internal(message))?;
+    let base_slot = slot(&model, 0, SlotLora::default());
+    let value_slot = slot(&model, 1, bank.resolve_slot(&value_key)?);
+    let tokens: [&[u32]; 2] = [&[0], &[1]];
+    let FeedForward::Dense(mlp) = &model.layers[0].mlp else {
+        panic!("fixture must have a dense FFN");
+    };
+    let mm = model.effective_matmul();
+    let schedule = |rows| mlp.gate_up.fast_gguf_act_schedule(rows, mm, model.device);
+    assert_eq!(schedule(1)?, Some(FastGgufActSchedule::Qmv));
+    assert_eq!(schedule(2)?, None);
+    assert!(!bank.can_pack_decode(&model, &[&base_slot, &value_slot], &tokens)?);
+    assert!(bank.packed.get().is_none());
+
+    let mut data = [0.0; 64];
+    data[0] = 1.0;
+    data[32] = 1.0;
+    let x = Array::from_slice(&data, &[2, 32], Device::Gpu)?;
+    let x_single = x.try_slice(0, 0, 1)?;
+    let fused = mlp.gate_up.try_fast_gguf_act(&x_single, false, mm)?
+        .ok_or_else(|| Error::Internal("fixture must use singleton QMV activation".into()))?;
+    assert_eq!(fused.to_bits()?[0], 0);
+    let [gate, up]: [Array; 2] = mlp.gate_up.forward_with(&x, mm)?.try_into()
+        .map_err(|_| Error::Internal("fixture must have Gate and Up".into()))?;
+    let separate = Array::try_swiglu(&gate, &up)?.to_vec()?[0];
+    assert!(separate.is_normal() && separate.is_sign_negative());
+    let base_ffn = {
+        let _partition = base_slot.lora.override_guard();
+        feed_forward_batch(&model, 0, &model.layers[0], &x_single)?
+    };
+    assert_eq!(base_ffn.to_bits()?, mlp.down.forward_with(&fused, mm)?.to_bits()?);
+
+    let mut caches = [model.new_cache(), model.new_cache()];
+    let partitioned = forward_batch_by_adapter(
+        &model, &[base_slot.lora, value_slot.lora], &tokens,
+        &mut caches.iter_mut().collect::<Vec<_>>(), false, &[false; 2],
+    )?;
+    let singleton = model.forward_batch_tokens_selected(&tokens[..1], &mut [&mut model.new_cache()], false, &[false])?;
+    assert_eq!(partitioned.try_slice(0, 0, 1)?.to_bits()?, singleton.to_bits()?);
     Ok(())
 }

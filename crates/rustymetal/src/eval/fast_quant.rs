@@ -365,16 +365,19 @@ pub(crate) fn fast_gguf_act_schedule(rows: usize, has_simdgroup_f16: bool) -> Op
     }
 }
 
-/// Whether `Prim::FastGgufAct` is supported for `rows` on the current GPU context (`rows in 1..=4`
-/// always; `rows > 4` gated on `simdgroup_f16_f32` and `u32` range).
+/// Whether the current GPU supports `Prim::FastGgufAct` for this row count.
 pub(crate) fn fast_gguf_act_rows_supported(rows: usize) -> Result<bool> {
+    Ok(fast_gguf_act_schedule_on_gpu(rows)?.is_some())
+}
+
+/// Schedule available on the current GPU context, with bounds for Metal dispatch.
+pub(crate) fn fast_gguf_act_schedule_on_gpu(rows: usize) -> Result<Option<FastGgufActSchedule>> {
     if rows == 0 || u32::try_from(rows).is_err() {
-        return Ok(false);
+        return Ok(None);
     }
-    if rows <= super::params::T1_GGUF_ACT_QMV_MAX_ROWS {
-        return Ok(true);
-    }
-    Ok(crate::context()?.caps.simdgroup_f16_f32)
+    let has_simdgroup_f16 = rows > super::params::T1_GGUF_ACT_QMV_MAX_ROWS
+        && crate::context()?.caps.simdgroup_f16_f32;
+    Ok(fast_gguf_act_schedule(rows, has_simdgroup_f16))
 }
 
 /// Encode `Prim::FastGgufAct { fmt, is_geglu }` (`[rows, K] @ [2*N, K]^T` + SwiGLU|GeGLU,

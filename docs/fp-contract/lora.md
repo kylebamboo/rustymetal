@@ -262,7 +262,9 @@ accumulation, with relative error at most 1e-2 against partitioned serving. The
 relative logit check divides the maximum absolute difference by the maximum
 absolute reference logit on the same KV bridge.
 
-Homogeneous batches use the existing adapter partition. Mixed batches also
-partition when a Gate/Up adapter would disable eligible GGUF activation fusion
-for a bypassed slot. Exact mode continues to use the existing partitioned LoRA
-op order. Coda/MTP and live WSP overlay routing are deferred to Slice C5.
+Batches with one effective adapter group use the existing adapter partition.
+The bank partitions mixed batches whenever a dense layer would change GGUF
+activation schedules relative to any legacy adapter group. The schedule accounts
+for Gate/Up adapters and the row thresholds for fused QMV, Mm16 and Mm64. Exact
+mode continues to use the existing partitioned LoRA op order. Coda/MTP and live
+WSP overlay routing are deferred to Slice C5.

@@ -1,5 +1,6 @@
 use super::{Quantization, Weights};
-use crate::{Array, Device, Error, GgufWeight, Result};
+use crate::eval::fast_quant::{FastGgufActSchedule, fast_gguf_act_schedule_on_gpu, supports_t1_fused_gguf};
+use crate::{Array, Device, Error, GgufWeight, MatmulImpl, Result};
 
 /// `y = x @ W^T (+ b)`: dense `W` [out, in], MLX-quantised, or GGUF block-quantised.
 #[derive(Clone)]
@@ -509,32 +510,41 @@ impl Projections {
     /// `rows in 5..=31` via `t1_gguf_mm16_act`, and `rows >= 32` via `t1_gguf_mm64_act`
     /// (`rows > 4` gated on `simdgroup_f16_f32`).
     pub(crate) fn try_fast_gguf_act(&self, x: &Array, is_geglu: bool, mm: crate::MatmulImpl) -> Result<Option<Array>> {
-        if mm != crate::MatmulImpl::Fast || x.device() != crate::Device::Gpu || x.ndim() < 2 {
+        let Projections::Fused { layer: Linear::Gguf { w, .. }, .. } = self else {
+            return Ok(None);
+        };
+        let Some((_, batch_shape)) = x.shape().split_last() else { return Ok(None) };
+        if batch_shape.is_empty() || self.fast_gguf_act_schedule(batch_shape.iter().product(), mm, x.device())?.is_none() {
             return Ok(None);
         }
-        let rows: usize = x.shape()[..x.ndim() - 1].iter().product();
-        if !crate::eval::fast_quant::fast_gguf_act_rows_supported(rows)? {
+        x.try_fast_gguf_act(w, is_geglu).map(Some)
+    }
+
+    /// Fused activation schedule for a projection and row count, shared by serving and execution.
+    pub(crate) fn fast_gguf_act_schedule(
+        &self, rows: usize, mm: MatmulImpl, device: Device,
+    ) -> Result<Option<FastGgufActSchedule>> {
+        if mm != MatmulImpl::Fast || device != Device::Gpu {
             return Ok(None);
         }
         let Projections::Fused { layer: Linear::Gguf { w, bias: None }, sizes } = self else {
             return Ok(None);
         };
+        if sizes.len() != 2 || sizes[0] != sizes[1] || !w.cols().is_multiple_of(32)
+            || !supports_t1_fused_gguf(w.format())
+        {
+            return Ok(None);
+        }
         // For rows in 2..=4, `t1_gguf_qmv_act` dispatches `grid.z = rows`; only fuse when `[2*N, K]`
         // is small enough to stay L2-resident (e.g., shared experts), avoiding weight amplification
         // on large dense MLPs where `t1_gguf_qmv_m4` streams weights once. For `rows >= 5`,
         // `t1_gguf_mm16_act` (`5..=31`) and `t1_gguf_mm64_act` (`>= 32`) use `simdgroup_matrix`
         // tiling and read weights once across all `N`.
-        if rows > 1 && rows <= 4 && sizes[0] > 2048 {
+        let schedule = fast_gguf_act_schedule_on_gpu(rows)?;
+        if schedule == Some(FastGgufActSchedule::Qmv) && rows > 1 && sizes[0] > 2048 {
             return Ok(None);
         }
-        if sizes.len() != 2
-            || sizes[0] != sizes[1]
-            || !w.cols().is_multiple_of(32)
-            || !crate::eval::fast_quant::supports_t1_fused_gguf(w.format())
-        {
-            return Ok(None);
-        }
-        x.try_fast_gguf_act(w, is_geglu).map(Some)
+        Ok(schedule)
     }
 
     /// Evaluate only projections `first_idx..` without computing earlier stacked rows (`0-ULP`

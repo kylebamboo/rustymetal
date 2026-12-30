@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::lora::{LoraBankGuard, LoraBankStep, Module, override_lora_bank};
-use crate::nn::{FeedForward, Linear, Projections};
+use crate::nn::FeedForward;
 use crate::serve::radix::EngineSlot;
 use crate::{Device, Dtype, ExecMode};
 use crate::eval::step_control::{MAX_GRAPH_SLOTS, SLOT_ACTIVE, SLOT_MODALITY_SHIFT, StepControlBlock};
@@ -47,8 +47,7 @@ impl LoraBank {
         {
             return Ok(false);
         }
-        let first = &slots[0].lora.key;
-        let needs_routing = slots.iter().any(|slot| slot.lora.key != *first);
+        let needs_routing = slots.iter().any(|slot| !same_slot_lora(&slot.lora, &slots[0].lora));
         Ok(needs_routing && slots.iter().all(|slot| {
             let key = &slot.lora.key;
             key.lowrank.is_none() && key.loop_depth.is_none()
@@ -58,46 +57,53 @@ impl LoraBank {
                 && key.entries().all(|(head, _)| self.entries().get(head).is_some_and(|entry|
                     entry.supports_dense_decode_bank
                 ))
-        }) && !self.changes_gguf_activation(model, slots))
+        }) && !self.changes_gguf_activation(model, slots)?)
     }
 
-    fn changes_gguf_activation(&self, model: &LlamaModel, slots: &[&EngineSlot]) -> bool {
-        if model.effective_matmul() != crate::MatmulImpl::Fast {
-            return false;
+    fn changes_gguf_activation(&self, model: &LlamaModel, slots: &[&EngineSlot]) -> Result<bool> {
+        let mm = model.effective_matmul();
+        if mm != crate::MatmulImpl::Fast {
+            return Ok(false);
+        }
+        let mut groups: Vec<(&SlotLora, usize)> = Vec::new();
+        for slot in slots {
+            match groups.iter_mut().find(|(rep, _)| same_slot_lora(rep, &slot.lora)) {
+                Some((_, rows)) => *rows += 1,
+                None => groups.push((&slot.lora, 1)),
+            }
         }
         let modules = [Module::Gate, Module::Up];
-        model.layers.iter().enumerate().any(|(layer, block)| {
-            let FeedForward::Dense(mlp) = &block.mlp else { return false };
-            let Projections::Fused { layer: Linear::Gguf { w, bias: None }, sizes } = &mlp.gate_up else {
-                return false;
-            };
-            if sizes.len() != 2 || sizes[0] != sizes[1] || !w.cols().is_multiple_of(32)
-                || !crate::eval::fast_quant::supports_t1_fused_gguf(w.format())
-            {
-                return false;
-            }
-            let mut any_active = false;
-            let mut any_bypassed = false;
-            let mut any_partition_adapted = false;
-            for slot in slots {
+        for (layer, block) in model.layers.iter().enumerate() {
+            let FeedForward::Dense(mlp) = &block.mlp else { continue };
+            let schedule = |rows| mlp.gate_up.fast_gguf_act_schedule(rows, mm, model.device);
+            let mut packed = schedule(slots.len())?;
+            if packed.is_some() && slots.iter().any(|slot| {
                 let modality = slot_modality(slot);
-                let active = slot.lora.key.lora.iter().any(|&(head, bits, scope)| {
+                slot.lora.key.lora.iter().any(|&(head, bits, scope)| {
                     scope.mask() & modality != 0
                         && self.entries().get(head as usize).is_some_and(|entry| modules.iter().any(|&m| {
                             entry.adapter.get(layer, m).is_some_and(|projection| {
                                 reference::ops::mul(f32::from_bits(bits), projection.scale) != 0.0
                             })
                         }))
-                });
-                any_active |= active;
-                any_bypassed |= !active;
-                any_partition_adapted |= slot.lora.adapter.as_ref().is_some_and(|adapter| {
-                    modules.iter().any(|&m| adapter.get(layer, m).is_some())
-                });
+                })
+            }) {
+                packed = None;
             }
-            // Legacy LoRA presence also disables fusion for zero-alpha layers.
-            (any_active && any_bypassed) || (!any_active && any_partition_adapted)
-        })
+            for &(rep, rows) in &groups {
+                let mut legacy = schedule(rows)?;
+                // Legacy LoRA presence disables fusion even for zero-alpha layers.
+                if legacy.is_some() && rep.adapter.as_ref().is_some_and(|adapter| {
+                    modules.iter().any(|&m| adapter.get(layer, m).is_some())
+                }) {
+                    legacy = None;
+                }
+                if packed != legacy {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn decode_bank(&self, device: Device) -> Result<Arc<LoraMoeBank>> {

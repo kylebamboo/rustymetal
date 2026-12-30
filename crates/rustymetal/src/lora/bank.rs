@@ -489,37 +489,42 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn bank_simd_shrink_matches_cpu_with_strided_special_value_lanes() -> Result<()> {
+        const ROWS: usize = 5;
+        const SUBNORMAL: f32 = f32::from_bits(1);
         fn output(device: Device) -> Result<Vec<u32>> {
             let mut layer: [Option<PackedProjection>; Module::COUNT] = Default::default();
-            let a = Array::from_slice(&[1.0; 35], &[1, 35], device)?;
+            let mut a = [1.0; 35];
+            a[33] = f32::MAX;
+            let a = Array::from_slice(&a, &[1, 35], device)?;
             let b = Array::from_slice(&[1.0], &[1, 1], device)?;
             let head = LoraLayer::new(a, b, 1.0);
             layer[Module::Q.index()] = PackedProjection::pack(&[Some(&head)], Dtype::F32, device)?;
             let mut max_scales = [0.0; MAX_LORA_BANK_HEADS];
             max_scales[0] = 1.0;
             let bank = Arc::new(LoraMoeBank { layers: vec![layer], max_rank: 1, max_scales });
-            let mut control = StepControlBlock::new(4, 0)?;
+            let mut control = StepControlBlock::new(ROWS, 0)?;
             control.head_modality_mask[0] = MODALITY_ALL;
-            for slot in &mut control.slots[..3] {
-                slot.set_lora_heads(&[(0, 1.0)])?;
+            for slot in [0, 1, 2, 4] {
+                control.slots[slot].set_lora_heads(&[(0, 1.0)])?;
             }
             let step = LoraBankStep::new(bank, control, device)?;
-            let mut values = [0.0; 35 * 4];
+            let mut values = [0.0; 35 * ROWS];
             values[0] = 1e20;
-            values[4] = 1.0;
-            values[8] = -1e20;
-            values[32 * 4] = 4.0;
-            values[33 * 4] = f32::from_bits(1);
+            values[ROWS] = 1.0;
+            values[2 * ROWS] = -1e20;
+            values[32 * ROWS] = 4.0;
             values[1] = f32::from_bits(0x7fc0_0001);
             values[2] = f32::INFINITY;
-            values[32 * 4 + 2] = f32::NEG_INFINITY;
+            values[32 * ROWS + 2] = f32::NEG_INFINITY;
             values[3] = f32::INFINITY;
-            let x = Array::from_slice(&values, &[35, 4], device)?.try_t()?;
-            let base = Array::from_slice(&[0.5, 0.5, 0.5, -0.0], &[4, 1], device)?;
+            values[33 * ROWS + 4] = SUBNORMAL;
+            let x = Array::from_slice(&values, &[35, ROWS], device)?.try_t()?;
+            let base = Array::from_slice(&[0.5, 0.5, 0.5, -0.0, 0.0], &[ROWS, 1], device)?;
             step.adapt(0, Module::Q, &x, base)?.to_bits()
         }
+        assert!(reference::ops::ieee::fma(SUBNORMAL, f32::MAX, 0.0).is_normal());
         let bits = output(Device::Cpu)?;
-        assert_eq!(bits, [1.5f32.to_bits(), 0x7fc0_0000, 0x7fc0_0000, (-0.0f32).to_bits()]);
+        assert_eq!(bits, [1.5f32.to_bits(), 0x7fc0_0000, 0x7fc0_0000, (-0.0f32).to_bits(), 0]);
         assert_eq!(output(Device::Gpu)?, bits);
         Ok(())
     }
