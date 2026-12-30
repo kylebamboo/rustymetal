@@ -52,7 +52,9 @@ fn encoded_video_refusals_precede_model_load_and_keep_embed_mutexes() {
     let (_, _, err) =
         run_code(&[&base[..], &["--video-frames", container.to_str().unwrap()]].concat());
     assert!(
-        err.contains("video: expected AVI with one baseline MJPEG stream or GIF animation"),
+        err.contains(
+            "video: expected AVI with one baseline MJPEG stream, GIF animation, or APNG animation"
+        ),
         "{err}"
     );
     let fifo = dir.join("readerless.avi");
@@ -155,5 +157,51 @@ fn encoded_video_flag_stays_outside_generation_and_serving() {
         "{help}"
     );
     assert!(help.contains("--video-frames=PATH[,PATH...]"), "{help}");
-    assert!(help.contains("MJPEG AVI or animated GIF"), "{help}");
+    assert!(help.contains("MJPEG AVI, animated GIF, or APNG"), "{help}");
+}
+
+#[path = "../support/apng.rs"]
+mod apng_fixture;
+
+#[test]
+fn encoded_video_apng_cli_probe_flag_spellings_and_preweight_refusals() {
+    use apng_fixture::{RED, fallback_apng, rgb_png};
+    use rustymetal::video::{FrameInput, probe_frame_input_with_encoded};
+
+    let dir = TmpPath::dir("encoded-video", "apng-refusals");
+    let clip = dir.join("clip.data");
+    let still = dir.join("still.png");
+    let one = dir.join("one.png");
+    std::fs::write(&clip, &fallback_apng(2)[..45]).unwrap(); // Through the acTL frame count.
+    let png = rgb_png(3, 2, &[RED; 6]);
+    std::fs::write(&still, &png).unwrap();
+    let one_frame = fallback_apng(1);
+    std::fs::write(&one, &one_frame).unwrap();
+    for (path, expected) in [(&still, &png), (&one, &one_frame)] {
+        let FrameInput::Still(input) = probe_frame_input_with_encoded(path, false).unwrap() else {
+            panic!("still PNG should coexist with other entries");
+        };
+        assert_eq!(&input.read().unwrap(), expected, "rewound pinned PNG file");
+    }
+
+    let clip = clip.to_str().unwrap();
+    let still = still.to_str().unwrap();
+    let equals = format!("--video-frames={clip}");
+    let list = format!("--video-frames={still},{clip}");
+    let base = ["embed", "--cpu", "--mmproj", MISSING, MISSING];
+    for (flags, message) in [
+        (
+            &["--video-frames", clip][..],
+            "video: malformed APNG container",
+        ),
+        (&[equals.as_str()][..], "video: malformed APNG container"),
+        (
+            &[list.as_str()][..],
+            "video: encoded video cannot be combined with additional --video-frames entries",
+        ),
+    ] {
+        let (code, stdout, stderr) = run_code(&[&base[..], flags].concat());
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stdout.is_empty() && stderr.contains(message), "{stderr}");
+    }
 }

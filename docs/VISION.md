@@ -58,6 +58,11 @@ reference's bytes (FNV-1a hashes of the bottle's output in `tests/fixtures/image
   reference's decoders accept such files), the five filters, bit depths 1/2/4/8/16, palette (`tRNS` ignored),
   gray, gray+alpha, RGB, RGBA, Adam7. RGB conversion: alpha dropped (no compositing), gray replicated,
   16-bit → high byte, sub-byte gray scaled by 255/(2^d − 1).
+- **APNG** in embedding frame lists: the strict decoder validates every displayed frame's
+  zlib stream without allocating raster buffers. It composites frame rectangles onto an
+  RGBA8 canvas, honors `tRNS`, and emits each RGB8 canvas before disposal.
+  The fallback IDAT image is the still PNG image when IDAT is outside the animation.
+  [APNG canvas and embedding contract](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2)
 - **JPEG**: libjpeg-turbo's arithmetic: Huffman (baseline + progressive incl. successive approximation,
   restart intervals; corrupt data reads as zeros as in libjpeg), `jidctint` islow IDCT (13-bit constants,
   `DESCALE` rounding, the wrapping range-limit table), fancy upsampling (`h2v1`, `h2v2`, `h1v2` triangle
@@ -442,8 +447,10 @@ prefix past it. The model sees the placeholder id (PLE) and the projector rows.
 
 The embedding interfaces (`embed --video-frames` and HTTP `/v1/embeddings` `video_frames`)
 accept ordered still image frames, animated WebP files, a bounded single-stream
-baseline Motion JPEG AVI 1.0 clip, or a GIF animation. In HTTP `video_frames`, an
-animated GIF uses `data:image/gif;base64,...` and occupies the entire part.
+baseline Motion JPEG AVI 1.0 clip, a GIF animation, or an APNG animation.
+In HTTP `video_frames`, GIF animation uses `data:image/gif;base64,...` and APNG
+animation uses `data:image/png;base64,...` or `data:image/apng;base64,...`.
+Either animation occupies the entire part.
 Non-embedding HTTP routes refuse encoded video inputs.
 See [embedding formats](SERVE_REFERENCE.md#multimodal-embeddings)
 and the [FP contract](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2).

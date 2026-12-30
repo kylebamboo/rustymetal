@@ -3,6 +3,7 @@
 //! dropping alpha (docs/VISION.md §2).
 
 mod anim;
+pub(crate) use anim::src_over;
 mod vp8;
 mod vp8_bool;
 mod vp8_dsp;

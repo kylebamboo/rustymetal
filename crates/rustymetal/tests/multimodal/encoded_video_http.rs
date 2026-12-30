@@ -1,4 +1,4 @@
-//! Inline AVI and GIF animation requests through the single-model, router, and encoder HTTP servers.
+//! Inline AVI, GIF, and APNG requests through the single-model, router, and encoder HTTP servers.
 
 use super::audio_encoder::build_tiny_eurobert;
 use super::audio_fixture::{
@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
+mod apng;
+#[path = "../support/apng.rs"]
+mod apng_fixture;
 mod gif_anim;
 mod gif_fixture;
 
@@ -300,6 +303,15 @@ fn encoded_video_http_generation_refusals_preserve_text_and_error_precedence() {
     let gif = b64_bytes(&gif_fixture::gif(3, 2, 2));
     let gif_video = format!(r#"{{"input":{{"video_frames":["data:image/gif;base64,{gif}"]}}}}"#);
     let gif_wrong_mime = format!(r#"{{"prompt":"hello","images":["data:video/gif;base64,{gif}"]}}"#);
+    let png = b64_bytes(&apng_fixture::fallback_apng(2));
+    let apng_chat = format!(
+        r#"{{"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:image/apng;base64,{png}"}}}}]}}]}}"#
+    );
+    let apng_messages = format!(
+        r#"{{"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/apng","data":"{png}"}}}}]}}]}}"#
+    );
+    let apng_wrong_mime = format!(r#"{{"prompt":"hello","images":["data:video/apng;base64,{png}","data:video/png;base64,{png}"]}}"#);
+    let apng_video = format!(r#"{{"input":{{"video_frames":["data:image/apng;base64,{png}"]}}}}"#);
     let mut normal = serve_config(false);
     normal.jinja = false;
     let single = Server::start(causal(Device::Cpu, Some(&projector)), normal);
@@ -317,6 +329,10 @@ fn encoded_video_http_generation_refusals_preserve_text_and_error_precedence() {
             ("/api/embed", &gif_video),
             ("/api/embeddings", &gif_video),
             ("/api/generate", &gif_wrong_mime),
+            ("/v1/chat/completions", &apng_chat),
+            ("/v1/messages", &apng_messages),
+            ("/api/generate", &apng_wrong_mime),
+            ("/api/embed", &apng_video),
         ] {
             check_refusal(addr, path, body, 400, VIDEO_ONLY);
         }

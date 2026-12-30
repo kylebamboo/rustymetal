@@ -1,4 +1,5 @@
 use super::*;
+use crate::image::Format;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
@@ -102,7 +103,7 @@ pub fn probe_frame_input(path: &Path) -> Result<FrameInput> {
 }
 
 /// Classify a local frame-list entry, rejecting encoded video immediately after the 16-byte
-/// prefix check or GIF block probe when `allow_encoded` is false (multi-entry `--video-frames`).
+/// prefix check or GIF/APNG stream probe when `allow_encoded` is false (multi-entry `--video-frames`).
 #[doc(hidden)]
 pub fn probe_frame_input_with_encoded(path: &Path, allow_encoded: bool) -> Result<FrameInput> {
     let avi_name = path
@@ -136,11 +137,11 @@ pub fn probe_frame_input_with_encoded(path: &Path, allow_encoded: bool) -> Resul
     let format = crate::image::detect(p);
     let still = matches!(
         format,
-        crate::image::Format::Jpeg
-            | crate::image::Format::Png
-            | crate::image::Format::Gif
-            | crate::image::Format::Bmp
-            | crate::image::Format::WebP
+        Format::Jpeg
+            | Format::Png
+            | Format::Gif
+            | Format::Bmp
+            | Format::WebP
     );
     let video = avi_name
         || (p.starts_with(b"RIFF") && matches!(p.get(8..12), Some(b"AVI " | b"AVIX")))
@@ -150,7 +151,8 @@ pub fn probe_frame_input_with_encoded(path: &Path, allow_encoded: bool) -> Resul
         || p.starts_with(b"\x00\x00\x00\x01")
         || p.starts_with(b"\x00\x00\x01")
         || p.starts_with(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11");
-    let animated = format == crate::image::Format::Gif && probe_gif(&mut file, len, p)?;
+    let animated = matches!(format, Format::Gif | Format::Png)
+        && probe_stream(&mut file, len, p, format)?;
     if animated || (video && !still) {
         if !allow_encoded {
             return Err(Error::InvalidArgument(
@@ -169,7 +171,7 @@ pub fn probe_frame_input_with_encoded(path: &Path, allow_encoded: bool) -> Resul
     }))
 }
 
-fn probe_gif(file: &mut File, len: u64, prefix: &[u8]) -> Result<bool> {
+fn probe_stream(file: &mut File, len: u64, prefix: &[u8], format: Format) -> Result<bool> {
     let start = prefix.len() as u64;
     let mut rest = file.take(len - start);
     let mut chunk = [0; 8192];
@@ -196,7 +198,12 @@ fn probe_gif(file: &mut File, len: u64, prefix: &[u8]) -> Result<bool> {
         offset += 1;
         Some(byte)
     });
-    let animated = is_animated_gif(prefix.iter().copied().chain(bytes));
+    let stream = prefix.iter().copied().chain(bytes);
+    let animated = match format {
+        Format::Gif => is_animated_gif(stream),
+        Format::Png => is_animated_png(stream),
+        _ => false,
+    };
     if failed {
         return Err(unreadable());
     }

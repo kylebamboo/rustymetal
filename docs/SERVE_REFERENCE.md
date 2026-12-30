@@ -470,7 +470,7 @@ Streamed calls are emitted when a call closes: OpenAI `/v1/chat/completions` coa
 
 `POST /v1/embeddings` (also `/embeddings`, plus `POST /api/embed` on the standalone
 bidirectional encoder server) accepts text, token IDs, images, ordered video frame
-images, bounded single-stream Motion JPEG AVI 1.0 clips, GIF animations, and WAV audio.
+images, bounded single-stream Motion JPEG AVI 1.0 clips, GIF and APNG animations, and WAV audio.
 Attach the projector for each modality with `--mmproj`.
 Compatible standard causal stacks and BERT-family encoders such as
 EuroBERT can use the `qwen3vl_merger` vision and `qwen2.5o` Whisper audio projectors.
@@ -510,20 +510,24 @@ Each image or still frame requires an image base64 data URI. Each video needs at
 one frame. An animated WebP entry in `video_frames` expands to its composited frames
 in file order. A `video_frames` entry may also be a URI string or `{"url": "..."}`
 object containing a `data:video/x-msvideo;base64,...` URI for a single-stream AVI 1.0
-clip with baseline Motion JPEG, or a `data:image/gif;base64,...` URI for an animated GIF.
-Two reachable GIF image descriptors select the strict GIF decoder. It expands the
-animation into composited canvases in file order. An animated GIF must be the sole
-entry in its `video_frames` part. AVI can appear alongside still frames in its part.
-The request can contain one encoded clip across both formats, up to 16 standalone
-images, and up to 32 images plus expanded video frames in total. Standalone animated
-WebP and GIF images use their first frame. Single-frame GIFs in `video_frames` use
-the still-image path.
+clip with baseline Motion JPEG, `data:image/gif;base64,...` for GIF animation, or
+`data:image/png;base64,...` or `data:image/apng;base64,...` for APNG animation.
+Two reachable GIF image descriptors select strict GIF decoding. A PNG with a pre-IDAT
+animation control declaring at least two frames selects strict APNG decoding.
+Both emit composited canvases in file order and must be the sole entry in their
+`video_frames` part. The explicit `image/apng` type requires an APNG with 1 to 32 frames.
+AVI can appear alongside still frames in its part.
+The request can contain one encoded clip, up to 16 standalone images, and up to
+32 images plus expanded video frames in total. Standalone animated WebP and GIF
+images use their first frame. Single-frame GIFs and static or one-frame PNGs
+sent as `image/png` use the still-image path in `video_frames`. PNGs in still
+image slots decode their default IDAT image.
 
 Encoded clips enforce a 16 MiB decoded size limit (checked from the base64 length
 before decoding), 4 MiB per sample, 2048 pixels per edge, 2,097,152 pixels per frame,
 and 64 MiB of live preparation memory per clip. AVI allows up to 1024 RIFF chunks.
-GIF allows up to 1024 blocks and 131,072 sub-blocks. The preparation limit accounts
-for the live GIF canvas and any disposal snapshot. When a request carries an encoded
+GIF allows up to 1024 blocks and 131,072 sub-blocks. APNG allows up to 8192 chunks.
+The preparation limit accounts for the live animation canvas and any disposal snapshot. When a request carries an encoded
 clip, the combined visual total across all standalone images, image/WebP frames, and
 clip frames is capped at 32 frames and 8,388,608 total pixels before pixel decode.
 Active HTTP video preparation shares a process-wide 256 MiB pool (`64 MiB` per clip,
@@ -536,16 +540,19 @@ limits before decoding pixels and decodes the full clip before reserving
 handles.
 
 Unrecognized encoded video containers in `video_frames` return HTTP 400
-(`"video: expected AVI with one baseline MJPEG stream or GIF animation"`). Unsupported
+(`"video: expected AVI with one baseline MJPEG stream, GIF animation, or APNG animation"`). Unsupported
 AVI streams retain `"video: expected AVI with one baseline MJPEG stream"`. Animated GIF
 under another image MIME or the AVI MIME returns HTTP 400
-(`"video: animated GIF must use data:image/gif;base64,... URI"`). `data:video/gif`
-is refused. An animated GIF sharing its part with another entry returns HTTP 400
+(`"video: animated GIF must use data:image/gif;base64,... URI"`). APNG under a
+different image MIME returns HTTP 400
+(`"video: animated PNG must use data:image/png;base64,... or data:image/apng;base64,... URI"`).
+`data:video/gif`, `data:video/png`, and `data:video/apng` are refused. A GIF or APNG
+clip sharing its part with another entry returns HTTP 400
 (`"video: encoded video must be the only entry in its video_frames part"`). Multiple
 encoded clips in a request return HTTP 400
 (`"at most one encoded video clip is supported per request"`).
-`input_video` / `video_url` fields or encoded video in image slots on
-embedding endpoints return HTTP 400
+`input_video` / `video_url` fields or encoded video (including `image/apng`) in
+image slots on embedding endpoints return HTTP 400
 (`"encoded video input is supported only in video_frames on embedding endpoints"`).
 Non-embedding handlers that reach the structured-video check — causal single-model and
 router chat, completions, responses, messages, token-count, rerank, and Ollama routes

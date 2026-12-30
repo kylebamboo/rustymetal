@@ -329,7 +329,7 @@ fn encoded_video_http_refusals_lease_exhaustion_and_late_entropy_without_weights
             format!(r#"{{"input":{{"video_frames":["{uri}"]}}}}"#),
             400,
             invalid,
-            "video: expected AVI with one baseline MJPEG stream or GIF animation",
+            "video: expected AVI with one baseline MJPEG stream, GIF animation, or APNG animation",
         );
     }
     for (url, message) in [
@@ -487,7 +487,7 @@ fn encoded_video_gif_http_admission_mime_exclusivity_late_lzw_and_shared_lease()
         ),
         (
             video_request(&format!("{AVI_URI}{}", b64_bytes(&still))),
-            "video: expected AVI with one baseline MJPEG stream or GIF animation",
+            "video: expected AVI with one baseline MJPEG stream, GIF animation, or APNG animation",
         ),
         (
             video_request(&format!("{inline}%")),
@@ -495,7 +495,7 @@ fn encoded_video_gif_http_admission_mime_exclusivity_late_lzw_and_shared_lease()
         ),
         (
             video_request(&format!("data:video/gif;base64,{base64}")),
-            "video: expected AVI with one baseline MJPEG stream or GIF animation",
+            "video: expected AVI with one baseline MJPEG stream, GIF animation, or APNG animation",
         ),
         (
             format!(
@@ -707,3 +707,6 @@ fn encoded_video_gif_http_expanded_webp_and_standalone_image_caps() {
     );
     assert_eq!(reserved_video_bytes(), 0);
 }
+
+#[path = "apng_admission.rs"]
+mod apng;

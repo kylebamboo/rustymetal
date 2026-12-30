@@ -1,5 +1,6 @@
-//! Bounded Motion JPEG AVI 1.0 and GIF animation input.
+//! Bounded Motion JPEG AVI 1.0 and GIF/APNG animation input.
 
+mod apng;
 mod avi;
 mod file;
 mod gif;
@@ -13,12 +14,13 @@ pub use file::{
     read_regular_file_capped,
 };
 
+pub(crate) use apng::{PNG_SIGNATURE, is_animated_png};
 pub(crate) use gif::is_animated_gif;
 
 pub(crate) const MAX_ENCODED: usize = 16_777_216;
 pub(crate) const ENCODED_SIZE_ERROR: &str = "video: encoded size exceeds 16777216 bytes";
 pub(crate) const UNSUPPORTED_FORMAT_ERROR: &str =
-    "video: expected AVI with one baseline MJPEG stream or GIF animation";
+    "video: expected AVI with one baseline MJPEG stream, GIF animation, or APNG animation";
 const MAX_SAMPLE: usize = 4_194_304;
 const MAX_FRAMES: usize = 32;
 const MAX_EDGE: usize = 2048;
@@ -64,10 +66,11 @@ impl<'a> Avi<'a> {
 
 /// Borrowed encoded video with all frames and preparation limits checked.
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)] // Inline metadata keeps both parsers allocation-free.
+#[allow(clippy::large_enum_variant)] // Inline metadata keeps the parsers allocation-free.
 pub enum EncodedVideo<'a> {
     Avi(Avi<'a>),
     Gif(gif::Gif<'a>),
+    Apng(apng::Apng<'a>),
 }
 
 impl<'a> EncodedVideo<'a> {
@@ -86,6 +89,8 @@ impl<'a> EncodedVideo<'a> {
         limit(bytes.len(), MAX_ENCODED, ENCODED_SIZE_ERROR)?;
         let clip = if matches!(bytes.get(..6), Some(b"GIF87a" | b"GIF89a")) {
             Self::Gif(gif::parse(bytes, encoded_bytes)?)
+        } else if bytes.starts_with(PNG_SIGNATURE) {
+            Self::Apng(apng::parse(bytes, encoded_bytes)?)
         } else if bytes.starts_with(b"RIFF") && matches!(bytes.get(8..12), Some(b"AVI " | b"AVIX"))
         {
             let mut avi = avi::parse(bytes)?;
@@ -107,6 +112,7 @@ impl<'a> EncodedVideo<'a> {
                 }
             }
             Self::Gif(gif) => gif.validate()?,
+            Self::Apng(apng) => apng.validate()?,
         }
         Ok(clip)
     }
@@ -115,6 +121,7 @@ impl<'a> EncodedVideo<'a> {
         match self {
             Self::Avi(avi) => avi.dimensions,
             Self::Gif(gif) => gif.dimensions(),
+            Self::Apng(apng) => apng.dimensions(),
         }
     }
 
@@ -122,6 +129,7 @@ impl<'a> EncodedVideo<'a> {
         match self {
             Self::Avi(avi) => avi.count,
             Self::Gif(gif) => gif.frame_count(),
+            Self::Apng(apng) => apng.frame_count(),
         }
     }
 
@@ -136,6 +144,7 @@ impl<'a> EncodedVideo<'a> {
                 Ok(())
             }
             Self::Gif(gif) => gif.visit_frames(f),
+            Self::Apng(apng) => apng.visit_frames(f),
         }
     }
 
@@ -143,6 +152,7 @@ impl<'a> EncodedVideo<'a> {
         match self {
             Self::Avi(avi) => avi.encoded_bytes,
             Self::Gif(gif) => gif.encoded_bytes,
+            Self::Apng(apng) => apng.encoded_bytes,
         }
     }
 
@@ -150,6 +160,7 @@ impl<'a> EncodedVideo<'a> {
         match self {
             Self::Avi(avi) => avi.decode_peak,
             Self::Gif(gif) => gif.decode_peak(),
+            Self::Apng(apng) => apng.decode_peak(),
         }
     }
 
@@ -161,6 +172,7 @@ impl<'a> EncodedVideo<'a> {
         let decode_retained = match self {
             Self::Avi(_) => 0,
             Self::Gif(gif) => gif.decode_retained(),
+            Self::Apng(apng) => apng.decode_retained(),
         };
         let live = retained
             .checked_add(decode_retained)

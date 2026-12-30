@@ -5,7 +5,11 @@ use crate::vision::preprocess::{Filter, SizeRule};
 use crate::vision::{ProjectorKind, VisionConfig};
 use metal::test_alloc::heap_usage;
 
+mod apng;
 mod gif;
+
+#[path = "../../tests/support/apng.rs"]
+pub(crate) mod apng_fixture;
 
 #[path = "../../tests/support/mjpeg_avi.rs"]
 pub(crate) mod fixture;
@@ -130,13 +134,12 @@ fn video_count_dimensions_total_and_padded_block_caps() -> Result<()> {
 #[test]
 fn video_malformed_avi_and_unsupported_codec_matrix() {
     for signature in [
-        b"\x89PNG\r\n\x1a\n".as_slice(),
-        b"\0\0\0\x20ftyp",
+        b"\0\0\0\x20ftyp".as_slice(),
         b"\x1a\x45\xdf\xa3",
     ] {
         assert_eq!(
             error(signature),
-            "unsupported: video: expected AVI with one baseline MJPEG stream or GIF animation"
+            "unsupported: video: expected AVI with one baseline MJPEG stream, GIF animation, or APNG animation"
         );
     }
     assert_eq!(

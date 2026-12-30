@@ -123,7 +123,7 @@ pub fn decode(data: &[u8], max_px: usize) -> Result<RgbImage> {
     Ok(RgbImage { width: h.w as u32, height: h.h as u32, pixels: out })
 }
 
-const ADAM7: [(usize, usize, usize, usize); 7] = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+pub(crate) const ADAM7: [(usize, usize, usize, usize); 7] = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
 
 fn passes(h: &Header) -> Vec<(usize, usize)> {
     if !h.interlace {
@@ -162,7 +162,7 @@ fn unfilter(data: &[u8], rb: usize, rows: usize, bpp: usize) -> Result<Vec<u8>> 
     Ok(out)
 }
 
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
+pub(crate) fn paeth(a: u8, b: u8, c: u8) -> u8 {
     let p = a as i16 + b as i16 - c as i16;
     let (pa, pb, pc) = ((p - a as i16).abs(), (p - b as i16).abs(), (p - c as i16).abs());
     if pa <= pb && pa <= pc {

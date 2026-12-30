@@ -156,7 +156,7 @@ impl<'a> Frame<'a> {
     }
 }
 
-fn src_over(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+pub(crate) fn src_over(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
     let (sa, da) = (u32::from(src[3]), u32::from(dst[3]));
     if sa == 0 {
         return dst;

@@ -447,15 +447,17 @@ With media, `--image PATH` can be repeated up to 16 times and produces one embed
 per image. Animated WebP used with `--image` contributes its first composited frame.
 `--video-frames PATH[,PATH...]` and `--video-frames=PATH[,PATH...]` produce one
 embedding for the ordered sequence. Repeat the flag to add paths for still images
-or animated WebP files. A single baseline Motion JPEG AVI 1.0 clip or a GIF with
-two or more frame descriptors must be the sole entry. Single-frame GIFs can be
-listed with other still images. Animated WebP and GIF supply composited canvases
-in file order. AVI samples follow physical chunk order.
-The sequence limit is 32 frames. AVI and GIF clips have additional limits of 16 MiB
+or animated WebP files. A single baseline Motion JPEG AVI 1.0 clip, GIF animation,
+or APNG animation must be the sole entry. A GIF with two reachable image
+descriptors or a PNG with a pre-IDAT animation control declaring at least two
+frames selects the corresponding animation decoder. Single-frame GIFs, static
+PNGs, and one-frame APNGs can be listed with other still images. Animated WebP, GIF,
+and APNG supply composited canvases in file order. AVI samples follow physical chunk order.
+Encoded clips are limited to 32 frames, 16 MiB
 encoded, 4 MiB of encoded payload per frame, 2048 pixels per edge, 2,097,152 pixels
 per canvas, 8,388,608 pixels per clip, and 64 MiB of live host preparation buffers.
 AVI allows up to 1024 RIFF chunks. GIF allows up to 1024 blocks and 131,072 data
-sub-blocks. Clip and projector metadata and the expanded prompt length are checked
+sub-blocks. APNG allows up to 8192 chunks. Clip and projector metadata and the expanded prompt length are checked
 before weight mapping. The preparation budget covers the live raw and expanded
 prompt IDs, retained frames, compositor buffers, and temporary media-handle reservations.
 `--audio PATH` can be repeated up to four times and yields one embedding per WAV clip. Choose one

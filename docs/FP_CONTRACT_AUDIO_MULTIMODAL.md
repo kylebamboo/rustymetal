@@ -134,20 +134,21 @@ frame order match the same samples supplied as separate JPEG files. For each
 backend in Exact mode, the final embedding matches the ordered JPEG list at
 **0 ULP** (`to_bits()`), including a one-frame clip and cold replay.
 
-**HTTP admission for AVI and GIF.** The server checks the base64 decoded length
+**HTTP admission for AVI, GIF, and APNG.** The server checks the base64 decoded length
 (`<= 16_777_216` bytes) and acquires one `67_108_864`-byte slot from the process-wide
 `268_435_456`-byte `VideoPrepLease` pool before allocating the decoded file buffer.
 The pool admits up to four concurrent clips and returns HTTP 429 `rate_limit_error`
 with `Retry-After: 1` when full. The lease is held until the prepared span is dropped.
-The server validates the AVI container and baseline JPEG headers or the GIF container
-and LZW stream. With an encoded clip present, it enforces combined request caps of
+The server validates the AVI container and baseline JPEG headers, the GIF container
+and LZW stream, or the APNG container and every displayed frame's zlib stream.
+With an encoded clip present, it enforces combined request caps of
 `<= 32` total frames and `<= 8_388_608` total pixels across standalone images, image/WebP
 frames, and clip frames. It checks expanded sequence length and encoder batch work limits
 before decoding pixels.
 The server decodes and resizes the entire clip before reserving `MediaStore` handles or
 preparing sibling parts so corrupt trailing frames cannot leak handles. Unrecognized
 encoded video containers in `video_frames` return HTTP 400
-(`"video: expected AVI with one baseline MJPEG stream or GIF animation"`). Unsupported
+(`"video: expected AVI with one baseline MJPEG stream, GIF animation, or APNG animation"`). Unsupported
 AVI streams retain `"video: expected AVI with one baseline MJPEG stream"`.
 `input_video` / `video_url` parts or encoded video in image slots on embedding endpoints
 return HTTP 400
@@ -186,6 +187,36 @@ The 64 MiB preparation check charges
 For a multi-frame GIF, `decode_retained` is the live RGB8 canvas plus any disposal-3
 snapshot. It is zero for AVI and a one-frame GIF.
 [GIF parser and compositor](../crates/rustymetal/src/video/gif.rs)
+
+**APNG animation.** In `embed --video-frames` and HTTP `video_frames`, a pre-IDAT
+`acTL` declaring at least two frames selects strict APNG decoding. HTTP accepts
+`data:image/png;base64,...` and `data:image/apng;base64,...` as the sole entry in
+the part. The explicit `image/apng` type requires a valid animation and also
+accepts one frame. Use `image/png` to receive the legacy still IDAT image in still
+slots or for one-frame clips in frame lists.
+
+The canvas starts at transparent black. When the first `fcTL` precedes IDAT,
+IDAT supplies the full-canvas first frame. Otherwise IDAT is the default still
+and the animation starts with the first fdAT frame. Each frame unfilters its
+own rows or Adam7 passes. Use raw samples to match grayscale and RGB transparency
+keys. Convert 16-bit channels to their high byte, scale packed grayscale to
+8 bits, and use palette alpha where supplied. SOURCE replaces RGBA8 pixels.
+OVER uses the WebP animation integer source-over rule. Emit RGB8 by dropping
+alpha before disposal. NONE keeps the canvas, BACKGROUND clears the rectangle
+to transparent black, and PREVIOUS restores the rectangle. First-frame PREVIOUS
+acts as BACKGROUND. Delays and play counts have no effect.
+
+T0 canvas bytes are exact. On CPU and Metal in `ExecMode::Exact` (T2), the
+ordered lossless PNG canvas embedding and cold replay match the APNG embedding
+at **0 ULP** (`to_bits()`). Every frame including frame zero uses the
+`MediaStore` key
+`sha256(b"rmx-apng-anim-frame-v1\0" || file_sha256 || (i as u32).to_le_bytes())`.
+For canvas size `px = width * height`, a one-frame APNG charges zero
+`decode_retained` and `7 * px` for `decode_peak`. A multi-frame APNG charges
+`4 * px + saved_rgba` for `decode_retained` and `3 * px` for `decode_peak`.
+The snapshot size is the largest PREVIOUS rectangle in bytes among frames
+after the first and before the last.
+[APNG parser and compositor](../crates/rustymetal/src/video/apng.rs)
 
 **Vision planning and frame order.** Each image or frame sequence contributes one
 vision placeholder. The tokenizer must emit exactly one placeholder per media item

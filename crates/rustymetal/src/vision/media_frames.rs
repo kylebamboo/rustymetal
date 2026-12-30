@@ -44,18 +44,14 @@ impl MediaStore {
         let mut staged = image::try_vec(clip.frame_count())?;
         let keys = match clip {
             EncodedVideo::Avi(avi) => VideoKeys::JpegSamples(avi.samples()),
-            EncodedVideo::Gif(gif) => {
-                let mut key = Sha256::new();
-                key.update(b"rmx-gif-anim-frame-v1\0");
-                key.update(&sha256(gif.bytes));
-                VideoKeys::GifPrefix(key)
-            }
+            EncodedVideo::Gif(gif) => VideoKeys::animation(b"rmx-gif-anim-frame-v1\0", gif.bytes),
+            EncodedVideo::Apng(apng) => VideoKeys::animation(b"rmx-apng-anim-frame-v1\0", apng.bytes),
         };
         clip.visit_frames(|i, full| {
             let (image, thumbnail) = super::preprocess::prepare_at(cfg, std::borrow::Cow::Owned(full), width, height)?;
             let key = match &keys {
                 VideoKeys::JpegSamples(samples) => sha256(samples[i]),
-                VideoKeys::GifPrefix(prefix) => {
+                VideoKeys::AnimationPrefix(prefix) => {
                     let mut hash = prefix.clone();
                     hash.update_u32_le(i as u32);
                     hash.finalize()
@@ -100,7 +96,16 @@ impl MediaStore {
 
 enum VideoKeys<'a> {
     JpegSamples(&'a [&'a [u8]]),
-    GifPrefix(Sha256),
+    AnimationPrefix(Sha256),
+}
+
+impl VideoKeys<'_> {
+    fn animation(domain: &[u8], bytes: &[u8]) -> Self {
+        let mut key = Sha256::new();
+        key.update(domain);
+        key.update(&sha256(bytes));
+        Self::AnimationPrefix(key)
+    }
 }
 
 fn frame_key(file_key: [u8; 32], i: usize) -> [u8; 32] {

@@ -11,6 +11,8 @@ pub(super) const VIDEO_SLOT_ERROR: &str = "encoded video input is supported only
 
 fn video_media_type(value: &str) -> bool {
     value.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("video/"))
+        || (value.get(..10).is_some_and(|s| s.eq_ignore_ascii_case("image/apng"))
+            && matches!(value.as_bytes().get(10), None | Some(b';' | b',')))
 }
 
 // RIFF's four arbitrary size bytes are between the "RIFF" and "AVI "/"AVIX" signatures.

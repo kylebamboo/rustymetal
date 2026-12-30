@@ -13,8 +13,8 @@ use crate::json::Json;
 use crate::mmproj::Modality;
 use crate::tokenizer::{Tokenizer, base64_decoded_len, decode_base64_with_capacity};
 use crate::video::{
-    ENCODED_SIZE_ERROR, EncodedVideo, MAX_ENCODED, MAX_TOTAL_PIXELS, UNSUPPORTED_FORMAT_ERROR,
-    is_animated_gif, lease::VideoPrepLease,
+    ENCODED_SIZE_ERROR, EncodedVideo, MAX_ENCODED, MAX_TOTAL_PIXELS, PNG_SIGNATURE, UNSUPPORTED_FORMAT_ERROR,
+    is_animated_gif, is_animated_png, lease::VideoPrepLease,
 };
 use crate::vision::media::{MediaStore, NO_AUDIO_PROJECTOR as MEDIA_NO_AUDIO, NO_PROJECTOR, PendingAudio, PendingImage};
 use crate::{Array, Error, Result};
@@ -93,9 +93,12 @@ pub fn image_bytes_from_data_uri(url: &str) -> Result<Vec<u8>> {
     image_bytes_from_url(trimmed)
 }
 
+#[derive(Clone, Copy)]
+enum EncodedKind { Avi, Gif, Apng }
+
 enum VideoFrame<'a> {
     Image(Vec<u8>),
-    Encoded { base64: &'a str, gif: bool },
+    Encoded { base64: &'a str, kind: EncodedKind },
 }
 enum RawPart<'a> { Text(String), Image(Vec<u8>), Video(Vec<VideoFrame<'a>>), Audio(Vec<u8>) }
 enum MediaBlob<'a> { Image(Vec<u8>), Video(Vec<VideoFrame<'a>>), Audio(Vec<u8>) }
@@ -110,7 +113,7 @@ fn parse_input_audio_value(v: &Json) -> std::result::Result<Vec<u8>, HttpErr> {
 }
 
 // The borrowed probe follows the shared base64 decoder's digit and padding rules.
-fn animated_gif_base64(input: &str) -> bool {
+fn probe_base64(input: &str) -> impl Iterator<Item = u8> + '_ {
     let mut digits = input.bytes()
         .filter(|b| !matches!(b, b'=' | b'\n' | b'\r' | b' ' | b'\t'))
         .map_while(|b| Some(match b {
@@ -122,14 +125,14 @@ fn animated_gif_base64(input: &str) -> bool {
             _ => return None,
         }));
     let (mut pending, mut bits) = (0u32, 0);
-    is_animated_gif(std::iter::from_fn(|| {
+    std::iter::from_fn(move || {
         while bits < 8 {
             pending = (pending << 6) | u32::from(digits.next()?);
             bits += 6;
         }
         bits -= 8;
         Some((pending >> bits) as u8)
-    }))
+    })
 }
 
 fn parse_video_frames_array(arr: &[Json]) -> std::result::Result<Vec<VideoFrame<'_>>, HttpErr> {
@@ -144,17 +147,31 @@ fn parse_video_frames_array(arr: &[Json]) -> std::result::Result<Vec<VideoFrame<
         if let Some((head, base64)) = url.split_once(',') {
             let avi = head.eq_ignore_ascii_case("data:video/x-msvideo;base64");
             let image = head.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("data:image/"));
-            if (avi || image) && animated_gif_base64(base64) {
+            let apng = head.eq_ignore_ascii_case("data:image/apng;base64");
+            let kind = if (avi || image) && is_animated_gif(probe_base64(base64)) {
                 if !head.eq_ignore_ascii_case("data:image/gif;base64") {
                     return Err(bad("video: animated GIF must use data:image/gif;base64,... URI"));
                 }
-                if arr.len() != 1 {
+                Some(EncodedKind::Gif)
+            } else if avi {
+                Some(EncodedKind::Avi)
+            } else if apng {
+                Some(EncodedKind::Apng)
+            } else if head.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                && is_animated_png(probe_base64(base64))
+            {
+                if !head.eq_ignore_ascii_case("data:image/png;base64") {
+                    return Err(bad("video: animated PNG must use data:image/png;base64,... or data:image/apng;base64,... URI"));
+                }
+                Some(EncodedKind::Apng)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                if !avi && arr.len() != 1 {
                     return Err(bad("video: encoded video must be the only entry in its video_frames part"));
                 }
-                return Ok(VideoFrame::Encoded { base64, gif: true });
-            }
-            if avi {
-                return Ok(VideoFrame::Encoded { base64, gif: false });
+                return Ok(VideoFrame::Encoded { base64, kind });
             }
         }
         if is_encoded_video_reference(url) {
@@ -423,8 +440,8 @@ where
                     RawPart::Video(fs) => {
                         total_video_frames = total_video_frames.saturating_add(fs.len());
                         for f in fs {
-                            if let VideoFrame::Encoded { base64, gif } = *f
-                                && encoded_payload.replace((base64, gif)).is_some()
+                            if let VideoFrame::Encoded { base64, kind } = *f
+                                && encoded_payload.replace((base64, kind)).is_some()
                             {
                                 return Err(bad("at most one encoded video clip is supported per request"));
                             }
@@ -456,7 +473,7 @@ where
         vision.filter(|vis| vis.store.config().is_some()).ok_or_else(|| bad(NO_PROJECTOR))?;
     }
     let mut lease = None;
-    let encoded = if let Some((base64, gif)) = encoded_payload {
+    let encoded = if let Some((base64, kind)) = encoded_payload {
         let len = base64_decoded_len(base64).map_err(|e| bad(format!("Invalid base64 value: {e}")))?;
         if len > MAX_ENCODED {
             return Err(bad(ENCODED_SIZE_ERROR));
@@ -464,9 +481,12 @@ where
         lease = Some(VideoPrepLease::acquire()
             .ok_or_else(|| (429, "rate_limit_error", "server video preparation budget is full".into()))?);
         let bytes = decode_base64_with_capacity(base64, len).map_err(|e| bad(format!("Invalid base64 value: {e}")))?;
-        // The AVI URI must not open the strict GIF path for a single-frame GIF.
-        if !gif && matches!(bytes.get(..6), Some(b"GIF87a" | b"GIF89a")) {
-            return Err(bad(UNSUPPORTED_FORMAT_ERROR));
+        let png = bytes.starts_with(PNG_SIGNATURE);
+        let gif = matches!(bytes.get(..6), Some(b"GIF87a" | b"GIF89a"));
+        match kind {
+            EncodedKind::Avi if png || gif => return Err(bad(UNSUPPORTED_FORMAT_ERROR)),
+            EncodedKind::Apng if !png => return Err(bad(UNSUPPORTED_FORMAT_ERROR)),
+            _ => {}
         }
         Some(bytes)
     } else {

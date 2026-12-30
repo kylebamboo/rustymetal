@@ -13,12 +13,14 @@
 
 mod bmp;
 mod gif;
-mod inflate;
+pub(crate) mod inflate;
 pub(crate) mod jpeg;
 mod jpeg_huff;
 mod jpeg_idct;
 mod png;
+pub(crate) use png::{ADAM7, paeth};
 mod webp;
+pub(crate) use webp::src_over;
 
 use crate::{Error, Result};
 
