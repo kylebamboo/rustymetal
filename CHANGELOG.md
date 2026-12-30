@@ -7,6 +7,37 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Windows (`x86_64-pc-windows-msvc`) OS/FS portability and hardened `nvcuda.dll` / NVRTC loader
+  (CUDA Slice S2b; `crates/metal/src/{win32_abi,sys_windows,sys_windows_fs,host_windows,fs_ops}.rs`,
+  `crates/metal/src/cuda/{dynlib,ffi,cache,compile,buffer,command,device,slot,mod}.rs`,
+  `crates/metal/src/{lib,buffer,sys,sys_linux,host,host_linux,linux_stub}.rs`,
+  `crates/policy/tests/policy.rs`, `crates/rustymetal/src/bin/cli/{config,curl,daemon,launch,launch_agents,mod,models,setup,status,bench_share/http,tune/profile_io}.rs`,
+  `crates/rustymetal/src/{filemap,safetensors,transport,video/file,preflight/autotune/*,lora/{checkpoint/*,telemetry/*,io,yield_ctl},dpo/ref_cache/*,extent/*,finetune/export/*,gguf_quantize/source,gguf_write/replace,hf_to_gguf/*/io,ple_store/*,serve/{fuse_adapter,spill_arena,watcher},wsp/*}.rs`):
+  - Lifts `crates/metal`'s target gate to accept `x86_64-pc-windows-msvc` alongside macOS and glibc
+    Linux (`x86_64` / `aarch64`), adding zero-dep Win32 FFI (`extern "system"`, zero `c_long`/`c_ulong`,
+    static `size_of`/`align_of`/`offset_of` assertions for 8 Win32 ABI structs in `win32_abi.rs`):
+    split `unmap_anon` (`VirtualFree`) / `unmap_file` (`UnmapViewOfFile`), 4 KiB page vs. 64 KiB
+    `MapViewOfFile` allocation granularity (`vm_alloc_granularity()`, clamping views to
+    `file_len - offset`), `SetConsoleCtrlHandler`, `WSAPoll` `Poller`, `LockFileEx` `FileLock`,
+    `GlobalMemoryStatusEx` / `K32GetProcessMemoryInfo` / verified `TerminateProcess`, hardened
+    `CreateFileW` `open_nofollow` (`FILE_FLAG_OPEN_REPARSE_POINT` + `FILE_TYPE_DISK`),
+    `GetFileInformationByHandle` `FileId`/`FileStamp`, independent `ReOpenFile` positional I/O
+    (with `NtQueryObject` handle-rights guard), `GetFinalPathNameByHandleW(VOLUME_NAME_GUID)`
+    `dir_ops`, `FlushFileBuffers` `sync_dir`, and `ERROR_USER_MAPPED_FILE` replace diagnostics.
+  - Adds hardened Windows `DynLib` in `crates/metal/src/cuda/dynlib.rs`: loads `nvcuda.dll` strictly
+    with `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` (`0x0800`, never CWD), lazily probes
+    `nvrtc64_130_0.dll` / `nvrtc64_120_0.dll` from `%CUDA_PATH%\bin` or exe/wheel
+    `nvidia\cuda_nvrtc\bin` with `0x0900` after non-reparse regular-file verification then `0x1000`,
+    and uses `extern "system"` for `cu*` / `extern "C"` for `nvrtc*` with zero `transmute`.
+  - Exposes safe `crates/metal::sys::fs`, migrates all non-test `std::os::{unix,fd}` sites across
+    `crates/rustymetal/src/**` (including `lora::telemetry`, `lora::checkpoint::periodic`,
+    `wsp/cov.rs`, and `serve/spill_arena.rs`) while preserving `#![deny(unsafe_code)]`, and adds
+    `no_unix_os_imports_in_rustymetal_src` in `crates/policy/tests/policy.rs`.
+  - Fails closed on unresolved Windows CLI roots (`config`, `daemon`, `launch`, `tune` profiles, and
+    `PtxCache`, using absolute `%LOCALAPPDATA%\rustymetal\...` and never falling back to CWD),
+    anchors explicit Windows `launch --config-dir` targets in `manifest.json`, and resolves Windows
+    system curl via `GetSystemDirectoryW` (`<System32>\curl.exe`, surfaced in `models pull --dry-run --json`).
+    [Developer setup](docs/developing.md#linux-cpu-builds) · [CLI reference](docs/CLI_REFERENCE.md#93-rustymetal-config)
 - Structured training JSONL telemetry (`--telemetry-jsonl`) and scoped streaming Metal kernel
   tracing (`--trace-kernels`, `--trace-kernels-steps`) for `rustymetal lora-train` and
   `rustymetal dpo-train` (`crates/rustymetal/src/lora/telemetry/{mod,jsonl,paths,trace}.rs`,
@@ -237,6 +268,25 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Verbatim GGUF `Q2_K` and `Q3_K` weight storage (`crates/reference/src/gguf.rs`,
+  `crates/reference/src/gguf/{lowbit,pack,repack}.rs`, `crates/rustymetal/src/gguf_quant.rs`,
+  `crates/kernels/src/msl/{gguf,gguf_qmv}.metal`,
+  `crates/kernels/src/msl/fast/{gguf_lowbit_t1,gguf_policies_t1,moe_bucket_qmv_t1}.metal`):
+  - Stores `Q2_K` verbatim as 21 LE `u32` words (84 bytes, 4-byte block stride) and `Q3_K` verbatim
+    as 55 LE `u16` elements in the `Dtype::F16` raw bit-carrier (110 bytes, 2-byte block stride,
+    removing the 2-byte repack padding from 112 B / 3.5 bpw to 3.4375 bpw), enabling zero-copy
+    mapped weights and direct Class 1 SSD offload arena `pread`s while keeping `0-ULP` Exact parity
+    (with raw-bit aligned copy fallback for `+2`-byte `Q3_K` row/expert splits and `f32`
+    reconstruction before T1 `half4` staging).
+  - Caps F16 `Q2_K` bucketed MoE gate/up QMV (`moe_bucket_qmv_t1.metal`) to `ROW_CHUNK = 2` rows
+    per pass to eliminate lane register spills on M3 Ultra.
+  - Tests: `crates/rustymetal/tests/quant_layouts/q2k_q3k_layout.rs`,
+    `crates/rustymetal/tests/fast_t1_gguf/q2k_q3k_verbatim.rs`,
+    `crates/rustymetal/src/gguf/tests.rs`, `crates/rustymetal/src/eval/quant_tests.rs`,
+    `crates/rustymetal/tests/offload/{moe_store_slice2,moe_parity}.rs`.
+    [Quant layout](docs/QUANT_LAYOUT.md) · [Mapped weights](docs/MAPPED_WEIGHTS.md) ·
+    [Quant contract](docs/fp-contract/quant.md) · [MoE contract](docs/fp-contract/moe.md#fast-gguf-decode-for-q2_k) ·
+    [SSD offload contract](docs/FP_CONTRACT_SSD_OFFLOAD.md#61-byte-identity--3-way-layout-classification-offloadweightformat)
 - Dynamic OS VM page-size support across `crates/metal` (`ReadOnlyMap::map_file`,
   `ReadOnlyMap::page_size`, `HostMem::map_file_range`, `advise_willneed`, `release_readonly`),
   `filemap::FileImage`, and `preflight::{is_supported_vm_page_size, multiplier_for}`: accepts

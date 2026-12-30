@@ -144,7 +144,7 @@ row-major planes `[pool_slots, N, qs_per_row]` (and `[pool_slots, N, meta_per_ro
 `!interleaved()`) at base offset `0` (`HostMem::zeroed`, `16 KiB` page-aligned, `Unpooled`, exact
 whole-row expert stride `w_es = N`; NO `16 KiB` per-slot stride padding):
 
-1. **Verbatim single-plane** (`Dense(F32|F16|BF16)` | `Gguf(Q4_0|Q8_0|Q4K|Q5K|Q6K|Q1_0)`): `arena_qs == raw && arena_meta == 0`;
+1. **Verbatim single-plane** (`Dense(F32|F16|BF16)` | `Gguf(Q4_0|Q8_0|Q2K|Q3K|Q4K|Q5K|Q6K|Q1_0)`): `arena_qs == raw && arena_meta == 0`;
    direct `read_exact_at` verbatim bytes into slot.
 2. **Repacked interleaved single-plane** (reserved for future non-verbatim single-plane formats): `arena_qs > 0 && arena_meta == 0`;
    `read_exact_at` + `reference::gguf::repack_into_slices` with empty `meta` (`None`).
@@ -162,7 +162,7 @@ Slot arenas are keyed **per component** via `ComponentPoolKey { format: OffloadW
 so mixed dynamic quants (e.g. `UD-IQ1_M`, `Q4_K_M`, WSP `--tensor-type`) share pools without
 whole-layer tuple fragmentation. Fused `ffn_gate_up_exps` uses 2-arena `FusedGateUpDown` on
 `Inkling2` always, and on `Gemma 4`/`DeepSeek2`-family (`Mistral 4`) only when dense or (`interleaved()` and
-`(I * qs_per_row(K) * qs_dtype().size()) % 4 == 0`); planar formats and unaligned 2-byte-carrier (`Q4_0` / `Q8_0` / `Q6_K` / `Q1_0`) `I` (odd `I` × odd blocks per row) use 3-arena
+`(I * qs_per_row(K) * qs_dtype().size()) % 4 == 0`); planar formats and unaligned 2-byte-carrier (`Q4_0` / `Q8_0` / `Q3_K` / `Q6_K` / `Q1_0`) `I` (odd `I` × odd blocks per row) use 3-arena
 `(gate, up, down)` via one `2*I` read split into `0..I -> gate` and `I..2*I -> up`.
 `MoeArchKind::NemoChonk` scans trunk 2-matrix (`up`/`down`, `UpDownOnly`) Shortcut-MoE blocks
 (`moe_store/gguf_scan.rs`), keeping any inline `blk.{layers}` MTP block resident and refusing

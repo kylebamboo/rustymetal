@@ -70,7 +70,7 @@ Vision: `rustymetal serve --mmproj mmproj-BF16.gguf gemma-4-26B-A4B-it-Q4_0.gguf
 
 ### Known limitations
 
-- GPU execution uses one Apple silicon Metal device. The slow CPU reference also builds on glibc Linux (x86_64 and aarch64) for CPU-only checks. [Developer setup](docs/developing.md)
+- GPU execution uses one Apple silicon Metal device. The slow CPU reference also builds on glibc Linux (`x86_64` and `aarch64`) and Windows (`x86_64-pc-windows-msvc`) for CPU-only checks. [Developer setup](docs/developing.md)
 - Chat media input supports up to 16 images per request. With a `qwen2.5o` audio `--mmproj`, `/v1/chat/completions`, `/v1/messages`, and `/v1/responses` accept up to 4 16 kHz WAV clips per request. Responses turns with fresh or inherited audio require an explicit boolean `store` and can continue from `previous_response_id`. Embedding inputs also support ordered image frames, animated WebP, bounded single-stream Motion JPEG AVI clips, animated GIF clips, APNG animations, and 16 kHz WAV clips on compatible hosts. See [image and audio input](docs/SERVE_REFERENCE.md#image-and-audio-input---mmproj) and [multimodal embeddings](docs/SERVE_REFERENCE.md#multimodal-embeddings).
 - Not every architecture has vision, speculative decoding or LoRA; unsupported GGUF architectures are refused at load with a clear error.
 - The Nemotron-H and LFM2 chat templates are clean-room ones (Nemotron's real-template check is not run; LFM2's real template renders identically to Python jinja2 on the committed cases).
@@ -87,7 +87,7 @@ For comparison on the same machine:
 - `llama.cpp` native runtime ≈ 36 MB (plus OpenSSL)
 - A Python stack that can do the same conversion + PEFT/TRL fine-tuning ≈ 3–6+ GB
 
-The difference comes from purpose-built pure-Rust components, runtime Metal shader compilation cached on disk via `MTLBinaryArchive` (`~3.7 MB` persistent archive, sub-second warm startup), and a shared engine for inference and training. Eligible float, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, and Q1_0 tensors use copy-on-write `mmap` and page in on demand. A parallel load pool repacks formats such as IQ4_NL into aligned storage. [Mapped weights](docs/MAPPED_WEIGHTS.md) · [Row layouts](docs/QUANT_LAYOUT.md) · [Repack cost](docs/moe.md#memory-what-the-repack-costs)
+The difference comes from purpose-built pure-Rust components, runtime Metal shader compilation cached on disk via `MTLBinaryArchive` (`~3.7 MB` persistent archive, sub-second warm startup), and a shared engine for inference and training. Eligible float, Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, and Q1_0 tensors use copy-on-write `mmap` and page in on demand. A parallel load pool repacks formats such as IQ4_NL into aligned storage. [Mapped weights](docs/MAPPED_WEIGHTS.md) · [Row layouts](docs/QUANT_LAYOUT.md) · [Repack cost](docs/moe.md#memory-what-the-repack-costs)
 
 **Gemma 4 26B-A4B `Q4_0` on `main`.** Mapping eligible GGUF weights in place reduced tracked peak memory from **28.47 GB to 15.29 GB** (46.3%) on a 96 GB M3 Ultra. Model load went from 2.03 s to 1.45 s, and decode held at about 115.5 tok/s at 64 tokens of context. [Paired benchmark and metric definitions](docs/MAPPED_WEIGHTS.md#gemma-4-26b-a4b-q4_0)
 

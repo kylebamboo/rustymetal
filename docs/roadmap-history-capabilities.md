@@ -93,7 +93,7 @@ Done:
   | Q6_K | supported | 6.5625; 6.5625 | 110 us |
   | Q5_K | supported | 5.5; 5.5 | 113 us |
   | Q4_K | supported | 4.5; 4.5 | 94 us |
-  | Q3_K | supported | 3.5; 3.4375 | 82 us |
+  | Q3_K | supported | 3.4375; 3.4375 | 82 us |
   | Q2_K | supported | 2.625; 2.625 | 72 us |
   | Q5_0 | supported | 6.0; 5.5 | 97 us |
   | Q5_1 | supported | 6.0; 6.0 | 97 us |
@@ -116,7 +116,7 @@ Done:
   An unsupported tensor type fails `Gguf::load_model` with `Error::Unsupported` naming the
   tensor, its type and the supported list. Medians measured on a shared GPU (one run of 300
   interleaved repetitions); f32 activations were noisier (minima 65-101 us, same order).
-  Q6_K's planes column used to say 6.625 (the old 212-byte repack). The block is the file's 210 bytes per 256 weights, 6.5625 bpw verbatim.
+  Q6_K's planes column used to say 6.625 (the old 212-byte repack) and Q3_K's used to say 3.5 (the old 112-byte repack). Both now store the file's blocks verbatim (Q6_K: 210 bytes per 256 weights, 6.5625 bpw; Q3_K: 110 bytes per 256 weights, 3.4375 bpw).
 
 
 The remaining gaps are listed in [ROADMAP.md](ROADMAP.md#open-items-within-the-shipped-capabilities).

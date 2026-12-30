@@ -3,13 +3,17 @@
 ## Crates
 
 - `crates/metal`: the GPU & OS FFI boundary (one of only two FFI crates allowed `unsafe`, alongside
-  `crates/capi`). On macOS it has a private Objective-C runtime module plus safe RAII wrappers: device,
-  queue, bounds-checked buffers (zero-copy included), runtime MSL compilation, pipelines, encoders,
-  sysctl queries, and `host` (`swap_usage`, `self_vm_footprint` / `self_phys_footprint`, `pid_rusage`,
-  `signal_term_verified`). It also hosts `metal::cuda` — the zero-dependency CUDA Driver API
-  (`libcuda.so.1`) and NVRTC (`libnvrtc.so*`) FFI/HAL scaffold, `[SlotArg; 32]` parameter validator, and
-  content-addressed `PtxCache` (`RXCU` v1) enabled on glibc Linux (`x86_64` / `aarch64`) via
-  `--features cuda` (forwarded by `crates/kernels`, `crates/rustymetal`, and `crates/capi`).
+  `crates/capi`). Supports macOS, glibc Linux (`x86_64` / `aarch64`), and Windows
+  (`x86_64-pc-windows-msvc`). On macOS it has a private Objective-C runtime module plus safe RAII
+  wrappers: device, queue, bounds-checked buffers (zero-copy included), runtime MSL compilation,
+  pipelines, encoders, sysctl queries, and `host` (`swap_usage`, `self_vm_footprint` /
+  `self_phys_footprint`, `pid_rusage`, `signal_term_verified`). Across platforms it exposes safe
+  `metal::sys::fs` filesystem helpers (`open_nofollow`, positional `read_at`/`write_at`,
+  `FileId`/`FileStamp`, `sync_dir`, `FileLock`) and `metal::cuda` — the zero-dependency CUDA Driver
+  API (`libcuda.so.1` / `nvcuda.dll`) and NVRTC (`libnvrtc.so*` / `nvrtc64_*.dll`) FFI/HAL scaffold,
+  `[SlotArg; 32]` parameter validator, and content-addressed `PtxCache` (`RXCU` v1) enabled on glibc
+  Linux (`x86_64` / `aarch64`) and Windows (`x86_64-pc-windows-msvc`) via `--features cuda`
+  (forwarded by `crates/kernels`, `crates/rustymetal`, and `crates/capi`).
 - `crates/reference`: the spec. `ops` (GPU-semantics f32 primitives), owned transcendentals, fixed-tree
   reductions, quantisation formats, random numbers, sorting.
 - `crates/kernels`: MSL twins of the reference, a pipeline cache, contract probes, and the `fpcheck`
@@ -46,22 +50,33 @@ let gpu = y.to_vec()?;                                            // eval on the
 
 ## Linux CPU builds
 
-On glibc Linux x86_64 and aarch64 (default features), `crates/metal` supplies host buffers and platform
-I/O for `Device::Cpu`. The virtual device reports `cpu-stub`. Command-buffer creation, shader function
-lookup, and compute-pipeline creation return `Error::NoDevice`. The
+On glibc Linux (`x86_64` and `aarch64`) and Windows (`x86_64-pc-windows-msvc`) with default features,
+`crates/metal` supplies host buffers and platform I/O for `Device::Cpu` (`sys_linux` / `host_linux`
+on Linux; zero-dep Win32 `win32_abi` / `sys_windows` / `sys_windows_fs` / `host_windows` on Windows,
+honoring 4 KiB pages vs. 64 KiB `MapViewOfFile` allocation granularity, `ReOpenFile` positional I/O,
+`SetConsoleCtrlHandler`, `WSAPoll`, `LockFileEx`, and `CreateFileW` `FILE_FLAG_OPEN_REPARSE_POINT` +
+`FILE_TYPE_DISK` no-follow checks). The virtual device reports `cpu-stub`. Command-buffer creation,
+shader function lookup, and compute-pipeline creation return `Error::NoDevice`. The
 [scanner Dockerfile](../.oss-scanner/Dockerfile) checks glibc layouts and constants, builds the
 workspace, and runs the policy, reference, Metal wrapper and C ABI CPU checks.
 
-Enabling `--features cuda` on glibc Linux (`x86_64` / `aarch64`) swaps `linux_stub` for `metal::cuda`:
-a zero-dependency HAL scaffold that lazily loads `libcuda.so.1` and `libnvrtc.so.{12,13}` /
-`libnvrtc.so` via `dlopen`/`dlsym` (failing closed with `Error::NoDevice` when absent), caches compiled
-PTX/CUBIN entries in a `0o700` `O_NOFOLLOW` `PtxCache` (`RUSTYMETAL_CUDA_CACHE_DIR` >
-`$XDG_CACHE_HOME/rustymetal/cuda-cache` > `$HOME/.cache/rustymetal/cuda-cache` > UID-scoped temp dir),
-and disables generated MSL kernel fusion in `rustymetal::eval` (`eval.rs`). Pure-Rust ABI layouts,
-`SlotTable` validation, `NvrtcCompileOptions`, module-image validation, and `PtxCache` tests compile and
-run on both macOS and Linux with no CUDA SDK installed. Stream graph capture entry (`begin_capture` /
-`end_capture`) is disabled in Slice C2 (`Error::Unsupported`), and CUDA compute kernels plus NVIDIA
-hardware 0-ULP verification are not yet wired.
+Enabling `--features cuda` on glibc Linux (`x86_64` / `aarch64`) or Windows (`x86_64-pc-windows-msvc`)
+swaps `linux_stub` for `metal::cuda`: a zero-dependency HAL scaffold that lazily loads the CUDA driver
+and NVRTC — via `dlopen`/`dlsym` (`libcuda.so.1` and `libnvrtc.so.{12,13}` / `libnvrtc.so`) on Linux,
+or hardened `LoadLibraryExW` (`nvcuda.dll` strictly with `LOAD_LIBRARY_SEARCH_SYSTEM32` `0x0800`;
+`nvrtc64_130_0.dll` / `nvrtc64_120_0.dll` probed from `%CUDA_PATH%\bin` or exe/wheel
+`nvidia\cuda_nvrtc\bin` with `0x0900` after non-reparse regular-file verification, then `0x1000`,
+never CWD) on Windows — failing closed with `Error::NoDevice` (or `Error::Unsupported` for missing
+Windows NVRTC) when absent. Compiled PTX/CUBIN entries are cached in a symlink-safe `PtxCache`
+(`RUSTYMETAL_CUDA_CACHE_DIR`, else `$XDG_CACHE_HOME/rustymetal/cuda-cache` >
+`$HOME/.cache/rustymetal/cuda-cache` > UID-scoped temp dir on Unix, or absolute
+`%LOCALAPPDATA%\rustymetal\cuda-cache` / `%USERPROFILE%\AppData\Local\rustymetal\cuda-cache` on
+Windows, returning `None` to skip implicit disk caching when unresolved on Windows), and generated
+MSL kernel fusion is disabled in `rustymetal::eval` (`eval.rs`). Pure-Rust ABI layouts, `SlotTable`
+validation, `NvrtcCompileOptions`, module-image validation, Win32 ABI layout assertions, and
+`PtxCache` tests compile and run with no CUDA SDK installed. Stream graph capture entry
+(`begin_capture` / `end_capture`) is disabled in Slice C2 (`Error::Unsupported`), and CUDA compute
+kernels plus NVIDIA hardware 0-ULP verification are not yet wired.
 
 ## Engineering rules
 
@@ -77,6 +92,9 @@ and reference math only through `ops`.
   catching panics at every `extern "C"` entry point. Every unsafe block has a `// SAFETY:` comment
   (`clippy::undocumented_unsafe_blocks`). Each `Send`/`Sync` impl is justified in the crate-level
   thread-safety audit.
+- **OS portability boundary (`no_unix_os_imports_in_rustymetal_src`):** `crates/policy` bans
+  non-test `std::os::unix` and `std::os::fd` imports across `crates/rustymetal/src/**`; OS
+  filesystem and process primitives live in `crates/metal::sys` (`metal::sys::fs`, `metal::host`).
 - **Errors are `Result`**, with no `unwrap`/`expect` in library code (`clippy::unwrap_used`, `expect_used`).
   Shader failures carry the Metal compiler log. Operator sugar (`&a + &b`) panics like std operators do;
   every op has a `try_*` form.

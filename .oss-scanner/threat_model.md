@@ -1,8 +1,9 @@
 # RustyMetal Threat Model (OSS Scanner)
 
 RustyMetal is a zero-dependency Rust + Apple Metal inference, fine-tuning, and model-serving
-engine with a C11 / Python `ctypes` ABI. On Linux (`x86_64` and `aarch64` glibc), `crates/metal`
-provides a host-backed CPU stub so parsers, tokenizers, HTTP serving, C ABI handle/memory guards,
+engine with a C11 / Python `ctypes` ABI. On Linux (`x86_64` and `aarch64` glibc) and Windows
+(`x86_64-pc-windows-msvc`), `crates/metal` provides a host-backed CPU stub (plus feature-gated
+CUDA Driver/NVRTC FFI) so parsers, tokenizers, HTTP serving, C ABI handle/memory guards,
 and CPU execution run natively without a GPU.
 
 ## Trust Boundaries

@@ -1,7 +1,7 @@
 # Weights used in place from the mapped file
 
 A GGUF load used to copy every block-quantised tensor into new anonymous memory (a repack), so a 72 GB model
-held 72 GB of anonymous memory next to its page cache: it loaded in minutes and, on a 96 GB machine, swapped. Q4_0, Q8_0, Q4_K,
+held 72 GB of anonymous memory next to its page cache: it loaded in minutes and, on a 96 GB machine, swapped. Q4_0, Q8_0, Q2_K, Q3_K, Q4_K,
 Q5_K, Q6_K and Q1_0 tensors are now **the file's own bytes** ([QUANT_LAYOUT.md](QUANT_LAYOUT.md)), so the mapped file serves as
 the weight: no copy, no load time, the pages are clean file pages (resident on demand, shared with the page cache,
 evictable under pressure, not part of the process footprint).
@@ -208,8 +208,9 @@ edit session captures them. [WSP CLI](CLI_WSP.md#7-cli-rustymetal-wsp-cache-prel
   the file. The loaders and kernels never write to a weight (verified by `tests/gguf_mapped/mapped_q4k.rs`, which hashes the file
   before and after a load and two forward passes). The read-only view the loaders parse from is `PROT_READ`.
 - When `mmap` is unavailable (on macOS, any VM page size other than `16 KiB`, because Metal no-copy strictly
-  requires `PAGE_SIZE`; on Linux, `HostMem::map_file_range` and `filemap` align windows to runtime
-  `sys::vm_page_size()` for `4 KiB`, `16 KiB`, and `64 KiB` hosts and fall back only on `Error::Unsupported`) and a
+  requires `PAGE_SIZE`; on Linux and Windows, `HostMem::map_file_range` and `filemap` align window offsets to runtime
+  `sys::vm_alloc_granularity()` — `4 KiB`, `16 KiB`, or `64 KiB`, keeping `HostMem` lengths `sys::vm_page_size()`-rounded
+  and clamping Windows `MapViewOfFile` views to `file_len - offset` — and fall back only on `Error::Unsupported`) and a
   file fits within `max_buffer_length`, `filemap::finish_read` hardware write-protects the anonymous `HostMem` with
   `mprotect(PROT_READ)` (`HostMem::protect_read_only`) and shares one `Arc<HostMem>` zero-copy between host reads
   (`ReadOnlyBytes::AlignedHost`) and Metal (`Device::new_buffer_no_copy_shared` / `StorageKind::SharedHostReadOnly`,

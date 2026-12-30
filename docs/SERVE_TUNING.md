@@ -32,7 +32,8 @@ Measured on Apple M3 Ultra (`rustymetal serve --slots 2 --ctx-size 32768`, ~13.5
 Fast GPU decoders in `serve` (single-model `apply_serve_profile` and router
 `apply_serve_unified_or_legacy`), `generate`, and `bench` (`resolve_bench_profile`)
 check the **unified per-checkpoint profile** (`$XDG_CACHE_HOME/rustymetal/profiles/<fingerprint>.json`,
-fallback `$HOME/.cache/rustymetal/profiles/<fingerprint>.json`, `schema_version: 1`) first via
+fallback `$HOME/.cache/rustymetal/profiles/<fingerprint>.json`, or
+`%LOCALAPPDATA%\rustymetal\cache\profiles\<fingerprint>.json` on Windows, `schema_version: 1`) first via
 `serve::profile::unified::resolve_unified_profile_in`, falling back to legacy schema-v2
 `tune_profile.json` only when no unified profile applies.
 
@@ -77,7 +78,8 @@ win; `--low-mem` blocks cached KV/sparse/attn/slots/prefill settings, active dra
 When no unified checkpoint profile applies, Fast decoder `serve`, `generate`, and `bench` look for
 a matching legacy `tune_profile.json`.
 The cache path is `$XDG_CACHE_HOME/rustymetal/tune_profile.json`, falling back to
-`$HOME/.cache/rustymetal/tune_profile.json`. The regular JSON file has a 4 MiB
+`$HOME/.cache/rustymetal/tune_profile.json` (or `%LOCALAPPDATA%\rustymetal\cache\tune_profile.json`
+on Windows; Windows requires an absolute per-user root and never falls back to CWD). The regular JSON file has a 4 MiB
 limit. The root must contain `"schema_version": 2` and an `entries` array.
 Schema v1 triggers the fallback warning.
 
@@ -147,7 +149,8 @@ Running `rustymetal tune --model PATH` without legacy hill-climber flags runs bo
 Fast GPU checkpoint calibration (`preflight::autotune::calibrate`, `UnifiedProfileStore`)
 and caches one `schema_version: 1` JSON profile (4 MiB limit) per checkpoint fingerprint at
 `$XDG_CACHE_HOME/rustymetal/profiles/<fingerprint>.json` (fallback
-`$HOME/.cache/rustymetal/profiles/<fingerprint>.json`).
+`$HOME/.cache/rustymetal/profiles/<fingerprint>.json`, or
+`%LOCALAPPDATA%\rustymetal\cache\profiles\<fingerprint>.json` on Windows).
 
 - **Zero-I/O escape hatches:** `--no-tune-profile` or `--no-autotune` (without `--dry-run`,
   `--recalibrate`, or legacy flags) resets active T1 thresholds and returns silently with zero
