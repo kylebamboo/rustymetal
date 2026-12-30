@@ -361,4 +361,43 @@ impl PagedKvPool {
             .ok_or_else(|| Error::Unsupported("sealed paged pool required".into()))?
             .upload_page(layer, page_id, v_width, payload)
     }
+
+    /// Gather one slot's pending dense logical K/V (`[1, H_kv, view.len, D]`) and attend via
+    /// `AttnImpl::Exact.attend` so multi-row full-causal Exact prefill preserves masked future
+    /// non-finite propagation identically to contiguous `KvCache`.
+    pub(super) fn attend_dense_exact_causal_slot(
+        &self,
+        k_plane: &KvPlane,
+        v_plane: &KvPlane,
+        view: PagedSeqView<'_>,
+        q: &Array,
+        scale: f32,
+        offset: u32,
+    ) -> Result<Array> {
+        let bs = self.block_size;
+        let n_blks = view.len.div_ceil(bs);
+        let num_blocks = self.num_blocks();
+        let idx = Array::from_indices(&view.blocks[..n_blks], &[n_blks], self.device)?;
+        let gather = |p: &KvPlane| -> Result<Array> {
+            let KvPlane::Single(a) = p else {
+                return Err(Error::Unsupported(
+                    "PagedBatchWriteTx: exact full-causal gather requires dense KvPlane".into(),
+                ));
+            };
+            let e = a.shape()[3];
+            a.try_reshape(&[num_blocks, self.hkv * bs * e])?
+                .try_take_rows(&idx)?
+                .try_reshape(&[n_blks, self.hkv, bs, e])?
+                .try_transpose(&[1, 0, 2, 3])?
+                .try_contiguous()?
+                .try_reshape(&[1, self.hkv, n_blks * bs, e])?
+                .try_slice(2, 0, view.len)
+        };
+        let (mut k_full, mut v_full) = (gather(k_plane)?, gather(v_plane)?);
+        if !crate::kvcache::operand_ok(q, &k_full, &v_full) {
+            k_full = k_full.try_astype(q.dtype())?;
+            v_full = v_full.try_astype(q.dtype())?;
+        }
+        AttnImpl::Exact.attend(q, &k_full, &v_full, scale, crate::AttnMask::Causal { offset, window: 0 })
+    }
 }

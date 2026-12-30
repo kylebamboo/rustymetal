@@ -111,16 +111,11 @@ impl<'a> PagedBatchWriteTx<'a> {
     }
 
     /// Planned post-append physical block table for `slot`.
-    pub fn target_blocks(&self, slot: usize) -> Option<&[u32]> {
-        self.slots.get(slot).map(|s| s.target_blocks.as_slice())
-    }
+    pub fn target_blocks(&self, slot: usize) -> Option<&[u32]> { self.slots.get(slot).map(|s| s.target_blocks.as_slice()) }
 
     /// Post-append [`PagedSeqView`] for `slot` (visible to attention before commit).
     pub fn post_view(&self, slot: usize) -> Option<PagedSeqView<'_>> {
-        self.slots.get(slot).map(|s| PagedSeqView {
-            blocks: &s.target_blocks,
-            len: s.start_pos + s.t,
-        })
+        self.slots.get(slot).map(|s| PagedSeqView { blocks: &s.target_blocks, len: s.start_pos + s.t })
     }
 
     /// Linearly write all `B` slots' `(k, v)` into layer `layer`'s pending pool planes, then
@@ -128,14 +123,16 @@ impl<'a> PagedBatchWriteTx<'a> {
     /// batches all `Tq == 1` slots into one paged attention call and dispatches `Tq > 1` slots
     /// individually, restoring original slot order (`0..B`).
     pub fn write_and_attend_layer(
-        &mut self,
-        layer: usize,
-        slot_qkv: &[SlotQkv<'_>],
-        scale: f32,
-        attn: AttnImpl,
-        exec_mode: ExecMode,
+        &mut self, layer: usize, slot_qkv: &[SlotQkv<'_>], scale: f32, attn: AttnImpl, exec_mode: ExecMode,
     ) -> Result<Vec<Array>> {
         self.write_and_attend_pre_rope(layer, slot_qkv, None, scale, attn, exec_mode, None, None)
+    }
+
+    /// Dense paged write+attend preserving Exact masked future non-finite propagation on `m_s > 1`.
+    pub(crate) fn write_and_attend_layer_exact_full_causal(
+        &mut self, layer: usize, slot_qkv: &[SlotQkv<'_>], scale: f32, attn: AttnImpl, exec_mode: ExecMode,
+    ) -> Result<Vec<Array>> {
+        self.write_and_attend_inner(layer, slot_qkv, None, scale, attn, exec_mode, None, None, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -143,6 +140,16 @@ impl<'a> PagedBatchWriteTx<'a> {
         &mut self, layer: usize, slot_qkv: &[SlotQkv<'_>], pre_rope: Option<&[(Array, Array)]>,
         scale: f32, attn: AttnImpl, exec_mode: ExecMode,
         bypass_sparse: Option<&[bool]>, spill_routes: Option<&[Vec<Option<PagedSpillRouteLayer>>]>,
+    ) -> Result<Vec<Array>> {
+        self.write_and_attend_inner(layer, slot_qkv, pre_rope, scale, attn, exec_mode, bypass_sparse, spill_routes, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_and_attend_inner(
+        &mut self, layer: usize, slot_qkv: &[SlotQkv<'_>], pre_rope: Option<&[(Array, Array)]>,
+        scale: f32, attn: AttnImpl, exec_mode: ExecMode,
+        bypass_sparse: Option<&[bool]>, spill_routes: Option<&[Vec<Option<PagedSpillRouteLayer>>]>,
+        exact_full_causal_prefill: bool,
     ) -> Result<Vec<Array>> {
         if layer >= self.pool.layers {
             return Err(Error::InvalidArgument(format!("layer {layer} out of bounds ({})", self.pool.layers)));
@@ -352,17 +359,16 @@ impl<'a> PagedBatchWriteTx<'a> {
             }
         }
         for s in prefill_slots {
-            let o_s = self.pool.attend_planes_with_views(
-                layer,
-                &self.pending_k[layer],
-                &self.pending_v[layer],
-                &[post_views[s]],
-                slot_qkv[s].q,
-                scale,
-                &[offsets[s]],
-                attn,
-                exec_mode,
-            )?;
+            let o_s = if exact_full_causal_prefill && exec_mode == ExecMode::Exact && attn == AttnImpl::Exact {
+                self.pool.attend_dense_exact_causal_slot(
+                    &self.pending_k[layer], &self.pending_v[layer], post_views[s], slot_qkv[s].q, scale, offsets[s],
+                )?
+            } else {
+                self.pool.attend_planes_with_views(
+                    layer, &self.pending_k[layer], &self.pending_v[layer], &[post_views[s]],
+                    slot_qkv[s].q, scale, &[offsets[s]], attn, exec_mode,
+                )?
+            };
             outs[s] = Some(o_s);
         }
 

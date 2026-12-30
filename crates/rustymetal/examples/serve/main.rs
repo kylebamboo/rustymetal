@@ -392,10 +392,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         rustymetal::serve::check_models_config_cli_flags(seen_flags.iter().map(String::as_str))?;
         let mut loaded = match load_router_config_file(Path::new(&cfg_path)) {
             Ok(loaded) => loaded,
-            Err(Error::InvalidArgument(msg) | Error::Unsupported(msg)) => {
-                eprintln!("{msg}");
-                std::process::exit(2);
-            }
+            Err(Error::InvalidArgument(m) | Error::Unsupported(m) | Error::Format(m)) => { eprintln!("{m}"); std::process::exit(2); }
             Err(e) => return Err(e),
         };
         if host_set {
@@ -428,7 +425,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         cfg.kv_config.dyadic_sparse = Some(sparse.with_delta_mode(delta));
     }
     args::validate_paged_kv_startup_cli(
-        &mut cfg, model_opt.as_deref(), &multi_models, attn, cpu, exact_t2,
+        &mut cfg, model_opt.as_deref(), &multi_models, attn, f32_residual, cpu, exact_t2,
         draft_path.is_some(), explicit.low_mem, !mmproj.is_empty(), tq4_protect_explicit,
     );
     cli::validate_sidecar_flags(&mut cfg, draft_path.is_some(), &seen_flags);
@@ -496,7 +493,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             e.f32_residual = f32_residual;
             e.mmproj = model_mmproj.into_iter().map(Into::into).collect();
             args::validate_path_paged_kv_cli(
-                Path::new(&path_str), &mut e.serve, exec_mode, false, false, !e.mmproj.is_empty(),
+                Path::new(&path_str), &mut e.serve, exec_mode, attn, f32_residual, false, false, !e.mmproj.is_empty(),
             );
             cli::validate_paged_kv_cli(&e.serve, Some(e.attn_impl), cpu, exact_t2, false, false, !e.mmproj.is_empty());
             cli::validate_kv_flags(&e.serve, tq4_protect_explicit, cpu || exact_t2);

@@ -459,24 +459,33 @@ pub(crate) fn muse_paged_local_bytes_checked(
     if u32::try_from(window).is_err() || u32::try_from(ring).is_err() {
         return Err(ov());
     }
+    let gather_tk = window
+        .saturating_sub(1)
+        .checked_add(255)
+        .and_then(|v| v.checked_add(eff_chunk))
+        .map(|v| v.max(ring))
+        .ok_or_else(ov)?;
+    if u32::try_from(gather_tk).is_err() {
+        return Err(ov());
+    }
     let per_slot = swa_ring_layer_bytes_checked(n_swa, hkv, ring, head_dim, store_dt)?;
     let total_slots = slots.checked_add(radix).ok_or_else(ov)?;
     let persistent = per_slot.checked_mul(total_slots).ok_or_else(ov)?;
     if slots == 0 {
         return Ok(persistent);
     }
-    let staging_store = swa_ring_layer_bytes_checked(1, hkv, ring, head_dim, store_dt)?;
+    let staging_store = swa_ring_layer_bytes_checked(1, hkv, gather_tk, head_dim, store_dt)?;
     let staging_act = if store_dt != act_dt {
-        swa_ring_layer_bytes_checked(1, hkv, ring, head_dim, act_dt)?
+        swa_ring_layer_bytes_checked(1, hkv, gather_tk, head_dim, act_dt)?
     } else {
         0
     };
     let _row_check = heads
-        .checked_mul(ring)
+        .checked_mul(gather_tk)
         .and_then(|v| v.checked_mul(act_dt.size()))
         .ok_or_else(ov)?;
     let attn_scratch = crate::eval::attention_scratch_bound(
-        heads, eff_chunk.max(1), ring.max(1), act_dt.size(), usize::MAX,
+        heads, eff_chunk.max(1), gather_tk.max(1), act_dt.size(), usize::MAX,
     );
     persistent
         .checked_add(staging_store)

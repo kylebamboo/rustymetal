@@ -315,12 +315,14 @@ pub(super) fn apply_low_mem_defaults(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn validate_path_paged_kv_cli(
     path: &std::path::Path, cfg: &mut rustymetal::serve::ServeConfig, mode: rustymetal::ExecMode,
+    explicit_attn: Option<rustymetal::AttnImpl>, f32_residual: bool,
     has_draft: bool, low_mem: bool, has_mmproj: bool,
 ) {
     let result = rustymetal::serve::paged::validate_and_resolve_path_paged_kv_gemma4(path, cfg)
-        .and_then(|_| rustymetal::serve::paged::validate_and_resolve_path_paged_kv_muse(path, cfg))
+        .and_then(|_| rustymetal::serve::paged::validate_and_resolve_path_paged_kv_muse(path, cfg, explicit_attn, f32_residual))
         .and_then(|_| rustymetal::serve::paged::validate_path_paged_kv_nemotron_h(path, cfg, mode, has_draft, low_mem, has_mmproj));
     match result {
         Ok(()) => {}
@@ -345,6 +347,7 @@ pub fn validate_paged_kv_startup_cli(
     model_opt: Option<&str>,
     multi_models: &[String],
     attn: Option<rustymetal::AttnImpl>,
+    f32_residual: bool,
     cpu: bool,
     exact_t2: bool,
     has_draft: bool,
@@ -355,7 +358,9 @@ pub fn validate_paged_kv_startup_cli(
     let mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
     if multi_models.is_empty() {
         if let Some(m) = model_opt {
-            validate_path_paged_kv_cli(std::path::Path::new(m), cfg, mode, has_draft, low_mem, has_mmproj);
+            validate_path_paged_kv_cli(
+                std::path::Path::new(m), cfg, mode, attn, f32_residual, has_draft, low_mem, has_mmproj,
+            );
         }
         super::cli::validate_paged_kv_cli(cfg, attn, cpu, exact_t2, has_draft, low_mem, has_mmproj);
         super::cli::validate_kv_flags(cfg, tq4_protect_explicit, cpu || exact_t2);
@@ -364,7 +369,7 @@ pub fn validate_paged_kv_startup_cli(
             let (_, path_str, model_mmproj) = rustymetal::serve::parse_model_spec(spec);
             let mut probe = cfg.clone();
             validate_path_paged_kv_cli(
-                std::path::Path::new(&path_str), &mut probe, mode, has_draft, low_mem,
+                std::path::Path::new(&path_str), &mut probe, mode, attn, f32_residual, has_draft, low_mem,
                 has_mmproj || !model_mmproj.is_empty(),
             );
             super::cli::validate_paged_kv_cli(

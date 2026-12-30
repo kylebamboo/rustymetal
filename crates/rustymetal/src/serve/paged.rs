@@ -11,9 +11,9 @@ pub(crate) mod step;
 #[cfg(test)]
 pub(crate) use self::estimate::estimate_path_paged_kv_bytes;
 pub(crate) use self::estimate::estimate_path_paged_kv_bytes_checked;
-pub(crate) use self::muse::estimate_path_paged_kv_bytes_muse_checked;
+pub(crate) use self::muse::{estimate_path_paged_kv_bytes_muse_checked, is_muse_paged_header};
 pub use self::estimate::{resolve_path_paged_kv_auto, validate_and_resolve_path_paged_kv_gemma4, validate_path_paged_kv_gemma4, validate_path_paged_kv_nemotron_h};
-pub use self::muse::{validate_and_resolve_path_paged_kv_muse, validate_path_paged_kv_muse};
+pub use self::muse::{validate_and_resolve_path_paged_kv_muse, validate_path_paged_kv_muse, validate_path_paged_kv_muse_with};
 use self::radix::PagedRadixCache;
 use super::ServeConfig;
 use super::engine::SharedScheduler;

@@ -262,8 +262,9 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
             entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::TQ4_BOUNDARIES);
         }
         if let Some(path) = entry.path.as_deref() {
+            let explicit_attn = entry.serve.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN).then_some(entry.attn_impl);
             super::paged::validate_and_resolve_path_paged_kv_gemma4(path, &mut entry.serve)?;
-            super::paged::validate_and_resolve_path_paged_kv_muse(path, &mut entry.serve)?;
+            super::paged::validate_and_resolve_path_paged_kv_muse(path, &mut entry.serve, explicit_attn, entry.f32_residual)?;
             super::paged::validate_path_paged_kv_nemotron_h(
                 path, &entry.serve, entry.exec_mode, entry.draft_path.is_some(), false, !entry.mmproj.is_empty(),
             )?;

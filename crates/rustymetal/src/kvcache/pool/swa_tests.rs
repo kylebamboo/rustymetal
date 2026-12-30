@@ -515,26 +515,109 @@ fn muse_paged_alloc_fault_donated_wrap_rollback_0ulp_retry_and_swa_bytes() -> Re
     assert_eq!(seen.len(), 6, "3 SWA layers retain 3 K + 3 V buffers");
     assert!(retained > 0 && retained <= budgeted, "retained {retained} > budgeted {budgeted}");
 
+    // 1. Measure exact allocation count on a probe wrap step (`len = 64 == ring` -> wraps to rows `0..4`).
+    let wrap_step = [10u32, 11, 12, 13];
+    let eval_allocs = {
+        let mut probe_pool = PagedKvPool::for_model(&model, 32, 16, &cfg)?;
+        let mut probe_seq = probe_pool.new_seq();
+        for chunk in [&toks[..32], &toks[32..64]] {
+            let _ = model.forward_batch_tokens_paged(&mut probe_pool, &mut [&mut probe_seq], &[chunk], &[false])?;
+        }
+        let c0 = fault::count();
+        let _ = model.forward_batch_tokens_paged(&mut probe_pool, &mut [&mut probe_seq], &[&wrap_step], &[true])?;
+        fault::count().saturating_sub(c0)
+    };
+    assert!(eval_allocs >= 4, "expected multiple GPU eval allocations on Muse wrap step, got {eval_allocs}");
+
+    // 2. Capture pre-fault logical state, backing SWA Storage pointers, evicted & visible rows, and global K/V.
     let free0 = pool.num_free();
     let blks0 = seq.blocks().to_vec();
-    let wrap_step = [10u32, 11, 12, 13];
-    let mut saw_err = false;
-    for k in [0usize, 1, 2, 5, 10] {
-        fault::fail_after(k);
-        let res = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&wrap_step], &[true]);
-        fault::clear();
-        if res.is_err() {
-            saw_err = true;
-            assert_eq!((seq.len(), pool.num_free(), seq.blocks()), (64, free0, blks0.as_slice()));
-        } else {
-            break;
-        }
+    let keep_start = (64usize + 1).saturating_sub(win); // 61
+    let (k0_ptr, v0_ptr, k0_evicted0, k0_vis0, v0_vis0) = {
+        let (k0, v0) = seq.swa_rings()[0].stores().unwrap();
+        (
+            Arc::as_ptr(&k0.storage().unwrap()) as usize,
+            Arc::as_ptr(&v0.storage().unwrap()) as usize,
+            k0.try_slice(2, 0, wrap_step.len())?.to_bits()?,
+            k0.try_slice(2, keep_start, 64)?.to_bits()?,
+            v0.try_slice(2, keep_start, 64)?.to_bits()?,
+        )
+    };
+    let (gk0, gv0) = pool.gather_layer(0, &seq)?;
+    let (gk0_bits, gv0_bits) = (gk0.to_bits()?, gv0.to_bits()?);
+
+    // 3. Deterministic late fault on the final allocation (`eval_allocs - 1`), AFTER layer 0's donated
+    //    in-place SWA wrap WriteSlice has been submitted and BEFORE `commit_with_roots` publishes.
+    fault::fail_after(eval_allocs - 1);
+    let res = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&wrap_step], &[true]);
+    fault::clear();
+    assert!(res.is_err(), "deterministic late alloc::fault at eval_allocs - 1 must fail");
+    assert_eq!((seq.len(), pool.num_free(), seq.blocks()), (64, free0, blks0.as_slice()));
+    assert_eq!(seq.swa_ring_end(), 64 + wrap_step.len(), "wrapped eval fault must bump swa_ring_highwater");
+    assert!(matches!(
+        seq.truncate(3),
+        Err(Error::Unsupported(ref m)) if m == "prefix rewind target precedes retained SWA ring history"
+    ));
+    {
+        let (k0_after, v0_after) = seq.swa_rings()[0].stores().unwrap();
+        assert_eq!(Arc::as_ptr(&k0_after.storage().unwrap()) as usize, k0_ptr, "SWA K must donate in place");
+        assert_eq!(Arc::as_ptr(&v0_after.storage().unwrap()) as usize, v0_ptr, "SWA V must donate in place");
+        assert_ne!(
+            k0_after.try_slice(2, 0, wrap_step.len())?.to_bits()?,
+            k0_evicted0,
+            "donated wrap WriteSlice must have overwritten evicted rows 0..4 before late fault"
+        );
+        assert_eq!(k0_after.try_slice(2, keep_start, 64)?.to_bits()?, k0_vis0, "visible SWA K rows must stay intact");
+        assert_eq!(v0_after.try_slice(2, keep_start, 64)?.to_bits()?, v0_vis0, "visible SWA V rows must stay intact");
     }
-    assert!(saw_err, "expected at least one injected alloc::fault error");
-    if seq.len() == 64 {
-        let retry = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&wrap_step], &[true])?;
-        let want = model.forward_batch_tokens_paged(&mut ctrl_pool, &mut [&mut ctrl], &[&wrap_step], &[true])?;
-        assert_eq!(retry[0].to_bits()?, want[0].to_bits()?, "post-fault retry != clean control");
+    let (gk_post, gv_post) = pool.gather_layer(0, &seq)?;
+    assert_eq!((gk_post.to_bits()?, gv_post.to_bits()?), (gk0_bits, gv0_bits), "global K/V must stay intact on rollback");
+
+    // 4. Unconditional retry after late fault must match clean unfaulted control at 0-ULP (logits + global & SWA K/V).
+    let retry = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&wrap_step], &[true])?;
+    let want = model.forward_batch_tokens_paged(&mut ctrl_pool, &mut [&mut ctrl], &[&wrap_step], &[true])?;
+    assert_eq!(retry[0].to_bits()?, want[0].to_bits()?, "post-fault retry logits != clean control");
+    let (rk, rv) = pool.gather_layer(0, &seq)?;
+    let (wk, wv) = ctrl_pool.gather_layer(0, &ctrl)?;
+    assert_eq!((rk.to_bits()?, rv.to_bits()?), (wk.to_bits()?, wv.to_bits()?), "post-fault retry global K/V != control");
+    for (s_got, s_want) in seq.swa_rings().iter().zip(ctrl.swa_rings()) {
+        let (gk_r, gv_r) = s_got.stores().unwrap();
+        let (wk_r, wv_r) = s_want.stores().unwrap();
+        let start = seq.len() - ring;
+        let k_got = swa::swa_layer_rows(s_got.layout(), seq.swa_ring_end(), gk_r, start, seq.len())?;
+        let v_got = swa::swa_layer_rows(s_got.layout(), seq.swa_ring_end(), gv_r, start, seq.len())?;
+        let k_wnt = swa::swa_layer_rows(s_want.layout(), ctrl.swa_ring_end(), wk_r, start, ctrl.len())?;
+        let v_wnt = swa::swa_layer_rows(s_want.layout(), ctrl.swa_ring_end(), wv_r, start, ctrl.len())?;
+        assert_eq!(k_got.to_bits()?, k_wnt.to_bits()?, "post-fault retry SWA layer {} K != control", s_got.model_layer);
+        assert_eq!(v_got.to_bits()?, v_wnt.to_bits()?, "post-fault retry SWA layer {} V != control", s_got.model_layer);
+    }
+
+    // 5. Uncommitted drop of a fully staged Muse transaction (all global + SWA layers staged) leaves state untouched.
+    {
+        let (len_pre, free_pre, blks_pre, end_pre) = (seq.len(), pool.num_free(), seq.blocks().to_vec(), seq.swa_ring_end());
+        let swa_pre: Vec<(Vec<u32>, Vec<u32>)> = seq.swa_rings().iter().map(|s| {
+            let (k, v) = s.stores().unwrap();
+            Ok((k.to_bits()?, v.to_bits()?))
+        }).collect::<Result<_>>()?;
+        let store_dt = pool.dtype();
+        let q = Array::from_slice(&[0.1f32; 4 * 16], &[1, 4, 1, 16], Device::Gpu)?;
+        let kv = Array::from_slice(&[0.2f32; 2 * 16], &[1, 2, 1, 16], Device::Gpu)?;
+        {
+            let mut seqs = [&mut seq];
+            let mut tx = pool.begin_batch_append(&mut seqs, &[1])?;
+            let _ = tx.write_and_attend_layer(0, &[SlotQkv { q: &q, k: &kv, v: &kv }], 0.25, AttnImpl::Exact, ExecMode::Exact)?;
+            for swa_idx in 0..3 {
+                let (slot, _) = tx.swa_slot(0, swa_idx).unwrap();
+                let (kb, vb) = swa::swa_append_raw(slot, len_pre, store_dt, &kv, &kv)?;
+                tx.set_swa_layer(0, swa_idx, kb, vb)?;
+            }
+            drop(tx); // Drop fully staged transaction BEFORE commit_with_roots.
+        }
+        assert_eq!((seq.len(), pool.num_free(), seq.blocks(), seq.swa_ring_end()), (len_pre, free_pre, blks_pre.as_slice(), end_pre));
+        for (idx, (k_pre, v_pre)) in swa_pre.iter().enumerate() {
+            let (k, v) = seq.swa_rings()[idx].stores().unwrap();
+            assert_eq!((k.to_bits()?, v.to_bits()?), (k_pre.clone(), v_pre.clone()), "uncommitted drop mutated SWA layer {idx}");
+        }
     }
     drop(seq);
     drop(ctrl);

@@ -46,13 +46,13 @@ impl Drop for ProfileGuard {
 }
 
 #[derive(Clone)]
-struct MuseFixtureOpts {
-    weight_ty: GgmlType,
-    head_dim: usize,
-    window: usize,
-    is_swa: Vec<bool>,
-    folded_gates: Option<Vec<bool>>,
-    tied_head: bool,
+pub(super) struct MuseFixtureOpts {
+    pub(super) weight_ty: GgmlType,
+    pub(super) head_dim: usize,
+    pub(super) window: usize,
+    pub(super) is_swa: Vec<bool>,
+    pub(super) folded_gates: Option<Vec<bool>>,
+    pub(super) tied_head: bool,
 }
 
 impl Default for MuseFixtureOpts {
@@ -68,7 +68,7 @@ impl Default for MuseFixtureOpts {
     }
 }
 
-fn encode_bytes(vals: &[f32], ty: GgmlType) -> Vec<u8> {
+pub(super) fn encode_bytes(vals: &[f32], ty: GgmlType) -> Vec<u8> {
     match ty {
         GgmlType::F32 => vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
         GgmlType::BF16 => vals
@@ -79,7 +79,7 @@ fn encode_bytes(vals: &[f32], ty: GgmlType) -> Vec<u8> {
     }
 }
 
-fn write_muse_fixture(path: &Path, o: &MuseFixtureOpts) -> Result<()> {
+pub(super) fn write_muse_fixture(path: &Path, o: &MuseFixtureOpts) -> Result<()> {
     let (d, im, h, hkv, hd, vocab) = (32usize, 64, 4, 2, o.head_dim, 64);
     let n_layers = o.is_swa.len();
     let k = |s: &str| format!("muse-glimmer.{s}");
@@ -193,7 +193,27 @@ fn unfuse_muse_attn_gates(model: &mut LlamaModel) -> Result<()> {
     Ok(())
 }
 
-fn assert_muse_planes_0ulp(
+fn ring_chronological_rows(store: &Array, ring: usize, start: usize, end: usize) -> Result<Array> {
+    if ring == 0 || end <= ring {
+        return store.try_slice(2, start, end);
+    }
+    let mut parts = Vec::new();
+    let mut pos = start;
+    while pos < end {
+        let phys = pos % ring;
+        let run = (ring - phys).min(end - pos);
+        parts.push(store.try_slice(2, phys, phys + run)?);
+        pos += run;
+    }
+    if parts.len() == 1 {
+        Ok(parts.swap_remove(0))
+    } else {
+        let refs: Vec<&Array> = parts.iter().collect();
+        Array::try_concatenate(&refs, 2)
+    }
+}
+
+pub(super) fn assert_muse_planes_0ulp(
     pool: &PagedKvPool,
     seq: &PagedSeq,
     cache: &KvCache,
@@ -205,19 +225,27 @@ fn assert_muse_planes_0ulp(
     for swa in seq.swa_rings() {
         let (pk, pv) = swa.stores().expect("populated SWA ring");
         let (ck, cv) = cache.stores(swa.model_layer).expect("populated contiguous SWA layer");
-        let n_cmp = len.min(swa.ring as usize);
-        assert_eq!(
-            pk.try_slice(2, 0, n_cmp)?.to_bits()?,
-            ck.try_slice(2, 0, n_cmp)?.to_bits()?,
-            "{ctx}: SWA layer {} K bits mismatch",
-            swa.model_layer
-        );
-        assert_eq!(
-            pv.try_slice(2, 0, n_cmp)?.to_bits()?,
-            cv.try_slice(2, 0, n_cmp)?.to_bits()?,
-            "{ctx}: SWA layer {} V bits mismatch",
-            swa.model_layer
-        );
+        let p_ring = swa.ring as usize;
+        let c_ring = ck.shape()[2];
+        let start = seq.swa_ring_end().saturating_sub(p_ring);
+        if start < len {
+            let pk_chron = ring_chronological_rows(pk, p_ring, start, len)?;
+            let pv_chron = ring_chronological_rows(pv, p_ring, start, len)?;
+            let ck_chron = ring_chronological_rows(ck, c_ring, start, len)?;
+            let cv_chron = ring_chronological_rows(cv, c_ring, start, len)?;
+            assert_eq!(
+                pk_chron.to_bits()?,
+                ck_chron.to_bits()?,
+                "{ctx}: SWA layer {} chronological K bits mismatch [{start}..{len})",
+                swa.model_layer
+            );
+            assert_eq!(
+                pv_chron.to_bits()?,
+                cv_chron.to_bits()?,
+                "{ctx}: SWA layer {} chronological V bits mismatch [{start}..{len})",
+                swa.model_layer
+            );
+        }
     }
     let (gk, gv) = pool.gather_layer(0, seq)?;
     let (ck, cv) = cache.stores(global_layer).expect("populated contiguous global layer");
@@ -277,9 +305,9 @@ fn muse_paged_0ulp_exact_flash_dtypes_permuted_and_gates() -> Result<()> {
     let _g = ALLOC_GATE.read().unwrap_or_else(|e| e.into_inner());
 
     // 1. Store-dtype matrix: F32/F32, F32/BF16, BF16/BF16, F16 on GPU & CPU (`Exact` & `Flash`),
-    //    with permuted physical pages, B=1 and ragged B=3.
+    //    with permuted physical pages, B=1 and ragged B=3 (incl. multi-token last-row `m_s > 1, all_rows = false`).
     let prompts: [&[u32]; 3] = [&[1, 5, 9], &[2, 4, 6, 8, 10, 12], &[3, 7, 11, 15, 19, 23, 27, 31, 35]];
-    let step1: [&[u32]; 3] = [&[13, 17], &[14], &[39, 43, 47]];
+    let step1: [&[u32]; 3] = [&[13, 17], &[14, 18], &[39]];
     let step2: [&[u32]; 3] = [&[21], &[22], &[51]];
 
     for (tag, w_ty, f32_res, store_dt) in [
@@ -327,14 +355,15 @@ fn muse_paged_0ulp_exact_flash_dtypes_permuted_and_gates() -> Result<()> {
                     trace.push(pb);
                 }
 
-                // Ragged B=3 multi-token step with mixed `all_rows` = [true, false, true].
+                // Ragged B=3 multi-token step with mixed `all_rows` = [true, false, false]
+                // (slot 0: m_s=2 all_rows; slot 1: m_s=2 last-only; slot 2: m_s=1 last-only).
                 let (s0, rest) = seqs.split_at_mut(1);
                 let (s1, s2) = rest.split_at_mut(1);
                 let p1 = model.forward_batch_tokens_paged(
-                    &mut pool, &mut [&mut s0[0], &mut s1[0], &mut s2[0]], &step1, &[true, false, true],
+                    &mut pool, &mut [&mut s0[0], &mut s1[0], &mut s2[0]], &step1, &[true, false, false],
                 )?;
                 for s in 0..3 {
-                    let last_only = s == 1;
+                    let last_only = s != 0;
                     let c = model.forward(step1[s], &mut caches[s], last_only)?;
                     let pb = p1[s].to_bits()?;
                     assert_eq!(pb, c.to_bits()?, "{tag} step1 s={s} ({attn:?}, {dev:?})");
@@ -373,34 +402,39 @@ fn muse_paged_0ulp_exact_flash_dtypes_permuted_and_gates() -> Result<()> {
         },
     )?;
     let cfg = KvCacheConfig { prefill_chunk: Some(64), ..Default::default() };
-    for dev in [Device::Gpu, Device::Cpu] {
-        // Separate `ml.attn_gate` must match fused 4-out `qkv` and contiguous at 0-ULP!
-        let m_fused = Gguf::open(&p_fused, dev)?.load_model()?;
-        let mut m_sep = Gguf::open(&p_fused, dev)?.load_model()?;
-        unfuse_muse_attn_gates(&mut m_sep)?;
-        assert!(m_sep.muse.as_ref().unwrap().layers.iter().all(|l| l.attn_gate.is_some()));
+    for attn in [AttnImpl::Exact, AttnImpl::Flash] {
+        for dev in [Device::Gpu, Device::Cpu] {
+            // Separate `ml.attn_gate` must match fused 4-out `qkv` and contiguous at 0-ULP across Exact & Flash.
+            let mut m_fused = Gguf::open(&p_fused, dev)?.load_model()?;
+            m_fused.attn_impl = attn;
+            let mut m_sep = Gguf::open(&p_fused, dev)?.load_model()?;
+            m_sep.attn_impl = attn;
+            unfuse_muse_attn_gates(&mut m_sep)?;
+            assert!(m_sep.muse.as_ref().unwrap().layers.iter().all(|l| l.attn_gate.is_some()));
 
-        let (mut pf, mut ps) = (PagedKvPool::for_model(&m_fused, 16, 4, &cfg)?, PagedKvPool::for_model(&m_sep, 16, 4, &cfg)?);
-        let (mut sf, mut ss) = (pf.new_seq(), ps.new_seq());
-        let mut cf = m_sep.new_cache_with(cfg)?;
-        for span in [&[2u32, 6, 10, 14, 18][..], &[22u32][..]] {
-            let of = m_fused.forward_batch_tokens_paged(&mut pf, &mut [&mut sf], &[span], &[true])?;
-            let os = m_sep.forward_batch_tokens_paged(&mut ps, &mut [&mut ss], &[span], &[true])?;
-            let oc = m_sep.forward(span, &mut cf, false)?;
-            assert_eq!(os[0].to_bits()?, oc.to_bits()?, "separate attn_gate != contiguous ({dev:?})");
-            assert_eq!(of[0].to_bits()?, oc.to_bits()?, "fused attn_gate != contiguous ({dev:?})");
-        }
+            let (mut pf, mut ps) = (PagedKvPool::for_model(&m_fused, 16, 4, &cfg)?, PagedKvPool::for_model(&m_sep, 16, 4, &cfg)?);
+            let (mut sf, mut ss) = (pf.new_seq(), ps.new_seq());
+            let mut cf = m_sep.new_cache_with(cfg)?;
+            for span in [&[2u32, 6, 10, 14, 18][..], &[22u32][..]] {
+                let of = m_fused.forward_batch_tokens_paged(&mut pf, &mut [&mut sf], &[span], &[true])?;
+                let os = m_sep.forward_batch_tokens_paged(&mut ps, &mut [&mut ss], &[span], &[true])?;
+                let oc = m_sep.forward(span, &mut cf, false)?;
+                assert_eq!(os[0].to_bits()?, oc.to_bits()?, "separate attn_gate != contiguous ({attn:?}, {dev:?})");
+                assert_eq!(of[0].to_bits()?, oc.to_bits()?, "fused attn_gate != contiguous ({attn:?}, {dev:?})");
+            }
 
-        // Folded `None` (mixed folded + active + tied head) matches contiguous 0-ULP.
-        let m_fold = Gguf::open(&p_folded, dev)?.load_model()?;
-        assert!(m_fold.lm_head.is_none(), "tied head fixture must have lm_head == None");
-        let mut pfold = PagedKvPool::for_model(&m_fold, 16, 4, &cfg)?;
-        let mut sfold = pfold.new_seq();
-        let mut cfold = m_fold.new_cache_with(cfg)?;
-        for span in [&[4u32, 8, 12, 16, 20][..], &[24u32, 28][..]] {
-            let op = m_fold.forward_batch_tokens_paged(&mut pfold, &mut [&mut sfold], &[span], &[true])?;
-            let oc = m_fold.forward(span, &mut cfold, false)?;
-            assert_eq!(op[0].to_bits()?, oc.to_bits()?, "folded gate + tied head != contiguous ({dev:?})");
+            // Folded `None` (mixed folded + active + tied head) matches contiguous 0-ULP across Exact & Flash.
+            let mut m_fold = Gguf::open(&p_folded, dev)?.load_model()?;
+            m_fold.attn_impl = attn;
+            assert!(m_fold.lm_head.is_none(), "tied head fixture must have lm_head == None");
+            let mut pfold = PagedKvPool::for_model(&m_fold, 16, 4, &cfg)?;
+            let mut sfold = pfold.new_seq();
+            let mut cfold = m_fold.new_cache_with(cfg)?;
+            for span in [&[4u32, 8, 12, 16, 20][..], &[24u32, 28][..]] {
+                let op = m_fold.forward_batch_tokens_paged(&mut pfold, &mut [&mut sfold], &[span], &[true])?;
+                let oc = m_fold.forward(span, &mut cfold, false)?;
+                assert_eq!(op[0].to_bits()?, oc.to_bits()?, "folded gate + tied head != contiguous ({attn:?}, {dev:?})");
+            }
         }
     }
     Ok(())
@@ -445,17 +479,19 @@ fn muse_paged_swa_boundaries_wrap_rewind_cow_and_lora() -> Result<()> {
                 let c = model.forward(&toks[base..target], &mut cache, !all_rows)?;
                 let pb = p[0].to_bits()?;
                 assert_eq!(pb, c.to_bits()?, "SWA boundary len={target} ({attn:?}, {dev:?})");
+                assert_muse_planes_0ulp(&pool, &seq, &cache, 3, &format!("SWA boundary len={target} ({attn:?}, {dev:?})"))?;
                 trace.push(pb);
             }
             assert_eq!(seq.swa_rings()[0].stores().unwrap().0.shape()[2], ring);
 
-            // Same-slot rewind across physical seam (74 -> 62 < ring=64) succeeds and stays 0-ULP.
+            // Same-slot rewind across physical seam (74 -> 62 < ring=64) succeeds and stays 0-ULP (logits + K/V).
             seq.truncate(62)?;
             cache.truncate_stateless(62)?;
             let tail = [13u32, 17, 21, 25, 29];
             let p_rw = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&tail], &[true])?;
             let c_rw = model.forward(&tail, &mut cache, false)?;
             assert_eq!(p_rw[0].to_bits()?, c_rw.to_bits()?, "post-rewind parity ({attn:?}, {dev:?})");
+            assert_muse_planes_0ulp(&pool, &seq, &cache, 3, &format!("post-rewind ({attn:?}, {dev:?})"))?;
             trace.push(p_rw[0].to_bits()?);
 
             // Rewind past retained SWA ring history fails closed with exact pinned string.
@@ -481,11 +517,13 @@ fn muse_paged_swa_boundaries_wrap_rewind_cow_and_lora() -> Result<()> {
             let p_div = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[33, 37]], &[true])?;
             let c_div = model.forward(&[33, 37], &mut cache, false)?;
             assert_eq!(p_div[0].to_bits()?, c_div.to_bits()?, "forked primary divergence ({attn:?}, {dev:?})");
+            assert_muse_planes_0ulp(&pool, &seq, &cache, 3, &format!("forked primary ({attn:?}, {dev:?})"))?;
             assert_eq!(sib.swa_rings()[0].stores().unwrap().0.to_bits()?, sib_k0_bits, "CoW must preserve sibling SWA");
 
             let p_sib = model.forward_batch_tokens_paged(&mut pool, &mut [&mut sib], &[&[41, 45]], &[true])?;
             let c_sib_out = model.forward(&[41, 45], &mut c_sib, false)?;
             assert_eq!(p_sib[0].to_bits()?, c_sib_out.to_bits()?, "forked sibling divergence ({attn:?}, {dev:?})");
+            assert_muse_planes_0ulp(&pool, &sib, &c_sib, 3, &format!("forked sibling ({attn:?}, {dev:?})"))?;
             trace.push(p_div[0].to_bits()?);
             trace.push(p_sib[0].to_bits()?);
             dev_traces.push(trace);
@@ -493,31 +531,35 @@ fn muse_paged_swa_boundaries_wrap_rewind_cow_and_lora() -> Result<()> {
         assert_eq!(dev_traces[0], dev_traces[1], "SWA wrap/rewind/CoW GPU != CPU ({attn:?})");
     }
 
-    // Active LoRA (`AttnGate` + `Q/K/V/O/Gate/Up/Down`) 0-ULP GPU == CPU == contiguous.
+    // Active LoRA (`AttnGate` + `Q/K/V/O/Gate/Up/Down`) 0-ULP GPU == CPU == contiguous across Exact & Flash.
     let prefix = [3u32, 7, 11, 15, 19, 23];
     let cont = [27u32, 31];
-    let mut lora_dev_bits = Vec::new();
-    for dev in [Device::Gpu, Device::Cpu] {
-        let model = Gguf::open(&path, dev)?.load_model()?;
-        let ad = random_muse_lora(&model, 123)?;
-        let mut c_base = model.new_cache_with(cfg)?;
-        let base_pre = model.forward(&prefix, &mut c_base, true)?.to_bits()?;
-        let _guard = override_adapter(Some(Arc::new(ad)));
-        let mut pool = PagedKvPool::for_model(&model, 16, 4, &cfg)?;
-        let mut seq = pool.new_seq();
-        let mut c_lora = model.new_cache_with(cfg)?;
-        let p_pre = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&prefix], &[false])?;
-        let c_pre = model.forward(&prefix, &mut c_lora, true)?;
-        let pre_b = p_pre[0].to_bits()?;
-        assert_ne!(pre_b, base_pre, "LoRA must alter Muse paged logits");
-        assert_eq!(pre_b, c_pre.to_bits()?, "Muse LoRA prefill paged != contiguous ({dev:?})");
-        let p_c = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&cont], &[true])?;
-        let c_c = model.forward(&cont, &mut c_lora, false)?;
-        let cont_b = p_c[0].to_bits()?;
-        assert_eq!(cont_b, c_c.to_bits()?, "Muse LoRA cont paged != contiguous ({dev:?})");
-        lora_dev_bits.push((pre_b, cont_b));
+    for attn in [AttnImpl::Exact, AttnImpl::Flash] {
+        let mut lora_dev_bits = Vec::new();
+        for dev in [Device::Gpu, Device::Cpu] {
+            let mut model = Gguf::open(&path, dev)?.load_model()?;
+            model.attn_impl = attn;
+            let ad = random_muse_lora(&model, 123)?;
+            assert!(ad.get(0, rustymetal::lora::Module::AttnGate).is_some(), "AttnGate LoRA must be installed");
+            let mut c_base = model.new_cache_with(cfg)?;
+            let base_pre = model.forward(&prefix, &mut c_base, true)?.to_bits()?;
+            let _guard = override_adapter(Some(Arc::new(ad)));
+            let mut pool = PagedKvPool::for_model(&model, 16, 4, &cfg)?;
+            let mut seq = pool.new_seq();
+            let mut c_lora = model.new_cache_with(cfg)?;
+            let p_pre = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&prefix], &[false])?;
+            let c_pre = model.forward(&prefix, &mut c_lora, true)?;
+            let pre_b = p_pre[0].to_bits()?;
+            assert_ne!(pre_b, base_pre, "LoRA must alter Muse paged logits ({attn:?}, {dev:?})");
+            assert_eq!(pre_b, c_pre.to_bits()?, "Muse LoRA prefill paged != contiguous ({attn:?}, {dev:?})");
+            let p_c = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&cont], &[true])?;
+            let c_c = model.forward(&cont, &mut c_lora, false)?;
+            let cont_b = p_c[0].to_bits()?;
+            assert_eq!(cont_b, c_c.to_bits()?, "Muse LoRA cont paged != contiguous ({attn:?}, {dev:?})");
+            lora_dev_bits.push((pre_b, cont_b));
+        }
+        assert_eq!(lora_dev_bits[0], lora_dev_bits[1], "Muse LoRA paged GPU != CPU ({attn:?})");
     }
-    assert_eq!(lora_dev_bits[0], lora_dev_bits[1], "Muse LoRA paged GPU != CPU");
     Ok(())
 }
 
@@ -606,13 +648,42 @@ fn muse_paged_mutations_fault_rollback_leaks_and_refusals() -> Result<()> {
         let ng_bits = m_nogate.forward_batch_tokens_paged(&mut p_ng, &mut [&mut s_ng], &[&[2, 5, 9, 14, 21]], &[false])?[0].to_bits()?;
         assert_ne!(ng_bits, ref_bits, "mutation guard: dropping attn_gate must alter logits");
 
-        let mut m_norm = Gguf::open(&path, Device::Cpu)?.load_model()?;
-        let swapped = m_norm.layers[0].post_attn_norm.clone();
-        m_norm.muse.as_mut().unwrap().layers[0].post_attn_norm = swapped;
-        let mut p_nm = PagedKvPool::for_model(&m_norm, 16, 4, &cfg)?;
-        let mut s_nm = p_nm.new_seq();
-        let nm_bits = m_norm.forward_batch_tokens_paged(&mut p_nm, &mut [&mut s_nm], &[&[2, 5, 9, 14, 21]], &[false])?[0].to_bits()?;
-        assert_ne!(nm_bits, ref_bits, "mutation guard: swapping post-attn norm must alter logits");
+        // Actual swapped norm/add order (`post_attn_norm(x + yo)` vs `x + post_attn_norm(yo)`)
+        // on a 1-layer all-global Muse fixture: paged matches real order at 0-ULP and differs from swapped order.
+        let p_1l = TmpPath::new("rmx-paged-muse-swap", "1l.gguf");
+        write_muse_fixture(&p_1l, &MuseFixtureOpts { is_swa: vec![false], window: 0, ..Default::default() })?;
+        let m1 = Gguf::open(&p_1l, Device::Cpu)?.load_model()?;
+        let mut p1 = PagedKvPool::for_model(&m1, 8, 4, &cfg)?;
+        let mut s1 = p1.new_seq();
+        let mut c1 = m1.new_cache_with(cfg)?;
+        let span = [2u32, 5, 9];
+        let real_paged = m1.forward_batch_tokens_paged(&mut p1, &mut [&mut s1], &[&span], &[true])?[0].to_bits()?;
+        let real_contig = m1.forward(&span, &mut c1, false)?.to_bits()?;
+        assert_eq!(real_paged, real_contig);
+        // Recompute the single layer manually with SWAPPED `post_attn_norm(x + yo)` instead of `x + post_attn_norm(yo)`.
+        let mu1 = m1.muse.as_ref().unwrap();
+        let (c, layer, ml) = (&m1.config, &m1.layers[0], &mu1.layers[0]);
+        let Mixer::Attention(a) = &layer.mixer else { unreachable!() };
+        let emb = m1.embed.forward(&span, Device::Cpu)?.try_reshape(&[1, span.len(), c.hidden_size])?;
+        let unit = Array::scalar(1.0, Device::Cpu)?.try_broadcast_to(&[c.hidden_size])?;
+        let x = emb.try_rms_norm(&unit, c.rms_norm_eps)?;
+        let h = layer.input_norm.forward(&x)?;
+        let qkv = a.qkv.forward_with(&h, m1.effective_matmul())?;
+        let q = a.q_norm.as_ref().unwrap().forward(&qkv[0].try_reshape(&[1, span.len(), c.num_heads, c.head_dim])?)?.try_transpose(&[0, 2, 1, 3])?;
+        let k = a.k_norm.as_ref().unwrap().forward(&qkv[1].try_reshape(&[1, span.len(), c.num_kv_heads, c.head_dim])?)?.try_transpose(&[0, 2, 1, 3])?;
+        let v = qkv[2].try_reshape(&[1, span.len(), c.num_kv_heads, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
+        let o = AttnImpl::Exact.attend(&q, &k, &v, 1.0 / (c.head_dim as f32).sqrt(), rustymetal::AttnMask::Causal { offset: 0, window: 0 })?
+            .try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, span.len(), c.num_heads * c.head_dim])?;
+        let gate_f32: Vec<f32> = qkv[3].to_vec()?.into_iter().map(|g| 1.0 / (1.0 + (-g).exp())).collect();
+        let gate = Array::from_slice(&gate_f32, qkv[3].shape(), Device::Cpu)?;
+        let yo = a.o.forward(&o.try_binary(&gate, rustymetal::BinaryOp::Mul)?)?;
+        let x1_swapped = ml.post_attn_norm.forward(&x.try_binary(&yo, rustymetal::BinaryOp::Add)?)?;
+        let h_ffn_sw = layer.post_attn_norm.forward(&x1_swapped)?;
+        let yf_sw = layer.mlp.forward(&h_ffn_sw)?;
+        let x2_sw = x1_swapped.try_binary(&ml.post_ffn_norm.forward(&yf_sw)?, rustymetal::BinaryOp::Add)?;
+        let normed_sw = m1.norm.forward(&x2_sw)?;
+        let swapped_bits = m1.lm_head.as_ref().unwrap().forward(&normed_sw)?.to_bits()?;
+        assert_ne!(swapped_bits, real_paged, "mutation guard: swapping post_attn_norm/add order must alter logits");
     }
 
     // 2. Early publication / unstaged SWA commit refusal & raw `begin_append` refusal.

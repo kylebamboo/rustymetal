@@ -392,67 +392,190 @@ fn muse_paged_startup_refuses_before_weights_cli_and_router_config() {
     };
 
     let dir = TmpPath::dir("rmx-serve-muse-cli", "cases");
-    let write_hdr = |name: &str, md: &[(String, Value)]| -> String {
+    let write_hdr = |name: &str, md: &[(String, Value)], emb_ty: Option<GgmlType>| -> String {
         let p = dir.join(name);
-        GgufWriter::new(std::fs::File::create(&p).unwrap(), md, vec![]).unwrap().finish().unwrap();
+        let specs = match emb_ty {
+            Some(ty) => vec![TensorSpec { name: "token_embd.weight".into(), ty, dims: vec![32, 64] }],
+            None => vec![],
+        };
+        let mut w = GgufWriter::new(std::fs::File::create(&p).unwrap(), md, specs).unwrap();
+        if let Some(ty) = emb_ty {
+            let bpe = if ty == GgmlType::F32 { 4 } else { 2 };
+            w.write_tensor(&vec![0u8; 32 * 64 * bpe]).unwrap();
+        }
+        w.finish().unwrap();
         p.to_str().unwrap().to_string()
     };
-    let ok_hdr = write_hdr(
-        "ok.gguf",
+    let base_md = vec![
+        ("general.architecture".into(), Value::String("muse-glimmer".into())),
+        ("muse-glimmer.block_count".into(), Value::U32(4)),
+        ("muse-glimmer.embedding_length".into(), Value::U32(32)),
+        ("muse-glimmer.attention.head_count".into(), Value::U32(4)),
+        ("muse-glimmer.attention.head_count_kv".into(), Value::U32(2)),
+        ("muse-glimmer.attention.key_length".into(), Value::U32(16)),
+        ("muse-glimmer.attention.sliding_window".into(), Value::U32(4)),
+        ("muse-glimmer.attention.sliding_window_pattern".into(), Value::U32(4)),
+    ];
+    let ok_hdr = write_hdr("ok.gguf", &base_md, Some(GgmlType::BF16));
+
+    let mut dyn_md = base_md.clone();
+    dyn_md.push(("muse-glimmer.rope.scaling.type".into(), Value::String("dynamic".into())));
+    let dyn_hdr = write_hdr("dyn.gguf", &dyn_md, None);
+
+    let mut swa_md = base_md.clone();
+    swa_md.pop();
+    swa_md.push(("muse-glimmer.attention.sliding_window_pattern".into(), Value::Array(ArrayValue::Bool(vec![true; 4]))));
+    let swa_hdr = write_hdr("allswa.gguf", &swa_md, None);
+
+    let mut bad_pat_md = base_md.clone();
+    bad_pat_md.pop();
+    bad_pat_md.push(("muse-glimmer.attention.sliding_window_pattern".into(), Value::Array(ArrayValue::Bool(vec![true, false]))));
+    let bad_pat_hdr = write_hdr("bad_pat.gguf", &bad_pat_md, None);
+
+    let bad_hkv_hdr = write_hdr(
+        "bad_hkv.gguf",
         &[
             ("general.architecture".into(), Value::String("muse-glimmer".into())),
             ("muse-glimmer.block_count".into(), Value::U32(4)),
+            ("muse-glimmer.attention.head_count".into(), Value::U32(4)),
+            ("muse-glimmer.attention.head_count_kv".into(), Value::U32(3)),
+            ("muse-glimmer.attention.key_length".into(), Value::U32(16)),
             ("muse-glimmer.attention.sliding_window".into(), Value::U32(4)),
-            ("muse-glimmer.attention.sliding_window_pattern".into(), Value::U32(4)),
         ],
+        None,
     );
-    let dyn_hdr = write_hdr(
-        "dyn.gguf",
+    let bad_no_heads_hdr = write_hdr(
+        "bad_no_heads.gguf",
         &[
             ("general.architecture".into(), Value::String("muse-glimmer".into())),
             ("muse-glimmer.block_count".into(), Value::U32(4)),
             ("muse-glimmer.attention.sliding_window".into(), Value::U32(4)),
-            ("muse-glimmer.rope.scaling.type".into(), Value::String("dynamic".into())),
         ],
+        None,
     );
-    let swa_hdr = write_hdr(
-        "allswa.gguf",
+    let bad_emb_hdr = write_hdr(
+        "bad_emb.gguf",
         &[
             ("general.architecture".into(), Value::String("muse-glimmer".into())),
             ("muse-glimmer.block_count".into(), Value::U32(4)),
+            ("muse-glimmer.embedding_length".into(), Value::U32(30)),
+            ("muse-glimmer.attention.head_count".into(), Value::U32(4)),
             ("muse-glimmer.attention.sliding_window".into(), Value::U32(4)),
-            ("muse-glimmer.attention.sliding_window_pattern".into(), Value::Array(ArrayValue::Bool(vec![true; 4]))),
         ],
+        None,
+    );
+    let wide_hdr = write_hdr(
+        "wide_d576.gguf",
+        &[
+            ("general.architecture".into(), Value::String("muse-glimmer".into())),
+            ("muse-glimmer.block_count".into(), Value::U32(4)),
+            ("muse-glimmer.attention.head_count".into(), Value::U32(4)),
+            ("muse-glimmer.attention.head_count_kv".into(), Value::U32(2)),
+            ("muse-glimmer.attention.key_length".into(), Value::U32(576)),
+            ("muse-glimmer.attention.sliding_window".into(), Value::U32(4)),
+        ],
+        None,
     );
 
-    // Multi-`-m` pre-load checks.
+    let want_geom = "Muse-Glimmer paged KV geometry: ";
+    let want_wide = "paged_kv: --attn flash requires head_dim <= 512 (got 576)";
+    let want_f32_kv = "KV store dtype F32 under BF16 activations: an f32 store needs f32 activations (the embedding's dtype; f32 for a quantised GGUF embedding); this model's cache stores BF16";
+
+    // Multi-`-m` pre-load checks (rules, malformed geometry, explicit wide Flash, incompatible kv-dtype).
     let m_ok = format!("mu={ok_hdr}");
     let m_dyn = format!("mu={dyn_hdr}");
     let m_swa = format!("mu={swa_hdr}");
-    for (args, want) in [
-        (vec!["serve", "--paged-kv", "--kv-quant", "q8", "-m", m_ok.as_str()], want_dense),
-        (vec!["serve", "--paged-kv", "-m", m_dyn.as_str()], want_dyn),
-        (vec!["serve", "--paged-kv", "-m", m_swa.as_str()], want_allswa),
+    let m_bad_pat = format!("mu={bad_pat_hdr}");
+    let m_bad_hkv = format!("mu={bad_hkv_hdr}");
+    let m_bad_heads = format!("mu={bad_no_heads_hdr}");
+    let m_bad_emb = format!("mu={bad_emb_hdr}");
+    let m_wide = format!("mu={wide_hdr}");
+    for (args, want, prefix) in [
+        (vec!["serve", "--paged-kv", "--kv-quant", "q8", "-m", m_ok.as_str()], want_dense, false),
+        (vec!["serve", "--paged-kv", "-m", m_dyn.as_str()], want_dyn, false),
+        (vec!["serve", "--paged-kv", "-m", m_swa.as_str()], want_allswa, false),
+        (vec!["serve", "--paged-kv", "-m", m_bad_pat.as_str()], want_geom, true),
+        (vec!["serve", "--paged-kv", "-m", m_bad_hkv.as_str()], want_geom, true),
+        (vec!["serve", "--paged-kv", "-m", m_bad_heads.as_str()], want_geom, true),
+        (vec!["serve", "--paged-kv", "-m", m_bad_emb.as_str()], want_geom, true),
+        (vec!["serve", "--paged-kv", "--attn", "flash", "-m", m_wide.as_str()], want_wide, false),
+        (vec!["serve", "--paged-kv", "--kv-dtype", "f32", "-m", m_ok.as_str()], want_f32_kv, false),
+        // Standalone positional checks for malformed geometry, explicit wide Flash, incompatible kv-dtype.
+        (vec!["serve", "--paged-kv", bad_hkv_hdr.as_str()], want_geom, true),
+        (vec!["serve", "--paged-kv", bad_emb_hdr.as_str()], want_geom, true),
+        (vec!["serve", "--paged-kv", "--attn", "flash", wide_hdr.as_str()], want_wide, false),
+        (vec!["serve", "--paged-kv", "--kv-dtype", "f32", ok_hdr.as_str()], want_f32_kv, false),
     ] {
         let (code, stderr) = run(&args);
         assert_eq!(code, Some(2), "{args:?}: expected exit 2, got {code:?}, stderr={stderr}");
-        assert_eq!(stderr, want, "{args:?}: stderr mismatch");
+        if prefix {
+            assert!(stderr.starts_with(want) && !stderr.contains("Format("), "{args:?}: stderr={stderr:?}");
+        } else {
+            assert_eq!(stderr, want, "{args:?}: stderr mismatch");
+        }
     }
 
-    // `--models-config` pre-load checks.
-    for (name, path_s, extra, want) in [
-        ("dense_tq4.json", ok_hdr.as_str(), r#","kv_quant":"tq4""#, want_dense),
-        ("dyn.json", dyn_hdr.as_str(), "", want_dyn),
-        ("allswa.json", swa_hdr.as_str(), "", want_allswa),
+    // Auto attention on `head_dim = 576` stays eligible for Exact fallback (passes CLI validation -> exit 1 at load),
+    // and `--f32-residual` makes `--kv-dtype f32` valid on BF16 embedding.
+    for args in [
+        vec!["serve", "--paged-kv", "--attn", "auto", wide_hdr.as_str()],
+        vec!["serve", "--paged-kv", "--kv-dtype", "f32", "--f32-residual", ok_hdr.as_str()],
+    ] {
+        let (code, stderr) = run(&args);
+        assert_eq!(code, Some(1), "{args:?}: should pass pre-load CLI validation and fail at weight load, stderr={stderr}");
+        assert!(!stderr.contains("head_dim <= 512") && !stderr.contains("KV store dtype F32"), "{args:?}: {stderr}");
+    }
+
+    // Router preload budget excess (`-m` + `--memory-budget 1M` and `--models-config` + `"memory_budget": "1M"`)
+    // exits `2` BEFORE binding/printing the listening banner with the pinned byte-count diagnostic.
+    let (code, stderr) = run(&[
+        "serve", "--paged-kv", "--ctx-size", "65536", "--slots", "4", "--memory-budget", "1M", "-m", m_ok.as_str(),
+    ]);
+    assert_eq!(code, Some(2), "-m preload budget must exit 2: {stderr}");
+    assert!(
+        stderr.starts_with("--paged-kv: working set requires ")
+            && stderr.ends_with(" bytes, exceeding admission budget 1048576 bytes")
+            && !stderr.contains("listening on"),
+        "-m preload budget unexpected stderr: {stderr:?}"
+    );
+
+    // `--models-config` pre-load checks (rules, malformed geometry, explicit wide Flash, incompatible kv-dtype, preload budget).
+    for (name, path_s, top, extra, want, prefix) in [
+        ("dense_tq4.json", ok_hdr.as_str(), "", r#","kv_quant":"tq4""#, want_dense, false),
+        ("dyn.json", dyn_hdr.as_str(), "", "", want_dyn, false),
+        ("allswa.json", swa_hdr.as_str(), "", "", want_allswa, false),
+        ("bad_pat.json", bad_pat_hdr.as_str(), "", "", want_geom, true),
+        ("bad_hkv.json", bad_hkv_hdr.as_str(), "", "", want_geom, true),
+        ("bad_emb.json", bad_emb_hdr.as_str(), "", "", want_geom, true),
+        ("wide_flash.json", wide_hdr.as_str(), "", r#","attn":"flash""#, want_wide, false),
+        ("bad_kvdtype.json", ok_hdr.as_str(), "", r#","kv_dtype":"f32""#, want_f32_kv, false),
+        (
+            "low_budget.json",
+            ok_hdr.as_str(),
+            r#""memory_budget":"1M","#,
+            r#","preload":true,"ctx_size":65536,"slots":4"#,
+            "--paged-kv: working set requires ",
+            true,
+        ),
     ] {
         let cfg_p = dir.join(name);
         let body = format!(
-            r#"{{"models":[{{"alias":"mu","path":{},"paged_kv":true{extra}}}]}}"#,
+            r#"{{{top}"models":[{{"alias":"mu","path":{},"paged_kv":true{extra}}}]}}"#,
             json::Json::String(path_s.to_string()).to_json()
         );
         std::fs::write(&cfg_p, body).unwrap();
         let (code, stderr) = run(&["serve", "--models-config", cfg_p.to_str().unwrap()]);
         assert_eq!(code, Some(2), "--models-config {name}: expected exit 2, got {code:?}, stderr={stderr}");
-        assert_eq!(stderr, want, "--models-config {name}: stderr mismatch");
+        if prefix {
+            assert!(
+                stderr.starts_with(want) && !stderr.contains("Format(") && !stderr.contains("listening on"),
+                "--models-config {name}: stderr={stderr:?}"
+            );
+            if name == "low_budget.json" {
+                assert!(stderr.ends_with(" bytes, exceeding admission budget 1048576 bytes"), "{stderr:?}");
+            }
+        } else {
+            assert_eq!(stderr, want, "--models-config {name}: stderr mismatch");
+        }
     }
 }

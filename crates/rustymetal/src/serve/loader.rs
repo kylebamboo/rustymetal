@@ -233,8 +233,13 @@ impl ModelEntryConfig {
     pub fn validate_paged_kv_startup(&self) -> Result<()> {
         match self.path.as_deref() {
             Some(path) => {
+                let explicit_attn = self
+                    .serve
+                    .explicit_tune_overrides
+                    .contains(super::config::ExplicitServeOverrides::ATTN)
+                    .then_some(self.attn_impl);
                 super::paged::validate_path_paged_kv_gemma4(path, &self.serve)?;
-                super::paged::validate_path_paged_kv_muse(path, &self.serve)?;
+                super::paged::validate_path_paged_kv_muse_with(path, &self.serve, explicit_attn, self.f32_residual)?;
                 super::paged::validate_path_paged_kv_nemotron_h(
                     path, &self.serve, self.exec_mode, self.draft_path.is_some(), false, !self.mmproj.is_empty(),
                 )
@@ -261,7 +266,12 @@ pub(crate) fn load_model_bundle(
     })?;
     super::fuse_adapter::precheck_entry_fuse(cfg, path)?;
     super::paged::validate_path_paged_kv_gemma4(path, &cfg.serve)?;
-    super::paged::validate_path_paged_kv_muse(path, &cfg.serve)?;
+    let explicit_attn = cfg
+        .serve
+        .explicit_tune_overrides
+        .contains(super::config::ExplicitServeOverrides::ATTN)
+        .then_some(cfg.attn_impl);
+    super::paged::validate_path_paged_kv_muse_with(path, &cfg.serve, explicit_attn, cfg.f32_residual)?;
     let auto_sidecar = cfg.draft_path.as_deref().map(crate::mtp::sidecar::SidecarDraftHead::recognizes)
         .transpose()?.unwrap_or(false);
     if cfg.serve.fuse_adapter.is_some() && auto_sidecar {

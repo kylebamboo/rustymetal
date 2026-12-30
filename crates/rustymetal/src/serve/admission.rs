@@ -147,7 +147,7 @@ pub fn precheck_muse_paged(
     offload: &crate::offload::OffloadOptions,
     slots_auto: bool,
 ) -> Result<()> {
-    if !cfg.paged_kv || cfg.embeddings_only || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) {
+    if !cfg.paged_kv || cfg.embeddings_only || path.is_dir() {
         return Ok(());
     }
     let Ok(header) = crate::gguf::parse_header_from_file(path) else {
@@ -180,6 +180,51 @@ pub fn precheck_muse_paged(
         return Err(Error::InvalidArgument(format!(
             "--paged-kv: working set requires {total} bytes, exceeding admission budget {limit} bytes"
         )));
+    }
+    Ok(())
+}
+
+/// Pre-bind router preload budget check for preloaded Muse-Glimmer `--paged-kv` entries.
+/// Tracks cumulative preload usage against `cfg.resolved_memory_budget()` while leaving lazy
+/// (`preload == false`) router HTTP admission unchanged.
+#[doc(hidden)]
+pub fn precheck_router_muse_paged_preload(
+    cfg: &super::RouterConfig,
+    models: &[super::ModelEntryConfig],
+) -> Result<()> {
+    let any_muse_preload = models.iter().any(|m| {
+        m.preload
+            && m.serve.paged_kv
+            && !m.serve.embeddings_only
+            && m.path.as_deref().is_some_and(super::paged::is_muse_paged_header)
+    });
+    if !any_muse_preload {
+        return Ok(());
+    }
+    let limit = cfg.resolved_memory_budget();
+    let profile_path = crate::preflight::autotune::default_tune_profile_path();
+    let mut used = 0u64;
+    for m in models {
+        if !m.preload {
+            continue;
+        }
+        let is_muse = m.serve.paged_kv
+            && !m.serve.embeddings_only
+            && m.path.as_deref().is_some_and(super::paged::is_muse_paged_header);
+        let (est, _) = match super::loader::estimate_model_bytes(m, profile_path.as_deref()) {
+            Ok(v) => v,
+            Err(err) if is_muse => return Err(err),
+            Err(_) => continue,
+        };
+        let total = used.checked_add(est).ok_or_else(|| {
+            Error::InvalidArgument(crate::kvcache::pool::ERR_LOCAL_KV_BUDGET_OVERFLOW.into())
+        })?;
+        if is_muse && total > limit {
+            return Err(Error::InvalidArgument(format!(
+                "--paged-kv: working set requires {total} bytes, exceeding admission budget {limit} bytes"
+            )));
+        }
+        used = total;
     }
     Ok(())
 }

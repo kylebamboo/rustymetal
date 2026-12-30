@@ -95,8 +95,10 @@ advanced / research options:
   --kv-window N                    Sliding-window ring KV capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
   --paged-kv                       Block-paged KV scheduler (--attn auto|exact|flash, head_dim <= 512 for flash; dense, tq4, or tq-k8v4;
-                                   Gemma 4 non-PLE is dense-only on global layers with per-slot SWA rings sized to W + prefill_chunk,
-                                   64-row aligned, 1024 default when unset). Fast GPU also supports tq-k4v2, tq-k3v2, and sealed --kv-sparse-top-k
+                                   Gemma 4 non-PLE and Muse-Glimmer text-only are dense-only on global layers (--kv-quant auto -> none;
+                                   Muse-Glimmer requires >= 1 global NoPE layer and non-dynamic RoPE) with per-slot SWA rings sized to
+                                   W + prefill_chunk, 64-row aligned, 1024 default when unset). Fast GPU also supports tq-k4v2, tq-k3v2,
+                                   and sealed --kv-sparse-top-k
   --kv-spill-dir DIR               NVMe spill slab directory for tiered paged sealed KV (requires --paged-kv + sealed KV)
   --kv-gpu-pages N                 GPU-resident sealed page cap per layer >= 1 (requires --paged-kv + sealed KV)
   --kv-spill-kappa N               Target cold page-ins per layer per step >= 1 (default: 2)
@@ -515,7 +517,11 @@ pub(super) fn run_router(cfg: rustymetal::serve::RouterConfig, models: Vec<rusty
         ] {
             match res {
                 Ok(()) => {}
-                Err(rustymetal::Error::InvalidArgument(message) | rustymetal::Error::Unsupported(message)) => {
+                Err(
+                    rustymetal::Error::InvalidArgument(message)
+                    | rustymetal::Error::Unsupported(message)
+                    | rustymetal::Error::Format(message),
+                ) => {
                     eprintln!("{message}");
                     std::process::exit(2);
                 }
@@ -526,6 +532,18 @@ pub(super) fn run_router(cfg: rustymetal::serve::RouterConfig, models: Vec<rusty
     match rustymetal::serve::fuse_adapter::validate_router_fuse_startup(&models) {
         Ok(()) => {}
         Err(rustymetal::Error::InvalidArgument(message) | rustymetal::Error::Unsupported(message)) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+        Err(err) => return Err(err),
+    }
+    match rustymetal::serve::admission::precheck_router_muse_paged_preload(&cfg, &models) {
+        Ok(()) => {}
+        Err(
+            rustymetal::Error::InvalidArgument(message)
+            | rustymetal::Error::Unsupported(message)
+            | rustymetal::Error::Format(message),
+        ) => {
             eprintln!("{message}");
             std::process::exit(2);
         }

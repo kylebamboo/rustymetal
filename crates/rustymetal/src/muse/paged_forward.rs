@@ -219,7 +219,7 @@ pub(crate) fn forward_batch_tokens_paged_muse(
             }
             let slot_qkv: Vec<SlotQkv<'_>> =
                 owned_qkv.iter().map(|(q, k, v)| SlotQkv { q, k, v }).collect();
-            let slot_outs = tx.write_and_attend_layer(
+            let slot_outs = tx.write_and_attend_layer_exact_full_causal(
                 pool_layer,
                 &slot_qkv,
                 scale,
