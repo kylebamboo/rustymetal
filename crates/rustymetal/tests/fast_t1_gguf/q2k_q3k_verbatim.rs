@@ -123,6 +123,86 @@ fn fixture(fmt: GgufFormat) -> Vec<u8> {
 }
 
 #[test]
+fn t1_gguf_q2k_f16_bucket_act_pairs_match_singletons() {
+    let dev = Device::Gpu;
+    let fmt = GgufFormat::Q2K;
+    let (e, n, k, rows) = (8, 3, 768, 32);
+    // 32 routed rows meets the default bucket minimum and E * 4 selects QMV.
+    // Include an odd output column and more than one K iteration per lane.
+    let _thresholds =
+        rustymetal::T1ThresholdsGuard::new(rustymetal::T1Thresholds::DEFAULT).unwrap();
+    let mut raw = fixture(fmt).repeat(e * n * (k / 256) / 6);
+    for (row, blocks) in raw
+        .chunks_exact_mut(fmt.block_bytes() * (k / 256))
+        .enumerate()
+    {
+        let scale = (0x2400 + 0x80 * row as u16).to_le_bytes();
+        for block in blocks.chunks_exact_mut(fmt.block_bytes()) {
+            block[80..82].copy_from_slice(&scale);
+        }
+    }
+    let gate = GgufWeight::from_blocks(&raw, fmt, &[e, n, k], dev).unwrap();
+    raw.rotate_left(fmt.block_bytes());
+    let up = GgufWeight::from_blocks(&raw, fmt, &[e, n, k], dev).unwrap();
+    let mut rng = reference::rng::Rng::new(0x2b17);
+    let x: Vec<_> = (0..rows * k).map(|_| rng.uniform(-0.25, 0.25)).collect();
+    let a = Array::from_slice(&x, &[rows, 1, k], dev)
+        .unwrap()
+        .astype(Dtype::F16);
+    let lengths = [1, 2, 3, 4, 5, 7, 4, 5];
+    let mut ids: Vec<_> = lengths
+        .iter()
+        .enumerate()
+        .flat_map(|(expert, &len)| std::iter::repeat_n(expert as u32, len))
+        .collect();
+    ids.push(e as u32);
+    let idx = Array::from_indices(&ids, &[rows, 1], dev).unwrap();
+    let fast = |idx: &Array| a.try_fast_gather_gguf_swiglu(idx, &gate, &up).unwrap();
+    let y = fast(&idx);
+    assert!(
+        rustymetal::graph_stats(&[&y])
+            .iter()
+            .any(|(name, _)| name == "FastGatherGgufAct")
+    );
+    let got = y.to_bits().unwrap();
+    assert_eq!(got.len(), rows * n);
+    assert_eq!(got, fast(&idx).to_bits().unwrap());
+    assert_eq!(got[(rows - 1) * n..], [0x7e00; 3]);
+
+    let exact = a
+        .try_gather_gguf_swiglu(&idx, &gate, &up)
+        .unwrap()
+        .to_vec()
+        .unwrap();
+    assert_eq!(exact.len(), got.len());
+    for (&bits, &want) in got.iter().zip(&exact).take((rows - 1) * n) {
+        let value = Dtype::F16.load(bits);
+        assert!(value.is_finite() && want.is_finite());
+        assert!((value - want).abs() <= 6e-2_f32.max(3e-2 * want.abs()));
+    }
+    for pos in 0..7 {
+        let mut singletons = vec![e as u32; rows];
+        let mut first = 0;
+        for (expert, len) in lengths.into_iter().enumerate() {
+            if pos < len {
+                singletons[first + pos] = expert as u32;
+            }
+            first += len;
+        }
+        let idx = Array::from_indices(&singletons, &[rows, 1], dev).unwrap();
+        let single = fast(&idx).to_bits().unwrap();
+        for (row, &id) in singletons
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| **id < e as u32)
+        {
+            let span = row * n..(row + 1) * n;
+            assert_eq!(got[span.clone()], single[span], "row {row}, expert {id}");
+        }
+    }
+}
+
+#[test]
 fn t1_gguf_q2k_q3k_verbatim_schedule_and_split_parity() {
     let dev = Device::Gpu;
     let row: Vec<f32> = (0..256).map(|i| [0.125, -0.25, 0.5][i % 3]).collect();

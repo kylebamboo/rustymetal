@@ -442,7 +442,9 @@ template <typename T, typename F>
     uint                          lane   [[thread_index_in_simdgroup]]
 ) {
     constexpr uint NR = 2u;
-    constexpr uint ROW_CHUNK = T1BucketActDecode<F>::ROW_CHUNK;
+    // The four-row F16 Q2_K gate/up loop spills lane registers on M3 Ultra.
+    constexpr uint ROW_CHUNK = (is_same_v<T, half> && is_same_v<F, T1GgufQ2K>)
+        ? 2u : T1BucketActDecode<F>::ROW_CHUNK;
     const uint n_base = (tg.x * 4u + sg_id) * NR;
     if (n_base >= P.n) return;
 

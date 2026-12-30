@@ -228,6 +228,12 @@ Fast versus Exact results, `abs(got - want) <= max(abs_tol, rel_tol * abs(want))
 [Bucketed kernel](../../crates/kernels/src/msl/fast/moe_bucket_act_spec_t1.metal) ·
 [Tests](../../crates/rustymetal/tests/fast_t1_profiled/moe_q6k_act.rs)
 
+### Fast GGUF decode for Q2_K
+
+F16 Q2_K bucketed gate/up QMV handles at most two activation rows per pass to limit
+live lane registers. Each row retains the same segment order, per-weight f32 FMA,
+dot products, SIMD reduction and activation epilogue.
+
 ### Fast GGUF decode for Q5_K and Q8_0
 
 Direct Q5_K MoE QMV and fused gate/up QMV assign one 16-weight segment per lane
