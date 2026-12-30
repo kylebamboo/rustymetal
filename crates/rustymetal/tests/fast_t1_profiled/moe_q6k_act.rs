@@ -263,15 +263,57 @@ fn t1_q6k_act_centered_codes_mask_large_inputs_and_preserve_infinite_weights() -
         q6k_constant(33, 0, 0xfc00),
     ].into_iter().cycle().take(e * n).flatten().collect();
     let up = gg(&inf_columns)?;
-    let idx = Array::from_indices(&[0], &[1, 1], Device::Gpu)?;
-    let x = Array::from_slice(&[1.0; 256], &[1, 1, k], Device::Gpu)?;
-    let got = x.try_fast_gather_gguf_swiglu(&idx, &finite_gate, &up)?.to_vec()?;
-    for (col, &value) in got.iter().enumerate() {
-        match col % 5 {
-            0 => assert_eq!(value, f32::INFINITY, "col={col}"),
-            1 | 2 => assert_eq!(value, f32::NEG_INFINITY, "col={col}"),
-            _ => assert!(value.is_nan(), "col={col}: {value}"),
+    for (dt, rows, valid_rows) in [(Dtype::F32, 1, 1), (Dtype::F16, 16, 1), (Dtype::F16, 16, 2)] {
+        let mut ids = vec![e as u32; rows];
+        ids[..valid_rows].fill(0);
+        let idx = Array::from_indices(&ids, &[rows, 1], Device::Gpu)?;
+        let x = Array::from_slice(&vec![1.0; rows * k], &[rows, 1, k], Device::Gpu)?.try_astype(dt)?;
+        let got = x.try_fast_gather_gguf_swiglu(&idx, &finite_gate, &up)?.to_bits()?;
+        assert_eq!(got.len(), rows * n);
+        for (row, output) in got.chunks_exact(n).enumerate() {
+            for (col, &bits) in output.iter().enumerate() {
+                let label = format!("{dt:?} valid_rows={valid_rows} row={row} col={col}");
+                if row >= valid_rows {
+                    assert_eq!(bits, 0x7e00, "{label} OOB qNaN");
+                    continue;
+                }
+                let value = dt.load(bits);
+                match col % 5 {
+                    0 => assert_eq!(value, f32::INFINITY, "{label}"),
+                    1 | 2 => assert_eq!(value, f32::NEG_INFINITY, "{label}"),
+                    _ => assert!(value.is_nan(), "{label}: {value}"),
+                }
+            }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn t1_q6k_act_reads_the_third_super_block_in_both_kernels() -> rustymetal::Result<()> {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _threshold = tail_threshold()?;
+    let (e, n, k) = (8, 37, 768);
+    // With X = 1, only the super-block at seg >= 32 contributes. Both dots
+    // are exactly 1, the OAI gate factor rounds to 1, and the up bias cancels its +1.
+    let zero = q6k_constant(32, 1, 0x1c00);
+    let active = q6k_constant(33, 1, 0x1c00);
+    let raw = [zero, zero, active].concat().repeat(e * n);
+    let weight = GgufWeight::from_blocks(&raw, GgufFormat::Q6K, &[e, n, k], Device::Gpu)?;
+    let gb = Array::from_slice(&vec![0.0; e * n], &[e, n], Device::Gpu)?;
+    let ub = Array::from_slice(&vec![-1.0; e * n], &[e, n], Device::Gpu)?;
+    let run = |dt, rows, valid_rows| -> rustymetal::Result<Vec<u32>> {
+        let mut ids = vec![e as u32; rows];
+        ids[..valid_rows].fill(0);
+        let idx = Array::from_indices(&ids, &[rows, 1], Device::Gpu)?;
+        let x = Array::from_slice(&vec![1.0; rows * k], &[rows, 1, k], Device::Gpu)?.try_astype(dt)?;
+        x.try_fast_gather_gguf_swiglu_oai(&idx, &weight, &weight, &gb, &ub, 128.0, 1_000_000.0)?.to_bits()
+    };
+    assert_eq!(run(Dtype::F32, 1, 1)?, vec![1.0f32.to_bits(); n], "direct F32 K=768");
+    let singleton = run(Dtype::F16, 16, 1)?;
+    let multi = run(Dtype::F16, 16, 2)?;
+    assert_eq!(singleton[..n], vec![0x3c00; n], "F16 K=768 rem==1");
+    assert_eq!(multi[..n], singleton[..n], "F16 K=768 rem>=2 first row");
+    assert_eq!(multi[n..2 * n], singleton[..n], "F16 K=768 rem>=2 second row");
     Ok(())
 }
