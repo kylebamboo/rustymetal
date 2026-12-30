@@ -20,7 +20,7 @@ use rustymetal::transport::{
 };
 use rustymetal::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use tmp_path::TmpPath;
 
 static STAGING_SERIAL: Mutex<()> = Mutex::new(());
@@ -385,4 +385,237 @@ fn three_paths_produce_bit_identical_verbatim_and_repacked_bytes_and_tmpfs_falls
     });
     drop(fut);
     assert!(drained.load(Ordering::SeqCst));
+}
+
+fn alloc_test_storage(
+    tr: &dyn WeightTransport,
+    shard: &dyn rustymetal::transport::WeightShard,
+    bytes: usize,
+) -> rustymetal::Result<alloc::Storage> {
+    let span = TensorByteSpan { shard_id: 0, file_offset: 0, byte_len: bytes, verbatim: false, align_bytes: 4 };
+    let arc = tr.load_tensor_async(shard, span, StagingTransform::Verbatim, TargetDevice::Gpu)?.wait()?;
+    Arc::try_unwrap(arc).map_err(|_| Error::Internal("expected unique Storage".into()))
+}
+
+#[test]
+fn tmpfs_reg_guard_error_paths_downgrade_non_blocking_and_range_guards() {
+    let p = TmpPath::new("rustymetal-transport-guards", "weights.bin");
+    let payload: Vec<u8> = (0..(PAGE_SIZE + 512)).map(|i| ((i * 31 + 9) & 0xff) as u8).collect();
+    std::fs::write(&p, &payload).unwrap();
+
+    // 1. TmpfsRegGuard releases tmpfs_registered_bytes back to 0 on EOF and repack_fn error paths
+    //    (both load_tensor_async and stream_into_storage_async), and preserves concurrent accounting.
+    let tmpfs = Arc::new(TmpfsDirectDmaTransport::new(discrete_linux_caps(4096), false).unwrap());
+    let shard = tmpfs.open_shard(&p, false).unwrap();
+
+    let eof_span = TensorByteSpan {
+        shard_id: 0,
+        file_offset: payload.len() as u64 - 8,
+        byte_len: 64,
+        verbatim: true,
+        align_bytes: 4,
+    };
+    assert!(matches!(
+        tmpfs.load_tensor_async(shard.as_ref(), eof_span, StagingTransform::Verbatim, TargetDevice::Gpu),
+        Err(Error::Io(m)) if m.contains("unexpected EOF")
+    ));
+    assert_eq!(tmpfs.metrics().tmpfs_registered_bytes, 0);
+
+    let ok_span = TensorByteSpan { shard_id: 0, file_offset: 64, byte_len: 512, verbatim: false, align_bytes: 16 };
+    let seen_registered_in_repack = Arc::new(AtomicBool::new(false));
+    let seen_flag = Arc::clone(&seen_registered_in_repack);
+    let tmpfs_cb = Arc::clone(&tmpfs);
+    let fail_repack = move |_: &[u8], _: &mut [u8], _: &mut [u8]| -> rustymetal::Result<()> {
+        seen_flag.store(tmpfs_cb.metrics().tmpfs_registered_bytes >= 4096, Ordering::SeqCst);
+        Err(Error::InvalidArgument("injected repack failure".into()))
+    };
+    assert!(matches!(
+        tmpfs.load_tensor_async(
+            shard.as_ref(),
+            ok_span,
+            StagingTransform::Repack { dst_qs_bytes: 512, dst_meta_bytes: 0, repack_fn: &fail_repack },
+            TargetDevice::Gpu,
+        ),
+        Err(Error::InvalidArgument(m)) if m.contains("injected repack failure")
+    ));
+    assert!(seen_registered_in_repack.load(Ordering::SeqCst), "guard must be live during active transfer");
+    assert_eq!(tmpfs.metrics().tmpfs_registered_bytes, 0, "guard must reset to 0 after repack_fn error");
+
+    let mut dst = alloc_test_storage(tmpfs.as_ref(), shard.as_ref(), 1024).unwrap();
+    assert!(matches!(
+        tmpfs.stream_into_storage_async(
+            &mut dst,
+            0,
+            shard.as_ref(),
+            64,
+            512,
+            StagingTransform::Repack { dst_qs_bytes: 512, dst_meta_bytes: 0, repack_fn: &fail_repack },
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(tmpfs.metrics().tmpfs_registered_bytes, 0);
+
+    // Concurrent &self transfers add/subtract independently without clobbering each other.
+    let barrier = Arc::new(Barrier::new(2));
+    let both_seen_sum = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|s| {
+        let tmpfs1 = Arc::clone(&tmpfs);
+        let shard1 = Arc::clone(&shard);
+        let b1 = Arc::clone(&barrier);
+        let sum1 = Arc::clone(&both_seen_sum);
+        let t1 = s.spawn(move || {
+            let tmpfs_inner = Arc::clone(&tmpfs1);
+            let repack = move |raw: &[u8], qs: &mut [u8], _: &mut [u8]| -> rustymetal::Result<()> {
+                b1.wait();
+                if tmpfs_inner.metrics().tmpfs_registered_bytes == 2 * 4096 {
+                    sum1.store(true, Ordering::SeqCst);
+                }
+                b1.wait();
+                qs.copy_from_slice(raw);
+                Ok(())
+            };
+            tmpfs1
+                .load_tensor_async(
+                    shard1.as_ref(),
+                    ok_span,
+                    StagingTransform::Repack { dst_qs_bytes: 512, dst_meta_bytes: 0, repack_fn: &repack },
+                    TargetDevice::Gpu,
+                )
+                .unwrap()
+                .wait()
+                .unwrap();
+        });
+        let tmpfs2 = Arc::clone(&tmpfs);
+        let shard2 = Arc::clone(&shard);
+        let b2 = Arc::clone(&barrier);
+        let t2 = s.spawn(move || {
+            let repack = move |_: &[u8], _: &mut [u8], _: &mut [u8]| -> rustymetal::Result<()> {
+                b2.wait();
+                b2.wait();
+                Err(Error::InvalidArgument("thread 2 err".into()))
+            };
+            let _ = tmpfs2.load_tensor_async(
+                shard2.as_ref(),
+                ok_span,
+                StagingTransform::Repack { dst_qs_bytes: 512, dst_meta_bytes: 0, repack_fn: &repack },
+                TargetDevice::Gpu,
+            );
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+    });
+    assert!(both_seen_sum.load(Ordering::SeqCst), "concurrent TmpfsRegGuards must accumulate via fetch_add");
+    assert_eq!(tmpfs.metrics().tmpfs_registered_bytes, 0, "all concurrent TmpfsRegGuards must release to 0");
+
+    // 2. Downgraded TmpfsDirectDmaTransport does NOT hold self.downgraded lock across I/O or repack_fn
+    //    (querying tier()/metrics() inside repack_fn succeeds without deadlock), and delegates read_batch_pinned.
+    let downgraded = Arc::new(
+        TmpfsDirectDmaTransport::new(discrete_linux_caps(4096), false)
+            .unwrap()
+            .with_register_probe(|_| Err(Error::Unsupported("injected downgrade".into()))),
+    );
+    let d_shard = downgraded.open_shard(&p, false).unwrap();
+    let queried_in_repack = Arc::new(AtomicBool::new(false));
+    let q_flag = Arc::clone(&queried_in_repack);
+    let dg_cb = Arc::clone(&downgraded);
+    let inspect_repack = move |raw: &[u8], qs: &mut [u8], _: &mut [u8]| -> rustymetal::Result<()> {
+        let is_staged = matches!(dg_cb.tier(), TransportTier::StagedPinnedRing { slots: 3, .. });
+        let cap = dg_cb.metrics().pinned_ring_capacity_bytes;
+        q_flag.store(is_staged && cap >= MIN_RING_BYTES, Ordering::SeqCst);
+        qs.copy_from_slice(raw);
+        Ok(())
+    };
+    let st_dg = downgraded
+        .load_tensor_async(
+            d_shard.as_ref(),
+            ok_span,
+            StagingTransform::Repack { dst_qs_bytes: 512, dst_meta_bytes: 0, repack_fn: &inspect_repack },
+            TargetDevice::Gpu,
+        )
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(queried_in_repack.load(Ordering::SeqCst), "repack_fn must be able to query tier()/metrics()");
+    assert_eq!(st_dg.read_bytes(0, 512).unwrap(), &payload[64..576]);
+
+    let mut dg_dst = alloc_test_storage(downgraded.as_ref(), d_shard.as_ref(), 1024).unwrap();
+    downgraded
+        .stream_into_storage_async(
+            &mut dg_dst,
+            0,
+            d_shard.as_ref(),
+            64,
+            512,
+            StagingTransform::Repack { dst_qs_bytes: 512, dst_meta_bytes: 0, repack_fn: &inspect_repack },
+        )
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(dg_dst.read_bytes(0, 512).unwrap(), &payload[64..576]);
+
+    let ops = [
+        BatchReadOp { shard: d_shard.as_ref(), file_offset: 256, byte_len: 64 },
+        BatchReadOp { shard: d_shard.as_ref(), file_offset: 16, byte_len: 32 },
+    ];
+    let batch_guard = downgraded.read_batch_pinned(&ops).unwrap();
+    assert!(
+        downgraded.metrics().pinned_ring_inflight_bytes > 0,
+        "downgraded read_batch_pinned must delegate to StagedPinnedRingTransport"
+    );
+    assert_eq!(batch_guard.slices()[0], &payload[256..320]);
+    assert_eq!(batch_guard.slices()[1], &payload[16..48]);
+    drop(batch_guard);
+    assert_eq!(downgraded.metrics().pinned_ring_inflight_bytes, 0);
+
+    // 3. Upfront shard & destination range checks across all 3 transports (including byte_len == 0 past EOF,
+    //    huge byte_len OOM-before-EOF guard, dst OOB, and Storage::read_bytes pre-check).
+    let t_uma = create_transport(TransportPolicy::UmaOnly, uma_caps(), false).unwrap();
+    let t_tmpfs = create_transport(TransportPolicy::TmpfsStrict, discrete_linux_caps(4096), true).unwrap();
+    let t_staged = create_transport(
+        TransportPolicy::StagedPinned { ring_bytes: Some(MIN_RING_BYTES), allow_gds: false },
+        discrete_linux_caps(4096),
+        false,
+    )
+    .unwrap();
+    let past_eof_zero = TensorByteSpan {
+        shard_id: 0,
+        file_offset: payload.len() as u64 + 1,
+        byte_len: 0,
+        verbatim: true,
+        align_bytes: 4,
+    };
+    let huge_past_eof = TensorByteSpan {
+        shard_id: 0,
+        file_offset: 0,
+        byte_len: usize::MAX / 2,
+        verbatim: true,
+        align_bytes: 4,
+    };
+    let mut small_dst = alloc_test_storage(t_uma.as_ref(), t_uma.open_shard(&p, false).unwrap().as_ref(), 64).unwrap();
+    let dst_cap = small_dst.byte_len();
+    for tr in [&t_uma, &t_tmpfs, &t_staged] {
+        let sh = tr.open_shard(&p, false).unwrap();
+        assert!(matches!(
+            tr.load_tensor_async(sh.as_ref(), past_eof_zero, StagingTransform::Verbatim, TargetDevice::Gpu),
+            Err(Error::Io(m)) if m.contains("unexpected EOF")
+        ));
+        assert!(matches!(
+            tr.load_tensor_async(sh.as_ref(), huge_past_eof, StagingTransform::Verbatim, TargetDevice::Gpu),
+            Err(Error::Io(m)) if m.contains("unexpected EOF")
+        ));
+        assert!(matches!(
+            tr.stream_into_storage_async(&mut small_dst, 0, sh.as_ref(), payload.len() as u64 + 1, 0, StagingTransform::Verbatim),
+            Err(Error::Io(m)) if m.contains("unexpected EOF")
+        ));
+        assert!(matches!(
+            tr.stream_into_storage_async(&mut small_dst, dst_cap, sh.as_ref(), 0, 16, StagingTransform::Verbatim),
+            Err(Error::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            tr.read_batch_pinned(&[BatchReadOp { shard: sh.as_ref(), file_offset: payload.len() as u64 + 1, byte_len: 0 }]),
+            Err(Error::Io(m)) if m.contains("unexpected EOF")
+        ));
+    }
+    assert!(matches!(small_dst.read_bytes(0, usize::MAX / 2), Err(Error::OutOfBounds { .. })));
+    assert!(matches!(small_dst.read_bytes(dst_cap, 1), Err(Error::OutOfBounds { .. })));
 }

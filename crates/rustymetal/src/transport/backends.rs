@@ -113,7 +113,31 @@ impl PinnedRing {
     }
 }
 
+fn validate_shard_range(shard: &dyn WeightShard, file_offset: u64, byte_len: usize) -> Result<u64> {
+    let file_len = shard.byte_len();
+    let end = file_offset
+        .checked_add(byte_len as u64)
+        .ok_or_else(|| Error::Io("tensor byte span overflow".into()))?;
+    if end > file_len {
+        return Err(Error::Io(format!(
+            "unexpected EOF: requested [{file_offset}, {end}) past shard length {file_len}"
+        )));
+    }
+    Ok(file_len)
+}
+
+fn validate_dst_range(dst: &Storage, dst_off: usize, write_len: usize) -> Result<()> {
+    let capacity = dst.byte_len();
+    if !dst_off.checked_add(write_len).is_some_and(|end| end <= capacity) {
+        return Err(Error::OutOfBounds { offset: dst_off, len: write_len, capacity });
+    }
+    Ok(())
+}
+
 fn read_batch_lba_sorted(ops: &[BatchReadOp<'_>], counters: &TransportCounters) -> Result<Vec<Vec<u8>>> {
+    for op in ops {
+        validate_shard_range(op.shard, op.file_offset, op.byte_len)?;
+    }
     let mut order: Vec<usize> = (0..ops.len()).collect();
     order.sort_by_key(|&i| (ops[i].shard.path(), ops[i].file_offset));
     let mut out: Vec<Option<Vec<u8>>> = (0..ops.len()).map(|_| None).collect();
@@ -196,17 +220,7 @@ impl WeightTransport for UmaCoherentTransport {
         transform: StagingTransform<'_>,
         _device: TargetDevice,
     ) -> Result<FutureTensor> {
-        let end = span
-            .file_offset
-            .checked_add(span.byte_len as u64)
-            .ok_or_else(|| Error::Io("tensor byte span overflow".into()))?;
-        if end > shard.byte_len() {
-            return Err(Error::Io(format!(
-                "unexpected EOF: tensor [{}, {end}) past shard length {}",
-                span.file_offset,
-                shard.byte_len()
-            )));
-        }
+        validate_shard_range(shard, span.file_offset, span.byte_len)?;
         match transform {
             StagingTransform::Verbatim => {
                 if span.verbatim
@@ -258,8 +272,10 @@ impl WeightTransport for UmaCoherentTransport {
         byte_len: usize,
         transform: StagingTransform<'_>,
     ) -> Result<TransferTicket> {
+        validate_shard_range(shard, file_offset, byte_len)?;
         match transform {
             StagingTransform::Verbatim => {
+                validate_dst_range(dst, dst_off, byte_len)?;
                 if byte_len > 0 {
                     if let Some(file) = shard.file() {
                         dst.read_exact_from_file_at(dst_off, file, file_offset, byte_len)?;
@@ -278,6 +294,7 @@ impl WeightTransport for UmaCoherentTransport {
                         "stream_into_storage_async supports single-plane repack only (dst_meta_bytes == 0)".into(),
                     ));
                 }
+                validate_dst_range(dst, dst_off, dst_qs_bytes)?;
                 let mut raw = vec![0u8; byte_len];
                 shard.read_exact_at(file_offset, &mut raw)?;
                 let mut out = vec![0u8; dst_qs_bytes];
@@ -351,15 +368,8 @@ impl StagedPinnedRingTransport {
         file_offset: u64,
         byte_len: usize,
     ) -> Result<()> {
-        let file_len = shard.byte_len();
-        let end = file_offset
-            .checked_add(byte_len as u64)
-            .ok_or_else(|| Error::Io("staged read offset overflow".into()))?;
-        if end > file_len {
-            return Err(Error::Io(format!(
-                "unexpected EOF: requested [{file_offset}, {end}) past shard length {file_len}"
-            )));
-        }
+        let file_len = validate_shard_range(shard, file_offset, byte_len)?;
+        validate_dst_range(dst, dst_off, byte_len)?;
         let slab_cap = self.ring.slab_bytes;
         let mut done = 0usize;
         while done < byte_len {
@@ -407,6 +417,7 @@ impl WeightTransport for StagedPinnedRingTransport {
         transform: StagingTransform<'_>,
         _device: TargetDevice,
     ) -> Result<FutureTensor> {
+        let file_len = validate_shard_range(shard, span.file_offset, span.byte_len)?;
         match transform {
             StagingTransform::Verbatim => {
                 let mut storage = Storage::alloc(span.byte_len)?;
@@ -414,7 +425,6 @@ impl WeightTransport for StagedPinnedRingTransport {
                 Ok(FutureTensor::ready(Arc::new(storage), None))
             }
             StagingTransform::Repack { dst_qs_bytes, dst_meta_bytes, repack_fn } => {
-                let file_len = shard.byte_len();
                 let (aligned_off, read_len, pad) =
                     outward_align_window(span.file_offset, span.byte_len, file_len, DIRECT_IO_BLOCK_ALIGN)?;
                 let (qs, meta) = if read_len <= self.ring.slab_bytes {
@@ -453,6 +463,7 @@ impl WeightTransport for StagedPinnedRingTransport {
         byte_len: usize,
         transform: StagingTransform<'_>,
     ) -> Result<TransferTicket> {
+        validate_shard_range(shard, file_offset, byte_len)?;
         match transform {
             StagingTransform::Verbatim => {
                 self.stream_verbatim_chunked(dst, dst_off, shard, file_offset, byte_len)?;
@@ -464,6 +475,7 @@ impl WeightTransport for StagedPinnedRingTransport {
                         "stream_into_storage_async supports single-plane repack only (dst_meta_bytes == 0)".into(),
                     ));
                 }
+                validate_dst_range(dst, dst_off, dst_qs_bytes)?;
                 let mut raw = vec![0u8; byte_len];
                 shard.read_exact_at(file_offset, &mut raw)?;
                 let mut out = vec![0u8; dst_qs_bytes];
@@ -488,6 +500,29 @@ impl WeightTransport for StagedPinnedRingTransport {
 
 type RegisterProbeFn = Box<dyn Fn(usize) -> Result<()> + Send + Sync>;
 
+struct TmpfsRegGuard {
+    counters: Arc<TransportCounters>,
+    bytes: usize,
+}
+
+impl TmpfsRegGuard {
+    fn new(counters: &Arc<TransportCounters>, bytes: usize) -> Self {
+        counters.tmpfs_registered_bytes.fetch_add(bytes, Ordering::AcqRel);
+        Self { counters: Arc::clone(counters), bytes }
+    }
+}
+
+impl Drop for TmpfsRegGuard {
+    fn drop(&mut self) {
+        self.counters.tmpfs_registered_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+enum TmpfsAccess {
+    Registered(TmpfsRegGuard),
+    Downgraded(Arc<StagedPinnedRingTransport>),
+}
+
 /// Path 2 transport: `tmpfs`/`ramfs` direct DMA (`0 MiB` host staging), with clean fallback to
 /// [`StagedPinnedRingTransport`] on any registration failure unless `strict` (`TmpfsStrict`).
 pub struct TmpfsDirectDmaTransport {
@@ -495,7 +530,7 @@ pub struct TmpfsDirectDmaTransport {
     strict: bool,
     counters: Arc<TransportCounters>,
     register_probe: Option<RegisterProbeFn>,
-    downgraded: Mutex<Option<StagedPinnedRingTransport>>,
+    downgraded: Mutex<Option<Arc<StagedPinnedRingTransport>>>,
     warned: AtomicBool,
 }
 
@@ -518,18 +553,20 @@ impl TmpfsDirectDmaTransport {
         self
     }
 
-    fn ensure_registered_or_downgrade(&self, probe_bytes: usize) -> Result<bool> {
-        if self.downgraded.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            return Ok(false);
+    fn downgraded_transport(&self) -> Option<Arc<StagedPinnedRingTransport>> {
+        self.downgraded.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn ensure_registered_or_downgrade(&self, probe_bytes: usize) -> Result<TmpfsAccess> {
+        if let Some(staged) = self.downgraded_transport() {
+            return Ok(TmpfsAccess::Downgraded(staged));
         }
         let reg_bytes = probe_bytes.max(self.caps.os_page_size);
-        self.counters.tmpfs_registered_bytes.store(reg_bytes, Ordering::Release);
         let probe_res = match &self.register_probe {
             Some(f) => f(reg_bytes),
             None => Ok(()),
         };
         if let Err(err) = probe_res {
-            self.counters.tmpfs_registered_bytes.store(0, Ordering::Release);
             if self.strict {
                 return Err(Error::Unsupported(format!(
                     "weight_transport: TmpfsStrict registration failed: {err}"
@@ -541,27 +578,29 @@ impl TmpfsDirectDmaTransport {
                 );
             }
             let mut slot = self.downgraded.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.is_none() {
-                let staged = StagedPinnedRingTransport::new(self.caps.clone(), None, self.caps.cufile_gds_available)?;
-                self.counters.fallback_to_staged_count.fetch_add(1, Ordering::Relaxed);
-                *slot = Some(staged);
-            }
-            return Ok(false);
+            let staged = match slot.as_ref() {
+                Some(existing) => Arc::clone(existing),
+                None => {
+                    let staged = Arc::new(StagedPinnedRingTransport::new(
+                        self.caps.clone(),
+                        None,
+                        self.caps.cufile_gds_available,
+                    )?);
+                    self.counters.fallback_to_staged_count.fetch_add(1, Ordering::Relaxed);
+                    *slot = Some(Arc::clone(&staged));
+                    staged
+                }
+            };
+            drop(slot);
+            return Ok(TmpfsAccess::Downgraded(staged));
         }
-        Ok(true)
-    }
-}
-
-impl Drop for TmpfsDirectDmaTransport {
-    fn drop(&mut self) {
-        self.counters.tmpfs_registered_bytes.store(0, Ordering::Release);
+        Ok(TmpfsAccess::Registered(TmpfsRegGuard::new(&self.counters, reg_bytes)))
     }
 }
 
 impl WeightTransport for TmpfsDirectDmaTransport {
     fn tier(&self) -> TransportTier {
-        let guard = self.downgraded.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.as_ref() {
+        match self.downgraded_transport() {
             Some(staged) => staged.tier(),
             None => TransportTier::TmpfsDirectDma,
         }
@@ -571,8 +610,7 @@ impl WeightTransport for TmpfsDirectDmaTransport {
     }
     fn metrics(&self) -> TransportMetricsSnapshot {
         let mut snap = self.counters.snapshot();
-        let guard = self.downgraded.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(staged) = guard.as_ref() {
+        if let Some(staged) = self.downgraded_transport() {
             let s = staged.metrics();
             snap.pinned_ring_capacity_bytes = s.pinned_ring_capacity_bytes;
             snap.pinned_ring_inflight_bytes = s.pinned_ring_inflight_bytes;
@@ -593,12 +631,12 @@ impl WeightTransport for TmpfsDirectDmaTransport {
         transform: StagingTransform<'_>,
         device: TargetDevice,
     ) -> Result<FutureTensor> {
-        if !self.ensure_registered_or_downgrade(span.byte_len)? {
-            let guard = self.downgraded.lock().unwrap_or_else(|e| e.into_inner());
-            let staged = guard.as_ref().ok_or_else(|| Error::Internal("missing downgraded transport".into()))?;
-            return staged.load_tensor_async(shard, span, transform, device);
-        }
-        let res = match transform {
+        let _reg_guard = match self.ensure_registered_or_downgrade(span.byte_len)? {
+            TmpfsAccess::Downgraded(staged) => return staged.load_tensor_async(shard, span, transform, device),
+            TmpfsAccess::Registered(guard) => guard,
+        };
+        validate_shard_range(shard, span.file_offset, span.byte_len)?;
+        match transform {
             StagingTransform::Verbatim => {
                 let mut storage = Storage::alloc(span.byte_len)?;
                 if span.byte_len > 0 {
@@ -634,9 +672,7 @@ impl WeightTransport for TmpfsDirectDmaTransport {
                     .fetch_add((dst_qs_bytes + dst_meta_bytes) as u64, Ordering::Relaxed);
                 Ok(FutureTensor::ready(qs, meta))
             }
-        };
-        self.counters.tmpfs_registered_bytes.store(0, Ordering::Release);
-        res
+        }
     }
 
     fn stream_into_storage_async(
@@ -648,13 +684,16 @@ impl WeightTransport for TmpfsDirectDmaTransport {
         byte_len: usize,
         transform: StagingTransform<'_>,
     ) -> Result<TransferTicket> {
-        if !self.ensure_registered_or_downgrade(byte_len)? {
-            let guard = self.downgraded.lock().unwrap_or_else(|e| e.into_inner());
-            let staged = guard.as_ref().ok_or_else(|| Error::Internal("missing downgraded transport".into()))?;
-            return staged.stream_into_storage_async(dst, dst_off, shard, file_offset, byte_len, transform);
-        }
-        let res = match transform {
+        let _reg_guard = match self.ensure_registered_or_downgrade(byte_len)? {
+            TmpfsAccess::Downgraded(staged) => {
+                return staged.stream_into_storage_async(dst, dst_off, shard, file_offset, byte_len, transform);
+            }
+            TmpfsAccess::Registered(guard) => guard,
+        };
+        validate_shard_range(shard, file_offset, byte_len)?;
+        match transform {
             StagingTransform::Verbatim => {
+                validate_dst_range(dst, dst_off, byte_len)?;
                 if byte_len > 0 {
                     let mut tmp = vec![0u8; byte_len];
                     shard.read_exact_at(file_offset, &mut tmp)?;
@@ -669,6 +708,7 @@ impl WeightTransport for TmpfsDirectDmaTransport {
                         "stream_into_storage_async supports single-plane repack only (dst_meta_bytes == 0)".into(),
                     ));
                 }
+                validate_dst_range(dst, dst_off, dst_qs_bytes)?;
                 let mut raw = vec![0u8; byte_len];
                 shard.read_exact_at(file_offset, &mut raw)?;
                 let mut out = vec![0u8; dst_qs_bytes];
@@ -677,12 +717,13 @@ impl WeightTransport for TmpfsDirectDmaTransport {
                 self.counters.h2d_bytes_copied.fetch_add(dst_qs_bytes as u64, Ordering::Relaxed);
                 Ok(TransferTicket::ready())
             }
-        };
-        self.counters.tmpfs_registered_bytes.store(0, Ordering::Release);
-        res
+        }
     }
 
     fn read_batch_pinned(&self, ops: &[BatchReadOp<'_>]) -> Result<PinnedBatchGuard> {
+        if let Some(staged) = self.downgraded_transport() {
+            return staged.read_batch_pinned(ops);
+        }
         let buffers = read_batch_lba_sorted(ops, &self.counters)?;
         Ok(PinnedBatchGuard::new(buffers, None))
     }

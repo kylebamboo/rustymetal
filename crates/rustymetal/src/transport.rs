@@ -127,7 +127,8 @@ pub struct TransportCapabilities {
 impl TransportCapabilities {
     /// Probe the current host's OS page size, RAM, `RLIMIT_MEMLOCK`, and device limits.
     pub fn probe() -> Self {
-        let os_page_size = sys::vm_page_size().unwrap_or(PAGE_SIZE);
+        let probed_page = sys::vm_page_size();
+        let os_page_size = probed_page.unwrap_or(PAGE_SIZE);
         let host_ram_bytes = sys::physical_memory();
         let (max_buffer_length, device_vram_bytes) = match kernels::metal::Device::system_default() {
             Ok(d) => (d.max_buffer_length(), d.recommended_max_working_set_size()),
@@ -136,7 +137,7 @@ impl TransportCapabilities {
         let is_macos = cfg!(target_os = "macos");
         Self {
             unified_memory: is_macos,
-            coherent_host_map: is_macos && os_page_size == PAGE_SIZE,
+            coherent_host_map: is_macos && probed_page == Some(PAGE_SIZE),
             os_page_size,
             max_buffer_length,
             device_vram_bytes,

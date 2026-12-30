@@ -329,3 +329,13 @@ fn window_planning_parameterizes_4k_16k_and_64k_vm_page_sizes() {
     assert!(w64.iter().all(|&(off, len)| off.is_multiple_of(p64) && len.is_multiple_of(p64)));
     assert!(w64.iter().all(|&(off, len)| off + len <= p64 || off >= 4 * p64));
 }
+
+#[test]
+fn macos_non_16k_page_triggers_mapped_fallback_rule() {
+    assert!(should_fallback_mapped_page(true, 4096), "4 KiB macOS must fall back from mapped windows");
+    assert!(should_fallback_mapped_page(true, 65_536), "non-16 KiB macOS must fall back");
+    assert!(!should_fallback_mapped_page(true, PAGE_SIZE), "16 KiB Apple Silicon maps directly");
+    assert!(!should_fallback_mapped_page(false, 4096), "4 KiB Linux maps directly");
+    assert!(!should_fallback_mapped_page(false, PAGE_SIZE), "16 KiB Linux maps directly");
+    assert!(!should_fallback_mapped_page(false, 65_536), "64 KiB Grace Linux maps directly");
+}

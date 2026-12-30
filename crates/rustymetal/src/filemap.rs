@@ -212,13 +212,17 @@ impl FileImage {
         if !map_weight_files() && !lazy {
             return Self::open_unmapped(path, &mut file, max, false, &parse);
         }
-        let ro = match ReadOnlyMap::map_file(&file) {
-            Ok(ro) => ro,
-            Err(Error::InvalidArgument(m)) => return Err(format_err(path, m)),
-            Err(Error::Unsupported(_)) if lazy => {
-                return Self::open_prefix(path, &mut file, &|bytes, total| parse(bytes, total).map(|(ds, t, _, _)| (ds, t)));
+        let fallback = |file: &mut std::fs::File| -> Result<(FileImage, T)> {
+            if lazy {
+                Self::open_prefix(path, file, &|bytes, total| parse(bytes, total).map(|(ds, t, _, _)| (ds, t)))
+            } else {
+                Self::open_unmapped(path, file, max, true, &parse)
             }
-            Err(Error::Unsupported(_)) => return Self::open_unmapped(path, &mut file, max, true, &parse),
+        };
+        let ro = match ReadOnlyMap::map_file(&file) {
+            Ok(ro) if !should_fallback_mapped_page(cfg!(target_os = "macos"), ro.page_size()) => ro,
+            Ok(_) | Err(Error::Unsupported(_)) => return fallback(&mut file),
+            Err(Error::InvalidArgument(m)) => return Err(format_err(path, m)),
             Err(e) => return Err(e),
         };
         WEIGHT_FILE_MAPPINGS_CREATED.set(weight_file_mappings_created().wrapping_add(1));
@@ -227,7 +231,11 @@ impl FileImage {
         if data_start > file_len {
             return Err(past_end(path));
         }
-        Ok((finish_mapped(&file, ro, file_len, max, data_start, &spans, &barriers)?, parsed))
+        match finish_mapped(&file, ro, file_len, max, data_start, &spans, &barriers) {
+            Ok(img) => Ok((img, parsed)),
+            Err(Error::Unsupported(_)) => fallback(&mut file),
+            Err(e) => Err(e),
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -544,6 +552,8 @@ fn shared(
         skip_ranges,
     }
 }
+
+fn should_fallback_mapped_page(is_macos: bool, page_size: usize) -> bool { is_macos && page_size != PAGE_SIZE }
 
 /// Active OS VM page size for file-mapping windows (`PAGE_SIZE` on macOS Metal; runtime
 /// `sys::vm_page_size()` on Linux so 4 KiB and 64 KiB pages align cleanly).

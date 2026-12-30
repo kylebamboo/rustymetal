@@ -462,6 +462,10 @@ impl Storage {
 
     /// Copy `len` raw bytes starting at byte `offset` out of this storage.
     pub fn read_bytes(&self, offset: usize, len: usize) -> Result<Vec<u8>> {
+        let capacity = self.byte_len();
+        if !offset.checked_add(len).is_some_and(|end| end <= capacity) {
+            return Err(kernels::metal::Error::OutOfBounds { offset, len, capacity });
+        }
         self.buffer().to_vec::<u8>(offset, len)
     }
 
