@@ -217,7 +217,9 @@ fn video_apng_dynamic_zlib_and_late_frame_errors() -> Result<()> {
     let stream = b"\x78\x9c\xed\xc6\xb1\x11\x00\x20\x08\x04\x30\x57\x7d\x75\x02\xf6\x2f\x38\xb6\xa0\x48\x95\x9c\xdc\xca\xcb\x1f\x54\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\xd7\xb6\x01\xb6\x49\xe9\x11";
     let samples: Vec<_> = b"abracadabra"
         .repeat(1000)
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .flat_map(|p| [p[0], p[2], p[4]])
         .collect();
     expect_pixels(&case_one(1375, 1, 16, 6, stream), &[&samples])?;
