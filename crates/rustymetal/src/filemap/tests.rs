@@ -218,11 +218,25 @@ fn zero_tensor_unaligned_shard_stays_mapped_with_zero_windows() {
 
 #[test]
 fn finish_read_zero_clone_alignment_immutability_and_drop_order() {
-    use crate::alloc::fault::GPU_COUNTERS as SERIAL;
+    const CHILD: &str = "RMX_FILEMAP_HOSTMEM_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        check_finish_read_zero_clone_and_drop_order();
+    } else {
+        // HOSTMEM_LIVE includes allocations from every test running in this process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "filemap::tests::finish_read_zero_clone_alignment_immutability_and_drop_order"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout} {}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+fn check_finish_read_zero_clone_and_drop_order() {
     use kernels::metal::HOSTMEM_LIVE;
     use std::sync::atomic::Ordering;
 
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let file_len = PAGE_SIZE + 128;
     let payload: Vec<u8> = (0..file_len).map(|i| ((i * 29 + 7) % 251) as u8).collect();
 

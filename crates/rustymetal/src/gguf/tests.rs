@@ -270,9 +270,9 @@ fn q2k_q3k_loader_maps_or_copies_verbatim() -> Result<()> {
     use crate::gguf_write::{GgufWriter, TensorSpec};
 
     let tmp = crate::tmp_path::TmpPath::dir("rmx_gguf_q2k_q3k", "test");
-    for (fmt, ty, fmt_name, align) in [
+    for (fmt, ty, fmt_name, data_align) in [
         (GgufFormat::Q2K, GgmlType::Q2_K, "q2_k", 16),
-        (GgufFormat::Q3K, GgmlType::Q3_K, "q3_k", 4),
+        (GgufFormat::Q3K, GgmlType::Q3_K, "q3_k", 8),
     ] {
         let path = tmp.join(fmt_name);
         let names = ["first", "second"];
@@ -282,7 +282,8 @@ fn q2k_q3k_loader_maps_or_copies_verbatim() -> Result<()> {
         for &offset in scales {
             block[offset..offset + 2].copy_from_slice(&0x3400u16.to_le_bytes());
         }
-        // Align the data section but leave the natural 84/110-byte stride between tensors.
+        // FileImage needs an 8-byte-aligned data section for mmap windows. Q2_K also needs a
+        // 16-byte tensor base. Keep the natural 84/110-byte stride to misalign the second tensor.
         let write = |pad| -> Result<Vec<u8>> {
             let md = [("general.alignment".into(), Value::U32(2)), ("general.name".into(), Value::String("x".repeat(pad)))];
             let mut w = GgufWriter::new(Vec::new(), &md, specs.clone())?;
@@ -293,13 +294,14 @@ fn q2k_q3k_loader_maps_or_copies_verbatim() -> Result<()> {
         };
         let first = write(0)?;
         let start = parse_header(&first)?.data_start;
-        let bytes = write((align - start % align) % align)?;
-        assert_eq!(parse_header(&bytes)?.data_start % align, 0);
+        let bytes = write((data_align - start % data_align) % data_align)?;
+        assert_eq!(parse_header(&bytes)?.data_start % data_align, 0);
         std::fs::write(&path, bytes).map_err(|e| Error::Io(e.to_string()))?;
 
         for dev in [Device::Cpu, Device::Gpu] {
             let g = Gguf::open(&path, dev)?;
-            let window_miss = Gguf::open_with_buffer_limit(&path, dev, kernels::metal::PAGE_SIZE - 1)?;
+            // A one-byte limit cannot hold even one mapping page on any host.
+            let window_miss = Gguf::open_with_buffer_limit(&path, dev, 1)?;
             let want = GgufWeight::from_blocks(&block, fmt, &[1, 256], dev)?;
             let x = Array::from_slice(&[0.25; 256], &[1, 256], dev)?;
             for (loader, name, mapped) in [(&g, "first", true), (&g, "second", false), (&window_miss, "first", false)] {
