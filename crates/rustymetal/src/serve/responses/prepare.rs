@@ -1,5 +1,5 @@
 //! Responses render and media preparation.
-use super::super::chat::{self, EncodedChat};
+use super::super::chat::{self, EncodedChat, thinking_disabled_with_defaults};
 use super::super::media::{
     self,
     tags::{MediaTags, render_error},
@@ -13,6 +13,7 @@ use crate::grammar::{Grammar, GrammarActivation};
 pub(super) struct Prepared {
     pub(super) chat_root: Json,
     pub(super) loop_guard: Option<GuardRequest>,
+    pub(super) disable_think: bool,
     pub(super) opts: ParsedGenOpts,
     pub(super) enc: EncodedChat,
     pub(super) grammar: Option<(Grammar, GrammarActivation)>,
@@ -150,6 +151,7 @@ pub(super) fn prepare(
     Ok(Prepared {
         chat_root,
         loop_guard,
+        disable_think,
         opts,
         enc,
         grammar,

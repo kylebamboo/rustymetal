@@ -34,10 +34,21 @@ pub(super) fn sample_for_slot(
     Ok(Some(s))
 }
 
+struct PendingGpuSample {
+    slot_idx: usize,
+    token: Array,
+    masked_max: Option<Array>,
+}
+
+#[cfg(test)]
+mod trace;
+#[cfg(test)]
+pub(super) use trace::capture_gpu_presamples;
+
 /// Batch-sample non-grammar basic-params slots on GPU in a single `eval`.
 pub(super) fn pre_batch_gpu_sample(slots: &[EngineSlot]) -> Vec<Option<u32>> {
     let mut out = vec![None; slots.len()];
-    let mut pending: Vec<(usize, Array)> = Vec::new();
+    let mut pending = Vec::new();
     for (idx, slot) in slots.iter().enumerate() {
         let Some(act) = slot.active.as_ref() else { continue };
         if act.job.needs_slot_step() || act.prefill_pos < act.job.prompt_tokens.len()
@@ -63,24 +74,35 @@ pub(super) fn pre_batch_gpu_sample(slots: &[EngineSlot]) -> Vec<Option<u32>> {
         };
         let key = Key::new(act.job.seed).fold_in(s32);
         let Ok(suppressed) = suppress_thought_openers(logits, act.ban_open_ids()) else { continue };
-        if let Ok(arr) = crate::random::sample(suppressed.as_ref().unwrap_or(logits), &sp, key) {
-            pending.push((idx, arr));
+        let Ok(masked_max) = suppressed.as_ref().map(|row| row.try_max(-1)).transpose() else { continue };
+        if let Ok(token) = crate::random::sample(suppressed.as_ref().unwrap_or(logits), &sp, key) {
+            pending.push(PendingGpuSample { slot_idx: idx, token, masked_max });
         }
     }
     if pending.len() < 2 {
         return out;
     }
-    let refs: Vec<&Array> = pending.iter().map(|(_, a)| a).collect();
+    let refs: Vec<&Array> = pending.iter()
+        .flat_map(|sample| std::iter::once(&sample.token).chain(&sample.masked_max))
+        .collect();
     if crate::eval(&refs).is_err() {
         return out;
     }
-    for (idx, arr) in pending {
-        if let Ok(bits) = arr.to_bits()
+    for sample in &pending {
+        let idx = sample.slot_idx;
+        let Some(act) = &slots[idx].active else { continue };
+        if let Ok(bits) = sample.token.to_bits()
             && let Some(&tok) = bits.first()
+            && !act.ban_open_ids().contains(&tok)
+            && sample.masked_max.as_ref().is_none_or(|max| {
+                max.to_vec().is_ok_and(|v| v != [f32::NEG_INFINITY])
+            })
         {
             out[idx] = Some(tok);
         }
     }
+    #[cfg(test)]
+    trace::record(slots, &out, pending.len());
     out
 }
 

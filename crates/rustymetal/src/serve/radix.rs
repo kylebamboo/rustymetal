@@ -184,7 +184,7 @@ pub(super) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 mod mtp_step;
 mod sampling;
 #[cfg(test)]
-pub(super) use sampling::capture_sample_logits;
+pub(super) use sampling::{capture_sample_logits, capture_sample_trace};
 pub(super) use sampling::suppress_thought_openers;
 pub(super) mod namespace;
 pub(crate) use namespace::PrefixNamespace;
@@ -574,13 +574,7 @@ pub(super) fn step_slot(
         let mut batch_in = Vec::with_capacity(1 + forced_run.len());
         batch_in.push(sampled);
         for &ftok in &forced_run {
-            if act.job.params.mirostat == 2 {
-                act.sampler.mirostat_mu = reference::ops::add(
-                    act.sampler.mirostat_mu,
-                    reference::ops::mul(act.job.params.mirostat_eta, act.job.params.mirostat_tau),
-                );
-            }
-            act.mtp_stats.forced_tokens += 1;
+            act.record_forced_run_token();
             if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, ftok, Some(&sched.metrics))? {
                 flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
                 return Ok(true);

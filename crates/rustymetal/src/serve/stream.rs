@@ -220,7 +220,8 @@ impl TokenStreamDecoder {
 
     /// Consume a guard's forced close with the same splitter used to detect the open thought.
     pub(super) fn prepare_thought_close(&mut self) {
-        if let Some(tracker) = self.thought_tracker.take() {
+        if let Some(mut tracker) = self.thought_tracker.take() {
+            tracker.clear_pending_text();
             self.xml_splitter = *tracker;
         }
     }
@@ -662,3 +663,7 @@ impl TokenStreamDecoder {
         self.route(r, c)
     }
 }
+
+#[cfg(test)]
+#[path = "stream/loop_guard_tests.rs"]
+mod loop_guard_tests;

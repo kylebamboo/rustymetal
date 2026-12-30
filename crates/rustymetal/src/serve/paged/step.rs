@@ -440,16 +440,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
         match act.forced_run(st.vocab_trie.as_ref(), rem_budget) {
             Ok(forced_run) => {
                 for ftok in forced_run {
-                    if act.job.params.mirostat == 2 {
-                        act.sampler.mirostat_mu = reference::ops::add(
-                            act.sampler.mirostat_mu,
-                            reference::ops::mul(
-                                act.job.params.mirostat_eta,
-                                act.job.params.mirostat_tau,
-                            ),
-                        );
-                    }
-                    act.mtp_stats.forced_tokens += 1;
+                    act.record_forced_run_token();
                     match emit_verified_token(
                         ctx.tok,
                         &ctx.stop_ids,

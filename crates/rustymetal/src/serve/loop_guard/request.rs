@@ -71,10 +71,15 @@ fn resolve(config: &LoopGuardConfig, root: &Json, wire: Wire) -> Result<GuardReq
     validate_budget_tokens(thinking_enabled, budget).map_err(argument_message)?;
 
     let think = (wire == Wire::Ollama).then(|| root.get("think")).flatten();
-    let explicit_off = thinking_type == Some("disabled")
-        || think.and_then(Json::as_bool) == Some(false)
-        || kwargs.and_then(|k| k.get("enable_thinking")).and_then(Json::as_bool) == Some(false)
-        || root.get("enable_thinking").and_then(Json::as_bool) == Some(false);
+    let strength = kwargs.and_then(|k| k.get("reasoning_strength")).and_then(Json::as_str);
+    let strength_off = strength.map(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none"));
+    let kwargs_thinking = kwargs.and_then(|k| k.get("enable_thinking")).and_then(Json::as_bool);
+    let thinking = root.get("enable_thinking").and_then(Json::as_bool);
+    let ollama_thinking = think.and_then(Json::as_bool);
+    let explicit_off = thinking_type == Some("disabled") || strength_off == Some(true)
+        || [kwargs_thinking, thinking, ollama_thinking].contains(&Some(false));
+    let explicit_on = strength_off == Some(false)
+        || [kwargs_thinking, thinking, ollama_thinking].contains(&Some(true));
     let effort = if config.effort_elasticity {
         let candidates = [
             ("chat_template_kwargs.reasoning_effort", kwargs.and_then(|k| k.get("reasoning_effort"))),
@@ -100,8 +105,12 @@ fn resolve(config: &LoopGuardConfig, root: &Json, wire: Wire) -> Result<GuardReq
         Some(true)
     } else {
         effort.map(EffortLevel::is_disabled).or_else(|| {
-            (config.effort_elasticity && config.default_effort.is_some_and(EffortLevel::is_disabled))
-                .then_some(true)
+            if explicit_on {
+                Some(false)
+            } else {
+                (config.effort_elasticity && config.default_effort.is_some_and(EffortLevel::is_disabled))
+                    .then_some(true)
+            }
         })
     };
 
@@ -210,6 +219,8 @@ mod tests {
             (Wire::OpenAi, r#"{"effort":"OFF"}"#, EffortLevel::None),
             (Wire::OpenAi, r#"{"enable_thinking":false,"effort":"high"}"#, EffortLevel::None),
             (Wire::Ollama, r#"{"think":false,"effort":"high"}"#, EffortLevel::None),
+            (Wire::OpenAi, r#"{"chat_template_kwargs":{"reasoning_strength":"OfF"},"effort":"high"}"#, EffortLevel::None),
+            (Wire::OpenAi, r#"{"chat_template_kwargs":{"reasoning_strength":"NoNe"},"effort":"high"}"#, EffortLevel::None),
             (Wire::Anthropic, r#"{"thinking":{"type":"disabled"},"effort":"high"}"#, EffortLevel::None),
         ] {
             let guard = resolve(&config, &parse(json).unwrap(), wire).unwrap();
@@ -227,6 +238,24 @@ mod tests {
             let json = parse(r#"{"thinking":{"type":"disabled","budget_tokens":0}}"#).unwrap();
             assert_eq!(resolve(&config, &json, Wire::Anthropic).unwrap().budget_tokens, None);
         }
+        let default_off = LoopGuardConfig { default_effort: Some(EffortLevel::None), ..config.clone() };
+        for (wire, json) in [
+            (Wire::OpenAi, r#"{"enable_thinking":true}"#),
+            (Wire::OpenAi, r#"{"chat_template_kwargs":{"enable_thinking":true}}"#),
+            (Wire::OpenAi, r#"{"chat_template_kwargs":{"reasoning_strength":"high"}}"#),
+            (Wire::Ollama, r#"{"think":true}"#),
+            (Wire::Anthropic, r#"{"thinking":{"type":"enabled"}}"#),
+        ] {
+            use crate::serve::{chat::ThoughtProtocol, loop_guard::tests::build_test_tokenizer};
+            let guard = resolve(&default_off, &parse(json).unwrap(), wire).unwrap();
+            assert!(!guard.thinking_disabled(true), "{json}");
+            assert_eq!(guard.effort, None, "{json}");
+            let tok = build_test_tokenizer(&["<think>", "</think>"], &[]).unwrap();
+            let state = guard.admit(ThoughtProtocol::XmlThink { prefilled_open: false }, &tok, &[], 200).unwrap();
+            assert_eq!(state.thought_ceiling(), Some(0), "{json}");
+        }
+        let default_template = resolve(&default_off, &parse("{}").unwrap(), Wire::OpenAi).unwrap();
+        assert!(default_template.thinking_disabled(false));
         let omitted = resolve(&config, &parse("{}").unwrap(), Wire::Responses).unwrap();
         assert_eq!(omitted.effort_for_responses(), None);
         assert!(omitted.thinking_disabled(true), "the server ceiling must not override template defaults");

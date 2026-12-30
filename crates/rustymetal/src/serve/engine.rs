@@ -745,3 +745,5 @@ pub(super) fn pick_next_prefill_slot(candidates: impl IntoIterator<Item = (usize
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod loop_guard_tests;

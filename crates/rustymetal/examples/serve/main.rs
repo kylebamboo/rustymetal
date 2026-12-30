@@ -6,6 +6,7 @@ mod args;
 mod cli;
 mod paged_startup;
 mod encoder;
+pub(crate) mod tokens;
 
 use cli::{HELP, default_alias, has_modules_to_save};
 use encoder::{EncoderFlags, LoadingResponder, run_encoder_serve};
@@ -24,6 +25,10 @@ use std::time::Instant;
 #[allow(dead_code)]
 fn main() -> Result<()> {
     run_cli(std::env::args().skip(1).collect())
+}
+
+fn is_allow_routed_experts(arg: &str) -> bool {
+    arg == "--allow-routed-experts"
 }
 
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
@@ -49,7 +54,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut offload = rustymetal::offload::OffloadOptions::default();
     let mut offload_flag_seen: Option<String> = None;
     let mut extent_args = rustymetal::extent::ExtentCliArgs::default();
-    let mut only_pos = false;
     let mut draft_path: Option<String> = None;
     let mut wsp_patch: Option<String> = None;
     let mut wsp_scales = rustymetal::wsp::WspScaleArgs::default();
@@ -64,22 +68,20 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     // Keep flag names without values for router validation.
     let mut seen_flags: Vec<String> = Vec::new();
 
-    let mut args = raw_args.into_iter().peekable();
-    while let Some(a) = args.next() {
-        if !only_pos && a.starts_with('-') && a != "--" {
-            let name = a.split_once('=').map_or(a.as_str(), |(n, _)| n);
-            seen_flags.push(name.to_string());
-            if let Some(flag) = cli::serve_override_flag(name) {
-                cfg.explicit_tune_overrides.insert(flag);
-            }
+    use tokens::{Arg, Args, Values};
+    let mut args = Args::new(raw_args.into_iter());
+    while let Some(arg) = args.next_arg().unwrap_or_else(|message| { eprintln!("{message}"); usage() }) {
+        let (a, values) = match arg {
+            Arg::Positional(path) => { args::positional(&mut model_opt, path); continue; }
+            Arg::Option { name, values } => (name, values),
+        };
+        seen_flags.push(a.clone());
+        if let Some(flag) = cli::serve_override_flag(&a) {
+            cfg.explicit_tune_overrides.insert(flag);
         }
-        if !only_pos && (a == "-h" || a == "--help") {
+        if matches!(values, Values::None) && (a == "-h" || a == "--help") {
             println!("{HELP}");
             return Ok(());
-        } else if !only_pos && a == "--" {
-            only_pos = true;
-        } else if only_pos || !a.starts_with('-') {
-            args::positional(&mut model_opt, a);
         } else if a == "--cpu" {
             cpu = true;
         } else if a == "--exact" || a == "--t2" {
@@ -101,12 +103,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             rustymetal::set_map_weight_files(false);
         } else if a == "--low-mem" {
             explicit.low_mem = true;
-        } else if a == "--mtp" {
+        } else if let Values::Mtp(count) = values {
             explicit.mtp = true;
-            cfg.mtp_draft_k = Some(match args.next_if(|v| matches!(v.as_str(), "0" | "1" | "2" | "3")) {
-                Some(k) => k.parse().unwrap_or(rustymetal::qwen4::QWEN4_MTP_DEFAULT_K),
-                None => rustymetal::qwen4::QWEN4_MTP_DEFAULT_K,
-            });
+            cfg.mtp_draft_k = Some(count.and_then(|v| v.parse().ok()).unwrap_or(rustymetal::qwen4::QWEN4_MTP_DEFAULT_K));
         } else if a == "--no-mtp" {
             explicit.mtp = true;
             cfg.mtp_draft_k = Some(0);
@@ -129,12 +128,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cfg.persist.context_shift = false;
         } else if a == "--lora-init-without-apply" {
             cfg.lora_init_without_apply = true;
-        } else if a == "--control-vector-layer-range" {
-            let mut num = || args.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(|| {
-                eprintln!("--control-vector-layer-range needs two layer indices A B");
-                usage()
-            });
-            cvec_range = Some((num(), num()));
+        } else if a == "--control-vector-layer-range" && let Values::LayerRange(start, end) = values {
+            cvec_range = Some((start, end));
         } else if a == "--jinja" {
             cfg.jinja = true;
         } else if a == "--no-jinja" {
@@ -147,13 +142,14 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cfg.paged_kv = true;
         } else if a == "--allow-mmproj-mismatch" {
             allow_mmproj_mismatch = true;
-        } else if a == "--allow-routed-experts" {
+        } else if is_allow_routed_experts(&a) {
             allow_routed_experts = true;
         } else if cli::kv_bool(&a, &mut cfg, &mut tq4_protect_explicit)
             || rustymetal::extent::cli::parse_extent_bool_flag(&a, &mut extent_args)
         {
         } else {
-            let (name, val) = args::option_value(a, &mut args);
+            let name = a;
+            let Values::One(val) = values else { eprintln!("unknown flag {name}"); usage() };
             let bad = |what: &str| -> ! {
                 eprintln!("{name}: expected {what}, got {val:?}");
                 usage()
@@ -372,7 +368,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
 
     cfg.loop_guard = args::resolve_loop_guard_cli(
-        guard, cfg.embeddings_only, models_config_path.is_some(), model_opt.as_deref(), &multi_models,
+        guard, cfg.embeddings_only, models_config_path.is_some(),
+        model_opt.as_deref().filter(|_| multi_models.is_empty()),
     );
     args::check_vision_flags(vision.validate(models_config_path.is_some() || !multi_models.is_empty(), &seen_flags, &mmproj));
 

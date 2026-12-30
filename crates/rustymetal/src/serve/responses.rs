@@ -12,7 +12,6 @@ mod prepare;
 pub(super) mod store;
 
 use super::audio_parts;
-use super::chat::thinking_disabled_with_defaults;
 use super::loop_guard::{GuardRequest, GuardStatus, Wire};
 use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
 use super::radix::prefix_diag::AdmissionEvents;
@@ -322,7 +321,7 @@ pub(super) fn handle_responses(
     let loop_depth = super::loop_depth::parse(&root, sched)?;
     let mut input = audio_history::resolve_for_generation(&root, &sched.responses, sched.audio().is_some())?;
     let has_audio = !input.audio.is_empty();
-    let Prepared { chat_root, opts, mut enc, grammar, tools, ext, images, audio, loop_guard } =
+    let Prepared { chat_root, opts, mut enc, grammar, tools, ext, images, audio, loop_guard, disable_think } =
         prepare(&input.linked, &input.audio, loop_depth, sched, tok, loop_guard)?;
     let escalate_exact = audio_parts::spill_requested(&root)?;
     if escalate_exact && input.linked.previous.is_none() {
@@ -398,7 +397,6 @@ pub(super) fn handle_responses(
     let declared_tools = tools.as_ref().map_or(&[][..], |(_, tools)| tools.as_slice());
     let history = if persist && !has_audio && opts.cache_prompt && loop_depth.is_none() && prompt_len == n_prompt {
         let family = super::tools::ToolFamily::detect(tok, sched.is_qwen4);
-        let disable_think = thinking_disabled_with_defaults(&chat_root, &sched.chat_render.default_kwargs);
         store::token_history(sched, tok, &root, family, &enc, disable_think, &opts.lora)
     } else {
         None

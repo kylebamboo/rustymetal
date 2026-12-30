@@ -329,3 +329,29 @@ fn loop_guard_tool_polling_wire_contract() {
         assert_eq!(msg, Some(expected), "{path}: {body}");
     }
 }
+
+#[test]
+fn ollama_loop_guard_effort_precedence() {
+    let server = Server::start(gen_cfg(1, false, true), Device::Cpu);
+    let addr = server.handle.local_addr();
+    for (path, prompt) in [
+        ("/api/chat", r#""messages":[{"role":"user","content":"?"}]"#),
+        ("/api/generate", r#""prompt":"?""#),
+    ] {
+        let body = format!(r#"{{{prompt},"effort":"low","think":"max","stream":false,"options":{{"temperature":0,"num_predict":64}}}}"#);
+        let (head, body) = request(addr, "POST", path, &body);
+        assert!(head.starts_with("HTTP/1.1 200 "), "{path}: {head} {body}");
+        assert!(head.contains("X-RustyMetal-LoopGuard: effort_budget"), "{path}: {head} {body}");
+
+        for (effort, expected) in [
+            (r#""bogus""#, r#"unknown effort level "bogus" (expected one of: none|off|minimal|low|medium|high|max)"#),
+            ("123", r#""effort" must be a string"#),
+        ] {
+            let body = format!(r#"{{{prompt},"effort":{effort},"think":"max","stream":true}}"#);
+            let (head, body) = request(addr, "POST", path, &body);
+            assert!(head.starts_with("HTTP/1.1 400 ") && head.contains("application/json"), "{path}: {head} {body}");
+            let value = json::parse(&body).unwrap();
+            assert_eq!(value.get("error").and_then(Json::as_str), Some(expected), "{path}: {body}");
+        }
+    }
+}

@@ -7,6 +7,13 @@ use crate::tokenizer::Tokenizer;
 use crate::{Array, Error, Result};
 
 impl ActiveJob {
+    pub(in crate::serve) fn record_forced_run_token(&mut self) {
+        if !self.has_pending_close() {
+            advance_grammar_mirostat(&self.job.params, &mut self.sampler);
+        }
+        self.mtp_stats.forced_tokens += 1;
+    }
+
     /// Draw the next token or consume the next forced close with the same emission path.
     pub(in crate::serve) fn select_token(
         &mut self, tok: &Tokenizer, trie: Option<&VocabByteTrie>, logits: &Array,
@@ -32,14 +39,20 @@ impl ActiveJob {
 
 #[cfg(test)]
 thread_local! {
-    static SAMPLE_LOGITS: std::cell::RefCell<Option<Vec<Vec<u32>>>> = const { std::cell::RefCell::new(None) };
+    static SAMPLE_TRACE: std::cell::RefCell<Option<Vec<(Vec<u32>, u32)>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(in crate::serve) fn capture_sample_trace<T>(run: impl FnOnce() -> T) -> (T, Vec<(Vec<u32>, u32)>) {
+    let previous = SAMPLE_TRACE.replace(Some(Vec::new()));
+    let result = run();
+    (result, SAMPLE_TRACE.replace(previous).unwrap_or_default())
 }
 
 #[cfg(test)]
 pub(in crate::serve) fn capture_sample_logits<T>(run: impl FnOnce() -> T) -> (T, Vec<Vec<u32>>) {
-    let previous = SAMPLE_LOGITS.replace(Some(Vec::new()));
-    let result = run();
-    (result, SAMPLE_LOGITS.replace(previous).unwrap_or_default())
+    let (result, samples) = capture_sample_trace(run);
+    (result, samples.into_iter().map(|(bits, _)| bits).collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -54,12 +67,7 @@ fn sample_one(
     bans: &[u32],
 ) -> Result<u32> {
     #[cfg(test)]
-    SAMPLE_LOGITS.with_borrow_mut(|rows| -> Result<()> {
-        if let Some(rows) = rows {
-            rows.push(logits.to_bits()?);
-        }
-        Ok(())
-    })?;
+    let trace = SAMPLE_TRACE.with(|rows| rows.borrow().is_some().then(|| logits.to_bits()).transpose())?;
     #[cfg(test)]
     let observed = crate::serve::http_audio_exact::observe_logits(logits)?;
     let s32 = u32::try_from(step).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
@@ -67,6 +75,15 @@ fn sample_one(
     let biased = ext.biased(logits)?;
     let logits = biased.as_ref().unwrap_or(logits);
     let tok = sample_core(logits, params, sampler, grammar, key, ext, bans)?;
+    if bans.contains(&tok) {
+        return Err(exhausted_answer());
+    }
+    #[cfg(test)]
+    if let Some(bits) = trace {
+        SAMPLE_TRACE.with_borrow_mut(|rows| {
+            if let Some(rows) = rows { rows.push((bits, tok)); }
+        });
+    }
     #[cfg(test)]
     crate::serve::http_audio_exact::observe_sample(observed, tok);
     ext.record(tok);
@@ -101,15 +118,20 @@ fn sample_core(
         ext.capture_mask(&step);
         match step {
             HostMaskStep::Forced(only_tok) => {
-                if params.mirostat == 2 {
-                    sampler.mirostat_mu = reference::ops::add(
-                        sampler.mirostat_mu,
-                        reference::ops::mul(params.mirostat_eta, params.mirostat_tau),
-                    );
+                if !bans.is_empty() {
+                    let index = only_tok as usize;
+                    let selected = logits.try_slice(-1, index, index + 1)?.to_vec()?;
+                    if selected == [f32::NEG_INFINITY] {
+                        return Err(exhausted_answer());
+                    }
                 }
+                advance_grammar_mirostat(params, sampler);
                 return Ok(only_tok);
             }
             HostMaskStep::Sparse(pairs) => {
+                if !bans.is_empty() && pairs.iter().all(|&(_, v)| v == f32::NEG_INFINITY) {
+                    return Err(exhausted_answer());
+                }
                 if let Some(tok) = reference::sampler::sample_token_sparse(pairs, vocab, params, sampler, key.0)
                     .map_err(Error::InvalidArgument)?
                 {
@@ -117,7 +139,12 @@ fn sample_core(
                 }
                 need_dense = true;
             }
-            HostMaskStep::Masked(row) => return sample_chain_f32_in_place(row, params, sampler, key),
+            HostMaskStep::Masked(row) => {
+                if !bans.is_empty() && row.iter().all(|&v| v == f32::NEG_INFINITY) {
+                    return Err(exhausted_answer());
+                }
+                return sample_chain_f32_in_place(row, params, sampler, key);
+            }
             HostMaskStep::Dormant => {}
         }
         if need_dense {
@@ -125,9 +152,29 @@ fn sample_core(
         }
     }
     let suppressed = suppress_thought_openers(logits, bans)?;
-    let logits = suppressed.as_ref().unwrap_or(logits);
+    let logits = if let Some(row) = suppressed.as_ref() {
+        if row.try_max(-1)?.to_vec()? == [f32::NEG_INFINITY] {
+            return Err(exhausted_answer());
+        }
+        row
+    } else {
+        logits
+    };
     ext.capture_logits(logits)?;
     sample_chain(logits, params, sampler, key)
+}
+
+fn advance_grammar_mirostat(params: &SamplerChainParams, sampler: &mut SamplerState) {
+    if params.mirostat == 2 {
+        sampler.mirostat_mu = reference::ops::add(
+            sampler.mirostat_mu,
+            reference::ops::mul(params.mirostat_eta, params.mirostat_tau),
+        );
+    }
+}
+
+fn exhausted_answer() -> Error {
+    Error::InvalidArgument("no token available after suppressing thought openers".into())
 }
 
 /// Use a bit-preserving slice write so basic GPU sampling can resume after the close.
@@ -151,3 +198,6 @@ fn mask_thought_openers(row: &mut [f32], ids: &[u32]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

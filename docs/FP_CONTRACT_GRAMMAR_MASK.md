@@ -142,6 +142,13 @@ floors are 128 tokens, subject to the cutoff. Forced close is disabled for
 `max_new < 32`.
 
 A queued protocol close is forced only while the answer-start grammar is
-dormant. After the close drains, thought-open token IDs defined by that
-protocol receive a negative-infinity logit before sampling. Grammar consumes
-the first answer token with its ordinary PDA state.
+dormant. Protocol close tokens leave Mirostat v2 `mu` unchanged, both when
+drained one at a time and when emitted in a forced run. They still enter
+sampler history as committed tokens. Grammar singleton tokens continue to
+update `mu` with `add(mu, mul(eta, tau))` in the reference operation order.
+
+After the close drains, thought-open token IDs defined by that protocol
+receive a negative-infinity logit before sampling. Permissible logits retain
+their exact bits. CPU sampling and GPU presampling validate the selected ID
+before recording or emission. An exhausted row fails the slot with a sampling
+error. Grammar consumes the first answer token with its ordinary PDA state.

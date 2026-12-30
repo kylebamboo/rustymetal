@@ -30,6 +30,7 @@ impl RouterShutdownHandle {
 pub fn serve_router_blocking(cfg: RouterConfig, models: Vec<ModelEntryConfig>) -> Result<()> {
     router::check_unique_aliases(&models)?;
     cfg.validate()?;
+    models.iter().try_for_each(ModelEntryConfig::validate_loop_guard_startup)?;
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|e| Error::Io(format!("bind {bind_addr}: {e}")))?;
@@ -54,6 +55,7 @@ pub fn serve_router_with_listener(
 ) -> Result<(RouterShutdownHandle, Result<()>)> {
     router::check_unique_aliases(&models)?;
     cfg.validate()?;
+    models.iter().try_for_each(ModelEntryConfig::validate_loop_guard_startup)?;
     let router = Router::new(cfg, models);
     let mut initial = Vec::new();
     let mut used = 0u64;

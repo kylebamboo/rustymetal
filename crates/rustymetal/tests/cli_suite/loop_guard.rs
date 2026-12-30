@@ -95,6 +95,10 @@ fn cli_matrix_serve_loop_guard_router() {
         }
     }
     let fixture = encoder_fixture();
+    let encoder = format!("encoder={}", fixture.display());
+    let base = format!("base={MISSING}");
+    let (status, stdout, stderr) = run_code(&["serve", "-m", &base, "--loop-guard", &encoder]);
+    assert_eq!((status, stdout.as_str(), stderr.trim()), (Some(2), "", ENCODER));
     std::fs::write(&file, format!(r#"{{"models":[{{"path":{},"loop_guard":true}}]}}"#,
         rustymetal::json::json_quote(fixture.to_str().unwrap()))).unwrap();
     refuses(&["serve", "--models-config", path], &format!("models[0]: {ENCODER}"));
@@ -149,6 +153,25 @@ fn cli_matrix_daemon_loop_guard_passthrough() {
             argv.extend_from_slice(args);
             refuses(&argv, diagnostic);
         }
+    }
+    for args in [
+        &["--chat-template", "--loop-guard", "--effort-elasticity"][..],
+        &["--chat-template=--loop-guard", "--effort-elasticity"][..],
+        &["--chat-template", "--", "--effort-elasticity"][..],
+    ] {
+        let mut argv = vec!["daemon", "restart", MISSING, "--dry-run", "--"];
+        argv.extend_from_slice(args);
+        let (status, plan, err) = run_code(&argv);
+        assert_eq!((status, plan.as_str(), err.trim()), (Some(2), "", "--effort-elasticity requires --loop-guard"));
+    }
+    for args in [
+        &["--chat-template", "--embedding", "--loop-guard"][..],
+        &["--chat-template=--embedding", "--loop-guard", "--"][..],
+    ] {
+        let mut argv = vec!["daemon", "restart", MISSING, "--dry-run", "--"];
+        argv.extend_from_slice(args);
+        let (status, _, err) = run_code(&argv);
+        assert_eq!(status, Some(0), "{err}");
     }
     let dir = encoder_fixture();
     refuses(&["daemon", "start", dir.to_str().unwrap(), "--dry-run", "--", "--loop-guard"], ENCODER);

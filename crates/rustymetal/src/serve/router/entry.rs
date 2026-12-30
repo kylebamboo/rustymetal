@@ -45,6 +45,16 @@ pub struct ModelEntryConfig {
 }
 
 impl ModelEntryConfig {
+    /// Validate decoder-only loop guard against the normalized model path.
+    #[doc(hidden)]
+    pub fn validate_loop_guard_startup(&self) -> crate::Result<()> {
+        if self.serve.loop_guard.is_some() && let Some(path) = self.path.as_deref() {
+            super::super::loop_guard::check_encoder_path(path)
+                .map_err(|msg| crate::Error::InvalidArgument(msg.into()))?;
+        }
+        Ok(())
+    }
+
     pub fn from_serve(alias: impl Into<String>, path: Option<PathBuf>, mut serve: ServeConfig) -> Self {
         let alias = alias.into();
         serve.alias = alias.clone();

@@ -519,6 +519,12 @@ pub(super) fn validate_sidecar_flags(cfg: &mut rustymetal::serve::ServeConfig, h
 
 pub(super) fn run_router(cfg: rustymetal::serve::RouterConfig, models: Vec<rustymetal::serve::ModelEntryConfig>) -> rustymetal::Result<()> {
     for model in &models {
+        if let Err(rustymetal::Error::InvalidArgument(message)) = model.validate_loop_guard_startup() {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    }
+    for model in &models {
         for res in [
             model.validate_draft_startup(),
             model.validate_loop_passes_startup(),

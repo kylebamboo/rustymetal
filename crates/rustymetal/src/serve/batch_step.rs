@@ -99,13 +99,7 @@ fn run_decode_chunk(
                 let Some(act) = slot.active.as_mut() else { continue };
                 let prompt_len = act.job.prompt_tokens.len();
                 for &ftok in &item.forced_run {
-                    if act.job.params.mirostat == 2 {
-                        act.sampler.mirostat_mu = reference::ops::add(
-                            act.sampler.mirostat_mu,
-                            reference::ops::mul(act.job.params.mirostat_eta, act.job.params.mirostat_tau),
-                        );
-                    }
-                    act.mtp_stats.forced_tokens += 1;
+                    act.record_forced_run_token();
                     if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, ftok, Some(&sched.metrics))? {
                         finished = true;
                         break;

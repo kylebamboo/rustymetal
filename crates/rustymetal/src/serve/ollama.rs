@@ -5,7 +5,7 @@ use super::chat::{
     ChatMessage, ThoughtProtocol, json_quote, thinking_disabled_with_defaults,
 };
 use super::embed::EmbedJob;
-use super::loop_guard::{GuardRequest, GuardStatus, Wire};
+use super::loop_guard::{GuardRequest, GuardStatus};
 use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
 use super::http::{HttpRequest, begin_ndjson_with_guard, write_json, write_json_with_headers, write_ndjson_line};
 use super::params::{ParsedGenOpts, parse_gen_opts};
@@ -18,7 +18,7 @@ use crate::embed::EmbedOptions;
 use crate::grammar::{
     GrammarActivation, cached_compile_json_object_grammar, cached_compile_json_schema,
 };
-use crate::json::{self, Json};
+use crate::json::Json;
 use crate::tokenizer::Tokenizer;
 use std::fmt::Write as _;
 use std::net::TcpStream;
@@ -38,21 +38,9 @@ pub fn write_ollama_error(stream: &mut TcpStream, code: u16, msg: &str) {
     let _ = write_json(stream, code, &body);
 }
 
-pub(crate) fn parse_body(req: &HttpRequest) -> std::result::Result<Json, (u16, String)> {
-    let text = std::str::from_utf8(&req.body)
-        .map_err(|_| (400u16, "request body is not valid UTF-8".to_string()))?;
-    let mut root = json::parse(text).map_err(|e| (400u16, format!("invalid JSON: {e:?}")))?;
-    // `think` is a boolean or an effort level (`"low"` / `"medium"` / `"high"` / `"max"`): a level is the request's `reasoning_effort`.
-    let level = root.get("think").and_then(Json::as_str).map(str::to_ascii_lowercase).filter(|l| THINK_LEVELS.contains(&l.as_str()));
-    if let (Some(level), Json::Object(entries)) = (level, &mut root)
-        && !entries.iter().any(|(k, _)| k == "reasoning_effort")
-    {
-        entries.push(("reasoning_effort".into(), Json::String(level)));
-    }
-    Ok(root)
-}
-
-const THINK_LEVELS: [&str; 4] = ["low", "medium", "high", "max"];
+mod request;
+use request::{THINK_LEVELS, parse_body};
+pub(crate) use request::parse_generation_body;
 
 /// The Ollama server version reported as `version` (what Ollama clients compare against); fixed, not the crate version.
 /// It was `0.3.1` when this shim shipped and is deliberately not bumped with releases (`docs/RELEASING.md`); the shim
@@ -234,8 +222,7 @@ pub fn handle_chat(
     sched: &Arc<SharedScheduler>,
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, String)> {
-    let root = parse_body(req)?;
-    let loop_guard = GuardRequest::resolve(sched.loop_guard(), &root, Wire::Ollama).map_err(|(code, _, message)| (code, message))?;
+    let (root, loop_guard) = parse_generation_body(req, sched.loop_guard())?;
     let loop_depth = super::loop_depth::parse_ollama(&root, sched)?;
     let (opts, disable_think) = parse_ollama_opts(&root, sched, true, loop_guard.as_ref())?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
@@ -332,8 +319,7 @@ pub fn handle_generate(
     sched: &Arc<SharedScheduler>,
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, String)> {
-    let root = parse_body(req)?;
-    let loop_guard = GuardRequest::resolve(sched.loop_guard(), &root, Wire::Ollama).map_err(|(code, _, message)| (code, message))?;
+    let (root, loop_guard) = parse_generation_body(req, sched.loop_guard())?;
     let loop_depth = super::loop_depth::parse_ollama(&root, sched)?;
     let (opts, disable_think) = parse_ollama_opts(&root, sched, false, loop_guard.as_ref())?;
     let prompt_str = root

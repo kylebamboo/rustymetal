@@ -76,20 +76,6 @@ pub(super) fn positional(model: &mut Option<String>, arg: String) {
     *model = Some(arg);
 }
 
-pub(super) fn option_value(
-    arg: String,
-    args: &mut impl Iterator<Item = String>,
-) -> (String, String) {
-    if let Some((name, value)) = arg.split_once('=') {
-        return (name.into(), value.into());
-    }
-    let Some(value) = args.next() else {
-        eprintln!("{arg} needs a value");
-        usage();
-    };
-    (arg, value)
-}
-
 /// Check a requested all-resident NemoChonk configuration before mapping weights.
 pub(super) fn precheck_resident_nemochonk(
     path: &std::path::Path,
@@ -498,9 +484,8 @@ mod tests;
 
 pub(super) fn resolve_loop_guard_cli(
     flags: rustymetal::serve::loop_guard::LoopGuardFlags, embeddings: bool, router_file: bool,
-    single_model: Option<&str>, multi_models: &[String],
+    single_model: Option<&str>,
 ) -> Option<rustymetal::serve::loop_guard::LoopGuardConfig> {
-    use rustymetal::serve::loop_guard::ENCODER_REFUSAL;
     use std::path::Path;
     let refuse = |message: &str| -> ! {
         eprintln!("{message}");
@@ -510,14 +495,8 @@ pub(super) fn resolve_loop_guard_cli(
         return None;
     }
     let guard = flags.resolve(embeddings).unwrap_or_else(|message| refuse(&message));
-    if guard.is_some()
-        && (single_model.is_some_and(|path| rustymetal::encoder::is_encoder_path(Path::new(path)))
-            || multi_models.iter().any(|spec| {
-                let (_, path, _) = rustymetal::serve::parse_model_spec(spec);
-                rustymetal::encoder::is_encoder_path(Path::new(&path))
-            }))
-    {
-        refuse(ENCODER_REFUSAL);
+    if guard.is_some() && let Some(path) = single_model {
+        rustymetal::serve::loop_guard::check_encoder_path(Path::new(path)).unwrap_or_else(|message| refuse(message));
     }
     guard
 }

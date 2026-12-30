@@ -593,7 +593,7 @@ mod tests {
             headers: std::collections::HashMap::new(),
             body: br#"{"model":"nemochonk","think":"max","messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
         };
-        let parsed = crate::serve::ollama::parse_body(&req).map_err(|(_, m)| Error::Format(m))?;
+        let (parsed, _) = crate::serve::ollama::parse_generation_body(&req, None).map_err(|(_, m)| Error::Format(m))?;
         assert_eq!(parsed.get("reasoning_effort").and_then(|v| v.as_str()), Some("max"));
         Ok(())
     }

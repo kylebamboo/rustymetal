@@ -224,6 +224,10 @@ pub struct ThinkSplitter {
 const CALL_CLOSE: &str = "</tool_call>";
 
 impl ThinkSplitter {
+    pub(super) fn clear_pending_text(&mut self) {
+        self.buf.clear();
+    }
+
     pub fn new(enabled: bool, prefilled_think_open: bool) -> Self {
         let phase = if !enabled {
             ThinkPhase::InContent
