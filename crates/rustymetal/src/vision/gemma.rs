@@ -3,88 +3,86 @@
 //! q / k norms, a weightless v norm, 2-D NeoX RoPE (columns rotate the first half of each head,
 //! rows the second, θ = 100) and unscaled attention, then the 3x3 average-pool embedder.
 
-use super::weights::{has, linear, tensor_f32};
+use super::weights::{LinearShape, ProjectorWeights, TensorShape};
 use super::VisionConfig;
-use crate::gguf::Gguf;
 use crate::nn::Linear;
 use crate::{Array, AttnMask, BinaryOp, Device, Dtype, Error, ExecMode, MatmulImpl, Result};
 
-struct Layer {
-    ln1: Array,
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    q_norm: Array,
-    k_norm: Array,
-    o: Linear,
-    attn_post: Array,
-    ln2: Array,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
-    ffn_post: Array,
+struct Layer<T = Array, L = Linear> {
+    ln1: T,
+    q: L,
+    k: L,
+    v: L,
+    q_norm: T,
+    k_norm: T,
+    o: L,
+    attn_post: T,
+    ln2: T,
+    gate: L,
+    up: L,
+    down: L,
+    ffn_post: T,
 }
 
-pub(super) struct GemmaVit {
+pub(super) struct GemmaVit<T = Array, L = Linear> {
     /// `[n_embd, 3 * p * p]` F32
-    patch: Array,
+    patch: T,
     /// `[2, rows, n_embd]` position rows: index 0 by column, 1 by row
-    pos: Array,
-    layers: Vec<Layer>,
-    std_bias: Option<Array>,
-    std_scale: Option<Array>,
-    proj: Linear,
-    ones_e: Array,
-    ones_d: Array,
+    pos: T,
+    layers: Vec<Layer<T, L>>,
+    std_bias: Option<T>,
+    std_scale: Option<T>,
+    proj: L,
+    ones_e: T,
+    ones_d: T,
 }
 
 const ROPE_THETA: f64 = 100.0;
 
-impl GemmaVit {
-    pub(super) fn load(g: &Gguf, c: &VisionConfig) -> Result<GemmaVit> {
+impl<T: TensorShape, L: LinearShape> GemmaVit<T, L> {
+    pub(super) fn load(g: &impl ProjectorWeights<Tensor = T, Linear = L>, c: &VisionConfig, dev: Device) -> Result<Self> {
         let (p, e, d) = (c.patch_size, c.n_embd, c.head_dim());
-        let patch = tensor_f32(g, "v.patch_embd.weight")?;
+        let patch = g.tensor_f32("v.patch_embd.weight")?;
         if patch.shape() != [e, 3, p, p] {
             return Err(Error::Format(format!("mmproj: v.patch_embd.weight has shape {:?}", patch.shape())));
         }
-        let patch = patch.try_reshape(&[e, 3 * p * p])?;
-        let pos = tensor_f32(g, "v.position_embd.weight")?;
+        let patch = patch.reshape(&[e, 3 * p * p])?;
+        let pos = g.tensor_f32("v.position_embd.weight")?;
         if pos.ndim() != 3 || pos.shape()[0] != 2 || pos.shape()[2] != e {
             return Err(Error::Format(format!("mmproj: gemma4v position table {:?} is not [2, rows, {e}]", pos.shape())));
         }
         if d % 4 != 0 {
             return Err(Error::Format("mmproj: gemma4v head dim must be a multiple of 4".into()));
         }
-        if g.tensors().iter().any(|t| t.name.ends_with(".input_max") || t.name.ends_with(".output_max")) {
+        if g.header().tensors.iter().any(|t| t.name.ends_with(".input_max") || t.name.ends_with(".output_max")) {
             return Err(Error::Unsupported("gemma4v clamped linears (input_max / output_max) are not supported".into()));
         }
-        let w = |n: &str| tensor_f32(g, n);
+        let w = |n: &str| g.tensor_f32(n);
         let mut layers = Vec::with_capacity(c.n_layer);
         for i in 0..c.n_layer {
             let b = format!("v.blk.{i}");
             layers.push(Layer {
                 ln1: w(&format!("{b}.ln1.weight"))?,
-                q: linear(g, &format!("{b}.attn_q"), false)?,
-                k: linear(g, &format!("{b}.attn_k"), false)?,
-                v: linear(g, &format!("{b}.attn_v"), false)?,
+                q: g.linear(&format!("{b}.attn_q"), false)?,
+                k: g.linear(&format!("{b}.attn_k"), false)?,
+                v: g.linear(&format!("{b}.attn_v"), false)?,
                 q_norm: w(&format!("{b}.attn_q_norm.weight"))?,
                 k_norm: w(&format!("{b}.attn_k_norm.weight"))?,
-                o: linear(g, &format!("{b}.attn_out"), false)?,
+                o: g.linear(&format!("{b}.attn_out"), false)?,
                 attn_post: w(&format!("{b}.attn_post_norm.weight"))?,
                 ln2: w(&format!("{b}.ln2.weight"))?,
-                gate: linear(g, &format!("{b}.ffn_gate"), false)?,
-                up: linear(g, &format!("{b}.ffn_up"), false)?,
-                down: linear(g, &format!("{b}.ffn_down"), false)?,
+                gate: g.linear(&format!("{b}.ffn_gate"), false)?,
+                up: g.linear(&format!("{b}.ffn_up"), false)?,
+                down: g.linear(&format!("{b}.ffn_down"), false)?,
                 ffn_post: w(&format!("{b}.ffn_post_norm.weight"))?,
             });
         }
-        let opt = |n: &str| if has(g, n) { tensor_f32(g, n).map(Some) } else { Ok(None) };
-        let proj = linear(g, "mm.input_projection", false)?;
+        let opt = |n: &str| if g.has(n) { g.tensor_f32(n).map(Some) } else { Ok(None) };
+        let proj = g.linear("mm.input_projection", false)?;
         if proj.in_features() != e || proj.out_features() != c.projection_dim {
             return Err(Error::Format("mmproj: input projection does not match n_embd / projection_dim".into()));
         }
-        let dev = patch.device();
-        let ones = |n: usize| Array::from_slice(&vec![1.0f32; n], &[n], dev);
+        let ones = |n: usize| g.generated(&[n], || Array::from_slice(&vec![1.0f32; n], &[n], dev));
         Ok(GemmaVit {
             patch,
             pos,
@@ -97,6 +95,9 @@ impl GemmaVit {
         })
     }
 
+}
+
+impl GemmaVit {
     /// `planar`: `[3, h, w]` of `u8 / 255`. Returns F32 `[(w/48) * (h/48), projection_dim]`.
     pub(super) fn forward(&self, c: &VisionConfig, planar: &[f32], w: usize, h: usize, dev: Device, exec: ExecMode) -> Result<Array> {
         let (p, e, nh, d, k) = (c.patch_size, c.n_embd, c.n_head, c.head_dim(), c.n_merge);

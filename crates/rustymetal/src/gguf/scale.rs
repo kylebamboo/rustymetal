@@ -11,11 +11,15 @@ fn base(weight: &str) -> Option<&str> {
     weight.strip_suffix(".weight")
 }
 
+pub(crate) fn nvfp4_scale_base(name: &str) -> Option<&str> {
+    name.strip_suffix(".input_scale").or_else(|| name.strip_suffix(".scale"))
+}
+
 impl Gguf {
     /// Whether `name` is the `.scale` / `.input_scale` tensor of an NVFP4 weight present in the file (a loader
     /// that consumes the weight's scale through [`Gguf::tensor_scale`] skips it).
     pub(crate) fn is_nvfp4_scale_of(&self, name: &str) -> bool {
-        let Some(b) = name.strip_suffix(".input_scale").or_else(|| name.strip_suffix(".scale")) else { return false };
+        let Some(b) = nvfp4_scale_base(name) else { return false };
         self.info(&format!("{b}.weight")).is_some_and(|t| t.ty == GgmlType::NVFP4)
     }
 

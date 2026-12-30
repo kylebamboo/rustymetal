@@ -13,10 +13,10 @@
 
 use super::mel::{self, N_MELS};
 use super::wav::MAX_AUDIO_TOKENS_PER_CLIP;
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, Header};
 use crate::nn::Linear;
 use crate::nn::activations::{GeluVariant, apply_gelu_variant, bidirectional_attention_unbiased};
-use crate::vision::weights::{has, linear, linear_opt_bias, tensor, tensor_f32};
+use crate::vision::weights::{HeaderWeights, LinearShape, ProjectorWeights, TensorShape};
 use crate::{Array, AttnMask, BinaryOp, Device, Dtype, Error, ExecMode, MatmulImpl, Result};
 
 /// Hyper-parameters read from `clip.audio.*` metadata keys.
@@ -40,40 +40,40 @@ impl AudioConfig {
     }
 }
 
-struct WhisperLayer {
-    ln1: (Array, Array),
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    o: Linear,
-    ln2: (Array, Array),
-    up: Linear,
-    down: Linear,
+struct WhisperLayer<T = Array, L = Linear> {
+    ln1: (T, T),
+    q: L,
+    k: L,
+    v: L,
+    o: L,
+    ln2: (T, T),
+    up: L,
+    down: L,
 }
 
-enum AudioProjector {
-    Mlp(Linear, Linear),
-    Single(Linear),
+enum AudioProjector<L = Linear> {
+    Mlp(L, L),
+    Single(L),
 }
 
-pub(super) struct WhisperAudio {
-    conv1: Linear,
-    conv2: Linear,
-    pos_embd: Array,
+pub(super) struct WhisperAudio<T = Array, L = Linear> {
+    conv1: L,
+    conv2: L,
+    pos_embd: T,
     gelu: GeluVariant,
-    layers: Vec<WhisperLayer>,
-    post_ln: (Array, Array),
-    proj: AudioProjector,
+    layers: Vec<WhisperLayer<T, L>>,
+    post_ln: (T, T),
+    proj: AudioProjector<L>,
 }
 
-fn md_usize(g: &Gguf, key: &str) -> Result<usize> {
+fn md_usize(g: &Header, key: &str) -> Result<usize> {
     g.get(key)
         .and_then(|v| v.as_u64())
         .and_then(|v| usize::try_from(v).ok())
         .ok_or_else(|| Error::Format(format!("mmproj: missing or non-integer {key}")))
 }
 
-fn md_opt_usize(g: &Gguf, key: &str) -> Result<Option<usize>> {
+fn md_opt_usize(g: &Header, key: &str) -> Result<Option<usize>> {
     match g.get(key) {
         None => Ok(None),
         Some(v) => v
@@ -86,6 +86,10 @@ fn md_opt_usize(g: &Gguf, key: &str) -> Result<Option<usize>> {
 
 /// Read and validate `clip.audio.*` hyper-parameters from an opened `mmproj` GGUF.
 pub fn read_audio_config(g: &Gguf) -> Result<AudioConfig> {
+    read_audio_header(g.header())
+}
+
+pub(super) fn read_audio_header(g: &Header) -> Result<AudioConfig> {
     if g.get("prism.hadamard.version").is_some() {
         return Err(Error::Unsupported(
             "GGUF file with Hadamard-folded weights (prism.hadamard.*): the input rotation is not implemented".into(),
@@ -168,7 +172,7 @@ pub fn read_audio_config(g: &Gguf) -> Result<AudioConfig> {
 
 /// Load a dense 3-D `Conv1d` weight `{name}.weight` (`F32`/`F16`/`BF16`, shape `[c_out, c_in, 3]`)
 /// and transpose once at load time into tap-major `[c_out, 3 * c_in]` (`[tap0, tap1, tap2]`).
-fn load_conv1d_linear(g: &Gguf, name: &str, c_out: usize, c_in: usize) -> Result<Linear> {
+fn load_conv1d_linear<W: ProjectorWeights>(g: &W, name: &str, c_out: usize, c_in: usize) -> Result<W::Linear> {
     let wname = format!("{name}.weight");
     let info = g
         .info(&wname)
@@ -185,15 +189,13 @@ fn load_conv1d_linear(g: &Gguf, name: &str, c_out: usize, c_in: usize) -> Result
             "mmproj: {wname} has shape {shape:?}, expected [{c_out}, {c_in}, 3]"
         )));
     }
-    let w_raw = tensor(g, &wname)?;
-    // Transpose [C_out, C_in, 3] -> [C_out, 3, C_in] -> contiguous [C_out, 3 * C_in] (tap-major).
-    let w_flat = w_raw
-        .try_transpose(&[0, 2, 1])?
-        .try_contiguous()?
-        .try_reshape(&[c_out, 3 * c_in])?;
-    w_flat.eval()?;
-    let bias = Some(tensor_f32(g, &format!("{name}.bias"))?);
-    Ok(Linear::Dense { w: w_flat, bias })
+    let w_flat = g.transform(g.tensor(&wname)?, &[c_out, 3 * c_in], |w_raw| {
+        let w_flat = w_raw.try_transpose(&[0, 2, 1])?.try_contiguous()?.try_reshape(&[c_out, 3 * c_in])?;
+        w_flat.eval()?;
+        Ok(w_flat)
+    })?;
+    let bias = Some(g.tensor_f32(&format!("{name}.bias"))?);
+    Ok(g.dense(w_flat, bias))
 }
 
 /// Host T0 Whisper sinusoidal positional embedding table `[max_pos, n_embd]` (zero libm / FMA).
@@ -283,16 +285,16 @@ pub fn avg_pool1d_k2_s2(x: &Array) -> Result<Array> {
     sum.try_binary(&Array::scalar(0.5, x.device())?, BinaryOp::Mul)
 }
 
-impl WhisperAudio {
-    pub(super) fn load(g: &Gguf, c: &AudioConfig) -> Result<WhisperAudio> {
-        let use_silu = g.get("clip.use_silu").and_then(|v| v.as_bool()) == Some(true);
+impl<T: TensorShape, L: LinearShape> WhisperAudio<T, L> {
+    pub(super) fn load(g: &impl ProjectorWeights<Tensor = T, Linear = L>, c: &AudioConfig, dev: Device) -> Result<Self> {
+        let use_silu = g.header().get("clip.use_silu").and_then(|v| v.as_bool()) == Some(true);
         if use_silu {
             return Err(Error::Unsupported(
                 "mmproj: clip.use_silu=true is not supported for qwen2.5o".into(),
             ));
         }
-        let use_gelu = g.get("clip.use_gelu").and_then(|v| v.as_bool());
-        let use_gelu_erf = g.get("clip.use_gelu_erf").and_then(|v| v.as_bool()) == Some(true);
+        let use_gelu = g.header().get("clip.use_gelu").and_then(|v| v.as_bool());
+        let use_gelu_erf = g.header().get("clip.use_gelu_erf").and_then(|v| v.as_bool()) == Some(true);
         let gelu = if use_gelu_erf {
             GeluVariant::Erf
         } else if use_gelu == Some(false) {
@@ -306,8 +308,8 @@ impl WhisperAudio {
         let conv1 = load_conv1d_linear(g, "a.conv1d.0", c.n_embd, c.num_mel_bins)?;
         let conv2 = load_conv1d_linear(g, "a.conv1d.1", c.n_embd, c.n_embd)?;
 
-        let pos_embd = if has(g, "a.position_embd.weight") {
-            let p = tensor_f32(g, "a.position_embd.weight")?;
+        let pos_embd = if g.has("a.position_embd.weight") {
+            let p = g.tensor_f32("a.position_embd.weight")?;
             if p.ndim() != 2 || p.shape()[0] == 0 || p.shape()[1] != c.n_embd {
                 return Err(Error::Format(format!(
                     "mmproj: a.position_embd.weight has shape {:?}, expected [>=1, {}]",
@@ -317,24 +319,24 @@ impl WhisperAudio {
             }
             p
         } else {
-            sinusoidal_pos_table(MAX_AUDIO_TOKENS_PER_CLIP, c.n_embd, g.device())?
+            g.generated(&[MAX_AUDIO_TOKENS_PER_CLIP, c.n_embd], || sinusoidal_pos_table(MAX_AUDIO_TOKENS_PER_CLIP, c.n_embd, dev))?
         };
 
-        let ln = |n: &str| -> Result<(Array, Array)> {
-            Ok((tensor_f32(g, &format!("{n}.weight"))?, tensor_f32(g, &format!("{n}.bias"))?))
+        let ln = |n: &str| -> Result<(T, T)> {
+            Ok((g.tensor_f32(&format!("{n}.weight"))?, g.tensor_f32(&format!("{n}.bias"))?))
         };
         let mut layers = Vec::with_capacity(c.n_layer);
         for i in 0..c.n_layer {
             let b = format!("a.blk.{i}");
             let layer = WhisperLayer {
                 ln1: ln(&format!("{b}.ln1"))?,
-                q: linear(g, &format!("{b}.attn_q"), true)?,
-                k: linear_opt_bias(g, &format!("{b}.attn_k"))?,
-                v: linear(g, &format!("{b}.attn_v"), true)?,
-                o: linear(g, &format!("{b}.attn_out"), true)?,
+                q: g.linear(&format!("{b}.attn_q"), true)?,
+                k: g.linear_opt_bias(&format!("{b}.attn_k"))?,
+                v: g.linear(&format!("{b}.attn_v"), true)?,
+                o: g.linear(&format!("{b}.attn_out"), true)?,
                 ln2: ln(&format!("{b}.ln2"))?,
-                up: linear(g, &format!("{b}.ffn_up"), true)?,
-                down: linear(g, &format!("{b}.ffn_down"), true)?,
+                up: g.linear(&format!("{b}.ffn_up"), true)?,
+                down: g.linear(&format!("{b}.ffn_down"), true)?,
             };
             if layer.q.in_features() != c.n_embd
                 || layer.q.out_features() != c.n_embd
@@ -352,22 +354,22 @@ impl WhisperAudio {
             layers.push(layer);
         }
         let post_ln = ln("a.post_ln")?;
-        let proj = if has(g, "mm.a.mlp.0.weight") && has(g, "mm.a.mlp.2.weight") {
-            let p0 = linear_opt_bias(g, "mm.a.mlp.0")?;
-            let p2 = linear_opt_bias(g, "mm.a.mlp.2")?;
+        let proj = if g.has("mm.a.mlp.0.weight") && g.has("mm.a.mlp.2.weight") {
+            let p0 = g.linear_opt_bias("mm.a.mlp.0")?;
+            let p2 = g.linear_opt_bias("mm.a.mlp.2")?;
             check_mlp_proj(&p0, &p2, c)?;
             AudioProjector::Mlp(p0, p2)
-        } else if has(g, "mm.a.0.weight") && has(g, "mm.a.2.weight") {
-            let p0 = linear_opt_bias(g, "mm.a.0")?;
-            let p2 = linear_opt_bias(g, "mm.a.2")?;
+        } else if g.has("mm.a.0.weight") && g.has("mm.a.2.weight") {
+            let p0 = g.linear_opt_bias("mm.a.0")?;
+            let p2 = g.linear_opt_bias("mm.a.2")?;
             check_mlp_proj(&p0, &p2, c)?;
             AudioProjector::Mlp(p0, p2)
-        } else if has(g, "mm.a.0.weight") {
-            let p0 = linear_opt_bias(g, "mm.a.0")?;
+        } else if g.has("mm.a.0.weight") {
+            let p0 = g.linear_opt_bias("mm.a.0")?;
             check_single_proj(&p0, c)?;
             AudioProjector::Single(p0)
-        } else if has(g, "a.proj.weight") {
-            let p0 = linear_opt_bias(g, "a.proj")?;
+        } else if g.has("a.proj.weight") {
+            let p0 = g.linear_opt_bias("a.proj")?;
             check_single_proj(&p0, c)?;
             AudioProjector::Single(p0)
         } else {
@@ -378,18 +380,31 @@ impl WhisperAudio {
         Ok(WhisperAudio { conv1, conv2, pos_embd, gelu, layers, post_ln, proj })
     }
 
+}
+
+pub(super) fn read_position_rows(header: &Header, config: &AudioConfig) -> Result<usize> {
+    let encoder = WhisperAudio::load(&HeaderWeights::new(header), config, Device::Cpu)?;
+    Ok(encoder.pos_embd.shape()[0])
+}
+
+pub(super) fn plan_mel_frames(stack_factor: usize, max_pos: usize, t_in: usize) -> Result<usize> {
+    let n_tokens = super::wav::audio_tokens_for_mel_frames(t_in, stack_factor)?;
+    let t_out = t_in.div_ceil(2);
+    if t_out > max_pos {
+        return Err(Error::InvalidArgument(format!(
+            "audio sequence length {t_out} exceeds position table length {max_pos}"
+        )));
+    }
+    Ok(n_tokens)
+}
+
+impl WhisperAudio {
+    pub(super) fn position_rows(&self) -> usize { self.pos_embd.shape()[0] }
+
     /// Validate mel frame count against the `<= 1500` output-token cap, `AvgPool1d` minimum length,
     /// and positional embedding table rows BEFORE allocating any Conv1 buffers.
     pub(super) fn plan_mel_frames(&self, c: &AudioConfig, t_in: usize) -> Result<usize> {
-        let n_tokens = super::wav::audio_tokens_for_mel_frames(t_in, c.stack_factor)?;
-        let t_out = t_in.div_ceil(2);
-        let max_pos = self.pos_embd.shape()[0];
-        if t_out > max_pos {
-            return Err(Error::InvalidArgument(format!(
-                "audio sequence length {t_out} exceeds position table length {max_pos}"
-            )));
-        }
-        Ok(n_tokens)
+        plan_mel_frames(c.stack_factor, self.pos_embd.shape()[0], t_in)
     }
 
     /// Execute the validated Conv1 (host im2col) + Conv2 (device stride-2 im2col) stem, returning
@@ -514,7 +529,7 @@ fn run_chunked_attn(
     }
 }
 
-fn check_mlp_proj(p0: &Linear, p2: &Linear, c: &AudioConfig) -> Result<()> {
+fn check_mlp_proj(p0: &impl LinearShape, p2: &impl LinearShape, c: &AudioConfig) -> Result<()> {
     if p0.in_features() != c.n_embd
         || p0.out_features() != p2.in_features()
         || p2.out_features() != c.projection_dim
@@ -526,7 +541,7 @@ fn check_mlp_proj(p0: &Linear, p2: &Linear, c: &AudioConfig) -> Result<()> {
     Ok(())
 }
 
-fn check_single_proj(p0: &Linear, c: &AudioConfig) -> Result<()> {
+fn check_single_proj(p0: &impl LinearShape, c: &AudioConfig) -> Result<()> {
     if p0.in_features() != c.n_embd || p0.out_features() != c.projection_dim {
         return Err(Error::Format(
             "mmproj: audio projector shapes do not match n_embd / projection_dim".into(),

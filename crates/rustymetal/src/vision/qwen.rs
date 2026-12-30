@@ -2,62 +2,61 @@
 //! positions resized bilinearly (aligned corners), 2-axis vision RoPE, pre-LN ViT blocks with a
 //! fused QKV, `post_ln`, then the 2x2 merger MLP. Patches run in 2x2-block order throughout.
 
-use super::weights::{has, linear, tensor_f32};
+use super::weights::{LinearShape, ProjectorWeights, TensorShape};
 use super::VisionConfig;
-use crate::gguf::Gguf;
 use crate::nn::activations::{GeluVariant, apply_gelu_variant, bidirectional_attention_unbiased};
 use crate::nn::Linear;
 use crate::{Array, AttnMask, BinaryOp, Device, Dtype, Error, ExecMode, MatmulImpl, Result};
 
-struct Layer {
-    ln1: (Array, Array),
-    qkv: Linear,
-    o: Linear,
-    ln2: (Array, Array),
-    up: Linear,
-    down: Linear,
+struct Layer<T = Array, L = Linear> {
+    ln1: (T, T),
+    qkv: L,
+    o: L,
+    ln2: (T, T),
+    up: L,
+    down: L,
 }
 
-pub(super) struct QwenVit {
+pub(super) struct QwenVit<T = Array, L = Linear> {
     /// `[n_embd, 3 * p * p]` F32, features ordered (channel, row, column)
-    patch0: Array,
+    patch0: T,
     /// Optional second temporal patch kernel (`v.patch_embd.weight.1`); absent for 1-kernel Conv2d (`SigLIP2` / `Qwen3.5`).
-    patch1: Option<Array>,
-    patch_bias: Array,
+    patch1: Option<T>,
+    patch_bias: T,
     /// host copy of the learned `[side * side, n_embd]` position table
     pos_table: Vec<f32>,
     pos_side: usize,
     gelu: GeluVariant,
-    layers: Vec<Layer>,
-    post_ln: (Array, Array),
-    mm0: Linear,
-    mm2: Linear,
+    layers: Vec<Layer<T, L>>,
+    post_ln: (T, T),
+    mm0: L,
+    mm2: L,
 }
 
 const ROPE_THETA: f64 = 10_000.0;
 
-impl QwenVit {
-    pub(super) fn load(g: &Gguf, c: &VisionConfig) -> Result<QwenVit> {
+impl<T: TensorShape, L: LinearShape> QwenVit<T, L> {
+    pub(super) fn load(g: &impl ProjectorWeights<Tensor = T, Linear = L>, c: &VisionConfig) -> Result<Self> {
         let p = c.patch_size;
-        let patch_w = |name: &str| -> Result<Array> {
-            let w = tensor_f32(g, name)?;
+        let patch_w = |name: &str| -> Result<T> {
+            let w = g.tensor_f32(name)?;
             if w.shape() != [c.n_embd, 3, p, p] {
                 return Err(Error::Format(format!("mmproj: {name} has shape {:?}, expected [{}, 3, {p}, {p}]", w.shape(), c.n_embd)));
             }
-            w.try_reshape(&[c.n_embd, 3 * p * p])
+            w.reshape(&[c.n_embd, 3 * p * p])
         };
-        let deepstack = g.get("clip.vision.is_deepstack_layers").and_then(|v| v.as_array()).and_then(|a| a.as_bools()).is_some_and(|b| b.iter().any(|&x| x));
+        let deepstack = g.header().get("clip.vision.is_deepstack_layers").and_then(|v| v.as_array()).and_then(|a| a.as_bools()).is_some_and(|b| b.iter().any(|&x| x));
         if deepstack {
             return Err(Error::Unsupported("qwen3vl_merger deepstack layers are not supported".into()));
         }
-        let use_silu = g.get("clip.use_silu").and_then(|v| v.as_bool()) == Some(true);
+        let use_silu = g.header().get("clip.use_silu").and_then(|v| v.as_bool()) == Some(true);
         if use_silu {
             return Err(Error::Unsupported(
                 "mmproj: clip.use_silu=true is not supported for qwen3vl_merger".into(),
             ));
         }
-        let use_gelu = g.get("clip.use_gelu").and_then(|v| v.as_bool());
-        let use_gelu_erf = g.get("clip.use_gelu_erf").and_then(|v| v.as_bool()) == Some(true);
+        let use_gelu = g.header().get("clip.use_gelu").and_then(|v| v.as_bool());
+        let use_gelu_erf = g.header().get("clip.use_gelu_erf").and_then(|v| v.as_bool()) == Some(true);
         let gelu = if use_gelu_erf {
             GeluVariant::Erf
         } else if use_gelu == Some(false) {
@@ -71,38 +70,38 @@ impl QwenVit {
             return Err(Error::Format("mmproj: qwen3vl_merger merges 2x2 patches".into()));
         }
         let patch0 = patch_w("v.patch_embd.weight")?;
-        let patch1 = if has(g, "v.patch_embd.weight.1") {
+        let patch1 = if g.has("v.patch_embd.weight.1") {
             Some(patch_w("v.patch_embd.weight.1")?)
         } else {
             None
         };
-        let patch_bias = tensor_f32(g, "v.patch_embd.bias")?;
-        let pos = tensor_f32(g, "v.position_embd.weight")?;
+        let patch_bias = g.tensor_f32("v.patch_embd.bias")?;
+        let pos = g.tensor_f32("v.position_embd.weight")?;
         let n_pos = pos.shape().first().copied().unwrap_or(0);
         let side = (n_pos as f64).sqrt() as usize;
         if side * side != n_pos || side < 2 || pos.shape() != [n_pos, c.n_embd] {
             return Err(Error::Format(format!("mmproj: position table {:?} is not a square grid of {} features", pos.shape(), c.n_embd)));
         }
-        let pos_table = pos.to_vec()?;
-        let ln = |n: &str| -> Result<(Array, Array)> { Ok((tensor_f32(g, &format!("{n}.weight"))?, tensor_f32(g, &format!("{n}.bias"))?)) };
+        let pos_table = pos.host_values()?;
+        let ln = |n: &str| -> Result<(T, T)> { Ok((g.tensor_f32(&format!("{n}.weight"))?, g.tensor_f32(&format!("{n}.bias"))?)) };
         let mut layers = Vec::with_capacity(c.n_layer);
         for i in 0..c.n_layer {
             let b = format!("v.blk.{i}");
             let layer = Layer {
                 ln1: ln(&format!("{b}.ln1"))?,
-                qkv: linear(g, &format!("{b}.attn_qkv"), true)?,
-                o: linear(g, &format!("{b}.attn_out"), true)?,
+                qkv: g.linear(&format!("{b}.attn_qkv"), true)?,
+                o: g.linear(&format!("{b}.attn_out"), true)?,
                 ln2: ln(&format!("{b}.ln2"))?,
-                up: linear(g, &format!("{b}.ffn_up"), true)?,
-                down: linear(g, &format!("{b}.ffn_down"), true)?,
+                up: g.linear(&format!("{b}.ffn_up"), true)?,
+                down: g.linear(&format!("{b}.ffn_down"), true)?,
             };
             if layer.qkv.out_features() != 3 * c.n_embd || layer.up.out_features() != c.n_ff {
                 return Err(Error::Format(format!("mmproj: layer {i} projections do not match n_embd / n_ff")));
             }
             layers.push(layer);
         }
-        let mm0 = linear(g, "mm.0", true)?;
-        let mm2 = linear(g, "mm.2", true)?;
+        let mm0 = g.linear("mm.0", true)?;
+        let mm2 = g.linear("mm.2", true)?;
         if mm0.in_features() != 4 * c.n_embd
             || mm0.out_features() != mm2.in_features()
             || mm2.out_features() != c.projection_dim
@@ -112,6 +111,9 @@ impl QwenVit {
         Ok(QwenVit { patch0, patch1, patch_bias, pos_table, pos_side: side, gelu, layers, post_ln: ln("v.post_ln")?, mm0, mm2 })
     }
 
+}
+
+impl QwenVit {
     /// `planar`: normalised `[3, h, w]` f32. Returns F32 `[(w/32) * (h/32), projection_dim]`.
     pub(super) fn forward(&self, c: &VisionConfig, planar: &[f32], w: usize, h: usize, dev: Device, exec: ExecMode) -> Result<Array> {
         let p = c.patch_size;

@@ -1,59 +1,327 @@
-//! Tensor loading helpers for mmproj files: dense F32 / F16 / BF16 tensors become arrays (views
-//! of the mapped file), block-quantised matrices become GGUF linears.
+//! The projector loaders use the same tensor checks for headers and materialized weights.
 
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, Header, TensorInfo};
 use crate::nn::Linear;
 use crate::{Array, Dtype, Error, GgufFormat, Result};
+use std::cell::Cell;
+use std::collections::HashMap;
 
-pub(crate) fn tensor(g: &Gguf, name: &str) -> Result<Array> {
-    g.array(name).map_err(|e| match e {
-        Error::InvalidArgument(_) => Error::Format(format!("mmproj: missing tensor {name}")),
-        other => other,
-    })
-}
+pub(crate) trait TensorShape: Sized {
+    fn shape(&self) -> &[usize];
+    fn reshape(self, shape: &[usize]) -> Result<Self>;
+    fn host_values(&self) -> Result<Vec<f32>>;
 
-/// An F32 copy of a 1-D or N-D float tensor (norm weights, biases, tables).
-pub(crate) fn tensor_f32(g: &Gguf, name: &str) -> Result<Array> {
-    let a = tensor(g, name)?;
-    if a.dtype() == Dtype::F32 { Ok(a) } else { a.try_astype(Dtype::F32) }
-}
-
-/// A `[out, in]` matrix `{name}.weight` (+ optional `{name}.bias`, F32) as a [`Linear`].
-pub(crate) fn linear(g: &Gguf, name: &str, with_bias: bool) -> Result<Linear> {
-    let wname = format!("{name}.weight");
-    let info = g.info(&wname).ok_or_else(|| Error::Format(format!("mmproj: missing tensor {wname}")))?;
-    let shape = info.shape();
-    if shape.len() != 2 {
-        return Err(Error::Format(format!("mmproj: {wname} has shape {shape:?}, expected a matrix")));
+    fn ndim(&self) -> usize {
+        self.shape().len()
     }
-    let bias = if with_bias {
-        let b = tensor_f32(g, &format!("{name}.bias"))?;
-        if b.shape() != [shape[0]] {
-            return Err(Error::Format(format!(
-                "mmproj: {name}.bias has shape {:?}, expected [{}]",
-                b.shape(),
-                shape[0]
+}
+
+impl TensorShape for Array {
+    fn shape(&self) -> &[usize] {
+        self.shape()
+    }
+    fn reshape(self, shape: &[usize]) -> Result<Self> {
+        self.try_reshape(shape)
+    }
+    fn host_values(&self) -> Result<Vec<f32>> {
+        self.to_vec()
+    }
+}
+
+impl TensorShape for Vec<usize> {
+    fn shape(&self) -> &[usize] {
+        self
+    }
+    fn reshape(self, shape: &[usize]) -> Result<Self> {
+        debug_assert_eq!(self.iter().product::<usize>(), shape.iter().product());
+        Ok(shape.to_vec())
+    }
+    fn host_values(&self) -> Result<Vec<f32>> {
+        Ok(Vec::new())
+    }
+}
+
+pub(crate) trait LinearShape {
+    fn in_features(&self) -> usize;
+    fn out_features(&self) -> usize;
+}
+
+impl LinearShape for Linear {
+    fn in_features(&self) -> usize {
+        self.in_features()
+    }
+    fn out_features(&self) -> usize {
+        self.out_features()
+    }
+}
+
+impl LinearShape for [usize; 2] {
+    fn in_features(&self) -> usize {
+        self[1]
+    }
+    fn out_features(&self) -> usize {
+        self[0]
+    }
+}
+
+pub(crate) trait ProjectorWeights {
+    type Tensor: TensorShape;
+    type Linear: LinearShape;
+
+    fn header(&self) -> &Header;
+    fn info(&self, name: &str) -> Option<&TensorInfo>;
+    fn tensor_data(&self, info: &TensorInfo, f32: bool) -> Result<Self::Tensor>;
+    fn quantized(
+        &self,
+        info: &TensorInfo,
+        format: GgufFormat,
+        shape: [usize; 2],
+        bias: Option<Self::Tensor>,
+    ) -> Result<Self::Linear>;
+    fn dense(&self, w: Self::Tensor, bias: Option<Self::Tensor>) -> Self::Linear;
+    fn widen_dense(&self, layer: Self::Linear) -> Result<Self::Linear>;
+    fn generated(
+        &self,
+        shape: &[usize],
+        build: impl FnOnce() -> Result<Array>,
+    ) -> Result<Self::Tensor>;
+    fn generated_pair(
+        &self,
+        shape: &[usize],
+        build: impl FnOnce() -> Result<(Array, Array)>,
+    ) -> Result<(Self::Tensor, Self::Tensor)>;
+    fn transform(
+        &self,
+        tensor: Self::Tensor,
+        shape: &[usize],
+        build: impl FnOnce(Array) -> Result<Array>,
+    ) -> Result<Self::Tensor>;
+
+    fn has(&self, name: &str) -> bool {
+        self.info(name).is_some()
+    }
+
+    fn tensor_info(&self, name: &str) -> Result<&TensorInfo> {
+        self.info(name)
+            .ok_or_else(|| Error::Format(format!("mmproj: missing tensor {name}")))
+    }
+
+    fn tensor(&self, name: &str) -> Result<Self::Tensor> {
+        self.float_tensor(name, false)
+    }
+    fn tensor_f32(&self, name: &str) -> Result<Self::Tensor> {
+        self.float_tensor(name, true)
+    }
+
+    fn float_tensor(&self, name: &str, f32: bool) -> Result<Self::Tensor> {
+        let info = self.tensor_info(name)?;
+        if info.ty.dtype().is_none() {
+            return Err(Error::Unsupported(format!(
+                "GGUF tensor {name:?} is {}: only F32, F16 and BF16 tensors become arrays",
+                info.ty.name()
             )));
         }
-        Some(b)
-    } else {
-        None
-    };
-    if info.ty.dtype().is_some() {
-        return Ok(Linear::Dense { w: tensor(g, &wname)?, bias });
+        self.tensor_data(info, f32)
     }
-    let fmt = GgufFormat::from_ggml_type(info.ty.id())
-        .ok_or_else(|| Error::Unsupported(format!("mmproj tensor {wname} has unsupported type {}", info.ty.name())))?;
-    Ok(Linear::Gguf { w: g.gguf_weight(&wname, fmt, &shape)?, bias })
+
+    fn linear(&self, name: &str, with_bias: bool) -> Result<Self::Linear> {
+        let wname = format!("{name}.weight");
+        let info = self.tensor_info(&wname)?;
+        let shape = info.shape();
+        let &[out, input] = shape.as_slice() else {
+            return Err(Error::Format(format!(
+                "mmproj: {wname} has shape {shape:?}, expected a matrix"
+            )));
+        };
+        let bias = if with_bias {
+            let b = self.tensor_f32(&format!("{name}.bias"))?;
+            if b.shape() != [out] {
+                return Err(Error::Format(format!(
+                    "mmproj: {name}.bias has shape {:?}, expected [{out}]",
+                    b.shape()
+                )));
+            }
+            Some(b)
+        } else {
+            None
+        };
+        if info.ty.dtype().is_some() {
+            return Ok(self.dense(self.tensor_data(info, false)?, bias));
+        }
+        let fmt = GgufFormat::from_ggml_type(info.ty.id()).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "mmproj tensor {wname} has unsupported type {}",
+                info.ty.name()
+            ))
+        })?;
+        self.quantized(info, fmt, [out, input], bias)
+    }
+
+    fn linear_opt_bias(&self, name: &str) -> Result<Self::Linear> {
+        self.linear(name, self.has(&format!("{name}.bias")))
+    }
 }
 
-/// Like [`linear`], loading `{name}.bias` if present in `g` and leaving `bias = None` otherwise
-/// (e.g., `a.blk.{i}.attn_k` in Whisper / `qwen2.5o` where key projection has no bias).
-pub(crate) fn linear_opt_bias(g: &Gguf, name: &str) -> Result<Linear> {
-    linear(g, name, has(g, &format!("{name}.bias")))
+pub(crate) struct HeaderWeights<'a> {
+    header: &'a Header,
+    tensors: HashMap<&'a str, &'a TensorInfo>,
 }
 
-/// Whether a tensor exists.
-pub(crate) fn has(g: &Gguf, name: &str) -> bool {
-    g.info(name).is_some()
+impl<'a> HeaderWeights<'a> {
+    pub(crate) fn new(header: &'a Header) -> Self {
+        Self {
+            header,
+            tensors: header
+                .tensors
+                .iter()
+                .map(|t| (t.name.as_str(), t))
+                .collect(),
+        }
+    }
+}
+
+impl ProjectorWeights for HeaderWeights<'_> {
+    type Tensor = Vec<usize>;
+    type Linear = [usize; 2];
+
+    fn header(&self) -> &Header {
+        self.header
+    }
+    fn info(&self, name: &str) -> Option<&TensorInfo> {
+        self.tensors.get(name).copied()
+    }
+    fn tensor_data(&self, info: &TensorInfo, _: bool) -> Result<Self::Tensor> {
+        Ok(info.shape())
+    }
+    fn quantized(
+        &self,
+        _: &TensorInfo,
+        _: GgufFormat,
+        shape: [usize; 2],
+        _: Option<Self::Tensor>,
+    ) -> Result<Self::Linear> {
+        Ok(shape)
+    }
+    fn dense(&self, w: Self::Tensor, _: Option<Self::Tensor>) -> Self::Linear {
+        [w[0], w[1]]
+    }
+    fn widen_dense(&self, layer: Self::Linear) -> Result<Self::Linear> {
+        Ok(layer)
+    }
+    fn generated(
+        &self,
+        shape: &[usize],
+        _: impl FnOnce() -> Result<Array>,
+    ) -> Result<Self::Tensor> {
+        Ok(shape.to_vec())
+    }
+    fn generated_pair(
+        &self,
+        shape: &[usize],
+        _: impl FnOnce() -> Result<(Array, Array)>,
+    ) -> Result<(Self::Tensor, Self::Tensor)> {
+        Ok((shape.to_vec(), shape.to_vec()))
+    }
+    fn transform(
+        &self,
+        _: Self::Tensor,
+        shape: &[usize],
+        _: impl FnOnce(Array) -> Result<Array>,
+    ) -> Result<Self::Tensor> {
+        Ok(shape.to_vec())
+    }
+}
+
+/// Materializes the same layout checked by `HeaderWeights`, tracking the loaded tensor payload.
+pub(crate) struct MappedWeights<'a> {
+    gguf: &'a Gguf,
+    bytes: Cell<u64>,
+}
+
+impl<'a> MappedWeights<'a> {
+    pub(crate) fn new(gguf: &'a Gguf) -> Self {
+        Self {
+            gguf,
+            bytes: Cell::new(0),
+        }
+    }
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes.get()
+    }
+
+    fn add_bytes(&self, bytes: usize) {
+        self.bytes
+            .set(self.bytes.get().saturating_add(bytes as u64));
+    }
+}
+
+impl ProjectorWeights for MappedWeights<'_> {
+    type Tensor = Array;
+    type Linear = Linear;
+
+    fn header(&self) -> &Header {
+        self.gguf.header()
+    }
+    fn info(&self, name: &str) -> Option<&TensorInfo> {
+        self.gguf.info(name)
+    }
+    fn tensor_data(&self, info: &TensorInfo, f32: bool) -> Result<Array> {
+        let a = self.gguf.array(&info.name)?;
+        let a = if f32 && a.dtype() != Dtype::F32 {
+            a.try_astype(Dtype::F32)?
+        } else {
+            a
+        };
+        self.add_bytes(a.size() * a.dtype().size());
+        Ok(a)
+    }
+    fn quantized(
+        &self,
+        info: &TensorInfo,
+        format: GgufFormat,
+        shape: [usize; 2],
+        bias: Option<Array>,
+    ) -> Result<Linear> {
+        let w = self.gguf.gguf_weight(&info.name, format, &shape)?;
+        self.add_bytes(info.nbytes);
+        Ok(Linear::Gguf { w, bias })
+    }
+    fn dense(&self, w: Array, bias: Option<Array>) -> Linear {
+        Linear::Dense { w, bias }
+    }
+    fn widen_dense(&self, layer: Linear) -> Result<Linear> {
+        match layer {
+            Linear::Dense { w, bias } if w.dtype() != Dtype::F32 => {
+                self.add_bytes(w.size() * (Dtype::F32.size() - w.dtype().size()));
+                Ok(Linear::Dense {
+                    w: w.try_astype(Dtype::F32)?,
+                    bias,
+                })
+            }
+            other => Ok(other),
+        }
+    }
+    fn generated(&self, _: &[usize], build: impl FnOnce() -> Result<Array>) -> Result<Array> {
+        let array = build()?;
+        self.add_bytes(array.size() * array.dtype().size());
+        Ok(array)
+    }
+    fn generated_pair(
+        &self,
+        _: &[usize],
+        build: impl FnOnce() -> Result<(Array, Array)>,
+    ) -> Result<(Array, Array)> {
+        let (a, b) = build()?;
+        self.add_bytes(a.size() * a.dtype().size());
+        self.add_bytes(b.size() * b.dtype().size());
+        Ok((a, b))
+    }
+    fn transform(
+        &self,
+        tensor: Array,
+        _: &[usize],
+        build: impl FnOnce(Array) -> Result<Array>,
+    ) -> Result<Array> {
+        build(tensor)
+    }
 }

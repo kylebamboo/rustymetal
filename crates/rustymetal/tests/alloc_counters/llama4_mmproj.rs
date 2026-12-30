@@ -16,6 +16,8 @@ fn llama4_mmproj_zero_leak() -> Result<()> {
     {
         let model = attached(&llm, &mm, Device::Gpu)?;
         let store = model.media.as_ref().unwrap();
+        // Compare per-image peaks with the projector already resident in both cases.
+        drop(store.encode_image(&image(S, S))?);
         let peak = |side, tokens| -> Result<isize> {
             clear_cache();
             let base = owned_bytes();

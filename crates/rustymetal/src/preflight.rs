@@ -488,14 +488,29 @@ pub(crate) fn tensor_repacked_bytes(t: &crate::gguf::TensorInfo) -> u64 {
 /// GGUF file (without faulting tensor pages). Returns `None` if `path` is not a parseable GGUF
 /// header (callers fall back to raw file sizes).
 fn gguf_bytes_split(path: &Path) -> Option<(u64, u64)> {
-    let g = crate::gguf::Gguf::open_header_only(path, crate::Device::Cpu).ok()?;
+    use crate::gguf::{GgmlType, Gguf, nvfp4_scale_base, read_split_tensor_header};
+
+    let header = read_split_tensor_header(path);
+    let mapped_header;
+    let tensors = match &header {
+        Ok(header) => &header.tensors[..],
+        // Keep the existing estimate for model headers beyond the bounded reader's limits.
+        Err(_) => {
+            mapped_header = Gguf::open_header_only(path, crate::Device::Cpu).ok()?;
+            mapped_header.tensors()
+        }
+    };
+    let nvfp4_weights: std::collections::HashSet<_> = tensors.iter()
+        .filter(|t| t.ty == GgmlType::NVFP4)
+        .filter_map(|t| t.name.strip_suffix(".weight"))
+        .collect();
     let (mut metal, mut ple) = (0u64, 0u64);
-    for t in g.tensors() {
+    for t in tensors {
         if is_host_only_gguf_ple_tensor(&t.name) {
             if t.name == "per_layer_token_embd.weight" {
                 ple = ple.saturating_add(t.nbytes as u64);
             }
-        } else if !g.is_nvfp4_scale_of(&t.name) {
+        } else if !nvfp4_scale_base(&t.name).is_some_and(|base| nvfp4_weights.contains(base)) {
             metal = metal.saturating_add(tensor_repacked_bytes(t));
         }
     }

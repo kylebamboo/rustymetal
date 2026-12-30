@@ -7,9 +7,9 @@
 //! it): the first half of each head rotates by the patch row, the second half by the column,
 //! the second half's frequencies shifted by `theta^(-2 / head_dim)`.
 
-use super::weights::{has, linear, linear_opt_bias, tensor_f32};
+use super::weights::{LinearShape, ProjectorWeights, TensorShape};
 use super::VisionConfig;
-use crate::gguf::{Gguf, Value};
+use crate::gguf::Value;
 use crate::nn::Linear;
 use crate::{Array, AttnMask, BinaryOp, Device, Dtype, Error, ExecMode, MatmulImpl, Result};
 
@@ -18,18 +18,18 @@ const NEMOCHONK_ROTARY_MISMATCH_ERR: &str = "mmproj: pixtral rotary pair layout 
 /// Validate that a Pixtral mmproj GGUF uses adjacent-pair (`traditional = true`) 2-D rotary
 /// layout matching `PixtralVit` (never NeoX half-split pairs) and carries `v.token_embd.img_break`
 /// and complete projector biases if biased.
-pub(super) fn validate_nemochonk_mmproj(g: &Gguf, c: &VisionConfig) -> Result<()> {
+pub(super) fn validate_nemochonk_mmproj(g: &impl ProjectorWeights, c: &VisionConfig) -> Result<()> {
     let d = c.head_dim();
     if d == 0 || !d.is_multiple_of(4) {
         return Err(Error::Format(NEMOCHONK_ROTARY_MISMATCH_ERR.into()));
     }
-    if let Some(rd) = g.get("clip.vision.rope.dimension_count").and_then(Value::as_u64)
+    if let Some(rd) = g.header().get("clip.vision.rope.dimension_count").and_then(Value::as_u64)
         && usize::try_from(rd).ok() != Some(d)
     {
         return Err(Error::Format(NEMOCHONK_ROTARY_MISMATCH_ERR.into()));
     }
     for key in ["clip.vision.rope_type", "clip.vision.attention.rope_type"] {
-        if let Some(v) = g.get(key) {
+        if let Some(v) = g.header().get(key) {
             let ok = if let Some(s) = v.as_str() {
                 matches!(
                     s.to_ascii_lowercase().as_str(),
@@ -44,12 +44,12 @@ pub(super) fn validate_nemochonk_mmproj(g: &Gguf, c: &VisionConfig) -> Result<()
         }
     }
     for key in ["clip.vision.rope_neox", "clip.vision.attention.rope_neox", "clip.vision.use_neox_rope"] {
-        if g.get(key).and_then(Value::as_bool) == Some(true) {
+        if g.header().get(key).and_then(Value::as_bool) == Some(true) {
             return Err(Error::Format(NEMOCHONK_ROTARY_MISMATCH_ERR.into()));
         }
     }
     for key in ["clip.vision.rope_interleaved", "clip.vision.attention.rope_interleaved"] {
-        if g.get(key).and_then(Value::as_bool) == Some(false) {
+        if g.header().get(key).and_then(Value::as_bool) == Some(false) {
             return Err(Error::Format(NEMOCHONK_ROTARY_MISMATCH_ERR.into()));
         }
     }
@@ -63,45 +63,45 @@ pub(super) fn validate_nemochonk_mmproj(g: &Gguf, c: &VisionConfig) -> Result<()
             c.projection_dim
         )));
     }
-    if has(g, "mm.1.bias") != has(g, "mm.2.bias") {
-        let missing = if has(g, "mm.1.bias") { "mm.2.bias" } else { "mm.1.bias" };
+    if g.has("mm.1.bias") != g.has("mm.2.bias") {
+        let missing = if g.has("mm.1.bias") { "mm.2.bias" } else { "mm.1.bias" };
         return Err(Error::Format(format!("mmproj: missing tensor {missing}")));
     }
     Ok(())
 }
 
-struct Layer {
-    ln1: Array,
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    o: Linear,
-    ln2: Array,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
+struct Layer<T = Array, L = Linear> {
+    ln1: T,
+    q: L,
+    k: L,
+    v: L,
+    o: L,
+    ln2: T,
+    gate: L,
+    up: L,
+    down: L,
 }
 
-pub(super) struct PixtralVit {
+pub(super) struct PixtralVit<T = Array, L = Linear> {
     /// `[n_embd, 3 * p * p]` F32, features ordered (channel, row, column)
-    patch: Array,
-    pre_ln: Array,
-    layers: Vec<Layer>,
-    input_norm: Array,
-    merger: Linear,
-    mm1: Linear,
-    mm2: Linear,
+    patch: T,
+    pre_ln: T,
+    layers: Vec<Layer<T, L>>,
+    input_norm: T,
+    merger: L,
+    mm1: L,
+    mm2: L,
     /// `[1, projection_dim]` F32
-    img_break: Array,
+    img_break: T,
 }
 
-impl PixtralVit {
-    pub(super) fn load(g: &Gguf, c: &VisionConfig) -> Result<PixtralVit> {
+impl<T: TensorShape, L: LinearShape> PixtralVit<T, L> {
+    pub(super) fn load(g: &impl ProjectorWeights<Tensor = T, Linear = L>, c: &VisionConfig) -> Result<Self> {
         let p = c.patch_size;
         if c.head_dim() == 0 || !c.head_dim().is_multiple_of(4) {
             return Err(Error::Format("mmproj: pixtral head_dim must be a positive multiple of 4".into()));
         }
-        let patch = tensor_f32(g, "v.patch_embd.weight")?;
+        let patch = g.tensor_f32("v.patch_embd.weight")?;
         if patch.shape() != [c.n_embd, 3, p, p] {
             return Err(Error::Format(format!("mmproj: v.patch_embd.weight has shape {:?}, expected [{}, 3, {p}, {p}]", patch.shape(), c.n_embd)));
         }
@@ -109,27 +109,27 @@ impl PixtralVit {
         for i in 0..c.n_layer {
             let b = format!("v.blk.{i}");
             let layer = Layer {
-                ln1: tensor_f32(g, &format!("{b}.ln1.weight"))?,
-                q: linear(g, &format!("{b}.attn_q"), false)?,
-                k: linear(g, &format!("{b}.attn_k"), false)?,
-                v: linear(g, &format!("{b}.attn_v"), false)?,
-                o: linear(g, &format!("{b}.attn_out"), false)?,
-                ln2: tensor_f32(g, &format!("{b}.ln2.weight"))?,
-                gate: linear(g, &format!("{b}.ffn_gate"), false)?,
-                up: linear(g, &format!("{b}.ffn_up"), false)?,
-                down: linear(g, &format!("{b}.ffn_down"), false)?,
+                ln1: g.tensor_f32(&format!("{b}.ln1.weight"))?,
+                q: g.linear(&format!("{b}.attn_q"), false)?,
+                k: g.linear(&format!("{b}.attn_k"), false)?,
+                v: g.linear(&format!("{b}.attn_v"), false)?,
+                o: g.linear(&format!("{b}.attn_out"), false)?,
+                ln2: g.tensor_f32(&format!("{b}.ln2.weight"))?,
+                gate: g.linear(&format!("{b}.ffn_gate"), false)?,
+                up: g.linear(&format!("{b}.ffn_up"), false)?,
+                down: g.linear(&format!("{b}.ffn_down"), false)?,
             };
             if layer.q.out_features() != c.n_embd || layer.up.out_features() != c.n_ff {
                 return Err(Error::Format(format!("mmproj: layer {i} projections do not match n_embd / n_ff")));
             }
             layers.push(layer);
         }
-        let merger = linear(g, "mm.patch_merger", false)?;
-        if has(g, "mm.1.bias") != has(g, "mm.2.bias") {
-            let missing = if has(g, "mm.1.bias") { "mm.2.bias" } else { "mm.1.bias" };
+        let merger = g.linear("mm.patch_merger", false)?;
+        if g.has("mm.1.bias") != g.has("mm.2.bias") {
+            let missing = if g.has("mm.1.bias") { "mm.2.bias" } else { "mm.1.bias" };
             return Err(Error::Format(format!("mmproj: missing tensor {missing}")));
         }
-        let (mm1, mm2) = (linear_opt_bias(g, "mm.1")?, linear_opt_bias(g, "mm.2")?);
+        let (mm1, mm2) = (g.linear_opt_bias("mm.1")?, g.linear_opt_bias("mm.2")?);
         if merger.in_features() != c.n_merge * c.n_merge * c.n_embd
             || merger.out_features() != c.n_embd
             || mm1.in_features() != c.n_embd
@@ -138,22 +138,25 @@ impl PixtralVit {
         {
             return Err(Error::Format("mmproj: pixtral projector shapes do not match n_embd / spatial_merge_size / projection_dim".into()));
         }
-        let img_break = tensor_f32(g, "v.token_embd.img_break")?;
+        let img_break = g.tensor_f32("v.token_embd.img_break")?;
         if img_break.shape() != [c.projection_dim] {
             return Err(Error::Format(format!("mmproj: v.token_embd.img_break has shape {:?}, expected [{}]", img_break.shape(), c.projection_dim)));
         }
         Ok(PixtralVit {
-            patch: patch.try_reshape(&[c.n_embd, 3 * p * p])?,
-            pre_ln: tensor_f32(g, "v.pre_ln.weight")?,
+            patch: patch.reshape(&[c.n_embd, 3 * p * p])?,
+            pre_ln: g.tensor_f32("v.pre_ln.weight")?,
             layers,
-            input_norm: tensor_f32(g, "mm.input_norm.weight")?,
+            input_norm: g.tensor_f32("mm.input_norm.weight")?,
             merger,
             mm1,
             mm2,
-            img_break: img_break.try_reshape(&[1, c.projection_dim])?,
+            img_break: img_break.reshape(&[1, c.projection_dim])?,
         })
     }
 
+}
+
+impl PixtralVit {
     /// `planar`: normalised `[3, h, w]` f32. Returns F32 `[tokens, projection_dim]` with
     /// `tokens = rows * cols + rows - 1` (see the module docs).
     pub(super) fn forward(&self, c: &VisionConfig, planar: &[f32], w: usize, h: usize, dev: Device, exec: ExecMode) -> Result<Array> {

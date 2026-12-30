@@ -6,12 +6,14 @@ pub mod mel;
 pub mod wav;
 pub mod whisper;
 
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, read_split_tensor_header};
 use crate::tokenizer::Tokenizer;
 use crate::vision::DEFAULT_MEDIA_BUDGET;
+use crate::vision::lazy::{AudioPreparation, AudioSlot};
 use crate::vision::media::{AudioBackend, MediaStore};
+use crate::vision::weights::MappedWeights;
 use crate::{Array, Device, Error, ExecMode, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 pub use wav::{
     MAX_AUDIO_CLIPS_PER_REQUEST, MAX_AUDIO_TOKENS_PER_CLIP, MAX_SAMPLES, MAX_WAV_BYTES,
@@ -82,6 +84,7 @@ pub struct AudioModel {
     device: Device,
     exec: ExecMode,
     enc: whisper::WhisperAudio,
+    resident_bytes: u64,
 }
 
 impl AudioModel {
@@ -89,8 +92,9 @@ impl AudioModel {
     pub fn load(path: impl AsRef<Path>, device: Device) -> Result<AudioModel> {
         let g = Gguf::open(path.as_ref(), device)?;
         let config = whisper::read_audio_config(&g)?;
-        let enc = whisper::WhisperAudio::load(&g, &config)?;
-        Ok(AudioModel { config, device, exec: ExecMode::Exact, enc })
+        let weights = MappedWeights::new(&g);
+        let enc = whisper::WhisperAudio::load(&weights, &config, device)?;
+        Ok(AudioModel { config, device, exec: ExecMode::Exact, enc, resident_bytes: weights.bytes() })
     }
 
     /// Validated read-only hyper-parameters of this audio projector.
@@ -187,6 +191,40 @@ impl AudioBackend for WhisperBackend {
     }
 }
 
+struct LazyAudioSpec {
+    path: PathBuf,
+    device: Device,
+    exec: ExecMode,
+    config: AudioConfig,
+    position_rows: usize,
+    markers: AudioMarkers,
+}
+
+impl LazyAudioSpec {
+    fn into_slot(self) -> AudioSlot {
+        let (stack_factor, position_rows) = (self.config.stack_factor, self.position_rows);
+        let preparation = AudioPreparation {
+            plan: Box::new(move |bytes| {
+                let plan = wav::plan_wav(bytes)?;
+                whisper::plan_mel_frames(stack_factor, position_rows, plan.mel_frames)
+            }),
+            decode: wav::decode_wav_mono_16k,
+        };
+        AudioSlot::lazy(
+            self.markers.marker_ids(), self.markers.prompt_marker(), self.markers.pad_str, self.config.n_layer, preparation,
+            move || {
+                let mut model = AudioModel::load(&self.path, self.device)?;
+                if model.config() != &self.config || model.enc.position_rows() != self.position_rows {
+                    return Err(Error::Format("mmproj: audio configuration changed after attach".into()));
+                }
+                model.set_exec_mode(self.exec);
+                let bytes = model.resident_bytes;
+                Ok((Box::new(WhisperBackend { model, markers: self.markers.clone() }), bytes))
+            },
+        )
+    }
+}
+
 fn check_distinct_delimiters(existing: Option<&MediaStore>, markers: &AudioMarkers) -> Result<()> {
     let mut seen: Vec<(&'static str, u32)> = vec![
         ("aud_start", markers.start_id),
@@ -208,7 +246,7 @@ fn check_distinct_delimiters(existing: Option<&MediaStore>, markers: &AudioMarke
     Ok(())
 }
 
-/// Load an audio projector and attach it onto `existing` (sharing its `256 MiB` LRU) or create a
+/// Validate and attach an audio projector onto `existing` (sharing its `256 MiB` LRU) or create a
 /// new [`MediaStore`] if `existing` is `None`.
 pub fn attach_to_store(
     existing: Option<&Arc<MediaStore>>,
@@ -218,28 +256,25 @@ pub fn attach_to_store(
     hidden_size: usize,
     tok: &Tokenizer,
 ) -> Result<Arc<MediaStore>> {
-    let mut am = AudioModel::load(path, device)?;
-    am.set_exec_mode(exec);
-    if am.config.projection_dim != hidden_size {
+    let header = read_split_tensor_header(path)?;
+    let config = whisper::read_audio_header(&header)?;
+    let position_rows = whisper::read_position_rows(&header, &config)?;
+    if config.projection_dim != hidden_size {
         return Err(Error::InvalidArgument(format!(
             "--mmproj: audio projection_dim {} != model hidden_size {hidden_size}",
-            am.config.projection_dim
+            config.projection_dim
         )));
     }
     let markers = resolve_audio_markers(tok)?;
     check_distinct_delimiters(existing.map(Arc::as_ref), &markers)?;
     let ids = markers.marker_ids();
-    let backend: Box<dyn AudioBackend> = Box::new(WhisperBackend { model: am, markers });
-    match existing {
-        Some(store) => {
-            store.attach_audio(backend, ids)?;
-            Ok(Arc::clone(store))
-        }
-        None => Ok(Arc::new(MediaStore::with_audio(DEFAULT_MEDIA_BUDGET, backend, ids))),
-    }
+    let slot = LazyAudioSpec { path: path.to_owned(), device, exec, config, position_rows, markers }.into_slot();
+    let store = existing.cloned().unwrap_or_else(|| Arc::new(MediaStore::new(ids.1, DEFAULT_MEDIA_BUDGET)));
+    store.attach_audio_slot(slot)?;
+    Ok(store)
 }
 
-/// Load an audio projector GGUF and attach it onto `model.media` (sharing the existing `MediaStore`
+/// Attach a lazy audio projector GGUF onto `model.media` (sharing the existing `MediaStore`
 /// and `256 MiB` LRU when a vision projector is already attached).
 pub fn attach(
     model: &mut crate::nn::LlamaModel,
@@ -264,7 +299,7 @@ pub fn attach(
     Ok(store)
 }
 
-/// Load an audio projector for a bidirectional encoder (`EuroBert`, etc.; 1D sequential host RoPE),
+/// Attach a lazy audio projector for a bidirectional encoder (`EuroBert`, etc.; 1D sequential host RoPE),
 /// sharing `existing` when a vision projector is already loaded.
 pub fn load_store_for_encoder(
     existing: Option<&Arc<MediaStore>>,

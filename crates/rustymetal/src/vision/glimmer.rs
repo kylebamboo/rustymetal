@@ -4,32 +4,31 @@
 //! except on every 4th and the last layer (full attention), `post_ln`, a 2x2 pixel shuffle
 //! (channel-outer) and the three-layer GELU adapter into the language model's width.
 
-use super::weights::{linear, tensor_f32};
+use super::weights::{LinearShape, ProjectorWeights, TensorShape};
 use super::VisionConfig;
-use crate::gguf::Gguf;
 use crate::nn::Linear;
 use crate::{Array, AttnMask, BinaryOp, Device, Dtype, Error, ExecMode, MatmulImpl, Result};
 
-struct Layer {
-    ln1: (Array, Array),
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    o: Linear,
-    ln2: (Array, Array),
-    up: Linear,
-    down: Linear,
+struct Layer<T = Array, L = Linear> {
+    ln1: (T, T),
+    q: L,
+    k: L,
+    v: L,
+    o: L,
+    ln2: (T, T),
+    up: L,
+    down: L,
 }
 
-pub(super) struct GlimmerVit {
+pub(super) struct GlimmerVit<T = Array, L = Linear> {
     /// `[n_embd, 3 * p * p]` F32, features ordered (channel, row, column)
-    patch: [Array; 2],
+    patch: [T; 2],
     pos_table: Vec<f32>,
     pos_side: usize,
-    pre_ln: (Array, Array),
-    layers: Vec<Layer>,
-    post_ln: (Array, Array),
-    mm: [Linear; 3],
+    pre_ln: (T, T),
+    layers: Vec<Layer<T, L>>,
+    post_ln: (T, T),
+    mm: [L; 3],
 }
 
 const ROPE_THETA: f64 = 10_000.0;
@@ -133,39 +132,39 @@ fn gelu_erf(x: &Array) -> Result<Array> {
     s(0.5)?.try_binary(x, BinaryOp::Mul)?.try_binary(&s(1.0)?.try_binary(&erf, BinaryOp::Add)?, BinaryOp::Mul)
 }
 
-impl GlimmerVit {
-    pub(super) fn load(g: &Gguf, c: &VisionConfig) -> Result<GlimmerVit> {
+impl<T: TensorShape, L: LinearShape> GlimmerVit<T, L> {
+    pub(super) fn load(g: &impl ProjectorWeights<Tensor = T, Linear = L>, c: &VisionConfig) -> Result<Self> {
         let p = c.patch_size;
-        let patch_w = |name: &str| -> Result<Array> {
-            let w = tensor_f32(g, name)?;
+        let patch_w = |name: &str| -> Result<T> {
+            let w = g.tensor_f32(name)?;
             if w.shape() != [c.n_embd, 3, p, p] {
                 return Err(Error::Format(format!("mmproj: {name} has shape {:?}, expected [{}, 3, {p}, {p}]", w.shape(), c.n_embd)));
             }
-            w.try_reshape(&[c.n_embd, 3 * p * p])
+            w.reshape(&[c.n_embd, 3 * p * p])
         };
         if c.n_layer == 0 {
             return Err(Error::Format("mmproj: muse-glimmer-1.5 needs at least one block (also refused by the config check)".into()));
         }
         let patch = [patch_w("v.patch_embd.weight")?, patch_w("v.patch_embd.weight.1")?];
-        let pos = tensor_f32(g, "v.position_embd.weight")?;
+        let pos = g.tensor_f32("v.position_embd.weight")?;
         let n_pos = pos.shape().first().copied().unwrap_or(0);
         let side = (n_pos as f64).sqrt() as usize;
         if side * side != n_pos || side < 2 || pos.shape() != [n_pos, c.n_embd] {
             return Err(Error::Format(format!("mmproj: position table {:?} is not a square grid of {} features", pos.shape(), c.n_embd)));
         }
-        let ln = |n: &str| -> Result<(Array, Array)> { Ok((tensor_f32(g, &format!("{n}.weight"))?, tensor_f32(g, &format!("{n}.bias"))?)) };
+        let ln = |n: &str| -> Result<(T, T)> { Ok((g.tensor_f32(&format!("{n}.weight"))?, g.tensor_f32(&format!("{n}.bias"))?)) };
         let mut layers = Vec::with_capacity(c.n_layer);
         for i in 0..c.n_layer {
             let b = format!("v.blk.{i}");
             let layer = Layer {
                 ln1: ln(&format!("{b}.ln1"))?,
-                q: linear(g, &format!("{b}.attn_q"), true)?,
-                k: linear(g, &format!("{b}.attn_k"), true)?,
-                v: linear(g, &format!("{b}.attn_v"), true)?,
-                o: linear(g, &format!("{b}.attn_out"), true)?,
+                q: g.linear(&format!("{b}.attn_q"), true)?,
+                k: g.linear(&format!("{b}.attn_k"), true)?,
+                v: g.linear(&format!("{b}.attn_v"), true)?,
+                o: g.linear(&format!("{b}.attn_out"), true)?,
                 ln2: ln(&format!("{b}.ln2"))?,
-                up: linear(g, &format!("{b}.ffn_up"), true)?,
-                down: linear(g, &format!("{b}.ffn_down"), true)?,
+                up: g.linear(&format!("{b}.ffn_up"), true)?,
+                down: g.linear(&format!("{b}.ffn_down"), true)?,
             };
             if layer.q.out_features() != c.n_embd || layer.up.out_features() != c.n_ff {
                 return Err(Error::Format(format!("mmproj: layer {i} projections do not match n_embd / n_ff")));
@@ -173,19 +172,17 @@ impl GlimmerVit {
             layers.push(layer);
         }
         // the adapter weights are BF16 on disk; F32 copies keep every matmul on the F32 paths
-        let mm = |i: usize| -> Result<Linear> {
-            match linear(g, &format!("mm.{i}"), false)? {
-                Linear::Dense { w, bias } if w.dtype() != Dtype::F32 => Ok(Linear::Dense { w: w.try_astype(Dtype::F32)?, bias }),
-                other => Ok(other),
-            }
-        };
+        let mm = |i: usize| g.widen_dense(g.linear(&format!("mm.{i}"), false)?);
         let mm = [mm(0)?, mm(1)?, mm(2)?];
         if mm[0].in_features() != 4 * c.n_embd || mm[2].out_features() != c.projection_dim {
             return Err(Error::Format("mmproj: adapter shapes do not match n_embd / projection_dim".into()));
         }
-        Ok(GlimmerVit { patch, pos_table: pos.to_vec()?, pos_side: side, pre_ln: ln("v.pre_ln")?, layers, post_ln: ln("v.post_ln")?, mm })
+        Ok(GlimmerVit { patch, pos_table: pos.host_values()?, pos_side: side, pre_ln: ln("v.pre_ln")?, layers, post_ln: ln("v.post_ln")?, mm })
     }
 
+}
+
+impl GlimmerVit {
     /// `planar`: normalised `[3, h, w]` f32. Returns F32 `[(w/28) * (h/28), projection_dim]`.
     pub(super) fn forward(&self, c: &VisionConfig, planar: &[f32], w: usize, h: usize, dev: Device, exec: ExecMode) -> Result<Array> {
         let p = c.patch_size;

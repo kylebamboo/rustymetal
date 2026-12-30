@@ -10,6 +10,7 @@
 
 mod gemma;
 mod glimmer;
+pub(crate) mod lazy;
 mod llama4;
 mod pixtral;
 pub mod media;
@@ -18,7 +19,9 @@ pub mod preprocess;
 mod qwen;
 pub(crate) mod weights;
 
-use crate::gguf::{Gguf, Header, validate_split_headers};
+use crate::gguf::{Gguf, Header, read_split_tensor_header, validate_split_headers};
+use crate::nn::Linear;
+use weights::{HeaderWeights, LinearShape, MappedWeights, ProjectorWeights, TensorShape};
 use crate::image::RgbImage;
 use crate::{Array, Device, Error, ExecMode, Result};
 use preprocess::{Filter, SizeRule};
@@ -137,12 +140,12 @@ pub(crate) fn is_standard_causal(model: &crate::nn::LlamaModel) -> bool {
 }
 
 fn finalize_attach_store(
-    mut vm: VisionModel,
+    mut spec: lazy::LazyVisionSpec,
     host: Option<&crate::nn::LlamaModel>,
     hidden_size: usize,
     tok: &crate::tokenizer::Tokenizer,
 ) -> Result<std::sync::Arc<media::MediaStore>> {
-    let c = &vm.config;
+    let c = &spec.config;
     if c.projection_dim != hidden_size {
         return Err(Error::InvalidArgument(format!(
             "--mmproj: projector output width {} != model hidden size {}",
@@ -150,12 +153,30 @@ fn finalize_attach_store(
         )));
     }
     let (beg, pad_id, end) = marker_ids(c.kind, tok)?;
-    if let (Encoder::Llama4(vit), Some(host)) = (&mut vm.enc, host) {
-        vit.attach(host, tok)?;
+    if c.kind == ProjectorKind::Llama4
+        && let Some(host) = host
+    {
+        spec.llama4_separators = Some(llama4::capture_separators(host, tok)?);
     }
-    let store = media::MediaStore::with_encoder(pad_id, DEFAULT_MEDIA_BUDGET, vm)
-        .with_marker_ids(beg, end);
+    let store = media::MediaStore::with_lazy_vision(pad_id, DEFAULT_MEDIA_BUDGET, spec).with_marker_ids(beg, end);
     Ok(std::sync::Arc::new(store))
+}
+
+fn read_vision_config(
+    path: &Path,
+    limits: (Option<usize>, Option<usize>),
+    nemochonk: bool,
+) -> Result<VisionConfig> {
+    let header = read_split_tensor_header(path)?;
+    let mut config = VisionModel::read_config(&header)?;
+    let weights = HeaderWeights::new(&header);
+    if nemochonk && config.kind == ProjectorKind::Pixtral {
+        pixtral::validate_nemochonk_mmproj(&weights, &config)?;
+    }
+    Encoder::load(&weights, &config, Device::Cpu)?;
+    let max_tiles = config.size.max_pixels / config.size.min_pixels;
+    set_config_token_limits(&mut config, max_tiles, limits.0, limits.1)?;
+    Ok(config)
 }
 
 fn set_config_token_limits(c: &mut VisionConfig, max_tiles: usize, min_tokens: Option<usize>, max_tokens: Option<usize>) -> Result<()> {
@@ -241,16 +262,14 @@ pub fn load_store_for_encoder(
     hidden_size: usize,
     tok: &crate::tokenizer::Tokenizer,
 ) -> Result<std::sync::Arc<media::MediaStore>> {
-    let mut vm = VisionModel::load(path, device)?;
-    vm.set_exec_mode(exec);
-    vm.set_token_limits(limits.0, limits.1)?;
-    if vm.config.kind != ProjectorKind::Qwen3Vl {
+    let config = read_vision_config(path, limits, false)?;
+    if config.kind != ProjectorKind::Qwen3Vl {
         return Err(Error::Unsupported(format!(
             "--mmproj: a {:?} projector is not supported on a bidirectional encoder model",
-            vm.config.kind
+            config.kind
         )));
     }
-    finalize_attach_store(vm, None, hidden_size, tok)
+    finalize_attach_store(lazy::LazyVisionSpec::new(path, device, exec, limits, config), None, hidden_size, tok)
 }
 
 /// Load the mmproj at `path` and give `model` image input (`model.media`): checks that the
@@ -269,17 +288,7 @@ pub fn attach(
             "--mmproj: attach vision projector before audio projector (existing audio MediaStore would be overwritten)".into(),
         ));
     }
-    if model.nemochonk.is_some() {
-        let g = Gguf::open(path, model.device)?;
-        let cfg = VisionModel::read_config(g.header())?;
-        if cfg.kind == ProjectorKind::Pixtral {
-            pixtral::validate_nemochonk_mmproj(&g, &cfg)?;
-        }
-    }
-    let mut vm = VisionModel::load(path, model.device)?;
-    vm.set_exec_mode(exec);
-    vm.set_token_limits(limits.0, limits.1)?;
-    let c = &vm.config;
+    let c = read_vision_config(path, limits, model.nemochonk.is_some())?;
     let fits = match c.kind {
         ProjectorKind::Qwen3Vl => model.qwen4.is_some() || is_standard_causal(model),
         ProjectorKind::Gemma4V => model.gemma4.is_some(),
@@ -293,7 +302,8 @@ pub fn attach(
     if c.kind == ProjectorKind::Qwen3Vl && model.qwen4.is_some() {
         crate::qwen4::mm::check_sections(model).map_err(|e| Error::Unsupported(format!("--mmproj: {e}")))?;
     }
-    let store = finalize_attach_store(vm, Some(model), model.config.hidden_size, tok)?;
+    let spec = lazy::LazyVisionSpec::new(path, model.device, exec, limits, c);
+    let store = finalize_attach_store(spec, Some(model), model.config.hidden_size, tok)?;
     model.media = Some(store.clone());
     Ok(store)
 }
@@ -380,14 +390,27 @@ pub struct VisionModel {
     device: Device,
     exec: ExecMode,
     enc: Encoder,
+    resident_bytes: u64,
 }
 
-enum Encoder {
-    Qwen(qwen::QwenVit),
-    Gemma(gemma::GemmaVit),
-    Glimmer(glimmer::GlimmerVit),
-    Pixtral(pixtral::PixtralVit),
-    Llama4(Box<llama4::Llama4Vit>),
+enum Encoder<T = Array, L = Linear> {
+    Qwen(qwen::QwenVit<T, L>),
+    Gemma(gemma::GemmaVit<T, L>),
+    Glimmer(glimmer::GlimmerVit<T, L>),
+    Pixtral(pixtral::PixtralVit<T, L>),
+    Llama4(Box<llama4::Llama4Vit<T, L>>),
+}
+
+impl<T: TensorShape + Clone, L: LinearShape> Encoder<T, L> {
+    fn load(weights: &impl ProjectorWeights<Tensor = T, Linear = L>, config: &VisionConfig, device: Device) -> Result<Self> {
+        Ok(match config.kind {
+            ProjectorKind::Qwen3Vl => Self::Qwen(qwen::QwenVit::load(weights, config)?),
+            ProjectorKind::Gemma4V => Self::Gemma(gemma::GemmaVit::load(weights, config, device)?),
+            ProjectorKind::MuseGlimmer15 => Self::Glimmer(glimmer::GlimmerVit::load(weights, config)?),
+            ProjectorKind::Pixtral => Self::Pixtral(pixtral::PixtralVit::load(weights, config)?),
+            ProjectorKind::Llama4 => Self::Llama4(Box::new(llama4::Llama4Vit::load(weights, config, device)?)),
+        })
+    }
 }
 
 fn md(g: &Header, key: &str) -> Option<f64> {
@@ -425,14 +448,15 @@ impl VisionModel {
     pub fn load(path: impl AsRef<Path>, device: Device) -> Result<VisionModel> {
         let g = Gguf::open(path.as_ref(), device)?;
         let config = Self::read_config(g.header())?;
-        let enc = match config.kind {
-            ProjectorKind::Qwen3Vl => Encoder::Qwen(qwen::QwenVit::load(&g, &config)?),
-            ProjectorKind::Gemma4V => Encoder::Gemma(gemma::GemmaVit::load(&g, &config)?),
-            ProjectorKind::MuseGlimmer15 => Encoder::Glimmer(glimmer::GlimmerVit::load(&g, &config)?),
-            ProjectorKind::Pixtral => Encoder::Pixtral(pixtral::PixtralVit::load(&g, &config)?),
-            ProjectorKind::Llama4 => Encoder::Llama4(Box::new(llama4::Llama4Vit::load(&g, &config, device)?)),
-        };
-        Ok(VisionModel { config, device, exec: ExecMode::Exact, enc })
+        let weights = MappedWeights::new(&g);
+        let enc = Encoder::load(&weights, &config, device)?;
+        Ok(VisionModel { config, device, exec: ExecMode::Exact, enc, resident_bytes: weights.bytes() })
+    }
+
+    fn set_llama4_separators(&mut self, rows: Option<Array>) {
+        if let Encoder::Llama4(vit) = &mut self.enc {
+            vit.set_separators(rows);
+        }
     }
 
     fn read_config(g: &Header) -> Result<VisionConfig> {

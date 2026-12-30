@@ -203,7 +203,16 @@ pub(super) fn open_gguf_inner(
 /// Read the primary header and validate the split set without mapping any tensor files.
 /// Keep only the names of sibling tensors across reads, with a fixed budget for that index.
 pub(crate) fn validate_split_headers(path: &Path) -> Result<Header> {
-    let header = parse_header_from_file(path)?;
+    read_split_headers(path, false)
+}
+
+/// Read and validate the tensor directory of every shard without mapping the file.
+pub(crate) fn read_split_tensor_header(path: &Path) -> Result<Header> {
+    read_split_headers(path, true)
+}
+
+fn read_split_headers(path: &Path, include_sibling_tensors: bool) -> Result<Header> {
+    let mut header = parse_header_from_file(path)?;
     let (count, mut total) = primary_split_meta(path, &header)?;
     let count = count.unwrap_or(1);
     if count == 1 {
@@ -223,7 +232,12 @@ pub(crate) fn validate_split_headers(path: &Path) -> Result<Header> {
         let sibling = parse_header_from_file(&sib_path)?;
         validate_sibling_split_meta(&sib_path, &sibling, s, count, &mut total)?;
         for tensor in sibling.tensors {
-            insert_split_name(&mut names, &mut index_bytes, tensor.name)?;
+            if include_sibling_tensors {
+                insert_split_name(&mut names, &mut index_bytes, tensor.name.clone())?;
+                header.tensors.push(tensor);
+            } else {
+                insert_split_name(&mut names, &mut index_bytes, tensor.name)?;
+            }
         }
     }
     check_split_total(total, names.len(), count)?;

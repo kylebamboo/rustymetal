@@ -14,6 +14,7 @@
 
 mod video_handles;
 
+use super::lazy::{AudioLease, AudioSlot, LazyVisionSlot, LazyVisionSpec, VisionLease};
 use super::{ImageEmbedding, VisionConfig, VisionModel};
 use crate::image::RgbImage;
 use crate::{Array, Error, Result};
@@ -214,14 +215,6 @@ pub trait AudioBackend: Send + Sync {
     fn pad_str(&self) -> &'static str;
 }
 
-struct AudioSlot {
-    encoder: Mutex<Box<dyn AudioBackend>>,
-    markers: (Option<u32>, u32, Option<u32>),
-    prompt_marker: String,
-    pad_str: &'static str,
-    n_layer: usize,
-}
-
 /// An audio clip of a request, decoded to 16 kHz mono PCM and given its `AUDIO_BIT` handle.
 pub struct PendingAudio {
     pub key: [u8; 32],
@@ -254,7 +247,7 @@ pub struct MediaStore {
     vis_start: Option<u32>,
     vis_end: Option<u32>,
     budget: usize,
-    encoder: Option<Mutex<VisionModel>>,
+    encoder: Option<LazyVisionSlot>,
     config: Option<VisionConfig>,
     audio: OnceLock<AudioSlot>,
 }
@@ -285,13 +278,10 @@ impl MediaStore {
 
     /// Attach an audio encoder backend onto this store (sharing the `256 MiB` LRU with vision).
     pub fn attach_audio(&self, backend: Box<dyn AudioBackend>, markers: (Option<u32>, u32, Option<u32>)) -> Result<()> {
-        let slot = AudioSlot {
-            prompt_marker: backend.prompt_marker(),
-            pad_str: backend.pad_str(),
-            n_layer: backend.n_layer(),
-            encoder: Mutex::new(backend),
-            markers,
-        };
+        self.attach_audio_slot(AudioSlot::eager(backend, markers))
+    }
+
+    pub(crate) fn attach_audio_slot(&self, slot: AudioSlot) -> Result<()> {
         self.audio
             .set(slot)
             .map_err(|_| Error::InvalidArgument("--mmproj: duplicate audio projector attached to MediaStore".into()))
@@ -299,6 +289,14 @@ impl MediaStore {
 
     pub fn has_vision(&self) -> bool { self.encoder.is_some() }
     pub fn has_audio(&self) -> bool { self.audio.get().is_some() }
+
+    pub fn is_vision_loaded(&self) -> bool { self.encoder.as_ref().is_some_and(LazyVisionSlot::is_loaded) }
+    /// Logical bytes of the loaded projector tensors, excluding cached image rows.
+    pub fn vision_resident_bytes(&self) -> u64 { self.encoder.as_ref().map_or(0, LazyVisionSlot::resident_bytes) }
+    pub fn is_audio_loaded(&self) -> bool { self.audio.get().is_some_and(AudioSlot::is_loaded) }
+    /// Logical bytes of the loaded GGUF projector tensors, excluding cached audio rows.
+    pub fn audio_resident_bytes(&self) -> u64 { self.audio.get().map_or(0, AudioSlot::resident_bytes) }
+
     pub fn audio_marker_ids(&self) -> Option<(Option<u32>, u32, Option<u32>)> { self.audio.get().map(|a| a.markers) }
     pub fn audio_prompt_marker(&self) -> Option<&str> { self.audio.get().map(|a| a.prompt_marker.as_str()) }
     pub fn audio_pad_str(&self) -> Option<&'static str> { self.audio.get().map(|a| a.pad_str) }
@@ -335,7 +333,21 @@ impl MediaStore {
     /// A store that encodes new images with `encoder`.
     pub fn with_encoder(placeholder: u32, budget_bytes: usize, encoder: VisionModel) -> MediaStore {
         let config = Some(encoder.config.clone());
-        MediaStore { encoder: Some(Mutex::new(encoder)), config, ..MediaStore::new(placeholder, budget_bytes) }
+        let bytes = encoder.resident_bytes;
+        MediaStore { encoder: Some(LazyVisionSlot::loaded(encoder, bytes)), config, ..MediaStore::new(placeholder, budget_bytes) }
+    }
+
+    pub(super) fn with_lazy_vision(placeholder: u32, budget_bytes: usize, spec: LazyVisionSpec) -> MediaStore {
+        let config = Some(spec.config.clone());
+        MediaStore { encoder: Some(spec.into_slot()), config, ..MediaStore::new(placeholder, budget_bytes) }
+    }
+
+    fn acquire_vision(&self) -> Result<VisionLease<'_>> {
+        self.encoder.as_ref().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?.acquire()
+    }
+
+    fn acquire_audio(&self) -> Result<AudioLease<'_>> {
+        self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?.acquire()
     }
 
     /// The projector's configuration, when the store has an encoder.
@@ -346,8 +358,8 @@ impl MediaStore {
     /// Encode an [`RgbImage`] directly through this store's attached [`VisionModel`] without
     /// consulting or mutating the LRU cache (used by uncached benchmarks without reloading weights).
     pub fn encode_image(&self, img: &RgbImage) -> Result<super::ImageEmbedding> {
-        let enc = self.encoder.as_ref().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
-        let vm = enc.lock().map_err(|_| Error::Internal("vision encoder lock poisoned".into()))?;
+        let lease = self.acquire_vision()?;
+        let vm = lease.lock().map_err(|_| Error::Internal("vision encoder lock poisoned".into()))?;
         vm.encode(img)
     }
 
@@ -403,20 +415,13 @@ impl MediaStore {
 
     /// Header-only token count of a WAV clip (0 PCM allocation).
     pub fn plan_audio(&self, bytes: &[u8]) -> Result<usize> {
-        let slot = self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?;
-        let enc = slot.encoder.lock().map_err(|_| Error::Internal("audio encoder lock poisoned".into()))?;
-        enc.plan_wav(bytes)
+        self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?.plan_wav(bytes)
     }
 
     /// Decode a WAV clip, hash it and reserve its `AUDIO_BIT` handle + token IDs (safe on request threads).
     pub fn prepare_audio(&self, bytes: &[u8]) -> Result<(PendingAudio, Vec<u32>)> {
         let slot = self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?;
-        let (n_tokens, pcm) = {
-            let enc = slot.encoder.lock().map_err(|_| Error::Internal("audio encoder lock poisoned".into()))?;
-            let n = enc.plan_wav(bytes)?;
-            let pcm = enc.decode_wav(bytes)?;
-            (n, pcm)
-        };
+        let (n_tokens, pcm) = slot.prepare_wav(bytes)?;
         let key = crate::sha256::sha256(bytes);
         let handle = self.reserve_audio(key)?;
         let ids = token_ids(handle, n_tokens);
@@ -428,9 +433,10 @@ impl MediaStore {
         if p.entry.is_some() {
             return Ok(());
         }
-        let slot = self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?;
+        self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?;
         let e = self.get_or_encode_kind(true, p.key, Some(p.handle), MAX_AUDIO_TOKENS, || {
-            let enc = slot.encoder.lock().map_err(|_| Error::Internal("audio encoder lock poisoned".into()))?;
+            let lease = self.acquire_audio()?;
+            let enc = lease.lock().map_err(|_| Error::Internal("audio encoder lock poisoned".into()))?;
             let embeds = enc.encode_pcm(&p.pcm)?;
             let n = embeds.shape().first().copied().unwrap_or(0);
             Ok(ImageEmbedding { embeds, nx: n, ny: 1 })
@@ -444,16 +450,16 @@ impl MediaStore {
 
     /// Encode 16 kHz mono PCM directly through the attached audio encoder without touching the LRU cache.
     pub fn encode_audio_pcm(&self, pcm: &[f32]) -> Result<Array> {
-        let slot = self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?;
-        let enc = slot.encoder.lock().map_err(|_| Error::Internal("audio encoder lock poisoned".into()))?;
+        let lease = self.acquire_audio()?;
+        let enc = lease.lock().map_err(|_| Error::Internal("audio encoder lock poisoned".into()))?;
         enc.encode_pcm(pcm)
     }
 
     /// Encode a precomputed row-major `F32 [t_mel, 128]` log-mel spectrogram directly through the
     /// attached audio encoder without touching the LRU cache.
     pub fn encode_audio_mel(&self, mel: &[f32], t_mel: usize) -> Result<Array> {
-        let slot = self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?;
-        let enc = slot.encoder.lock().map_err(|_| Error::Internal("audio encoder lock poisoned".into()))?;
+        let lease = self.acquire_audio()?;
+        let enc = lease.lock().map_err(|_| Error::Internal("audio encoder lock poisoned".into()))?;
         enc.encode_mel(mel, t_mel)
     }
 
@@ -506,9 +512,10 @@ impl MediaStore {
         if p.entry.is_some() {
             return Ok(());
         }
-        let enc = self.encoder.as_ref().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
+        self.encoder.as_ref().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
         let e = self.get_or_encode_as(p.key, Some(p.handle), || {
-            let m = enc.lock().map_err(|_| Error::Internal("vision encoder lock poisoned".into()))?;
+            let lease = self.acquire_vision()?;
+            let m = lease.lock().map_err(|_| Error::Internal("vision encoder lock poisoned".into()))?;
             m.encode_prepared(&p.image, p.thumbnail.as_ref())
         })?;
         if e.handle != p.handle || e.n_tokens() != p.n_tokens {

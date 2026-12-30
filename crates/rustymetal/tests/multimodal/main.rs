@@ -51,6 +51,7 @@ mod http_chat_audio;
 mod image_decode;
 mod image_decoder_boundaries;
 mod image_webp;
+mod lazy_mmproj;
 mod llama4_fixture;
 mod llama4_vision;
 mod mmproj_safety;

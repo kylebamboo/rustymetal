@@ -25,12 +25,17 @@ fn llama4_vision_exact_prefill_and_layout() -> Result<()> {
         projector(&mm, ty, &[], VIT_TENSORS)?;
         let mut cpu = Vec::new();
         for dev in [Device::Cpu, Device::Gpu] {
-            let model = attached(&llm, &mm, dev)?;
-            let store = model.media.as_ref().unwrap();
+            let (mut model, tok) = load(&llm, dev)?;
+            let mappings = rustymetal::weight_file_mappings_created();
+            let store = vision::attach(&mut model, &tok, &mm, ExecMode::Exact, (None, None))?;
+            assert_eq!(rustymetal::weight_file_mappings_created(), mappings);
+            assert!(!store.is_vision_loaded());
+            assert_eq!(store.vision_resident_bytes(), 0);
             let vm = VisionModel::load(&mm, dev)?;
             for (case, side) in [S, 2 * S].into_iter().enumerate() {
                 let img = image(side, side);
                 let direct = store.encode_image(&img)?;
+                assert!(store.is_vision_loaded() && store.vision_resident_bytes() > 0);
                 let (tw, th) = vm.config.target(side, side)?;
                 assert_eq!((tw, th), (side, side));
                 let n = vm.config.tokens_for(tw, th);

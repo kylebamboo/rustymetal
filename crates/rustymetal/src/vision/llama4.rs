@@ -1,7 +1,8 @@
 //! Llama 4 tiled vision tower and projector (docs/FP_CONTRACT_LLAMA4.md §3).
 
-use super::{ImageEmbedding, VisionConfig, md_opt_usize, preprocess, weights};
-use crate::gguf::{Gguf, Header};
+use super::weights::{LinearShape, ProjectorWeights, TensorShape};
+use super::{ImageEmbedding, VisionConfig, md_opt_usize, preprocess};
+use crate::gguf::Header;
 use crate::image::{MAX_PIXELS, RgbImage};
 use crate::mmproj::MAX_MEDIA_TOKENS;
 use crate::nn::Linear;
@@ -129,31 +130,31 @@ pub(super) fn target(c: &VisionConfig, w: usize, h: usize) -> Result<(usize, usi
     Ok((tw, th))
 }
 
-type Norm = (Array, Array);
+type Norm<T = Array> = (T, T);
 
-struct Layer {
-    ln1: Norm,
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    out: Linear,
-    ln2: Norm,
-    up: Linear,
-    down: Linear,
+struct Layer<T = Array, L = Linear> {
+    ln1: Norm<T>,
+    q: L,
+    k: L,
+    v: L,
+    out: L,
+    ln2: Norm<T>,
+    up: L,
+    down: L,
 }
 
-pub(super) struct Llama4Vit {
-    patch: Linear,
-    cls: Array,
-    pos: Array,
-    pre_ln: Option<Norm>,
-    post_ln: Option<Norm>,
-    layers: Vec<Layer>,
-    mlp1: Linear,
-    mlp2: Linear,
-    fc: Linear,
-    rope: (Array, Array),
-    separators: Option<Array>,
+pub(super) struct Llama4Vit<T = Array, L = Linear> {
+    patch: L,
+    cls: T,
+    pos: T,
+    pre_ln: Option<Norm<T>>,
+    post_ln: Option<Norm<T>>,
+    layers: Vec<Layer<T, L>>,
+    mlp1: L,
+    mlp2: L,
+    fc: L,
+    rope: (T, T),
+    separators: Option<T>,
     pub(super) max_tiles: usize,
 }
 
@@ -161,11 +162,11 @@ fn shape_error(name: &str, got: &[usize], want: &[usize]) -> Error {
     Error::Format(format!("mmproj: {name} has shape {got:?}, expected {want:?}"))
 }
 
-fn shape(g: &Gguf, name: &str) -> Result<Vec<usize>> {
-    g.info(name).map(|info| info.shape()).ok_or_else(|| Error::Format(format!("mmproj: missing tensor {name}")))
+fn shape(g: &impl ProjectorWeights, name: &str) -> Result<Vec<usize>> {
+    Ok(g.tensor_info(name)?.shape())
 }
 
-fn check_shape(g: &Gguf, name: &str, want: &[usize]) -> Result<()> {
+fn check_shape(g: &impl ProjectorWeights, name: &str, want: &[usize]) -> Result<()> {
     let got = shape(g, name)?;
     if got != want {
         return Err(shape_error(name, &got, want));
@@ -173,24 +174,26 @@ fn check_shape(g: &Gguf, name: &str, want: &[usize]) -> Result<()> {
     Ok(())
 }
 
-fn float(g: &Gguf, name: &str, want: &[usize]) -> Result<Array> {
+fn float<W: ProjectorWeights>(g: &W, name: &str, want: &[usize]) -> Result<W::Tensor> {
     check_shape(g, name, want)?;
-    weights::tensor_f32(g, name)
+    g.tensor_f32(name)
 }
 
-fn linear(g: &Gguf, name: &str, want: [usize; 2], allow_bias: bool) -> Result<Linear> {
+fn linear<W: ProjectorWeights>(g: &W, name: &str, want: [usize; 2], allow_bias: bool) -> Result<W::Linear> {
     check_shape(g, &format!("{name}.weight"), &want)?;
     let bias_name = format!("{name}.bias");
-    let bias = allow_bias && weights::has(g, &bias_name);
+    let bias = allow_bias && g.has(&bias_name);
     if bias {
         check_shape(g, &bias_name, &[want[0]])?;
     }
-    weights::linear(g, name, bias)
+    g.linear(name, bias)
 }
 
-fn norm(g: &Gguf, name: &str, width: usize, zero: &Array) -> Result<Norm> {
+fn norm<W: ProjectorWeights>(g: &W, name: &str, width: usize, zero: &W::Tensor) -> Result<Norm<W::Tensor>>
+where
+    W::Tensor: Clone, {
     let bias = format!("{name}.bias");
-    Ok((float(g, &format!("{name}.weight"), &[width])?, if weights::has(g, &bias) { float(g, &bias, &[width])? } else { zero.clone() }))
+    Ok((float(g, &format!("{name}.weight"), &[width])?, if g.has(&bias) { float(g, &bias, &[width])? } else { zero.clone() }))
 }
 
 fn rope_tables(grid: usize, head_dim: usize, theta: f64, dev: Device) -> Result<(Array, Array)> {
@@ -209,24 +212,23 @@ fn rope_tables(grid: usize, head_dim: usize, theta: f64, dev: Device) -> Result<
     crate::rope::position_tables(&positions, &freq, dev)
 }
 
-impl Llama4Vit {
-    pub(super) fn load(g: &Gguf, c: &VisionConfig, dev: Device) -> Result<Self> {
+impl<T: TensorShape + Clone, L: LinearShape> Llama4Vit<T, L> {
+    pub(super) fn load(g: &impl ProjectorWeights<Tensor = T, Linear = L>, c: &VisionConfig, dev: Device) -> Result<Self> {
         let (d, p, f) = (c.n_embd, c.patch_size, c.n_ff);
         let grid = c.size.align / p;
         let patch_name = "v.patch_embd.weight";
         let flat = [d, 3 * p * p];
         let patch = if shape(g, patch_name)?.len() == 4 {
             check_shape(g, patch_name, &[d, 3, p, p])?;
-            let w = weights::tensor(g, patch_name)?.try_reshape(&flat)?;
-            Linear::Dense { w, bias: None }
+            g.dense(g.tensor(patch_name)?.reshape(&flat)?, None)
         } else {
             linear(g, "v.patch_embd", flat, false)?
         };
-        let cls = float(g, "v.class_embd", &[d])?.try_reshape(&[1, d])?;
+        let cls = float(g, "v.class_embd", &[d])?.reshape(&[1, d])?;
         let pos = float(g, "v.position_embd.weight", &[grid * grid + 1, d])?;
-        let zero = Array::scalar(0.0, dev)?.try_broadcast_to(&[d])?;
+        let zero = g.generated(&[d], || Array::scalar(0.0, dev)?.try_broadcast_to(&[d]))?;
         let optional_norm =
-            |n: &str| (weights::has(g, &format!("{n}.weight")) || weights::has(g, &format!("{n}.bias"))).then(|| norm(g, n, d, &zero)).transpose();
+            |n: &str| (g.has(&format!("{n}.weight")) || g.has(&format!("{n}.bias"))).then(|| norm(g, n, d, &zero)).transpose();
         let mut layers = Vec::with_capacity(c.n_layer);
         for i in 0..c.n_layer {
             let b = format!("v.blk.{i}");
@@ -259,21 +261,30 @@ impl Llama4Vit {
             mlp1: linear(g, "mm.model.mlp.1", [hidden, merge], false)?,
             mlp2: linear(g, "mm.model.mlp.2", [out, hidden], false)?,
             fc: linear(g, "mm.model.fc", [c.projection_dim, out], false)?,
-            rope: rope_tables(grid, c.head_dim(), c.rope_theta, dev)?,
+            rope: g.generated_pair(&[(grid * grid + 1), c.head_dim() / 2], || {
+                rope_tables(grid, c.head_dim(), c.rope_theta, dev)
+            })?,
             separators: None,
             max_tiles: c.size.max_pixels / c.size.min_pixels,
         })
     }
 
-    pub(super) fn attach(&mut self, model: &crate::nn::LlamaModel, tok: &crate::tokenizer::Tokenizer) -> Result<()> {
-        let mut ids = [0; SEPARATORS.len()];
-        for (slot, t) in ids.iter_mut().zip(SEPARATORS) {
-            *slot = tok.token_to_id(t).ok_or_else(|| Error::Format(format!("--mmproj: the tokenizer has no {t} token")))?;
-        }
-        let rows = model.embed.forward(&ids, model.device)?.try_astype(Dtype::F32)?.try_contiguous()?;
-        crate::eval(&[&rows])?;
-        self.separators = Some(rows);
-        Ok(())
+}
+
+pub(super) fn capture_separators(model: &crate::nn::LlamaModel, tok: &crate::tokenizer::Tokenizer) -> Result<Array> {
+    let mut ids = [0; 4];
+    // The first three rows go into the projected span. The end marker remains a host token.
+    for (slot, token) in ids.iter_mut().zip(SEPARATORS.into_iter().chain(["<|image_end|>"])) {
+        *slot = tok.token_to_id(token).ok_or_else(|| Error::Format(format!("--mmproj: the tokenizer has no {token} token")))?;
+    }
+    let rows = model.embed.forward(&ids, model.device)?.try_astype(Dtype::F32)?.try_contiguous()?;
+    rows.eval()?;
+    Ok(rows)
+}
+
+impl Llama4Vit {
+    pub(super) fn set_separators(&mut self, rows: Option<Array>) {
+        self.separators = rows;
     }
 
     fn tile(&self, c: &VisionConfig, img: &RgbImage, dev: Device, exec: ExecMode) -> Result<Array> {
