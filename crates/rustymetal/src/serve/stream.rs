@@ -659,6 +659,18 @@ impl TokenStreamDecoder {
         }
     }
 
+    /// Whether the decoder is currently inside an active model thought channel.
+    pub fn is_in_thought_channel(&self) -> bool {
+        match self.state {
+            ChannelState::XmlOnly => self.xml_splitter.is_in_thought(),
+            ChannelState::MuseSelf
+            | ChannelState::GemmaThought
+            | ChannelState::InklingThought
+            | ChannelState::HarmonyAnalysis => true,
+            _ => false,
+        }
+    }
+
     /// Query the thought/answer boundary before sampling the next token:
     /// - `None`: inside an active thought/header channel (`OnAnswerStart` stays dormant).
     /// - `Some((allow_strip_newlines, preamble_ids))`: at or inside the answer channel, where any

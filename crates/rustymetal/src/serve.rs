@@ -43,6 +43,7 @@ pub mod http;
 pub mod ingress;
 mod loader;
 mod loop_depth;
+pub mod loop_guard;
 pub mod media;
 pub mod logprobs;
 mod metrics;

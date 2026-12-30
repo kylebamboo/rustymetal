@@ -300,6 +300,10 @@ impl ThinkSplitter {
         !self.enabled || self.phase == ThinkPhase::InContent
     }
 
+    pub fn is_in_thought(&self) -> bool {
+        self.enabled && matches!(self.phase, ThinkPhase::StripPostOpenNewline | ThinkPhase::InThink)
+    }
+
     pub fn is_awaiting_open(&self) -> bool {
         self.enabled && self.phase == ThinkPhase::DetectOpen && self.buf.is_empty()
     }
@@ -343,5 +347,44 @@ mod tests {
         assert_eq!(splitter.push(&" ".repeat(32)), (String::new(), String::new()));
         assert_eq!(splitter.push(" "), (String::new(), " ".repeat(33)));
         assert_eq!(splitter.push("<think>literal"), (String::new(), "<think>literal".into()));
+    }
+
+    #[test]
+    fn is_in_thought_tracks_xml_bracket_prefilled_and_disabled_phases() {
+        // Disabled splitter is never in thought.
+        let mut off = ThinkSplitter::new(false, true);
+        assert!(!off.is_in_thought());
+        off.push("<think>body");
+        assert!(!off.is_in_thought());
+
+        // Prefilled open starts directly inside thought and exits on </think>.
+        let mut pre = ThinkSplitter::new(true, true);
+        assert!(pre.is_in_thought());
+        pre.push("reasoning");
+        assert!(pre.is_in_thought());
+        pre.push("</think>");
+        assert!(!pre.is_in_thought());
+        pre.push("\n\nanswer");
+        assert!(!pre.is_in_thought());
+
+        // Non-prefilled DetectOpen -> StripPostOpenNewline -> InThink -> StripPostCloseNewline -> InContent.
+        let mut s = ThinkSplitter::new(true, false);
+        assert!(!s.is_in_thought());
+        s.push("<think>");
+        assert!(s.is_in_thought(), "StripPostOpenNewline counts as inside thought");
+        s.push("\nstep 1");
+        assert!(s.is_in_thought());
+        s.push("</think>\n");
+        assert!(!s.is_in_thought(), "StripPostCloseNewline is outside thought");
+        s.push("done");
+        assert!(!s.is_in_thought());
+
+        // BracketThink tags.
+        let mut br = ThinkSplitter::new(true, false).with_tags("[THINK]", "[/THINK]");
+        assert!(!br.is_in_thought());
+        br.push("[THINK]");
+        assert!(br.is_in_thought());
+        br.push("plan[/THINK]ans");
+        assert!(!br.is_in_thought());
     }
 }

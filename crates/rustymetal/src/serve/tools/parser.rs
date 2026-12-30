@@ -187,6 +187,12 @@ impl ToolStreamParser {
         &self.calls
     }
 
+    /// Remove and return the most recently completed tool call (e.g. when `loop_guard` suppresses
+    /// a duplicate call before its streaming deltas are emitted).
+    pub fn pop_last_call(&mut self) -> Option<ParsedToolCall> {
+        self.calls.pop()
+    }
+
     fn declared(&self, call: &Call) -> bool {
         self.tools.iter().any(|t| t.name == call.0)
     }
@@ -512,5 +518,55 @@ impl ToolStreamParser {
         }
         let tag = region.map_or("", |(_, t)| t);
         (format!("{tag}{rest}"), deltas)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::Json;
+
+    fn test_tools() -> Vec<ToolDef> {
+        vec![ToolDef {
+            name: "search".into(),
+            description: String::new(),
+            parameters: Json::Object(Vec::new()),
+            strict: false,
+        }]
+    }
+
+    #[test]
+    fn pop_last_call_handles_empty_single_and_multiple_calls() {
+        let mut parser = ToolStreamParser::new(true, ToolFamily::QwenJson, test_tools(), 7);
+        assert_eq!(parser.pop_last_call(), None);
+        assert!(!parser.has_tool_calls());
+
+        let (content, deltas) = parser.push(r#"<tool_call>{"name":"search","arguments":{"q":"a"}}</tool_call>"#);
+        assert!(content.is_empty());
+        assert!(!deltas.is_empty());
+        assert!(parser.has_tool_calls());
+        assert_eq!(parser.completed_calls().len(), 1);
+
+        let popped = parser.pop_last_call();
+        assert_eq!(popped.as_ref().map(|c| c.name.as_str()), Some("search"));
+        assert!(!parser.has_tool_calls());
+        assert!(parser.completed_calls().is_empty());
+
+        // Multiple calls: popping the duplicate preserves the first call and keeps indices contiguous.
+        let (_, d1) = parser.push(r#"<tool_call>{"name":"search","arguments":{"q":"first"}}</tool_call>"#);
+        assert_eq!(d1[0].index, 0);
+        let (_, d2) = parser.push(r#"<tool_call>{"name":"search","arguments":{"q":"dup"}}</tool_call>"#);
+        assert_eq!(d2[0].index, 1);
+        assert_eq!(parser.completed_calls().len(), 2);
+
+        let dropped = parser.pop_last_call();
+        assert_eq!(dropped.as_ref().map(|c| c.arguments_json.as_str()), Some(r#"{"q":"dup"}"#));
+        assert!(parser.has_tool_calls());
+        assert_eq!(parser.completed_calls().len(), 1);
+        assert_eq!(parser.completed_calls()[0].arguments_json, r#"{"q":"first"}"#);
+
+        let (_, d3) = parser.push(r#"<tool_call>{"name":"search","arguments":{"q":"second"}}</tool_call>"#);
+        assert_eq!(d3[0].index, 1);
+        assert_eq!(parser.completed_calls().len(), 2);
     }
 }
