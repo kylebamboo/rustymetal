@@ -280,6 +280,7 @@ fn expand_reserved_inputs_into<F, I>(
             other,
             budget.max_index_bytes,
             budget.max_dir_entries,
+            false,
             read_dir,
         ) {
             BoundedShardsOutcome::Complete(shards) => out.paths.extend(shards),

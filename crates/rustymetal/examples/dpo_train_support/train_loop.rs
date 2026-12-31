@@ -8,6 +8,7 @@ use super::ckpt::DpoCheckpointCtx;
 use super::yield_ctl;
 use rustymetal::dpo::{
     DpoAccumulationEvent, DpoConfig, DpoTrainer, PreferenceBatch, PreferencePair,
+    WeightedPreferencePair,
 };
 use rustymetal::lora::checkpoint::PeriodicCheckpointConfig;
 use rustymetal::lora::telemetry::{
@@ -34,6 +35,7 @@ pub(super) struct DpoLoopCtx<'a> {
     pub(super) dpo_cfg: DpoConfig,
     pub(super) sched: LrSchedule,
     pub(super) pairs: &'a [PreferencePair],
+    pub(super) weighted: Option<&'a [WeightedPreferencePair]>,
     pub(super) batch: usize,
     pub(super) accum: usize,
     pub(super) pad: u32,
@@ -56,6 +58,7 @@ pub(super) fn run_dpo_loop(ctx: DpoLoopCtx<'_>) -> Result<DpoLoopOut> {
         dpo_cfg,
         sched,
         pairs,
+        weighted,
         batch,
         accum,
         pad,
@@ -84,9 +87,12 @@ pub(super) fn run_dpo_loop(ctx: DpoLoopCtx<'_>) -> Result<DpoLoopOut> {
         for _ in 0..accum {
             let mb_cursor = next;
             let idxs: Vec<usize> = (0..batch).map(|i| (next + i) % pairs.len()).collect();
-            let sub = idxs.iter().map(|&i| pairs[i].clone()).collect();
+            let pb = if let Some(weighted) = weighted {
+                PreferenceBatch::new_weighted(idxs.iter().map(|&i| weighted[i].clone()).collect(), pad)?
+            } else {
+                PreferenceBatch::new(idxs.iter().map(|&i| pairs[i].clone()).collect(), pad)?
+            };
             next += batch;
-            let pb = PreferenceBatch::new(sub, pad)?;
             mb_specs.push(MicroBatchSpec {
                 example_idx: mb_cursor as u64,
                 seq_width: pb.seq_width() as u64,

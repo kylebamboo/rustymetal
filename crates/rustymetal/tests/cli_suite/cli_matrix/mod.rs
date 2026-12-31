@@ -779,3 +779,20 @@ fn train_s3_plan_cache_contract() {
 fn windows_launch_refuses_implicit_cwd_config() {
     windows_launch::run_windows_launch_refuses_implicit_cwd_config();
 }
+
+mod train_p2;
+
+#[test]
+fn train_p2_preference_flags() {
+    train_p2::flags();
+}
+
+#[test]
+fn train_p2_weighted_data() {
+    train_p2::data();
+}
+
+#[test]
+fn train_p2_objective_resume() {
+    train_p2::resume();
+}

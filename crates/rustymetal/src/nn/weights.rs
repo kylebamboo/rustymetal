@@ -27,6 +27,19 @@ pub struct Weights {
     host_embed: Option<(String, crate::gguf::HostEmbedTable)>,
 }
 
+fn retain_text_shards(paths: &mut Vec<PathBuf>, map: &[(String, Json)]) {
+    let needed: std::collections::HashSet<&str> = map
+        .iter()
+        .filter(|(name, _)| !crate::safetensors::is_skipped_multimodal_safetensor(name))
+        .filter_map(|(_, shard)| shard.as_str())
+        .collect();
+    paths.retain(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| needed.contains(name))
+    });
+}
+
 impl Weights {
     /// Which files: those named by `model.safetensors.index.json` (its `weight_map`) if it
     /// exists and every file it names exists (published indexes can be stale); else
@@ -72,11 +85,13 @@ impl Weights {
     /// Bounded loader-equivalent shard discovery enforcing `max_index_bytes` on the opened index
     /// file handle and `max_dir_entries` during `read_dir` iteration. Returns
     /// [`BoundedShardsOutcome::Incomplete`] whenever any cap or directory entry error prevents
-    /// proving all shards were seen.
+    /// proving all shards were seen. `text_only` skips the indexed multimodal-only shards that
+    /// `open_dir` skips when opening text weights.
     pub(crate) fn discover_shards_bounded_with_reader<F, I>(
         dir: &Path,
         max_index_bytes: u64,
         max_dir_entries: usize,
+        text_only: bool,
         read_dir: &mut F,
     ) -> BoundedShardsOutcome
     where
@@ -147,8 +162,11 @@ impl Weights {
                 }
                 names.sort_unstable();
                 names.dedup();
-                let paths: Vec<PathBuf> = names.into_iter().map(|n| dir.join(n)).collect();
+                let mut paths: Vec<PathBuf> = names.into_iter().map(|n| dir.join(n)).collect();
                 if paths.iter().all(|p| p.exists()) {
+                    if text_only {
+                        retain_text_shards(&mut paths, map);
+                    }
                     return BoundedShardsOutcome::Complete(paths);
                 }
             }
@@ -212,19 +230,7 @@ impl Weights {
         if let Some(ref idx) = index
             && let Some(map) = idx.get("weight_map").and_then(Json::as_object)
         {
-            let mut needed: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for (tensor_name, shard_val) in map {
-                if !crate::safetensors::is_skipped_multimodal_safetensor(tensor_name)
-                    && let Some(shard) = shard_val.as_str()
-                {
-                    needed.insert(shard);
-                }
-            }
-            paths.retain(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| needed.contains(name))
-            });
+            retain_text_shards(&mut paths, map);
         }
         Self::open_shards(&paths, device)
     }

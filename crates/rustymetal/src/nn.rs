@@ -74,6 +74,24 @@ pub(crate) fn is_hf_model_type(root: &Json, pat: &[&str]) -> bool {
 pub(crate) fn is_gemma4_hf_config(root: &Json) -> bool {
     is_hf_model_type(root, &["gemma4", "gemma4_text"])
 }
+
+pub(crate) fn shortest_tensor_name<'a>(names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    names.min_by_key(|name| (name.len(), *name))
+}
+
+/// An untied head sits next to the whole `model` path component, with a top-level fallback.
+pub(crate) fn output_head_prefix(decoder: &str, has_weight: impl Fn(&str) -> bool) -> Option<String> {
+    let root = if decoder == "model." {
+        Some("")
+    } else {
+        decoder.strip_suffix(".model.").map(|r| &decoder[..r.len() + 1])
+    };
+    root.filter(|r| !r.is_empty())
+        .map(|r| format!("{r}lm_head"))
+        .into_iter()
+        .chain([String::from("lm_head")])
+        .find(|h| has_weight(&format!("{h}.weight")))
+}
 pub use weights::Weights;
 use std::collections::HashMap;
 

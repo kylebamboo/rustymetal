@@ -2,12 +2,18 @@
 //! 4-file atomic `--resume` checkpoints, and step-boundary cooperative yielding (`exit 75`).
 
 mod ckpt;
+mod data;
+pub(super) mod objective_args;
 mod probe_runner;
+mod refs;
 mod setup;
 mod train_loop;
 
-use probe_runner::{estimate_detached_widths_dpo, run_dpo_autotune};
-use setup::{BUILTIN_PREFS, parse_layers, phase_b_need_with_ema, run_fresh_ema_preflight_dpo};
+use data::{PreferenceData, widths};
+use objective_args::objective_state_error;
+use probe_runner::run_dpo_autotune;
+use refs::{cache_paths, missing_init_cache, publish_attached_cache};
+use setup::{parse_layers, phase_b_need_with_ema, run_fresh_ema_preflight_dpo};
 pub(super) use setup::check_step0_ref_parity;
 use super::{resolve_checkpoint_every, yield_ctl};
 use rustymetal::lora::train_probe::{
@@ -15,16 +21,15 @@ use rustymetal::lora::train_probe::{
     run_detached_resume_preflight_with_base_weights,
 };
 use ckpt::{DpoCheckpointCtx, load_dpo_ref_meta};
-use rustymetal::dpo::chat::{ChatDelimiters, parse_preference_jsonl};
 use rustymetal::dpo::ref_cache::{NONE_SHA256, model_and_tokenizer_sha256};
 use rustymetal::dpo::{
     DpoConfig, DpoTrainer, InitAdapterSnapshot, PreferenceLossKind, RefCacheKey,
-    RefPolicyMode, auto_ref_cache_path, check_cached_dynamic_ntk_schedule,
+    RefPolicyMode, check_apo_down_step0, check_cached_dynamic_ntk_schedule,
     compute_ref_nlls_with_mode, load_ref_cache, save_ref_cache_atomic,
 };
 use rustymetal::lora::checkpoint::{
-    PeriodicCheckpointConfig, ResumeExpectations, SaveReason, SavedTrainPlan,
-    periodic_parent_root,
+    ERR_PREFERENCE_OBJECTIVE_MISMATCH, PeriodicCheckpointConfig, PreferenceObjective,
+    PreferenceReferenceKind, ResumeExpectations, SaveReason, SavedTrainPlan,
 };
 use rustymetal::lora::telemetry::{
     RunStartEvent, TelemetryCliConfig, TrainingTelemetrySession, unix_time_ms,
@@ -37,15 +42,15 @@ use rustymetal::nn::{
     ERR_SELECTIVE_FROZEN_LM_HEAD, LlamaModel, TrainingCheckpointSchedule,
 };
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
-use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{Device, Dtype, Error, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 use train_loop::{DpoLoopCtx, run_dpo_loop};
 
 pub(super) struct DpoArgs {
     pub(super) cfg: LoraConfig,
     pub(super) dpo_cfg: DpoConfig,
+    pub(super) saved_objective: Option<PreferenceObjective>,
     pub(super) delta_norm_clamp: Option<DeltaNormClamp>,
     pub(super) yield_cfg: yield_ctl::YieldConfig,
     pub(super) periodic_cfg: PeriodicCheckpointConfig,
@@ -95,6 +100,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     let DpoArgs {
         mut cfg,
         dpo_cfg,
+        saved_objective,
         delta_norm_clamp,
         yield_cfg,
         periodic_cfg,
@@ -161,7 +167,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             accum_opt,
             explicit_checkpoint_every,
             grad_checkpoint,
-        )?)
+        ).map_err(objective_state_error)?)
     } else {
         None
     };
@@ -178,6 +184,18 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         validate_save_merged_ema_overlap("dpo-train", Path::new(&out), Path::new(merged_dir))?;
     }
 
+    if pre_resumed_state.as_ref().and_then(|s| s.preference_objective.as_ref()) != saved_objective.as_ref() {
+        return Err(Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into()));
+    }
+    let bound_init = match &saved_objective {
+        Some(PreferenceObjective::ApoDown { reference: PreferenceReferenceKind::InitCache, init_adapter_sha256, .. }) =>
+            Some(init_adapter_sha256),
+        _ => None,
+    };
+    let explicit_cache = cache_ref_logprobs.as_deref().map(Path::new);
+    if bound_init.is_some() && let Some(cache) = explicit_cache && cache.symlink_metadata().is_err() {
+        return Err(missing_init_cache(cache));
+    }
     // Stage 3: bounded header-only topology & init-adapter frozen-head pre-check (zero mmap).
     let pre_topo = train_plan_cli.precheck_model_and_init_adapter(
         "dpo-train",
@@ -188,21 +206,54 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         pre_resumed_state.as_ref().and_then(|s| s.train_plan.as_ref()),
     )?;
 
+    let effective_raw = raw_mode || pre_resumed_state.as_ref().is_some_and(|s| s.raw_mode);
+    let prepared = if data.is_some() || resume.is_some() {
+        Some(PreferenceData::read(path, data.as_deref(), dpo_cfg.kind, effective_raw)?)
+    } else {
+        None
+    };
+    let weight_digest = prepared.as_ref().and_then(PreferenceData::weights_digest);
+    if let Some(PreferenceObjective::TokenWeighted { weights_sha256, .. }) = &saved_objective
+        && weight_digest.as_ref() != Some(weights_sha256)
+    {
+        return Err(Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into()));
+    }
+    if let (Some(init_sha), Some(st), Some(data)) = (bound_init, &pre_resumed_state, &prepared)
+        && explicit_cache.is_none()
+    {
+        let vocab_size = match &pre_topo {
+            Some(topo) => topo.vocab_size,
+            None => rustymetal::lora::train_probe::headers::inspect_train_header(path, false)?.vocab_size,
+        };
+        let key = RefCacheKey::from_parts(
+            &data.pairs, &data.delim, effective_raw, st.tokenizer_sha256.clone(),
+            st.base_model_sha256.clone(), init_sha.clone(), data.pad(vocab_size),
+        )?.with_ref_mode(RefPolicyMode::AttachedInitAdapter)?;
+        let (cache, _) = cache_paths(Path::new(&out), resume.as_deref().map(Path::new), None, false, &key);
+        if cache.symlink_metadata().is_err() {
+            return Err(missing_init_cache(&cache));
+        }
+    }
+
     let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
     if preflight_only && let Some(ref st) = pre_resumed_state {
-        let needs_online_ref = dpo_cfg.kind == PreferenceLossKind::Dpo && no_ref_cache;
-        let widths = estimate_detached_widths_dpo(path, data.as_deref(), raw_mode || st.raw_mode)?;
+        let needs_online_ref = dpo_cfg.kind.uses_reference_nlls() && no_ref_cache;
+        let widths = widths(&prepared.as_ref().ok_or_else(|| Error::Internal("missing pre-checked preference data".into()))?.pairs);
         return run_detached_resume_preflight_with_base_weights(
             path, device, None, false, st, legacy_checkpoint_every, true, needs_online_ref, widths, &facts, skip_preflight,
         );
     }
     if preflight_only && resolved_ema_cfg.is_some() {
-        let needs_online_ref = dpo_cfg.kind == PreferenceLossKind::Dpo && no_ref_cache;
+        let needs_online_ref = dpo_cfg.kind.uses_reference_nlls() && no_ref_cache;
         let sched = resolve_detached_checkpoint_schedule(train_plan_cli.checkpoint_layers, legacy_checkpoint_every, pre_topo.as_ref())?;
+        let prepared = match prepared {
+            Some(data) => data,
+            None => PreferenceData::read(path, None, dpo_cfg.kind, effective_raw)?,
+        };
         return run_fresh_ema_preflight_dpo(
             path, device, init_adapter.as_deref().map(Path::new), &cfg, layers_spec.as_deref(),
             targets_spec.as_deref(), train_norms, train_lm_head, &extra_saved, use_ia3,
-            ia3_ffn_spec.as_deref(), peft_experts, data.as_deref(), raw_mode, &sched,
+            ia3_ffn_spec.as_deref(), peft_experts, widths(&prepared.pairs), &sched,
             batch_opt.unwrap_or(1), needs_online_ref, &facts, skip_preflight,
         );
     }
@@ -238,13 +289,17 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     } else {
         None
     };
+    let prepared = match prepared {
+        Some(data) => data,
+        None => PreferenceData::read(path, None, dpo_cfg.kind, effective_raw)?,
+    };
     let t0 = Instant::now();
-    let (tok, mut model) = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+    let mut model = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
         let g = rustymetal::gguf::Gguf::open(path, device)?;
         g.check_arch()?;
-        (Tokenizer::from_gguf(&g)?, g.load_model()?)
+        g.load_model()?
     } else {
-        (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
+        LlamaModel::load(path, device)?
     };
     let model_load_ms = t0.elapsed().as_secs_f64() * 1e3;
     let metal_post_load_bytes = u64::try_from(rustymetal::alloc::live_bytes()).unwrap_or(0);
@@ -254,26 +309,15 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         ));
     }
 
-    let pad = ["<|endoftext|>", "<|end_of_text|>", "<|eot|>", "<｜end▁of▁sentence｜>"]
-        .iter()
-        .find_map(|t| tok.token_to_id(t))
-        .filter(|&id| (id as usize) < model.config.vocab_size)
-        .unwrap_or(0);
-    let use_ref_cache = dpo_cfg.kind == PreferenceLossKind::Dpo && !no_ref_cache;
+    let pad = prepared.pad(model.config.vocab_size);
+    let PreferenceData { pairs, weighted, delim, .. } = prepared;
+    let use_ref_cache = dpo_cfg.kind.uses_reference_nlls() && !no_ref_cache;
     let save_trainer_state = save_trainer_state_flag
         || resume.is_some()
         || max_steps_this_run.is_some()
         || yield_cfg.is_enabled()
         || periodic_cfg.is_enabled()
         || resolved_ema_cfg.is_some();
-
-    let triples: Vec<(String, String, String)> = match &data {
-        None => BUILTIN_PREFS.iter().map(|(p, c, r)| (p.to_string(), c.to_string(), r.to_string())).collect(),
-        Some(f) => {
-            let text = std::fs::read_to_string(f).map_err(|e| Error::Io(format!("{f}: {e}")))?;
-            parse_preference_jsonl(&text, f)?
-        }
-    };
 
     let init_dir = init_adapter.as_deref().map(Path::new);
     let init_snapshot = if use_ref_cache && resume.is_none() {
@@ -286,9 +330,6 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     let (
         mut trainer,
         sched,
-        pairs,
-        delim,
-        effective_raw,
         effective_peft_experts,
         mut batch,
         accum,
@@ -299,18 +340,11 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         resumed_ref_meta,
     ) = if let Some(resume_dir) = &resume {
         let rdir = Path::new(resume_dir);
-        let peeked = pre_resumed_state
-            .as_ref()
+        let peeked = pre_resumed_state.as_ref()
             .ok_or_else(|| Error::Internal("missing pre-checked resume state".into()))?;
-        let eff_raw = if raw_mode { true } else { peeked.raw_mode };
-        let delim = if eff_raw { ChatDelimiters::raw() } else { ChatDelimiters::detect(&tok)? };
-        let pairs = triples
-            .iter()
-            .map(|(p, c, r)| delim.encode_pair(&tok, p, c, r))
-            .collect::<Result<Vec<_>>>()?;
         let (bm_sha, tok_sha) = model_and_tokenizer_sha256(path)?;
         let ds_sha = RefCacheKey::from_parts(
-            &pairs, &delim, eff_raw, tok_sha.clone(), bm_sha.clone(), NONE_SHA256.into(), pad,
+            &pairs, &delim, effective_raw, tok_sha.clone(), bm_sha.clone(), NONE_SHA256.into(), pad,
         )?
         .dataset_sha256;
         let mut expect = ResumeExpectations::new(bm_sha.clone(), tok_sha.clone(), ds_sha.clone(), pairs.len());
@@ -332,7 +366,9 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         expect.ema_start_step = ema_cli.start_step;
         expect.expected_checkpoint_id = Some(peeked.checkpoint_id.clone());
         expect.expected_ema = Some(resolved_ema_cfg.map(|c| (c.decay_bits(), c.start_step())));
-        let loaded = DpoTrainer::from_checkpoint(rdir, &mut model, dpo_cfg, &expect)?;
+        let loaded = DpoTrainer::from_checkpoint_with_objective(
+            rdir, &mut model, dpo_cfg, &expect, saved_objective.as_ref(),
+        ).map_err(objective_state_error)?;
         if loaded.state.train_plan.is_none() {
             model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Interval(legacy_checkpoint_every))?;
         }
@@ -341,9 +377,6 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         (
             loaded.trainer,
             loaded.schedule,
-            pairs,
-            delim,
-            loaded.raw_mode,
             loaded.peft_experts,
             loaded.batch,
             loaded.accum,
@@ -406,11 +439,6 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
                 LoraAdapter::new(&model, cfg)?.install_into(&mut model)?;
             }
         }
-        let delim = if raw_mode { ChatDelimiters::raw() } else { ChatDelimiters::detect(&tok)? };
-        let pairs = triples
-            .iter()
-            .map(|(p, c, r)| delim.encode_pair(&tok, p, c, r))
-            .collect::<Result<Vec<_>>>()?;
         let sched = LrSchedule::new(sched_kind, lr, min_lr, warmup_steps, steps)?;
         let mut trainer = DpoTrainer::new(&model, dpo_cfg, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
         if let Some(ema_cfg) = resolved_ema_cfg {
@@ -426,7 +454,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         } else {
             None
         };
-        (trainer, sched, pairs, delim, raw_mode, peft_experts, batch, accum, 0usize, steps, 0usize, digests, None)
+        (trainer, sched, peft_experts, batch, accum, 0usize, steps, 0usize, digests, None)
     };
 
     let adapter_init_ms = t_adapter.elapsed().as_secs_f64() * 1e3;
@@ -476,6 +504,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
                 is_ia3,
                 ema_footprint,
                 use_ref_cache,
+                ref_from_init_adapter,
                 &pairs,
                 path,
                 low_mem,
@@ -494,19 +523,8 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     }
     let active_schedule = model.training_checkpoint_schedule();
     let active_plan = SavedTrainPlan::from_schedule(active_schedule.clone());
-    let chosen_width = pairs
-        .iter()
-        .map(|p| p.chosen_tokens.len().saturating_sub(1))
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let rejected_width = pairs
-        .iter()
-        .map(|p| p.rejected_tokens.len().saturating_sub(1))
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let needs_online_ref = dpo_cfg.kind == PreferenceLossKind::Dpo && !use_ref_cache;
+    let (chosen_width, rejected_width) = widths(&pairs);
+    let needs_online_ref = dpo_cfg.kind.uses_reference_nlls() && !use_ref_cache;
     let mode_tag = if is_ia3 {
         "IA3"
     } else {
@@ -533,7 +551,14 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     let mut ref_meta_to_save: Option<(String, String)> = None;
     if use_ref_cache {
         check_cached_dynamic_ntk_schedule(&model, &pairs, batch, accum, total_steps)?;
-        let (mode, init_sha) = if let Some((rmode, rsha)) = resumed_ref_meta {
+        let (mode, init_sha) = if let Some(PreferenceObjective::ApoDown { reference, init_adapter_sha256, .. }) = &saved_objective {
+            let mode = if *reference == PreferenceReferenceKind::InitCache {
+                RefPolicyMode::AttachedInitAdapter
+            } else {
+                RefPolicyMode::BaseDetached
+            };
+            (mode, init_adapter_sha256.clone())
+        } else if let Some((rmode, rsha)) = resumed_ref_meta {
             (rmode, rsha)
         } else {
             let mode = if ref_from_init_adapter { RefPolicyMode::AttachedInitAdapter } else { RefPolicyMode::BaseDetached };
@@ -546,59 +571,19 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         };
         let key = RefCacheKey::from_parts(&pairs, &delim, effective_raw, tok_sha, base_sha, init_sha.clone(), pad)?
             .with_ref_mode(mode)?;
-        let out_auto_cache = auto_ref_cache_path(Path::new(&out), &key);
-        let (cache_path, is_auto) = match &cache_ref_logprobs {
-            Some(p) => (PathBuf::from(p), false),
-            None => {
-                if !rewrite_ref_logprobs
-                    && out_auto_cache.symlink_metadata().is_err()
-                    && let Some(rdir) = resume.as_deref()
-                    && Path::new(rdir) != Path::new(&out)
-                {
-                    let rpath = Path::new(rdir);
-                    let resume_cache = auto_ref_cache_path(rpath, &key);
-                    let parent_cache = periodic_parent_root(rpath)
-                        .map(|root| auto_ref_cache_path(root, &key))
-                        .filter(|p| p.symlink_metadata().is_ok());
-                    if resume_cache.symlink_metadata().is_ok() {
-                        (resume_cache, true)
-                    } else if let Some(pc) = parent_cache {
-                        (pc, true)
-                    } else {
-                        (out_auto_cache.clone(), true)
-                    }
-                } else {
-                    (out_auto_cache.clone(), true)
-                }
-            }
-        };
+        let (cache_path, out_auto_cache) = cache_paths(
+            Path::new(&out), resume.as_deref().map(Path::new), explicit_cache, rewrite_ref_logprobs, &key,
+        );
+        let is_auto = explicit_cache.is_none();
         let cache_disp = cache_path.display().to_string();
         let existed = cache_path.symlink_metadata().is_ok();
         let (ref_w, ref_l) = if existed && !rewrite_ref_logprobs {
             let (rw, rl) = load_ref_cache(&cache_path, &key, device)?;
             eprintln!("ref logprobs: cache hit {cache_disp} ({} pairs, pi_ref = {}, key {}…)", pairs.len(), key.pi_ref, key.short_id());
-            if save_trainer_state
-                && mode == RefPolicyMode::AttachedInitAdapter
-                && cache_path != out_auto_cache
-                && out_auto_cache.symlink_metadata().is_err()
-            {
-                let out_path = PathBuf::from_iter(Path::new(&out).components());
-                if let Ok(md) = std::fs::symlink_metadata(&out_path)
-                    && (md.file_type().is_symlink() || !md.is_dir())
-                {
-                    return Err(Error::InvalidArgument(format!(
-                        "dpo-train: REFUSED: unsafe directory or symlink at '{out}'"
-                    )));
-                }
-                std::fs::create_dir_all(&out_path).map_err(|e| Error::Io(format!("{out}: {e}")))?;
-                save_ref_cache_atomic(&out_auto_cache, &rw, &rl, &key, device)?;
-            }
             (rw, rl)
         } else {
             if resume.is_some() && mode == RefPolicyMode::AttachedInitAdapter {
-                return Err(Error::InvalidArgument(format!(
-                    "dpo-train: cannot recompute pi_ref = init_adapter reference logprobs during --resume (cache missing at {cache_disp}); pass --cache-ref-logprobs <file> pointing to the step-0 cache"
-                )));
+                return Err(missing_init_cache(&cache_path));
             }
             if is_auto {
                 std::fs::create_dir_all(&out).map_err(|e| Error::Io(format!("{out}: {e}")))?;
@@ -612,12 +597,47 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             }
             (rw, rl)
         };
-        ref_meta_to_save = Some((key.pi_ref.clone(), init_sha));
-        if start_step == 0 && ref_from_init_adapter && active_cfg.dropout == 0.0 && dpo_cfg.label_smoothing == 0.0 && total_steps > 0 {
-            step0_refs = Some((ref_w.clone(), ref_l.clone()));
+        let refs = (ref_w, ref_l);
+        let attached = mode == RefPolicyMode::AttachedInitAdapter;
+        if start_step == 0 && total_steps > 0 && attached {
+            if dpo_cfg.kind == PreferenceLossKind::ApoDown {
+                // The first update traverses the dataset cyclically in order. Cap at one
+                // full pass because repeated indices share the same singleton anchor.
+                let n = pairs.len();
+                let count = batch.saturating_mul(accum).min(n);
+                let indices = (0..n).cycle().skip(next % n).take(count);
+                check_apo_down_step0(&mut model, &pairs, indices, pad, dpo_cfg.beta, &refs)?;
+            } else if ref_from_init_adapter && active_cfg.dropout == 0.0 && dpo_cfg.label_smoothing == 0.0 {
+                step0_refs = Some(refs.clone());
+            }
         }
-        trainer = trainer.with_ref_cache(ref_w, ref_l)?;
+        if existed && !rewrite_ref_logprobs && save_trainer_state && attached && cache_path != out_auto_cache
+            && out_auto_cache.symlink_metadata().is_err()
+        {
+            publish_attached_cache(Path::new(&out), &out_auto_cache, &refs, &key, device)?;
+        }
+        ref_meta_to_save = Some((key.pi_ref.clone(), init_sha));
+        trainer = trainer.with_ref_cache(refs.0, refs.1)?;
     }
+
+    let objective = match saved_objective {
+        Some(record) => Some(record),
+        None if dpo_cfg.kind == PreferenceLossKind::ApoDown => {
+            let (reference, sha) = match &ref_meta_to_save {
+                Some((mode, sha)) if mode == rustymetal::dpo::PI_REF_INIT_ADAPTER => (PreferenceReferenceKind::InitCache, sha.as_str()),
+                Some((_, sha)) => (PreferenceReferenceKind::BaseCache, sha.as_str()),
+                None => (PreferenceReferenceKind::BaseLive, NONE_SHA256),
+            };
+            Some(PreferenceObjective::ApoDown { beta_bits: dpo_cfg.beta.to_bits(), reference, init_adapter_sha256: sha.into() })
+        }
+        None if dpo_cfg.kind == PreferenceLossKind::TokenWeighted => {
+            let weights_sha256 = weight_digest.ok_or_else(|| Error::Internal("missing preference weights digest".into()))?;
+            Some(PreferenceObjective::TokenWeighted {
+                beta_bits: dpo_cfg.beta.to_bits(), gamma_bits: dpo_cfg.gamma.to_bits(), weights_sha256,
+            })
+        }
+        None => None,
+    };
 
     let end_step = match max_steps_this_run {
         Some(k) => total_steps.min(start_step.saturating_add(k)),
@@ -630,6 +650,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         periodic_cfg,
         digests: digests.as_ref(),
         ref_meta_to_save: ref_meta_to_save.as_ref(),
+        objective: objective.as_ref(),
         uses_external_data: data.is_some(),
         raw_mode: effective_raw,
         peft_experts: effective_peft_experts,
@@ -669,6 +690,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         dpo_cfg,
         sched,
         pairs: &pairs,
+        weighted: weighted.as_deref(),
         batch,
         accum,
         pad,

@@ -338,10 +338,9 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
     };
 
     // Decoder prefix from the (shortest) `<prefix>embed_tokens.weight`.
-    let embed_name = w
-        .names()
-        .filter(|n| !is_skipped_multimodal_tensor(n) && n.ends_with("embed_tokens.weight"))
-        .min_by_key(|n| n.len())
+    let embed_name = crate::nn::shortest_tensor_name(w.names().filter(|n| {
+        !is_skipped_multimodal_tensor(n) && n.ends_with("embed_tokens.weight")
+    }))
         .ok_or_else(|| Error::Format("no embed_tokens.weight tensor".into()))?
         .to_string();
     let p = embed_name.trim_end_matches("embed_tokens.weight").to_string();
@@ -413,12 +412,7 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
 
     let embed_lin = lin(&format!("{p}embed_tokens"), vocab_size, hidden_size)?;
     let final_norm = norm(&format!("{p}norm"), hidden_size)?;
-    let root_prefix = if p == "model." { Some("") } else { p.strip_suffix(".model.").map(|r| &p[..r.len() + 1]) };
-    let head = root_prefix
-        .map(|r| format!("{r}lm_head"))
-        .into_iter()
-        .chain([String::from("lm_head")])
-        .find(|h| w.contains(&format!("{h}.weight")));
+    let head = crate::nn::output_head_prefix(&p, |name| w.contains(name));
     let (lm_head, lm_head_prefix) = match (tie, head) {
         (Some(true), _) | (None, None) => (None, String::from("lm_head")),
         (_, Some(h)) => (Some(lin(&h, vocab_size, hidden_size)?), h),

@@ -1,0 +1,110 @@
+//! Checkpoint ID framing shared by staged saves and manifest verification.
+
+use super::SavedTrainPlan;
+use super::schema::{TrainerState, compute_checkpoint_id, short16};
+use crate::sha256::Sha256;
+use crate::{Error, Result};
+
+/// Hash the fixed v1 fields and the pre-EMA extensions.
+pub(super) fn checkpoint_id_prefix(state: &TrainerState) -> Sha256 {
+    let TrainerState {
+        adapter_model_sha256,
+        adapter_config_sha256,
+        base_model_sha256,
+        tokenizer_sha256,
+        model_arch_fingerprint,
+        peft_type,
+        peft_experts,
+        seed,
+        dropout_bits,
+        completed_steps,
+        dropout_step,
+        next_example_idx,
+        dataset_len,
+        dataset_sha256,
+        uses_external_data,
+        raw_mode,
+        no_append_eos,
+        batch,
+        accum,
+        lr_schedule,
+        adamw,
+        params,
+        wsp_patch_digest,
+        train_plan,
+        ..
+    } = state;
+    let mut h = Sha256::new();
+    h.update_len_prefixed(b"rustymetal.lora-checkpoint-id.v1");
+    for s in [
+        adapter_model_sha256.as_str(),
+        adapter_config_sha256.as_str(),
+        base_model_sha256.as_str(),
+        tokenizer_sha256.as_str(),
+        model_arch_fingerprint.as_str(),
+        peft_type.as_str(),
+        dataset_sha256.as_str(),
+        lr_schedule.kind.as_str(),
+    ] {
+        h.update_len_prefixed(s.as_bytes());
+    }
+    h.update(&[
+        u8::from(*peft_experts),
+        u8::from(*uses_external_data),
+        u8::from(*raw_mode),
+        u8::from(*no_append_eos),
+    ]);
+    h.update_u64_le(*seed);
+    h.update_u64_le(*dropout_bits);
+    h.update_u32_le(*completed_steps);
+    h.update_u32_le(*dropout_step);
+    h.update_u64_le(*next_example_idx as u64);
+    h.update_u64_le(*dataset_len as u64);
+    h.update_u64_le(*batch as u64);
+    h.update_u64_le(*accum as u64);
+    h.update_u32_le(lr_schedule.max_lr_bits);
+    h.update_u32_le(lr_schedule.min_lr_bits);
+    h.update_u64_le(lr_schedule.warmup_steps as u64);
+    h.update_u64_le(lr_schedule.total_steps as u64);
+    h.update_u32_le(adamw.b1_bits);
+    h.update_u32_le(adamw.b2_bits);
+    h.update_u32_le(adamw.eps_bits);
+    h.update_u32_le(adamw.weight_decay_bits);
+    h.update_u32_le(adamw.loraplus_lr_ratio_bits);
+    h.update_u64_le(adamw.lr_mults_bits.len() as u64);
+    for &b in &adamw.lr_mults_bits {
+        h.update_u32_le(b);
+    }
+    h.update_u64_le(adamw.wd_mults_bits.len() as u64);
+    for &b in &adamw.wd_mults_bits {
+        h.update_u32_le(b);
+    }
+    h.update_u64_le(params.len() as u64);
+    for p in params {
+        h.update_len_prefixed(p.name.as_bytes());
+        h.update_len_prefixed(p.dtype.as_bytes());
+        h.update_len_prefixed(p.saved_storage_dtype.as_deref().unwrap_or("").as_bytes());
+        h.update_u64_le(p.shape.len() as u64);
+        for &d in &p.shape {
+            h.update_u64_le(d as u64);
+        }
+    }
+    if let Some(hex) = wsp_patch_digest {
+        h.update_len_prefixed(b"wsp_patch_digest");
+        h.update_len_prefixed(hex.as_bytes());
+    }
+    SavedTrainPlan::update_checkpoint_id(train_plan.as_ref(), &mut h);
+    h
+}
+
+pub(super) fn verify_checkpoint_id(state: &TrainerState) -> Result<()> {
+    let expected_ckpt_id = compute_checkpoint_id(state);
+    if expected_ckpt_id != state.checkpoint_id {
+        return Err(Error::Format(format!(
+            "trainer_state.json: checkpoint_id mismatch ({} != {})",
+            short16(&state.checkpoint_id),
+            short16(&expected_ckpt_id)
+        )));
+    }
+    Ok(())
+}

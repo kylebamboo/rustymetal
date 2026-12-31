@@ -60,8 +60,7 @@ pub(super) fn run_fresh_ema_preflight_dpo(
     use_ia3: bool,
     ia3_ffn_spec: Option<&[String]>,
     peft_experts: bool,
-    data: Option<&str>,
-    raw_mode: bool,
+    widths: (usize, usize),
     schedule: &TrainingCheckpointSchedule,
     batch: usize,
     needs_online_ref: bool,
@@ -113,7 +112,6 @@ pub(super) fn run_fresh_ema_preflight_dpo(
         }
         other => other,
     })?;
-    let widths = super::probe_runner::estimate_detached_widths_dpo(model_path, data, raw_mode)?;
     run_detached_fresh_ema_preflight(
         model_path,
         device,

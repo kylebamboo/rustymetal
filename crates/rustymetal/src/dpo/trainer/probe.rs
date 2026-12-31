@@ -1,11 +1,11 @@
 //! Read-only synthetic forward+backward probe step for Mode-A training autotune (`DpoTrainer`).
 //!
-//! Preserves configured `DpoConfig` (`Dpo` / `Simpo` / `Orpo`) and reference policy:
-//! - `Dpo` with `use_ref_cache == true`: synthetic finite `F32[B]` refs (never touches real
+//! Preserves configured `DpoConfig` and reference policy:
+//! - DPO and APO-Down with `use_ref_cache == true`: synthetic finite `F32[B]` refs (never touches real
 //!   `self.ref_cache` or `dpo_ref_meta.json` / ref-cache files).
-//! - `Dpo` with `use_ref_cache == false`: actual detached base ref pass via `ref_pair_nll_sums`
+//! - DPO and APO-Down with `use_ref_cache == false`: actual detached base ref pass via `ref_pair_nll_sums`
 //!   (`DetachedRefGuard` suspends & restores both `checkpoint_every` and `checkpoint_mask`).
-//! - `Simpo` / `Orpo`: no refs.
+//! - SimPO, ORPO, and token-weighted use no refs. Token-weighted scores unit weights.
 //!
 //! Never calls `update()` / `AdamW::step()`, never mutates `dropout_step` or adapter/optimizer state.
 
@@ -100,23 +100,29 @@ impl DpoTrainer {
         let t = trainable(model)?;
         let eff_vocab = model.head_post().vocab_slice.unwrap_or(model.config.vocab_size);
         let batch = build_synthetic_dpo_batch(batch_size, chosen_width, rejected_width, eff_vocab)?;
+        let batch = if self.config.kind == PreferenceLossKind::TokenWeighted {
+            batch.with_unit_probe_weights()
+        } else {
+            batch
+        };
         let refs = match (self.config.kind, use_ref_cache) {
-            (PreferenceLossKind::Dpo, true) => {
+            (PreferenceLossKind::Dpo | PreferenceLossKind::ApoDown, true) => {
                 // Synthetic finite F32[B] refs — never touches real ref_cache or ref files.
                 let rw = Array::from_slice(&vec![1.0_f32; batch_size], &[batch_size], model.device)?;
                 let rl = Array::from_slice(&vec![1.25_f32; batch_size], &[batch_size], model.device)?;
                 Some((rw, rl))
             }
-            (PreferenceLossKind::Dpo, false) => {
+            (PreferenceLossKind::Dpo | PreferenceLossKind::ApoDown, false) => {
                 let r = ref_pair_nll_sums(model, &batch)?;
                 on_eval_boundary()?;
                 Some(r)
             }
-            (PreferenceLossKind::Simpo | PreferenceLossKind::Orpo, _) => None,
+            (PreferenceLossKind::Simpo | PreferenceLossKind::Orpo | PreferenceLossKind::TokenWeighted, _) => None,
         };
         let (loss_sum, grads, rw, rl) =
             self.eval_batch_grad_with_refs(model, &batch, &t, 0, refs, super::EvalHooks {
                 boundary: on_eval_boundary, prefixflow: None,
+                pair_indices: None,
             })?;
         let mut roots: Vec<&Array> = grads.iter().rev().collect();
         roots.extend([&loss_sum, &rw, &rl]);

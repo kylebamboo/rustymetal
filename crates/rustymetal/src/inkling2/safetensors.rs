@@ -351,10 +351,9 @@ pub(crate) fn load_with_options(
     let has_skipped = visual_count > 0 || w.names().any(|n| n.starts_with("mtp."));
     let detach_floats = has_quant || has_skipped;
 
-    let embed_name = w
-        .names()
-        .filter(|n| !n.starts_with("model.visual.") && !n.starts_with("mtp.") && n.ends_with("embed.weight"))
-        .min_by_key(|n| n.len())
+    let embed_name = crate::nn::shortest_tensor_name(w.names().filter(|n| {
+        !n.starts_with("model.visual.") && !n.starts_with("mtp.") && n.ends_with("embed.weight")
+    }))
         .ok_or_else(|| Error::Format("inkling2 hf: missing embed.weight tensor".into()))?
         .to_string();
     let prefix = embed_name.trim_end_matches("embed.weight").to_string();

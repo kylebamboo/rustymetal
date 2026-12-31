@@ -5,9 +5,10 @@
 //! checkpoint_mask)` are installed atomically at the commit point.
 
 use super::ema_io;
-use super::ema_schema::{compute_checkpoint_id_for_state, is_ema_schema_error};
+use super::ema_schema::is_ema_schema_error;
+use super::{ERR_LORA_PREFERENCE_RESUME, ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceObjective};
 use super::fs::{MAX_JSON_BYTES, hash_safe_regular_file, read_capped_regular_file};
-use super::schema::{dtype_str, short16, verify_resume_wsp_patch_digest};
+use super::schema::{compute_checkpoint_id, dtype_str, short16, verify_resume_wsp_patch_digest};
 use super::train_plan::{ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, SavedTrainPlan};
 use super::{
     LoadedTrainerCheckpoint, ResumeExpectations, drift_err, optim_io, param_err,
@@ -37,6 +38,15 @@ pub fn load_trainer_checkpoint(
     dir: &Path,
     model: &mut LlamaModel,
     expect: &ResumeExpectations,
+) -> Result<LoadedTrainerCheckpoint> {
+    load_with_objective(dir, model, expect, None)
+}
+
+pub(crate) fn load_with_objective(
+    dir: &Path,
+    model: &mut LlamaModel,
+    expect: &ResumeExpectations,
+    preference: Option<Option<&PreferenceObjective>>,
 ) -> Result<LoadedTrainerCheckpoint> {
     // Allow completed metadata through to the pinned generation/EMA checks so a completed
     // concurrent replacement cannot mask `<cmd>: --resume: invalid EMA state in <dir>` behind
@@ -117,6 +127,14 @@ pub fn load_trainer_checkpoint(
                 )));
             }
         }
+    }
+
+    if let Some(expected) = preference {
+        if state.preference_objective.as_ref() != expected {
+            return Err(Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into()));
+        }
+    } else if state.preference_objective.is_some() {
+        return Err(Error::InvalidArgument(ERR_LORA_PREFERENCE_RESUME.into()));
     }
 
     // 0. Recheck consumed `train_plan` / CLI settings at restore time (guards against manifest
@@ -417,7 +435,7 @@ pub fn load_trainer_checkpoint(
 
     // 6. Verify deterministic checkpoint_id (including train_plan & optional EMA) BEFORE opening
     //    optimizer_state.safetensors or ema_state.safetensors (owned F32 arrays, zero mmap).
-    let expected_ckpt_id = compute_checkpoint_id_for_state(&state);
+    let expected_ckpt_id = compute_checkpoint_id(&state);
     if expected_ckpt_id != state.checkpoint_id {
         if expect.cli_cmd.is_some() && ema_involved {
             return Err(Error::InvalidArgument(cli_msg(

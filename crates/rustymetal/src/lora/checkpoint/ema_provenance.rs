@@ -2,7 +2,8 @@
 //! `<dir>/ema/` (`docs/FP_CONTRACT_LORA_RESUME.md` §2.4).
 
 use super::ema_io::{VERIFY_CHUNK_BYTES, begin_payload_hash, hash_tensor_frame_header};
-use super::ema_schema::{EmaCheckpointState, compute_checkpoint_id_for_state};
+use super::ema_schema::EmaCheckpointState;
+use super::schema::compute_checkpoint_id;
 use super::fs::{
     MAX_JSON_BYTES, hash_file_from_start, io_err, open_safe_regular_file, read_capped_regular_file,
     unsafe_dir,
@@ -61,7 +62,7 @@ fn read_valid_prior_seeded_state(dir: &Path) -> Option<TrainerState> {
     if ema.updates == 0 {
         return None;
     }
-    if compute_checkpoint_id_for_state(&state) != state.checkpoint_id {
+    if compute_checkpoint_id(&state) != state.checkpoint_id {
         return None;
     }
     Some(state)

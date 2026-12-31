@@ -70,6 +70,7 @@ fn write_synth_resume_state(dir: &Path, completed_steps: u32, total_steps: usize
     fs::create_dir_all(dir).unwrap();
     let hex64 = "a".repeat(64);
     let state = TrainerState {
+        preference_objective: None,
         checkpoint_id: hex64.clone(),
         adapter_model_sha256: hex64.clone(),
         adapter_config_sha256: hex64.clone(),

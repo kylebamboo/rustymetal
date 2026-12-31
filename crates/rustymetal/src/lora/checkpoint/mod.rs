@@ -7,21 +7,25 @@ mod ema_io;
 mod ema_provenance;
 mod ema_schema;
 mod fs;
+mod identity;
 mod load;
 mod optim_io;
 mod periodic;
+mod preference_objective;
 mod schema;
 mod train_plan;
 
 pub use ema_export::verify_ema_export_dir_present;
 pub use ema_schema::{EMA_PAYLOAD_DOMAIN, EMA_STATE_FORMAT, EMA_STATE_VERSION, EmaCheckpointState};
 pub(crate) use ema_io::verify_ema_state_file;
-pub(crate) use ema_schema::{compute_checkpoint_id_for_state, is_ema_schema_error};
+pub(crate) use ema_schema::is_ema_schema_error;
 pub use fs::{
     MAX_JSON_BYTES, save_peft_atomic, save_peft_atomic_and_unlink_stale, unlink_stale_sidecars,
     write_atomic_file_checked,
 };
 pub use load::load_trainer_checkpoint;
+pub(crate) use load::load_with_objective;
+pub use preference_objective::{ERR_LORA_PREFERENCE_RESUME, ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceObjective, PreferenceReferenceKind};
 pub use periodic::{
     CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, LATEST_CHECKPOINT_FORMAT, LATEST_CHECKPOINT_VERSION,
     LatestCheckpoint, PeriodicCheckpointConfig, PeriodicSaveResult, parse_canonical_step_dir,
@@ -53,6 +57,8 @@ use fs::{
     StagedGuard, check_required_files, ensure_safe_existing_dir, ensure_safe_output_dir,
     read_capped_regular_file, rename_one_staged, sync_dir, verify_staged_files_ready,
 };
+pub(crate) use preference_objective::{APO_DOWN, TOKEN_WEIGHTED};
+use identity::verify_checkpoint_id;
 use schema::{compute_checkpoint_id, dtype_str, model_wsp_patch_digest, short16};
 use std::path::Path;
 
@@ -202,6 +208,13 @@ pub fn peek_trainer_state(dir: &Path, allow_completed: bool) -> Result<TrainerSt
     peek_trainer_state_with_presence(dir, allow_completed).map(|(state, _)| state)
 }
 
+impl TrainerState {
+    /// Verify that this parsed manifest matches its stored v1 checkpoint ID.
+    pub fn verify_checkpoint_id(&self) -> Result<()> {
+        verify_checkpoint_id(self)
+    }
+}
+
 /// Read bounded, validated trainer metadata for memory estimates, including completed runs.
 /// Only `trainer_state.json` is required.
 pub fn peek_trainer_state_metadata(dir: &Path) -> Result<TrainerState> {
@@ -237,6 +250,9 @@ fn read_trainer_state(dir: &Path, allow_completed: bool) -> Result<(TrainerState
     let bytes = read_capped_regular_file(&state_path, MAX_JSON_BYTES)?;
     let parsed = json::parse_bytes(&bytes)?;
     let (state, wsp_patch_digest_present) = TrainerState::from_json_with_presence(&parsed)?;
+    if state.preference_objective.is_some() {
+        verify_checkpoint_id(&state).map_err(|err| Error::Format(format!("trainer_state.json: preference_objective binding: {err}")))?;
+    }
     let step_done = state.completed_steps as usize;
     let total_steps = state.lr_schedule.total_steps;
     if step_done > total_steps {
@@ -266,6 +282,7 @@ pub fn save_trainer_checkpoint(
         trainer.ema(),
         meta,
         None,
+        None,
         None::<fn(&[&Path]) -> Result<()>>,
     )
 }
@@ -288,6 +305,7 @@ pub fn save_trainer_checkpoint_with_reason(
         trainer.ema(),
         meta,
         save_reason,
+        None,
         None::<fn(&[&Path]) -> Result<()>>,
     )
 }
@@ -315,6 +333,7 @@ where
         trainer.ema(),
         meta,
         None,
+        None,
         Some(hook),
     )
 }
@@ -330,11 +349,15 @@ pub(crate) fn save_trainer_checkpoint_parts<F>(
     ema_opt: Option<&EmaState>,
     meta: &TrainerCheckpointMeta,
     save_reason: Option<SaveReason>,
+    objective: Option<&PreferenceObjective>,
     precommit_hook: Option<F>,
 ) -> Result<()>
 where
     F: FnOnce(&[&Path]) -> Result<()>,
 {
+    if let Some(record) = objective {
+        record.validate()?;
+    }
     let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to checkpoint".into()))?;
     ad.check_model(model)?;
     if let Some(plan) = &meta.train_plan {
@@ -474,100 +497,11 @@ where
         (prior_ema, planned_retirement, sm, m_sha, sc, c_sha)
     };
 
-    // Deterministic checkpoint_id (includes optional EMA binding; 0 extra bytes when EMA absent).
-    let checkpoint_id = compute_checkpoint_id(
-        &adapter_model_sha256,
-        &adapter_config_sha256,
-        &meta.base_model_sha256,
-        &meta.tokenizer_sha256,
-        &arch_fp,
-        &peft_type,
-        meta.peft_experts,
-        ad.config.seed,
-        dropout_bits,
-        completed_steps,
-        dropout_step,
-        meta.next_example_idx,
-        meta.dataset_len,
-        &meta.dataset_sha256,
-        meta.uses_external_data,
-        meta.raw_mode,
-        meta.no_append_eos,
-        meta.batch,
-        meta.accum,
-        &lr_sched_state,
-        &adamw_state,
-        &manifest,
-        wsp_patch_digest.as_deref(),
-        meta.train_plan.as_ref(),
-        ema_ckpt_state.as_ref(),
-    );
-
-    // Scope 2: Stage optimizer_state.safetensors.
-    let steps_str = completed_steps.to_string();
-    let count_str = param_names.len().to_string();
-    let (staged_opt, optimizer_state_sha256) = {
-        let mut opt_owned_names: Vec<String> = Vec::with_capacity(param_names.len() * 2);
-        for name in &param_names {
-            opt_owned_names.push(format!("m.{name}"));
-            opt_owned_names.push(format!("v.{name}"));
-        }
-        let mut opt_refs: Vec<(&str, &Array)> = Vec::with_capacity(param_names.len() * 2);
-        for (k, (mk, vk)) in m_arrs.iter().zip(v_arrs).enumerate() {
-            opt_refs.push((opt_owned_names[2 * k].as_str(), mk));
-            opt_refs.push((opt_owned_names[2 * k + 1].as_str(), vk));
-        }
-        let opt_meta = [
-            ("format", OPTIMIZER_STATE_FORMAT),
-            ("version", OPTIMIZER_STATE_VERSION),
-            ("checkpoint_id", checkpoint_id.as_str()),
-            ("completed_steps", steps_str.as_str()),
-            ("param_count", count_str.as_str()),
-        ];
-        let mut so = StagedGuard::create(dir, OPTIMIZER_STATE_FILE)?;
-        let o_sha = so.write_safetensors_and_sync(&opt_refs, &opt_meta)?;
-        (so, o_sha)
-    };
-
-    // Scope 3: Stage optional 5th sidecar (ema_state.safetensors) and optional <dir>/ema/ PEFT export.
-    let mut staged_ema_opt = None;
-    let mut staged_ema_export = None;
-    if let (Some(ema), Some(ema_meta)) = (ema_opt, &ema_ckpt_state) {
-        let updates_str = ema_meta.updates.to_string();
-        let ema_names: Vec<String> = param_names.iter().map(|n| format!("e.{n}")).collect();
-        let ema_refs: Vec<(&str, &Array)> = ema_names
-            .iter()
-            .zip(ema.shadows())
-            .map(|(n, a)| (n.as_str(), a))
-            .collect();
-        let sidecar_meta = [
-            (EMA_META_KEY_FORMAT, EMA_STATE_FORMAT),
-            (EMA_META_KEY_VERSION, EMA_STATE_VERSION),
-            (EMA_META_KEY_CHECKPOINT_ID, checkpoint_id.as_str()),
-            (EMA_META_KEY_COMPLETED_STEPS, steps_str.as_str()),
-            (EMA_META_KEY_UPDATES, updates_str.as_str()),
-            (EMA_META_KEY_PARAM_COUNT, count_str.as_str()),
-        ];
-        let mut se = StagedGuard::create(dir, EMA_STATE_FILE)?;
-        let _ = se.write_safetensors_and_sync(&ema_refs, &sidecar_meta)?;
-        staged_ema_opt = Some(se);
-        if ema.updates() > 0 {
-            staged_ema_export = Some(StagedEmaExport::stage(
-                dir,
-                &prior_ema,
-                ad,
-                ema.shadows(),
-                meta.peft_experts,
-            )?);
-        }
-    }
-
-    // Final stage: trainer_state.json (commit barrier).
-    let state = TrainerState {
-        checkpoint_id,
+    let mut state = TrainerState {
+        checkpoint_id: String::new(),
         adapter_model_sha256,
         adapter_config_sha256,
-        optimizer_state_sha256,
+        optimizer_state_sha256: String::new(),
         base_model_sha256: meta.base_model_sha256.clone(),
         wsp_patch_digest,
         tokenizer_sha256: meta.tokenizer_sha256.clone(),
@@ -592,9 +526,72 @@ where
         save_reason,
         train_plan: meta.train_plan.clone(),
         ema: ema_ckpt_state,
+        preference_objective: objective.cloned(),
         adamw: adamw_state,
         params: manifest,
     };
+    state.checkpoint_id = compute_checkpoint_id(&state);
+
+    // Scope 2: Stage optimizer_state.safetensors.
+    let steps_str = completed_steps.to_string();
+    let count_str = param_names.len().to_string();
+    let staged_opt = {
+        let mut opt_owned_names: Vec<String> = Vec::with_capacity(param_names.len() * 2);
+        for name in &param_names {
+            opt_owned_names.push(format!("m.{name}"));
+            opt_owned_names.push(format!("v.{name}"));
+        }
+        let mut opt_refs: Vec<(&str, &Array)> = Vec::with_capacity(param_names.len() * 2);
+        for (k, (mk, vk)) in m_arrs.iter().zip(v_arrs).enumerate() {
+            opt_refs.push((opt_owned_names[2 * k].as_str(), mk));
+            opt_refs.push((opt_owned_names[2 * k + 1].as_str(), vk));
+        }
+        let opt_meta = [
+            ("format", OPTIMIZER_STATE_FORMAT),
+            ("version", OPTIMIZER_STATE_VERSION),
+            ("checkpoint_id", state.checkpoint_id.as_str()),
+            ("completed_steps", steps_str.as_str()),
+            ("param_count", count_str.as_str()),
+        ];
+        let mut so = StagedGuard::create(dir, OPTIMIZER_STATE_FILE)?;
+        state.optimizer_state_sha256 = so.write_safetensors_and_sync(&opt_refs, &opt_meta)?;
+        so
+    };
+
+    // Scope 3: Stage optional 5th sidecar (ema_state.safetensors) and optional <dir>/ema/ PEFT export.
+    let mut staged_ema_opt = None;
+    let mut staged_ema_export = None;
+    if let (Some(ema), Some(ema_meta)) = (ema_opt, &state.ema) {
+        let updates_str = ema_meta.updates.to_string();
+        let ema_names: Vec<String> = param_names.iter().map(|n| format!("e.{n}")).collect();
+        let ema_refs: Vec<(&str, &Array)> = ema_names
+            .iter()
+            .zip(ema.shadows())
+            .map(|(n, a)| (n.as_str(), a))
+            .collect();
+        let sidecar_meta = [
+            (EMA_META_KEY_FORMAT, EMA_STATE_FORMAT),
+            (EMA_META_KEY_VERSION, EMA_STATE_VERSION),
+            (EMA_META_KEY_CHECKPOINT_ID, state.checkpoint_id.as_str()),
+            (EMA_META_KEY_COMPLETED_STEPS, steps_str.as_str()),
+            (EMA_META_KEY_UPDATES, updates_str.as_str()),
+            (EMA_META_KEY_PARAM_COUNT, count_str.as_str()),
+        ];
+        let mut se = StagedGuard::create(dir, EMA_STATE_FILE)?;
+        let _ = se.write_safetensors_and_sync(&ema_refs, &sidecar_meta)?;
+        staged_ema_opt = Some(se);
+        if ema.updates() > 0 {
+            staged_ema_export = Some(StagedEmaExport::stage(
+                dir,
+                &prior_ema,
+                ad,
+                ema.shadows(),
+                meta.peft_experts,
+            )?);
+        }
+    }
+
+    // Stage 4: trainer_state.json (barrier)
     let state_text = state.to_json();
     let mut staged_state = StagedGuard::create(dir, TRAINER_STATE_FILE)?;
     let _ = staged_state.write_bytes_and_sync(state_text.as_bytes())?;

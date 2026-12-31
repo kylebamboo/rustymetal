@@ -75,26 +75,23 @@ pub(super) fn replay(route: Head, op: HeadOp) -> Scope {
     })
 }
 
-pub(super) fn replay_tail(
+pub(super) fn replay_logits(
     route: Head,
     raw: &Array,
     bias: Option<&Array>,
-    idx: &Array,
     post: crate::muse::HeadPost,
+    cast_bias: bool,
 ) -> Result<Array> {
-    let logits = {
-        let _post = replay(route, HeadOp::Post);
-        let y = match bias {
+    let _post = replay(route, HeadOp::Post);
+    let y = if cast_bias {
+        Linear::add_bias(raw.clone(), bias)?
+    } else {
+        match bias {
             Some(b) => raw.try_binary(b, crate::BinaryOp::Add)?,
             None => raw.clone(),
-        };
-        post.apply(&y)?.try_astype(Dtype::F32)?
+        }
     };
-    let _tail = replay(route, HeadOp::Tail);
-    logits
-        .try_log_softmax(-1)?
-        .try_take_along_last(idx)?
-        .try_neg()
+    post.apply(&y)?.try_astype(Dtype::F32)
 }
 
 pub(super) fn hidden_gradient(route: Head) -> Scope {

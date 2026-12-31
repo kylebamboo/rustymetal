@@ -219,10 +219,7 @@ impl LlamaModel {
     fn build(mut config: Config, src: &mut WeightSrc<'_>, device: Device) -> Result<LlamaModel> {
         let w = src.get();
         // locate the decoder: "<prefix>embed_tokens.weight" (e.g. "model." or "language_model.model.")
-        let embed_name = w
-            .names()
-            .filter(|n| n.ends_with("embed_tokens.weight"))
-            .min_by_key(|n| n.len())
+        let embed_name = super::shortest_tensor_name(w.names().filter(|n| n.ends_with("embed_tokens.weight")))
             .ok_or_else(|| Error::Format("no embed_tokens.weight tensor".into()))?
             .to_string();
         let p = embed_name.trim_end_matches("embed_tokens.weight").to_string();
@@ -301,10 +298,7 @@ impl LlamaModel {
                 mc.shared_intermediate_size = first;
             }
         }
-        // output projection: "<root>lm_head" next to "<root>model." (a whole dotted
-        // component), else a top-level "lm_head"
-        let root = if p == "model." { Some("") } else { p.strip_suffix(".model.").map(|r| &p[..r.len() + 1]) };
-        let head = root.map(|r| format!("{r}lm_head")).into_iter().chain([String::from("lm_head")]).find(|h| w.contains(&format!("{h}.weight")));
+        let head = super::output_head_prefix(&p, |name| w.contains(name));
         let (lm_head, lm_head_prefix) = match (config.tie_word_embeddings, head) {
             (Some(true), _) | (None, None) => (None, String::from("lm_head")),
             (_, Some(h)) => (Some(lin(w, &h)?), h),

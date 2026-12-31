@@ -79,7 +79,7 @@ pub(crate) use batch::target_nlls;
 pub use batch::{
     Batch, LOSS_CHUNK_ROWS, LOSS_CHUNK_ROWS_FORCE, LossChunkRowsForce, batch_loss,
     batch_loss_with_aux, batch_nll_sum, batch_nll_sum_with_aux, completion_mask, loss,
-    loss_with_dropout, sample_aux_exit_pass, validate_loop_aux_exit_weight,
+    loss_with_dropout, sample_aux_exit_pass, target_log_probs, validate_loop_aux_exit_weight,
 };
 pub use config::*;
 pub use delta_norm::{DeltaNormClamp, DeltaNormMode};

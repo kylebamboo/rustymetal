@@ -1,7 +1,6 @@
 //! Strict `trainer_state.json` v1 optional `"ema"` schema and non-circular `checkpoint_id`
 //! binding (`docs/FP_CONTRACT_LORA_RESUME.md` §2.3–2.4).
 
-use super::schema::{TrainerState, compute_checkpoint_id};
 use crate::json::Json;
 use crate::lora::{expected_ema_updates, is_valid_ema_decay};
 use crate::sha256::Sha256;
@@ -128,38 +127,6 @@ impl EmaCheckpointState {
         h.update_u64_le(ema.updates);
         h.update_len_prefixed(ema.ema_payload_sha256.as_bytes());
     }
-}
-
-/// Centralized deterministic `checkpoint_id` computation over an assembled [`TrainerState`],
-/// shared by save, pre-mapping peek, and full checkpoint load.
-pub(crate) fn compute_checkpoint_id_for_state(state: &TrainerState) -> String {
-    compute_checkpoint_id(
-        &state.adapter_model_sha256,
-        &state.adapter_config_sha256,
-        &state.base_model_sha256,
-        &state.tokenizer_sha256,
-        &state.model_arch_fingerprint,
-        &state.peft_type,
-        state.peft_experts,
-        state.seed,
-        state.dropout_bits,
-        state.completed_steps,
-        state.dropout_step,
-        state.next_example_idx,
-        state.dataset_len,
-        &state.dataset_sha256,
-        state.uses_external_data,
-        state.raw_mode,
-        state.no_append_eos,
-        state.batch,
-        state.accum,
-        &state.lr_schedule,
-        &state.adamw,
-        &state.params,
-        state.wsp_patch_digest.as_deref(),
-        state.train_plan.as_ref(),
-        state.ema.as_ref(),
-    )
 }
 
 /// True iff `err` originated from malformed `"ema"` schema fields inside `trainer_state.json`.

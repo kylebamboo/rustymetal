@@ -2,8 +2,9 @@
 //! `DetachedRefGuard` reference NLL evaluation, and DPO / SimPO / ORPO batch losses
 //! (`docs/FP_CONTRACT_DPO.md` §1–§3).
 
+use super::objective::{ObjectiveTerms, TOKEN_REF_ERROR, apo_pair_terms, weighted_pair_terms};
 use super::{DpoConfig, PreferenceBatch, PreferenceLossKind};
-use crate::lora::{Batch, LoraAdapter, SuspendedRef, target_nlls};
+use crate::lora::{Batch, LoraAdapter, SuspendedRef, target_log_probs, target_nlls};
 use crate::nn::LlamaModel;
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result};
 
@@ -78,10 +79,48 @@ pub(super) fn gather_batch_hidden(model: &LlamaModel, batch: &Batch) -> Result<(
         return Err(Error::InvalidArgument("preference batch has no token to predict from".into()));
     }
     let (rows, ids) = batch_targets(model, batch, 0)?;
-    let b = batch.len();
+    Ok((gather_batch_rows(model, batch, &rows)?, ids))
+}
+
+fn gather_batch_rows(model: &LlamaModel, batch: &Batch, rows: &[u32]) -> Result<Array> {
+    let (b, w) = (batch.len(), batch.width());
     let pad = batch.pad_mask().map(|m| Array::from_indices(&m, &[b, w], model.device)).transpose()?;
     let x = model.hidden_states_batch_padded(&batch.input_ids(), b, pad.as_ref())?.try_reshape(&[b * w, model.config.hidden_size])?;
-    Ok((gather_target_rows(&x, &rows)?, ids))
+    gather_target_rows(&x, rows)
+}
+
+/// Packed FP32 scores in pair and target order. Offsets include the final end of the last
+/// pair. Positions are token indices within the original unpadded sequence, including the prompt.
+pub struct PackedPreferenceScores {
+    pub logp: Array,
+    pub lse: Option<Array>,
+    pub pair_offsets: Vec<usize>,
+    pub target_positions: Vec<usize>,
+}
+
+/// Score one side with the batch's admitted completion targets and dropout disabled.
+pub fn score_preference_side(
+    model: &LlamaModel, batch: &PreferenceBatch, chosen: bool, include_lse: bool,
+) -> Result<PackedPreferenceScores> {
+    let (side, counts) = if chosen {
+        (&batch.chosen, &batch.chosen_counts)
+    } else {
+        (&batch.rejected, &batch.rejected_counts)
+    };
+    let (rows, ids) = batch_targets(model, side, 0)?;
+    let _dropout_off = crate::lora::dropout_eval_guard();
+    let x = gather_batch_rows(model, side, &rows)?;
+    let (logp, lse) = target_log_probs(model, &x, &ids, include_lse)?;
+    let mut pair_offsets = Vec::with_capacity(counts.len() + 1);
+    pair_offsets.push(0);
+    let mut offset = 0;
+    for count in counts {
+        offset += count;
+        pair_offsets.push(offset);
+    }
+    let width = side.width();
+    let target_positions = rows.into_iter().map(|row| row as usize % width + 1).collect();
+    Ok(PackedPreferenceScores { logp, lse, pair_offsets, target_positions })
 }
 
 pub(super) fn batch_targets(model: &LlamaModel, batch: &Batch, origin: usize) -> Result<(Vec<u32>, Vec<u32>)> {
@@ -128,20 +167,32 @@ pub(crate) fn side_nll_sums(
     chosen: bool,
     dropout_ctx: Option<(u32, u32)>,
 ) -> Result<Array> {
-    let (seq, counts, slot) = if chosen {
-        (&batch.chosen, &batch.chosen_counts, 0u32)
-    } else {
-        (&batch.rejected, &batch.rejected_counts, 1u32)
-    };
-    let (x, ids) = {
-        let _g = match (model.adapter.as_ref(), dropout_ctx) {
-            (Some(ad), Some((step, mb))) => Some(ad.dropout_guard(step, mb.saturating_mul(2).saturating_add(slot))?),
-            _ => None,
-        };
-        gather_batch_hidden(model, seq)?
-    };
+    let (x, ids) = gather_side_hidden(model, batch, chosen, dropout_ctx)?;
     let nlls = target_nlls(model, &x, &ids)?;
+    let counts = if chosen { &batch.chosen_counts } else { &batch.rejected_counts };
     sum_segments(&nlls, 0, counts)
+}
+
+fn gather_side_hidden(
+    model: &LlamaModel, batch: &PreferenceBatch, chosen: bool, dropout_ctx: Option<(u32, u32)>,
+) -> Result<(Array, Vec<u32>)> {
+    let (seq, slot) = if chosen { (&batch.chosen, 0u32) } else { (&batch.rejected, 1u32) };
+    let _g = match (model.adapter.as_ref(), dropout_ctx) {
+        (Some(ad), Some((step, mb))) => Some(ad.dropout_guard(step, mb.saturating_mul(2).saturating_add(slot))?),
+        _ => None,
+    };
+    gather_batch_hidden(model, seq)
+}
+
+pub(super) fn side_scores(
+    model: &LlamaModel, batch: &PreferenceBatch, kind: PreferenceLossKind, chosen: bool,
+    dropout_ctx: Option<(u32, u32)>,
+) -> Result<Array> {
+    if kind != PreferenceLossKind::TokenWeighted {
+        return side_nll_sums(model, batch, chosen, dropout_ctx);
+    }
+    let (x, ids) = gather_side_hidden(model, batch, chosen, dropout_ctx)?;
+    Ok(target_log_probs(model, &x, &ids, false)?.0)
 }
 
 /// Compute per-example completion NLL sums `(nll_w, nll_l)` (`F32 [B]` each) by sequential
@@ -192,19 +243,23 @@ impl Drop for AttachedRefGuard<'_> {
 }
 
 /// Evaluate and materialize the frozen policy's reference NLL sums (`F32 [B]` each).
-/// Call outside gradient tracing. Both modes ignore thread-local adapter overrides and score with dropout off.
+/// Both modes disable gradient tracing, ignore adapter overrides, and score with dropout off.
 pub fn policy_pair_nll_sums(
     model: &mut LlamaModel,
     batch: &PreferenceBatch,
     mode: RefPolicyMode,
 ) -> Result<(Array, Array)> {
+    if batch.weighted.is_some() {
+        return Err(Error::InvalidArgument(TOKEN_REF_ERROR.into()));
+    }
     let _clear_override = crate::lora::clear_adapter_override();
+    let _dropout_off = crate::lora::dropout_eval_guard();
     let evaluate = |model: &LlamaModel| {
         let (rw, rl) = pair_nll_sums(model, batch, None)?;
         crate::eval(&[&rw, &rl])?;
         Ok((rw, rl))
     };
-    match mode {
+    crate::grad::without_tracing(|| match mode {
         RefPolicyMode::BaseDetached => {
             let guard = DetachedRefGuard::enter(model)?;
             evaluate(guard.model)
@@ -213,7 +268,7 @@ pub fn policy_pair_nll_sums(
             let guard = AttachedRefGuard::enter(model)?;
             evaluate(guard.model)
         }
-    }
+    })
 }
 
 /// Evaluate frozen base reference NLL sums for online DPO.
@@ -231,6 +286,43 @@ fn smoothed_bce(u: &Array, eps: f32) -> Result<Array> {
     pos.try_binary(&neg, BinaryOp::Add)?.try_neg()
 }
 
+pub(super) fn check_batch_objective(
+    batch: &PreferenceBatch, kind: PreferenceLossKind, has_refs: bool,
+) -> Result<()> {
+    if (batch.weighted.is_some() || kind == PreferenceLossKind::TokenWeighted)
+        && (has_refs || kind.uses_reference_nlls())
+    {
+        return Err(Error::InvalidArgument(TOKEN_REF_ERROR.into()));
+    }
+    match (kind == PreferenceLossKind::TokenWeighted, batch.weighted.is_some()) {
+        (true, false) => Err(Error::InvalidArgument("token-weighted loss requires a weighted preference batch".into())),
+        (false, true) => Err(Error::InvalidArgument("a weighted preference batch requires token-weighted loss".into())),
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn check_loss_inputs(
+    model: &LlamaModel,
+    batch: &PreferenceBatch,
+    cfg: &DpoConfig,
+    refs: Option<(&Array, &Array)>,
+) -> Result<()> {
+    cfg.validate()?;
+    check_batch_objective(batch, cfg.kind, refs.is_some())?;
+    if cfg.kind == PreferenceLossKind::ApoDown {
+        let (w, l) = refs.ok_or_else(|| {
+            Error::InvalidArgument("APO-Down loss requires reference NLL sums".into())
+        })?;
+        let n = batch.len();
+        if [w, l].iter().any(|a| a.dtype() != Dtype::F32 || a.shape() != [n] || a.device() != model.device) {
+            return Err(Error::InvalidArgument(format!(
+                "APO-Down reference NLL sums must be F32 [{n}] on the model device"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Returns `(pair_loss_sum, chosen_rewards, rejected_rewards)` (`F32 []`, `F32 [B]`, `F32 [B]`).
 pub(crate) fn preference_loss_terms(
     model: &LlamaModel,
@@ -238,31 +330,34 @@ pub(crate) fn preference_loss_terms(
     cfg: &DpoConfig,
     ref_nlls: Option<(&Array, &Array)>,
     dropout_ctx: Option<(u32, u32)>,
-) -> Result<(Array, Array, Array)> {
-    cfg.validate()?;
-    let (nll_w, nll_l) = pair_nll_sums(model, batch, dropout_ctx)?;
-    terms_from_nlls(model, batch, cfg, ref_nlls, &nll_w, &nll_l)
+) -> Result<ObjectiveTerms> {
+    check_loss_inputs(model, batch, cfg, ref_nlls)?;
+    let w = side_scores(model, batch, cfg.kind, true, dropout_ctx)?;
+    let l = side_scores(model, batch, cfg.kind, false, dropout_ctx)?;
+    terms_from_scores(model, batch, cfg, ref_nlls, &w, &l)
 }
 
-/// Objective terms computed from per-example completion NLL sums `(nll_w, nll_l)` (`F32 [B]`).
-pub(crate) fn terms_from_nlls(
+/// Objective terms from F32 pair NLLs or packed completion log probabilities.
+pub(crate) fn terms_from_scores(
     model: &LlamaModel,
     batch: &PreferenceBatch,
     cfg: &DpoConfig,
     ref_nlls: Option<(&Array, &Array)>,
-    nll_w: &Array,
-    nll_l: &Array,
-) -> Result<(Array, Array, Array)> {
+    policy_w: &Array,
+    policy_l: &Array,
+) -> Result<ObjectiveTerms> {
     cfg.validate()?;
     let dev = model.device;
     let b = batch.len();
     let s = |v: f32| Array::scalar(v, dev);
 
     let (ell, r_w, r_l) = match cfg.kind {
+        PreferenceLossKind::ApoDown => return apo_pair_terms(policy_w, policy_l, ref_nlls, &s(cfg.beta)?),
+        PreferenceLossKind::TokenWeighted => return weighted_pair_terms(batch, policy_w, policy_l, ref_nlls, cfg, dev),
         PreferenceLossKind::Dpo => {
             let (rw_ref, rl_ref) = ref_nlls.ok_or_else(|| Error::InvalidArgument("DPO loss requires reference NLL sums".into()))?;
-            let dw = rw_ref.try_binary(nll_w, BinaryOp::Sub)?;
-            let dl = rl_ref.try_binary(nll_l, BinaryOp::Sub)?;
+            let dw = rw_ref.try_binary(policy_w, BinaryOp::Sub)?;
+            let dl = rl_ref.try_binary(policy_l, BinaryOp::Sub)?;
             let beta = s(cfg.beta)?;
             let rw = dw.try_binary(&beta, BinaryOp::Mul)?;
             let rl = dl.try_binary(&beta, BinaryOp::Mul)?;
@@ -272,8 +367,8 @@ pub(crate) fn terms_from_nlls(
         PreferenceLossKind::Simpo => {
             let cw: Vec<f32> = batch.chosen_counts.iter().map(|&c| c as f32).collect();
             let cl: Vec<f32> = batch.rejected_counts.iter().map(|&c| c as f32).collect();
-            let sw = nll_w.try_binary(&Array::from_slice(&cw, &[b], dev)?, BinaryOp::Div)?.try_neg()?;
-            let sl = nll_l.try_binary(&Array::from_slice(&cl, &[b], dev)?, BinaryOp::Div)?.try_neg()?;
+            let sw = policy_w.try_binary(&Array::from_slice(&cw, &[b], dev)?, BinaryOp::Div)?.try_neg()?;
+            let sl = policy_l.try_binary(&Array::from_slice(&cl, &[b], dev)?, BinaryOp::Div)?.try_neg()?;
             let beta = s(cfg.beta)?;
             let rw = sw.try_binary(&beta, BinaryOp::Mul)?;
             let rl = sl.try_binary(&beta, BinaryOp::Mul)?;
@@ -283,8 +378,8 @@ pub(crate) fn terms_from_nlls(
         PreferenceLossKind::Orpo => {
             let cw: Vec<f32> = batch.chosen_counts.iter().map(|&c| c as f32).collect();
             let cl: Vec<f32> = batch.rejected_counts.iter().map(|&c| c as f32).collect();
-            let aw = nll_w.try_binary(&Array::from_slice(&cw, &[b], dev)?, BinaryOp::Div)?;
-            let al = nll_l.try_binary(&Array::from_slice(&cl, &[b], dev)?, BinaryOp::Div)?;
+            let aw = policy_w.try_binary(&Array::from_slice(&cw, &[b], dev)?, BinaryOp::Div)?;
+            let al = policy_l.try_binary(&Array::from_slice(&cl, &[b], dev)?, BinaryOp::Div)?;
             let l1_w = log1mexp_neg_f32(&aw)?;
             let l1_l = log1mexp_neg_f32(&al)?;
             let log_odds = al.try_binary(&aw, BinaryOp::Sub)?.try_binary(&l1_l.try_binary(&l1_w, BinaryOp::Sub)?, BinaryOp::Add)?;
@@ -295,19 +390,20 @@ pub(crate) fn terms_from_nlls(
             (ell, rw, rl)
         }
     };
-    Ok((ell.try_sum(-1)?, r_w, r_l))
+    ObjectiveTerms::from_pair_losses(ell, r_w, r_l)
 }
 
 /// Pair-mean preference loss (`F32 []`) over `batch` (`docs/FP_CONTRACT_DPO.md` §3).
-/// For `PreferenceLossKind::Dpo`, pass `Some((&ref_nll_w, &ref_nll_l))` for the batch;
-/// for `Simpo` and `Orpo`, pass `None`.
+/// Pass `Some((&ref_nll_w, &ref_nll_l))` for DPO and APO-Down and `None` for other modes.
+/// Token-weighted loss consumes a batch built with `PreferenceBatch::new_weighted`.
+/// The trainer checks finite operands before applying an update.
 pub fn preference_batch_loss(
     model: &LlamaModel,
     batch: &PreferenceBatch,
     cfg: &DpoConfig,
     ref_nlls: Option<(&Array, &Array)>,
 ) -> Result<Array> {
-    let (sum, _, _) = preference_loss_terms(model, batch, cfg, ref_nlls, None)?;
+    let sum = preference_loss_terms(model, batch, cfg, ref_nlls, None)?.loss;
     let inv = reference::ops::div(1.0, batch.len() as f32);
     sum.try_binary(&Array::scalar(inv, model.device)?, BinaryOp::Mul)
 }

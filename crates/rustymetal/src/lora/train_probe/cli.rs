@@ -3,8 +3,8 @@
 
 use crate::json::{self, Json};
 use crate::lora::checkpoint::{
-    ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, MAX_JSON_BYTES, SavedTrainPlan,
-    TrainerState, compute_checkpoint_id_for_state, is_ema_schema_error, peek_trainer_state,
+    ERR_LORA_PREFERENCE_RESUME, ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, MAX_JSON_BYTES, SavedTrainPlan,
+    TrainerState, is_ema_schema_error, peek_trainer_state,
     peek_trainer_state_metadata, verify_ema_state_file,
 };
 use crate::lora::telemetry::TelemetryCliConfig;
@@ -167,6 +167,31 @@ impl TrainPlanCliConfig {
         Ok(())
     }
 
+    /// Verify bounded resume metadata and its identity before reading model or sidecar tensors.
+    pub fn peek_resume_state(cmd: &str, resume_dir: &Path, metadata_only: bool) -> Result<TrainerState> {
+        let state = (if metadata_only {
+            peek_trainer_state_metadata(resume_dir)
+        } else {
+            peek_trainer_state(resume_dir, false)
+        })
+        .map_err(|e| {
+            if is_ema_schema_error(&e) {
+                Error::InvalidArgument(format!("{cmd}: {}", err_resume_invalid_ema(resume_dir)))
+            } else {
+                e
+            }
+        })?;
+        if let Err(err) = state.verify_checkpoint_id() {
+            if state.ema.is_some() || resume_dir.join(EMA_STATE_FILE).symlink_metadata().is_ok() {
+                return Err(Error::InvalidArgument(format!(
+                    "{cmd}: {}", err_resume_invalid_ema(resume_dir)
+                )));
+            }
+            return Err(err);
+        }
+        Ok(state)
+    }
+
     /// Stage 2: pre-mapping `--resume` peek & CLI-vs-saved `train_plan` validation (BEFORE opening
     /// model weights, ZERO training-cache syscalls).
     #[allow(clippy::too_many_arguments)]
@@ -182,40 +207,14 @@ impl TrainPlanCliConfig {
         checkpoint_every: Option<usize>,
         grad_checkpoint: bool,
     ) -> Result<TrainerState> {
-        let state = (if preflight_only {
-            peek_trainer_state_metadata(resume_dir)
-        } else {
-            peek_trainer_state(resume_dir, false)
-        })
-        .map_err(|e| {
-            if is_ema_schema_error(&e) {
-                Error::InvalidArgument(format!("{cmd}: {}", err_resume_invalid_ema(resume_dir)))
-            } else {
-                e
-            }
-        })?;
-        // Verify checkpoint_id & EMA sidecar pre-mapping (before model paths are opened).
-        let expected_id = compute_checkpoint_id_for_state(&state);
-        if state.ema.is_some() {
-            if expected_id != state.checkpoint_id
-                || verify_ema_state_file(resume_dir, &state).is_err()
-            {
-                return Err(Error::InvalidArgument(format!(
-                    "{cmd}: {}",
-                    err_resume_invalid_ema(resume_dir)
-                )));
-            }
-        } else if expected_id != state.checkpoint_id {
-            if resume_dir.join(EMA_STATE_FILE).symlink_metadata().is_ok() {
-                return Err(Error::InvalidArgument(format!(
-                    "{cmd}: {}",
-                    err_resume_invalid_ema(resume_dir)
-                )));
-            }
-            return Err(Error::Format(format!(
-                "trainer_state.json: checkpoint_id mismatch ({} != {})",
-                &state.checkpoint_id[..state.checkpoint_id.len().min(16)],
-                &expected_id[..expected_id.len().min(16)]
+        let state = Self::peek_resume_state(cmd, resume_dir, preflight_only)?;
+        if !is_dpo && state.preference_objective.is_some() {
+            return Err(Error::InvalidArgument(ERR_LORA_PREFERENCE_RESUME.into()));
+        }
+        if state.ema.is_some() && verify_ema_state_file(resume_dir, &state).is_err() {
+            return Err(Error::InvalidArgument(format!(
+                "{cmd}: {}",
+                err_resume_invalid_ema(resume_dir)
             )));
         }
         if state.uses_external_data && !has_data_flag {

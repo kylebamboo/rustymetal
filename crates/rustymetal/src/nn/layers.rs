@@ -1,6 +1,7 @@
 use super::{Quantization, Weights};
 use crate::eval::fast_quant::{FastGgufActSchedule, fast_gguf_act_schedule_on_gpu, supports_t1_fused_gguf};
 use crate::{Array, Device, Error, GgufWeight, MatmulImpl, Result};
+use std::borrow::Cow;
 
 /// `y = x @ W^T (+ b)`: dense `W` [out, in], MLX-quantised, or GGUF block-quantised.
 #[derive(Clone)]
@@ -58,17 +59,28 @@ impl Linear {
     /// for dense weights (`docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
     pub fn forward_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<Array> {
         let (y, bias) = match self {
-            Linear::Dense { w, bias } => {
-                let y = if x.dtype() == crate::Dtype::F32 && matches!(w.dtype(), crate::Dtype::F16 | crate::Dtype::BF16) {
-                    mm.matmul_f32(&x.try_astype(w.dtype())?, &w.try_t()?)?
-                } else {
-                    mm.matmul(x, &w.try_t()?)?
-                };
-                (y, bias)
-            }
+            Linear::Dense { w, bias } => (Self::project_dense(x, w, mm)?.1, bias),
             Linear::Quantized { wq, scales, biases, group, bits, bias } => (x.try_quantized_matmul(wq, scales, biases, *group, *bits)?, bias),
             Linear::Gguf { w, bias } => (mm.gguf_matmul(x, w)?, bias),
         };
+        Self::add_bias(y, bias.as_ref())
+    }
+
+    /// Return the actual matmul input together with the unbiased projection.
+    pub(crate) fn project_dense<'a>(
+        x: &'a Array, w: &Array, mm: MatmulImpl,
+    ) -> Result<(Cow<'a, Array>, Array)> {
+        let (input, y) = if x.dtype() == crate::Dtype::F32 && matches!(w.dtype(), crate::Dtype::F16 | crate::Dtype::BF16) {
+            let input = x.try_astype(w.dtype())?;
+            let y = mm.matmul_f32(&input, &w.try_t()?)?;
+            (Cow::Owned(input), y)
+        } else {
+            (Cow::Borrowed(x), mm.matmul(x, &w.try_t()?)?)
+        };
+        Ok((input, y))
+    }
+
+    pub(crate) fn add_bias(y: Array, bias: Option<&Array>) -> Result<Array> {
         match bias {
             Some(b) if b.dtype() != y.dtype() => y.try_binary(&b.try_astype(y.dtype())?, crate::BinaryOp::Add),
             Some(b) => y.try_binary(b, crate::BinaryOp::Add),

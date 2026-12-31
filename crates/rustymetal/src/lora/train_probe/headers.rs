@@ -8,16 +8,21 @@ use crate::preflight::autotune::gguf_headers::{
 use crate::preflight::autotune::headers::{
     discover_safetensors_shards, read_regular_bounded_optional,
 };
-use crate::gguf::{ArrayValue, Value as GgufValue};
+use crate::gguf::{Value as GgufValue, keys::{ARCHITECTURE, EMBED_NAME}};
 use crate::json::Json;
 use crate::lora::TrainingMemorySpec;
 use crate::nn::SelectiveLayerGeometry;
+use crate::safetensors::hf_files::CONFIG_FILE;
 use crate::sha256::Sha256;
 use crate::{Error, Result};
 use kernels::metal::sys::fs::{open_read_nonblock, read_exact_at};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+mod head_vocab;
+pub use head_vocab::{gguf_train_head_vocab, inspect_hf_train_head_vocab};
+use head_vocab::{gguf_vocab_len, hf_vocab_size};
 
 const MAX_META_JSON_BYTES: usize = 16 << 20;
 const SAMPLE_BYTES: usize = 4096;
@@ -107,40 +112,32 @@ fn gguf_bool(md: &[(String, GgufValue)], key: &str) -> Option<bool> {
 fn gguf_activation_dtype_bytes(h: &crate::gguf::Header) -> usize {
     h.tensors
         .iter()
-        .find(|t| t.name == "token_embd.weight")
+        .find(|t| t.name == EMBED_NAME)
         .and_then(|t| t.ty.dtype())
         .unwrap_or(crate::Dtype::F32)
         .size()
         .max(1)
 }
 
-fn gguf_vocab_len(md: &[(String, GgufValue)], arch: &str) -> usize {
-    if let Some(n) = gguf_usize(md, &format!("{arch}.vocab_size")) {
-        return n;
-    }
-    md.iter()
-        .find(|(k, _)| k == "tokenizer.ggml.tokens")
-        .and_then(|(_, v)| match v {
-            GgufValue::Array(ArrayValue::String(vs)) => Some(vs.len()),
-            _ => None,
-        })
-        .unwrap_or(0)
+fn hf_text_config(cfg: &Json) -> &Json {
+    cfg.get("text_config").filter(|v| v.as_object().is_some()).unwrap_or(cfg)
+}
+
+fn hf_model_arch(cfg: &Json, text: &Json) -> String {
+    let root_mt = cfg.get("model_type").and_then(Json::as_str).unwrap_or("");
+    text.get("model_type").and_then(Json::as_str).unwrap_or(root_mt).to_ascii_lowercase()
 }
 
 fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<TrainHeaderTopology> {
-    let text = cfg_root
-        .get("text_config")
-        .filter(|v| v.as_object().is_some())
-        .unwrap_or(cfg_root);
-    let root_mt = cfg_root.get("model_type").and_then(Json::as_str).unwrap_or("");
-    let mt = text.get("model_type").and_then(Json::as_str).unwrap_or(root_mt).to_ascii_lowercase();
+    let text = hf_text_config(cfg_root);
+    let mt = hf_model_arch(cfg_root, text);
     let raw_layers = text
         .get("num_hidden_layers")
         .and_then(Json::as_u64)
         .or_else(|| cfg_root.get("num_hidden_layers").and_then(Json::as_u64));
     let num_layers = parse_bounded_layer_count("config.json: num_hidden_layers", raw_layers)?;
     let hidden_size = json_usize(text, "hidden_size").or_else(|| json_usize(cfg_root, "hidden_size")).unwrap_or(0);
-    let vocab_size = json_usize(text, "vocab_size").or_else(|| json_usize(cfg_root, "vocab_size")).unwrap_or(0);
+    let vocab_size = hf_vocab_size(cfg_root, text);
     let max_intermediate_size = json_usize(text, "intermediate_size")
         .or_else(|| json_usize(cfg_root, "intermediate_size"))
         .unwrap_or(0)
@@ -337,7 +334,7 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
 fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainHeaderTopology> {
     let h = crate::gguf::parse_header_from_file(path)?;
     let md = &h.metadata;
-    let arch = gguf_str(md, "general.architecture")
+    let arch = gguf_str(md, ARCHITECTURE)
         .unwrap_or("")
         .to_ascii_lowercase();
     let num_layers = parse_bounded_layer_count(
@@ -602,18 +599,21 @@ pub fn inspect_train_header(path: &Path, offload_active: bool) -> Result<TrainHe
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
         return parse_gguf_train_topology(path, offload_active);
     }
+    parse_hf_train_topology(&read_hf_train_config(path)?, offload_active)
+}
+
+fn read_hf_train_config(path: &Path) -> Result<Json> {
     let dir = if path.is_dir() {
         path
     } else {
         path.parent().unwrap_or_else(|| Path::new("."))
     };
-    let cfg_path = dir.join("config.json");
+    let cfg_path = dir.join(CONFIG_FILE);
     let bytes = read_regular_bounded_optional(&cfg_path, MAX_META_JSON_BYTES)?.ok_or_else(|| {
         Error::Io(format!("{}: missing config.json", cfg_path.display()))
     })?;
-    let cfg = crate::json::parse_bytes(&bytes)
-        .map_err(|e| Error::Format(format!("{}: invalid JSON: {e}", cfg_path.display())))?;
-    parse_hf_train_topology(&cfg, offload_active)
+    crate::json::parse_bytes(&bytes)
+        .map_err(|e| Error::Format(format!("{}: invalid JSON: {e}", cfg_path.display())))
 }
 
 fn open_regular_nonblock(path: &Path) -> Result<File> {
@@ -713,7 +713,7 @@ pub fn hash_model_header_and_samples_sha256(path: &Path) -> Result<String> {
     h.update_len_prefixed(b"SafeTensors");
     let is_dir = path.is_dir();
     let dir = if is_dir { path } else { path.parent().unwrap_or_else(|| Path::new(".")) };
-    let cfg_bytes = read_regular_bounded_optional(&dir.join("config.json"), MAX_META_JSON_BYTES)?
+    let cfg_bytes = read_regular_bounded_optional(&dir.join(CONFIG_FILE), MAX_META_JSON_BYTES)?
         .ok_or_else(|| Error::Format(format!("{}: missing config.json", dir.display())))?;
     h.update_len_prefixed(&cfg_bytes);
     let shards = if is_dir { discover_safetensors_shards(dir)? } else { vec![path.to_path_buf()] };

@@ -1,11 +1,10 @@
 //! Post-load Mode-A autotune runner and detached width helper for `dpo-train`.
 
-use rustymetal::dpo::chat::{ChatDelimiters, parse_preference_jsonl};
 use rustymetal::dpo::{
-    DpoConfig, DpoTrainer, PreferenceLossKind, PreferencePair, check_cached_dynamic_ntk_schedule,
+    DpoConfig, DpoTrainer, PreferencePair, check_cached_dynamic_ntk_schedule,
     requires_sequential_backward_for_active,
 };
-use rustymetal::lora::checkpoint::model_arch_fingerprint;
+use rustymetal::lora::checkpoint::{PreferenceReferenceKind, model_arch_fingerprint};
 use rustymetal::lora::telemetry::AutoProbeEvent;
 use rustymetal::lora::{
     DpoMemoryMode, EmaMemoryFootprint, LoraConfig, LoraMemoryEstimate, ScheduleTrainShape,
@@ -20,7 +19,6 @@ use rustymetal::lora::train_probe::{
 };
 use rustymetal::preflight::autotune::CheckpointProfileIdentity;
 use rustymetal::preflight::{Facts, Need, assess};
-use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{Error, Result};
 use std::path::Path;
 
@@ -28,51 +26,6 @@ fn need_from_est(est: &LoraMemoryEstimate) -> (Need, u64) {
     let need = est.to_preflight_need();
     let transient = need.activation_bytes;
     (need, transient)
-}
-
-pub(super) fn estimate_detached_widths_dpo(
-    model_path: &Path,
-    data: Option<&str>,
-    raw_mode: bool,
-) -> Result<(usize, usize)> {
-    let tok = if model_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
-        let header = rustymetal::gguf::parse_header_from_file(model_path)?;
-        Tokenizer::from_gguf_header(&header)?
-    } else {
-        Tokenizer::from_file(model_path.join("tokenizer.json"))?
-    };
-    let triples: Vec<(String, String, String)> = match data {
-        None => super::setup::BUILTIN_PREFS
-            .iter()
-            .map(|(p, c, r)| ((*p).to_string(), (*c).to_string(), (*r).to_string()))
-            .collect(),
-        Some(f) => {
-            let text = std::fs::read_to_string(f).map_err(|e| Error::Io(format!("{f}: {e}")))?;
-            parse_preference_jsonl(&text, f)?
-        }
-    };
-    let delim = if raw_mode {
-        ChatDelimiters::raw()
-    } else {
-        ChatDelimiters::detect(&tok)?
-    };
-    let pairs = triples
-        .iter()
-        .map(|(p, c, r)| delim.encode_pair(&tok, p, c, r))
-        .collect::<Result<Vec<_>>>()?;
-    let chosen_width = pairs
-        .iter()
-        .map(|p| p.chosen_tokens.len().saturating_sub(1))
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let rejected_width = pairs
-        .iter()
-        .map(|p| p.rejected_tokens.len().saturating_sub(1))
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    Ok((chosen_width, rejected_width))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -84,6 +37,7 @@ pub(super) fn run_dpo_autotune(
     is_ia3: bool,
     ema_footprint: Option<EmaMemoryFootprint>,
     use_ref_cache: bool,
+    ref_from_init_adapter: bool,
     pairs: &[PreferencePair],
     model_path: &Path,
     low_mem: bool,
@@ -95,18 +49,7 @@ pub(super) fn run_dpo_autotune(
 ) -> Result<(usize, Vec<bool>, AutoProbeEvent)> {
     let id = CheckpointProfileIdentity::current(facts);
     let header_sha = hash_model_header_and_samples_sha256(model_path)?;
-    let chosen_width = pairs
-        .iter()
-        .map(|p| p.chosen_tokens.len().saturating_sub(1))
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let rejected_width = pairs
-        .iter()
-        .map(|p| p.rejected_tokens.len().saturating_sub(1))
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    let (chosen_width, rejected_width) = super::data::widths(pairs);
     let max_width = chosen_width.max(rejected_width);
     let dynamic_ntk_cap = match model.config.rope_scaling {
         rustymetal::rope::Scaling::Dynamic {
@@ -115,10 +58,16 @@ pub(super) fn run_dpo_autotune(
         } => Some(max_position_embeddings.max(0.0) as usize),
         _ => None,
     };
+    let ref_route = match (dpo_cfg.kind.uses_reference_nlls(), use_ref_cache, ref_from_init_adapter) {
+        (false, _, _) => "reference-free",
+        (true, false, _) => PreferenceReferenceKind::BaseLive.as_str(),
+        (true, true, true) => PreferenceReferenceKind::InitCache.as_str(),
+        (true, true, false) => PreferenceReferenceKind::BaseCache.as_str(),
+    };
     let key_inputs_base = TrainProfileKeyInputs {
         rustymetal_git_sha: id.rustymetal_git_sha,
         trainer: "dpo-train".into(),
-        loss_and_ref_policy: format!("{:?}:ref_cache={}", dpo_cfg.kind, u8::from(use_ref_cache)),
+        loss_and_ref_policy: format!("{}:{ref_route}", dpo_cfg.kind.as_str()),
         gpu_device_signature: id.gpu_device_signature,
         model_arch_fingerprint: model_arch_fingerprint(model),
         model_header_sample_sha256: header_sha,
@@ -144,7 +93,7 @@ pub(super) fn run_dpo_autotune(
         }
     }
 
-    let needs_online_ref = dpo_cfg.kind == PreferenceLossKind::Dpo && !use_ref_cache;
+    let needs_online_ref = dpo_cfg.kind.uses_reference_nlls() && !use_ref_cache;
     let opt_state = trainer.opt.state();
     let req = TrainAutotuneRequest {
         cmd: "dpo-train",

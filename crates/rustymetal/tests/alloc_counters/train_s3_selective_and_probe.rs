@@ -14,7 +14,7 @@ use crate::tmp_path::TmpPath;
 use reference::rng::Rng;
 use rustymetal::extent::checkpoint_replay_count_for_test;
 use rustymetal::dpo::{
-    DpoConfig, DpoTrainer, PreferenceBatch, PreferenceLossKind, PreferencePair, compute_ref_nlls,
+    DpoConfig, DpoTrainer, PreferenceBatch, PreferencePair, compute_ref_nlls,
     requires_sequential_backward,
 };
 use rustymetal::gguf::{ArrayValue, GgmlType, Value};
@@ -239,19 +239,15 @@ fn verify_dpo_schedule_matrix(
     dev: Device,
     load_model: &impl Fn(Device) -> LlamaModel,
     schedules: &[(&str, TrainingCheckpointSchedule, bool, u64)],
-    kinds: &[(PreferenceLossKind, bool)],
+    configs: &[(DpoConfig, bool)],
     pair: &PreferencePair,
     cpu_baselines: &mut HashMap<(String, bool), DpoStepBitSnapshot>,
 ) {
     let batch = PreferenceBatch::single(pair.clone()).unwrap();
     let pairs_slice = std::slice::from_ref(pair);
-    for &(kind, use_ref_cache) in kinds {
+    for &(dcfg, use_ref_cache) in configs {
+        let kind = dcfg.kind;
         let key = (format!("{kind:?}"), use_ref_cache);
-        let dcfg = match kind {
-            PreferenceLossKind::Dpo => DpoConfig::dpo(0.1),
-            PreferenceLossKind::Simpo => DpoConfig::simpo(2.0, 0.5),
-            PreferenceLossKind::Orpo => DpoConfig::orpo(0.1),
-        };
         let mut ref_cache_pair = None;
         if use_ref_cache {
             let mut m_ref = load_model(dev);
@@ -344,11 +340,11 @@ fn dpo_selective_mask_exact_schedule() {
         ("mask_partial", TrainingCheckpointSchedule::Mask(vec![true, true, false]), true, 4),
         ("mask_full", TrainingCheckpointSchedule::Mask(vec![true, true, true]), true, 6),
     ];
-    let all_kinds = [
-        (PreferenceLossKind::Dpo, false),
-        (PreferenceLossKind::Dpo, true),
-        (PreferenceLossKind::Simpo, false),
-        (PreferenceLossKind::Orpo, false),
+    let configs = [
+        (DpoConfig::dpo(0.1), false),
+        (DpoConfig::dpo(0.1), true),
+        (DpoConfig::simpo(2.0, 0.5), false),
+        (DpoConfig::orpo(0.1), false),
     ];
 
     // 2. Tiny Global+SWA Gemma 4 GGUF (dense and resident MoE): online DPO, cached indexed DPO,
@@ -368,9 +364,9 @@ fn dpo_selective_mask_exact_schedule() {
             m
         };
         let mut baselines = HashMap::new();
-        verify_dpo_schedule_matrix(tag, Device::Cpu, &load_g4, &scheds_3l, &all_kinds, &pair, &mut baselines);
+        verify_dpo_schedule_matrix(tag, Device::Cpu, &load_g4, &scheds_3l, &configs, &pair, &mut baselines);
         if has_gpu {
-            verify_dpo_schedule_matrix(tag, Device::Gpu, &load_g4, &scheds_3l, &all_kinds, &pair, &mut baselines);
+            verify_dpo_schedule_matrix(tag, Device::Gpu, &load_g4, &scheds_3l, &configs, &pair, &mut baselines);
         }
     }
 
@@ -395,17 +391,17 @@ fn dpo_selective_mask_exact_schedule() {
         ("mask_full", TrainingCheckpointSchedule::Mask(vec![true, true]), true, 4),
     ];
     let mut hf_baselines = HashMap::new();
-    verify_dpo_schedule_matrix("g4_hf", Device::Cpu, &load_g4_hf, &scheds_2l, &all_kinds, &pair, &mut hf_baselines);
+    verify_dpo_schedule_matrix("g4_hf", Device::Cpu, &load_g4_hf, &scheds_2l, &configs, &pair, &mut hf_baselines);
     if has_gpu {
-        verify_dpo_schedule_matrix("g4_hf", Device::Gpu, &load_g4_hf, &scheds_2l, &all_kinds, &pair, &mut hf_baselines);
+        verify_dpo_schedule_matrix("g4_hf", Device::Gpu, &load_g4_hf, &scheds_2l, &configs, &pair, &mut hf_baselines);
     }
 
     // 4. Generic dense Qwen3 fixture: online DPO, cached indexed DPO, SimPO, ORPO on CPU + Metal!
     let load_q3 = |dev: Device| build_qwen3_3l(dev, 0.1);
     let mut q3_baselines = HashMap::new();
-    verify_dpo_schedule_matrix("qwen3_dpo", Device::Cpu, &load_q3, &scheds_3l, &all_kinds, &pair, &mut q3_baselines);
+    verify_dpo_schedule_matrix("qwen3_dpo", Device::Cpu, &load_q3, &scheds_3l, &configs, &pair, &mut q3_baselines);
     if has_gpu {
-        verify_dpo_schedule_matrix("qwen3_dpo", Device::Gpu, &load_q3, &scheds_3l, &all_kinds, &pair, &mut q3_baselines);
+        verify_dpo_schedule_matrix("qwen3_dpo", Device::Gpu, &load_q3, &scheds_3l, &configs, &pair, &mut q3_baselines);
     }
 }
 
@@ -500,17 +496,12 @@ fn train_s3_probe_actual_loss_and_peak() {
     assert_eq!(alloc::live_bytes(), m_static_live);
 
     // DPO probe (cached synthetic refs, online detached ref, SimPO, ORPO) leaves state untouched.
-    for (kind, use_ref_cache) in [
-        (PreferenceLossKind::Dpo, true),
-        (PreferenceLossKind::Dpo, false),
-        (PreferenceLossKind::Simpo, false),
-        (PreferenceLossKind::Orpo, false),
+    for (dcfg, use_ref_cache) in [
+        (DpoConfig::dpo(0.1), true),
+        (DpoConfig::dpo(0.1), false),
+        (DpoConfig::simpo(2.0, 0.5), false),
+        (DpoConfig::orpo(0.1), false),
     ] {
-        let dcfg = match kind {
-            PreferenceLossKind::Dpo => DpoConfig::dpo(0.1),
-            PreferenceLossKind::Simpo => DpoConfig::simpo(2.0, 0.5),
-            PreferenceLossKind::Orpo => DpoConfig::orpo(0.1),
-        };
         let dtr = DpoTrainer::new(&m, dcfg, 1e-3, 0.0).unwrap();
         let d_opt = dtr.opt.state();
         rustymetal::eval(&d_opt).unwrap();

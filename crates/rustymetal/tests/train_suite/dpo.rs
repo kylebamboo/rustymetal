@@ -708,3 +708,46 @@ fn detached_ref_guard_zero_extra_weight_bytes_and_no_retained_tape() {
         );
     }
 }
+
+#[path = "dpo/anchored_token.rs"]
+mod anchored_token;
+
+#[test]
+fn anchored_token_exact_killer() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    anchored_token::run();
+    check_bound_objective_probes();
+}
+
+
+fn check_bound_objective_probes() {
+    use rustymetal::dpo::WeightedPreferencePair;
+
+    let dev = Device::Cpu;
+    let mut m = build_pref_model(false, dev);
+    LoraAdapter::new(&m, LoraConfig::default()).unwrap().install_into(&mut m).unwrap();
+    let p = PreferencePair::new(1, vec![0, 1, 2, 3], vec![0, 2, 3, 4, 5]).unwrap();
+    let ordinary = PreferenceBatch::single(p.clone()).unwrap();
+    let weighted = PreferenceBatch::new_weighted(
+        vec![WeightedPreferencePair::new(p, vec![1.0; 3], vec![1.0; 4], 1).unwrap()], 0,
+    ).unwrap();
+    let live = ref_pair_nll_sums(&mut m, &ordinary).unwrap();
+    let cached = (
+        Array::from_slice(&[1.0], &[1], dev).unwrap(),
+        Array::from_slice(&[1.25], &[1], dev).unwrap(),
+    );
+    for (cfg, cache, data, refs) in [
+        (DpoConfig::apo_down(0.2), false, &ordinary, Some((&live.0, &live.1))),
+        (DpoConfig::apo_down(0.2), true, &ordinary, Some((&cached.0, &cached.1))),
+        (DpoConfig::token_weighted(1.5, 0.25), false, &weighted, None),
+    ] {
+        let tr = DpoTrainer::new(&m, cfg, 1e-3, 0.0).unwrap();
+        let expected = preference_batch_loss(&m, data, &cfg, refs).unwrap().to_bits().unwrap()[0];
+        let probed = tr.probe_fwd_bwd_step(&mut m, 1, 3, 4, cache).unwrap();
+        assert_eq!(probed.loss_sum.to_bits(), expected);
+        assert_eq!(probed.forward_rows, 7);
+        assert_eq!(tr.opt.steps(), 0);
+        assert_eq!(tr.dropout_step(), 0);
+    }
+}

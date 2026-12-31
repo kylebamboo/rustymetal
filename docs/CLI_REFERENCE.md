@@ -193,7 +193,7 @@ the acceptance floor and shortlist mode.
 ### Working fine-tuning -> merge workflow & guarantees
 
 1. **Train QLoRA / DoRA / LoRA+ on GGUF** (or ordinary LoRA on `bf16` safetensors, or IA³) via `rustymetal lora-train` (`--dora`, `--loraplus-lr-ratio 8..16`).
-2. **Preference-align with DPO / ORPO / SimPO** via `rustymetal dpo-train` (`--loss dpo|orpo|simpo`, optional `--init-adapter` warm-start, zero duplicate base RAM).
+2. **Preference-align with DPO, SimPO, ORPO, APO-Down, or token-weighted loss** via `rustymetal dpo-train` (`--loss dpo|simpo|orpo|apo-down|token-weighted`, optional `--init-adapter` warm-start, zero duplicate base RAM).
 3. **Preview with `--adapter` during training:** `rustymetal generate --adapter ./ad model.gguf "Prompt"`; or merge on the fly with `rustymetal generate --fuse-adapter ./ad <dense-float-model> "Prompt"` or `rustymetal serve --fuse-adapter ./ad <dense-float-model>` (dense bases only; leaves `model.adapter` `None`, refused with `--adapter`/`--lora*` or `--mtp K > 0`).
 4. **Merge into `bf16` (or the native dense `f16`/`f32` dtype)** for production serving or `imatrix` + `quantize` GGUF export: `rustymetal lora-merge --base <bf16-dir> --adapter ./ad --out ./merged`.
    - **Performance note:** after merge, decode speed matches a normal unadapted model (`0` extra dispatches); the `--adapter` path adds per-layer adapter dispatches and is intended only for training checks or temporary hot-swapping.
@@ -229,7 +229,7 @@ Both trainers exit with status `2` for an unknown option beginning with `-`.
 
 ```sh
 rustymetal lora-train [FLAGS] --out <adapter-dir> <model-dir-or.gguf>
-rustymetal dpo-train  [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--resume DIR | --init-adapter DIR] [--ref-from-init-adapter | --allow-base-ref] [--cache-ref-logprobs FILE | --no-ref-cache] [--rewrite-ref-logprobs] [--max-steps-this-run K] [--save-trainer-state] [--ema-decay D] [--ema-start-step N] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [FLAGS] --out <adapter-dir> <model-dir-or.gguf>
+rustymetal dpo-train  [--loss dpo|simpo|orpo|apo-down|token-weighted] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--resume DIR | --init-adapter DIR] [--ref-from-init-adapter | --allow-base-ref] [--cache-ref-logprobs FILE | --no-ref-cache] [--rewrite-ref-logprobs] [--max-steps-this-run K] [--save-trainer-state] [--ema-decay D] [--ema-start-step N] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [FLAGS] --out <adapter-dir> <model-dir-or.gguf>
 ```
 
 *(With `--preflight-only`, `--out <adapter-dir>` may be omitted: the run exits after reporting its memory estimate. EMA `--preflight-only` runs detached Phase B estimation from bounded headers without mapping weights, including Qwen4 and `--resume`; non-EMA Qwen4 reports the estimate for the loaded model.)*
@@ -254,7 +254,50 @@ With `lora-train --trace-peak-mem`, stderr includes `lora memory:` records at ph
 | **Low-rank delta norm (both trainers)** | `--max-lora-frob X`, `--max-lora-frob-mode abs\|rms` | Each step reports the largest proposed absolute and row-normalized norms as `max_frob` and `rms_frob`, plus the number of clamped matrices or expert slices as `clamped`. Supply a finite positive threshold to scale A and B symmetrically when the metric exceeds the cap. `abs` is the default. `rms` divides by the square root of the output width. An explicit mode requires a threshold. The clamp conflicts with `--ia3` and with an IA³ adapter loaded for initialization or resume. Checkpoints omit the clamp settings, so repeat the flags on resume to keep the same clamp. [Numerical contract](FP_CONTRACT_DORA.md#4-low-rank-delta-norm-and-symmetric-clamp) |
 | **Cooperative yield (all trainers)** | `--yield-on-file PATH`, `--min-hold-secs N` (`300`) | Polls `PATH` (existing regular file or non-empty directory) strictly at completed optimizer step boundaries once elapsed wall time `>= N` seconds (`0` for immediate test yields) and before the final step. When triggered, flushes the exact `0-ULP` checkpoint (auto-implies `--save-trainer-state` on `lora-train`/`dpo-train`), logs `[yield] step={s}/{total} yielded cleanly on {path}`, and exits with status `75` (`EX_TEMPFAIL`) for `--resume` re-queuing. `--min-hold-secs` without `--yield-on-file` exits `2` pre-load. Valued flags accept both `--flag value` and `--flag=value`. |
 | **Loop guards & aux exit (`lora-train`)** | `--loop-depth-eval-jsonl FILE`, `--loop-depth-eval-every N`, `--loop-depth-ref K1,K2,...`, `--loop-depth-max-drift F` (`0.025`), `--loop-depth-min-final-gain F` (`0.38`), `--loop-aux-exit-weight W` (`0.0`) | Periodic Inkling-2 loop-depth probe (`inkling2_loop_depth_nlls`) every `N >= 1` steps: records step-0 baseline (or uses `--loop-depth-ref`), persists exact `f32::to_bits()` reference bits atomically in `<out>/loop_depth_ref.json` (and inside each guarded periodic snapshot, plus additively as `"ref_nlls_bits"` in `loop_depth_history.jsonl`), appends `loop_depth_history.jsonl`, and on drift/final-gain/monotonicity violation writes `loop_depth_abort.json`, preserves the last passing checkpoint, and exits non-zero. On `--resume` at `step > 0` without `--loop-depth-ref`, reloads the baseline fail-closed preferring snapshot-local `<resume>/loop_depth_ref.json` first, then legacy fallbacks (`loop_depth_ref.json` then `loop_depth_history.jsonl`, preferring `ref_nlls_bits`) across `--out`, `<resume>`, and parent `<root>` when `--resume` is `<root>/checkpoints/step-DDDDDD`, failing with `exit 2` (never rebasing) if none is found. `--loop-aux-exit-weight W` in `[0.0, 0.5]` adds deterministic early-pass CE (`L_total = L_P + w * L_k`, logging `loss_main` and `loss_aux` separately; `0.0` = `0-ULP` baseline) for single-span `P >= 2` Inkling-2 / Nanbeige models. Header-only pre-load validation (`< 5 ms`, exit `2`) rejects non-looped/GLM-5 models, missing probe files, and mismatched `--loop-depth-ref` counts before weight mapping. |
-| **Preference (`dpo-train`)** | `--loss dpo\|simpo\|orpo` (`dpo`), `--beta` (`0.1` dpo / `2.0` simpo), `--gamma 0.5` (simpo), `--lambda 0.1` (orpo), `--label-smoothing 0.0`, `--init-adapter DIR`, `--ref-from-init-adapter`, `--allow-base-ref`, `--cache-ref-logprobs FILE`, `--rewrite-ref-logprobs`, `--no-ref-cache` | `--init-adapter` warm-starts from an SFT adapter and is mutually exclusive with adapter-creation flags such as `--rank`, `--ia3`, and `--feedforward-modules`. On `--loss dpo`, `--init-adapter` requires either `--ref-from-init-adapter` (recommended for SFT->DPO) or explicit `--allow-base-ref` (exit `2` otherwise). |
+| **Preference (`dpo-train`)** | `--loss dpo\|simpo\|orpo\|apo-down\|token-weighted` (`dpo`), `--beta` (`0.1` for DPO and APO-Down, `2.0` for SimPO and token-weighted), `--gamma 0.5` (SimPO and token-weighted), `--lambda 0.1` (orpo), `--label-smoothing 0.0`, `--init-adapter DIR`, `--ref-from-init-adapter`, `--allow-base-ref`, `--cache-ref-logprobs FILE`, `--rewrite-ref-logprobs`, `--no-ref-cache` | `--init-adapter` warm-starts from an SFT adapter and is mutually exclusive with adapter-creation flags such as `--rank`, `--ia3`, and `--feedforward-modules`. For DPO and APO-Down, `--init-adapter` requires either `--ref-from-init-adapter` (recommended for SFT->DPO) or explicit `--allow-base-ref` (exit `2` otherwise). |
+
+`--loss apo-down` uses the zero-offset anchored objective with the v1 reference
+NLL cache. The default caches the detached base reference. Use
+`--no-ref-cache` for a live detached reference or `--ref-from-init-adapter`
+with `--init-adapter` to cache the frozen init policy. APO-Down rejects
+`--gamma`, `--lambda`, and `--label-smoothing`. An attached-init start
+checks both rewards within `5e-3` of zero for every dataset index scheduled
+in the first optimizer update.
+
+`--loss token-weighted` uses externally supplied completion weights and
+normalizes each side by its own weight mass. It requires `--data` and rejects
+the five reference flags, `--lambda`, and `--label-smoothing`. Each JSONL
+row contains `prompt`, `chosen`, `rejected`, `chosen_weights`, and
+`rejected_weights`. The weights follow the encoded completion token order,
+including chat turn-close tokens. `--raw` adds no turn-close tokens. Each
+side must have positive finite mass after F32 conversion and denormal
+flushing. Zero weights skip scoring at that position. Before mapping
+weights, the CLI checks each remaining label against the model head's
+effective vocabulary, including the selected HF projection's row count
+and any unpadded head slice. A raw row whose
+chosen and rejected completions each encode to one token can be written
+as follows.
+
+```json
+{"prompt":"Answer:","chosen":" yes","rejected":" no","chosen_weights":[1],"rejected_weights":[0.25]}
+```
+
+Both objectives accept `--loss=name` and `--loss name`. Each supplied
+`--beta` or supported `--gamma` value must be valid. For repeated flags,
+the last value takes precedence. On `--resume`,
+the saved `preference_objective` fixes the kind, consumed parameters,
+and reference route or token-weight digest. Supply external `--data`
+again. You can omit the saved flags or pass matching values. For an
+attached-init cache stored outside the checkpoint tree, supply the
+original cache with `--cache-ref-logprobs`. Warm-start from a legacy
+adapter with `--init-adapter` to switch objectives.
+
+```sh
+rustymetal dpo-train --loss apo-down --init-adapter sft --ref-from-init-adapter --data prefs.jsonl --out apo --save-trainer-state model
+rustymetal dpo-train --loss token-weighted --raw --data weighted.jsonl --out weighted --max-steps-this-run 10 model
+rustymetal dpo-train --resume weighted --data weighted.jsonl --out weighted model
+```
+
 
 On `--loss dpo`, reference NLL caching is **enabled by default** via an auto content-addressed
 path `<out>/ref_nlls_<data_sha16>_<ref_sha16>.safetensors` unless `--no-ref-cache` is passed

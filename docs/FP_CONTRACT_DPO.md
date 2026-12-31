@@ -1,4 +1,4 @@
-# Floating-Point Contract: Preference Optimization (`DPO`, `SimPO`, `ORPO`)
+# Floating-Point Contract: Preference Optimization (`DPO`, `SimPO`, `ORPO`, `APO-Down`, `Token-Weighted`)
 
 Companion contract to [`FP_CONTRACT.md`](FP_CONTRACT.md) ("LoRA" and "Autodiff"),
 [`FP_CONTRACT_CHUNKED_LOSS.md`](FP_CONTRACT_CHUNKED_LOSS.md), and
@@ -28,6 +28,79 @@ restored `train_plan` masks on `--resume`) requires a frozen `lm_head` (`dpo-tra
 activation checkpointing requires a frozen lm_head`, `exit 2`).
 `dpo-train` and `DpoTrainer::new` refuse `--targets routed-experts` and any adapter with
 `LoraConfig::routed_experts.is_some()` (`examples/dpo_train.rs`, `dpo/trainer/mod.rs`).
+
+## Shifted head scores and selective objectives
+
+The packed scorer processes rows in pair order and then by ascending completion
+position `t`, scoring hidden row `b * W + t - 1` against `token[t]`. It applies
+the final norm before chunking and uses the existing dense, affine, or GGUF
+head with bias and `HeadPost` (scale, softcap, cast back, vocab slice), followed
+by an F32 cast. Within each [head chunk](FP_CONTRACT_CHUNKED_LOSS.md) it shares
+these intermediates:
+
+```text
+m0 = max_vocab(z)
+m = where(abs(m0) == Inf, +0, m0)
+y = sub(z, m)
+l = log(sum_vocab(exp(y)))
+logp = gather_last(sub(y, l), target)
+lse = add(m, l)    # optional, one value per packed row
+```
+
+Subtracting rounded absolute LSE from the target logit would yield zero for
+`[2^24, 2^24]` instead of the shifted log probability. The chunk VJP replays
+the same reductions and max ties with only the supplied output cotangents.
+It also replays the forward projection and bias casts, including the hidden
+cotangent's narrow-then-widen path when dense projection uses narrow
+operands and F32 output. Head weight and bias gradients fold in ascending
+chunk order in F32 before casting. Exact comparisons use 0 ULP for matched
+device schedules with RNE, signed DAZ/FTZ, and canonical NaN. The pair-NLL scorer retains its
+existing graph and v1 cache format.
+
+APO-Down consumes pair NLLs with the same reference routes as DPO. Its Exact
+zero-offset objective is `rw = mul(beta, sub(Nref_w, Npolicy_w))`,
+`rl = mul(beta, sub(Nref_l, Npolicy_l))`, and
+`sub(sigmoid(rw), sigmoid(sub(rw, rl)))`. The differentiated sigmoid is
+`div(where(x < +0, e, 1), add(1, e))` where
+`e = exp(where(x < +0, x, neg(x)))`. At a matched anchor with beta 1, the
+loss is +0 and the chosen and rejected policy logp slopes are 0 and +0.25.
+Reference NLLs must be F32 vectors of the batch length on the model device.
+Non-finite consumed policy or reference NLLs, rewards, or margin abort the
+update before publishing accumulated gradients or optimizer state.
+An attached-init start checks each finite reward on the cache's singleton
+schedule within absolute `5e-3`, inclusive, for every distinct dataset index
+in the first update before setting its learning rate.
+
+Token-weighted is reference-free. Prompt, structural padding, ignored labels,
+and zero or flushed weights are excluded before validating the target label
+or gathering its row. A real completion token can equal the pad ID. Causal
+inputs stay intact. For each side, `D = tree_sum(a)` must be finite and
+positive. `M = div(tree_sum(mul(a, logp)), D)` follows original token order,
+with constant weights and logp cotangent `mul(div(k, D), a)` for upstream
+`k`. The reward is `mul(beta, M)` and the pair loss is
+`neg(log_sigmoid_f32(sub(mul(beta, sub(M_w, M_l)), gamma)))`. Nonfinite
+consumed log probabilities, rewards, or margin abort the update. Joint and
+sequential backward use the same objective, with packed logp seeds for
+token-weighted and pair-NLL seeds for APO-Down. The pair tree and ordered
+microbatch accumulation are scaled once with `reference::ops::div(1, pairs)`.
+Both objectives check operands in pair order, with chosen first, rejected
+second, and margin last. The refusal uses the 1-based dataset index for
+indexed batches and reports `dpo-train: non-finite preference operands for pair {i}, {side}`
+(`side` is `pair` for the margin). Weighted batches require the token-weighted
+objective because v1 reference totals cover the full completion.
+
+New objectives append a length-prefixed `preference_objective` domain and
+a length-prefixed kind (`apo-down` or `token-weighted`) to the v1 checkpoint
+ID input after the optional training plan and Tail-EMA record. With no
+preference record, Tail-EMA checkpoints keep the same ID bytes. Both
+preference objectives then append LE `beta_bits`.
+APO-Down appends the length-prefixed route and init-adapter digest (or
+`none`). Token-weighted appends LE `gamma_bits` and its length-prefixed
+weight digest. The weight digest uses the length-prefixed
+`preference-completion-weights-v1` domain, an LE u64 pair count, and each
+chosen then rejected side's LE u64 completion length and LE u32 canonical
+F32 bits. Excluded completion positions contribute +0. The DPO v1
+reference-cache key and legacy trainer-state identity stay intact.
 
 ## 1. Single-Model Zero-Extra-RAM Reference Pass (`DetachedRefGuard`)
 
@@ -226,12 +299,13 @@ init adapter and its saved modules. Both modes include any edits already applied
    past the data section with `Error::Format`. Cache read errors include the cache path and
    `--cache-ref-logprobs` in the diagnostic. Regenerate older caches missing a required metadata
    field such as `wsp_patch_sha256` with `--rewrite-ref-logprobs`.
-5. **Trainer binding.** `DpoTrainer::with_ref_cache(ref_w, ref_l)` accepts only `PreferenceLossKind::Dpo`,
+5. **Trainer binding.** `DpoTrainer::with_ref_cache(ref_w, ref_l)` accepts DPO and APO-Down,
    `F32` 1-D arrays of equal non-zero length on one device matching the model and optimizer, and finite
    values. Once installed, `step_batch_indexed` / `accumulate_indexed` / `step_accum_indexed` gather the
    pair rows (`gather_cached_refs`, `pair_indices.len()` must equal the batch length and every index must be
    in range) and `step_batch` / `step_pair` / `accumulate` / `step_accum` fail closed with
-   `Error::InvalidArgument`.
+   `Error::InvalidArgument`. A restored APO-Down trainer on a cached route
+   requires a cache before stepping. A restored base-live trainer refuses cache installation.
 6. **CLI & auto content-addressed cache.** On `--loss dpo`, reference NLL caching is enabled by default
    unless `--no-ref-cache` is passed. When `--cache-ref-logprobs FILE` is omitted, auto-cache
    selection priority (`examples/dpo_train_support/mod.rs`) is: (1) `<out>`'s canonical auto-cache

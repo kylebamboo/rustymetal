@@ -1,6 +1,7 @@
 //! `DpoTrainer`: deterministic AdamW (with optional LoRA+) over LoRA / QLoRA / DoRA / QDoRA / IA³
-//! adapters for DPO, SimPO, and ORPO preference optimization (`docs/FP_CONTRACT_DPO.md`).
+//! adapters for Exact preference optimization (`docs/FP_CONTRACT_DPO.md`).
 
+mod ema;
 mod prefixflow;
 mod probe;
 mod sequential;
@@ -10,13 +11,15 @@ mod tests;
 pub use prefixflow::{DpoPrefixFlowEvent, DpoPrefixFlowMode};
 pub use probe::{DpoProbeStepMetrics, build_synthetic_dpo_batch};
 
-use super::loss::{preference_loss_terms, ref_pair_nll_sums};
+use super::loss::{check_batch_objective, preference_loss_terms, ref_pair_nll_sums};
+use super::objective::TOKEN_REF_ERROR;
 use super::{DpoConfig, DpoStepStats, PreferenceBatch, PreferenceLossKind, PreferencePair};
 use crate::grad::value_and_grad;
 use crate::lora::{
-    DeltaNormClamp, DeltaNormSummary, EmaConfig, EmaState, Trainable, UpdateFaultForTest, leaf_ids,
+    DeltaNormClamp, DeltaNormSummary, EmaState, Trainable, UpdateFaultForTest, leaf_ids,
     scalar_value, trainable, widen_saved_grads,
 };
+use crate::lora::checkpoint::{ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceReferenceKind};
 use crate::nn::LlamaModel;
 use crate::optim::AdamW;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
@@ -26,6 +29,7 @@ use std::cell::RefCell;
 struct EvalHooks<'a, 'p> {
     boundary: &'a mut dyn FnMut() -> Result<()>,
     prefixflow: Option<&'a mut PrefixFlowProbe<'p>>,
+    pair_indices: Option<&'a [usize]>,
 }
 
 /// Per-micro-batch host-evaluated preference reward summary delivered by
@@ -94,6 +98,7 @@ pub struct DpoTrainer {
     ref_cache: Option<(Array, Array)>,
     ema: Option<EmaState>,
     fault_for_test: Option<UpdateFaultForTest>,
+    pub(in crate::dpo) restored_ref_route: Option<PreferenceReferenceKind>,
 }
 
 impl DpoTrainer {
@@ -110,16 +115,22 @@ impl DpoTrainer {
         if lr_mults.iter().any(|&c| c != 1.0) {
             opt.set_lr_mults(lr_mults)?;
         }
-        Ok(DpoTrainer { opt, config, loraplus_lr_ratio: 1.0, delta_norm_clamp: None, accum: None, dropout_step: 0, ref_cache: None, ema: None, fault_for_test: None })
+        Ok(DpoTrainer { opt, config, loraplus_lr_ratio: 1.0, delta_norm_clamp: None, accum: None, dropout_step: 0, ref_cache: None, ema: None, fault_for_test: None, restored_ref_route: None })
     }
 
-    /// Attach precomputed base-model reference NLL sums `(ref_w, ref_l)` (`F32 [N]` each) for DPO.
+    /// Attach precomputed reference NLL sums `(ref_w, ref_l)` (`F32 [N]` each) for DPO or APO-Down.
     /// Once attached, stepping MUST use [`Self::step_batch_indexed`], [`Self::accumulate_indexed`],
     /// or [`Self::step_accum_indexed`]; legacy unindexed methods fail closed with `InvalidArgument`.
     pub fn with_ref_cache(mut self, ref_w: Array, ref_l: Array) -> Result<Self> {
         self.no_pending()?;
-        if self.config.kind != PreferenceLossKind::Dpo {
-            return Err(Error::InvalidArgument("ref_cache is only valid with PreferenceLossKind::Dpo".into()));
+        if self.restored_ref_route == Some(PreferenceReferenceKind::BaseLive) {
+            return Err(Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into()));
+        }
+        if self.config.kind == PreferenceLossKind::TokenWeighted {
+            return Err(Error::InvalidArgument(TOKEN_REF_ERROR.into()));
+        }
+        if !self.config.kind.uses_reference_nlls() {
+            return Err(Error::InvalidArgument("ref_cache is only valid with PreferenceLossKind::Dpo or PreferenceLossKind::ApoDown".into()));
         }
         if ref_w.dtype() != Dtype::F32 || ref_l.dtype() != Dtype::F32 {
             return Err(Error::InvalidArgument(format!(
@@ -169,6 +180,10 @@ impl DpoTrainer {
         }
         self.ref_cache = Some((ref_w, ref_l));
         Ok(self)
+    }
+
+    pub(super) fn has_ref_cache(&self) -> bool {
+        self.ref_cache.is_some()
     }
 
     fn require_unindexed(&self) -> Result<()> {
@@ -236,28 +251,15 @@ impl DpoTrainer {
     }
 
     pub fn dropout_step(&self) -> u32 { self.dropout_step }
-    pub fn ema(&self) -> Option<&EmaState> { self.ema.as_ref() }
-    pub fn enable_ema(&mut self, model: &LlamaModel, config: EmaConfig) -> Result<()> {
-        self.no_pending()?;
-        if self.dropout_step != 0 || self.opt.steps() != 0 {
-            return Err(Error::InvalidArgument("ema: cannot enable EMA after optimizer steps have completed".into()));
-        }
-        if self.ema.is_some() {
-            return Err(Error::InvalidArgument("ema: already enabled on this trainer".into()));
-        }
-        let t = trainable(model)?;
-        self.ema = Some(EmaState::new_for_optimizer_params(config, &t.masters, self.opt.moments().0)?);
-        Ok(())
-    }
-    pub fn with_ema(mut self, model: &LlamaModel, config: EmaConfig) -> Result<Self> {
-        self.enable_ema(model, config)?;
-        Ok(self)
-    }
-    #[doc(hidden)]
-    pub fn inject_update_fault_for_test(&mut self, fault: UpdateFaultForTest) { self.fault_for_test = Some(fault); }
     pub(super) fn ensure_no_pending(&self) -> Result<()> { self.no_pending() }
-    pub(super) fn from_restored(opt: AdamW, config: DpoConfig, loraplus_lr_ratio: f32, dropout_step: u32, ema: Option<EmaState>) -> Self {
-        DpoTrainer { opt, config, loraplus_lr_ratio, delta_norm_clamp: None, accum: None, dropout_step, ref_cache: None, ema, fault_for_test: None }
+    pub(super) fn from_restored(
+        opt: AdamW, config: DpoConfig, loraplus_lr_ratio: f32, dropout_step: u32,
+        ema: Option<EmaState>, restored_ref_route: Option<PreferenceReferenceKind>,
+    ) -> Self {
+        DpoTrainer {
+            opt, config, loraplus_lr_ratio, delta_norm_clamp: None, accum: None, dropout_step,
+            ref_cache: None, ema, fault_for_test: None, restored_ref_route,
+        }
     }
 
     pub fn discard(&mut self) {
@@ -344,7 +346,7 @@ impl DpoTrainer {
         Ok(stats)
     }
 
-    fn gather_cached_refs(
+    pub(in crate::dpo) fn gather_cached_refs(
         ref_w: &Array,
         ref_l: &Array,
         pair_indices: &[usize],
@@ -364,7 +366,9 @@ impl DpoTrainer {
                 ref_l.device()
             )));
         }
-        let n = ref_w.shape()[0];
+        let [n] = *ref_w.shape() else {
+            return Err(Error::InvalidArgument("ref_cache tensors must be 1-D [N]".into()));
+        };
         let mut idx_u32 = Vec::with_capacity(batch_len);
         for &idx in pair_indices {
             if idx >= n {
@@ -392,9 +396,17 @@ impl DpoTrainer {
         prefixflow: Option<&mut PrefixFlowProbe<'_>>,
     ) -> Result<(Array, Vec<Array>, Array, Array)> {
         self.config.validate()?;
+        check_batch_objective(batch, self.config.kind, self.ref_cache.is_some())?;
+        if self.ref_cache.is_none()
+            && self.restored_ref_route.is_some_and(PreferenceReferenceKind::uses_cache)
+        {
+            return Err(Error::InvalidArgument(
+                "restored APO-Down reference route requires an installed ref_cache".into(),
+            ));
+        }
         let refs = if let Some((ref_w, ref_l)) = &self.ref_cache {
-            if self.config.kind != PreferenceLossKind::Dpo {
-                return Err(Error::InvalidArgument("ref_cache is only valid with PreferenceLossKind::Dpo".into()));
+            if !self.config.kind.uses_reference_nlls() {
+                return Err(Error::InvalidArgument("ref_cache is only valid with PreferenceLossKind::Dpo or PreferenceLossKind::ApoDown".into()));
             }
             let indices = pair_indices.ok_or_else(|| {
                 Error::InvalidArgument(
@@ -412,14 +424,14 @@ impl DpoTrainer {
                     batch.len()
                 )));
             }
-            if self.config.kind == PreferenceLossKind::Dpo {
+            if self.config.kind.uses_reference_nlls() {
                 Some(ref_pair_nll_sums(model, batch)?)
             } else {
                 None
             }
         };
         self.eval_batch_grad_with_refs(model, batch, t, mb_idx, refs, EvalHooks {
-            boundary: &mut || Ok(()), prefixflow,
+            boundary: &mut || Ok(()), prefixflow, pair_indices,
         })
     }
 
@@ -445,23 +457,25 @@ impl DpoTrainer {
         if requires_sequential_backward(model) {
             return self.eval_sequential(model, batch, t, mb_idx, refs, hooks);
         }
-        let rewards_slot: RefCell<Option<(Array, Array)>> = RefCell::new(None);
+        let terms_slot = RefCell::new(None);
         let cfg = self.config;
         let step = self.dropout_step;
         let (loss_sum, grads) = value_and_grad(
             |_| {
                 let ref_pair = refs.as_ref().map(|(w, l)| (w, l));
-                let (lsum, rw, rl) = preference_loss_terms(model, batch, &cfg, ref_pair, Some((step, mb_idx)))?;
-                *rewards_slot.borrow_mut() = Some((rw, rl));
-                Ok(lsum)
+                let terms = preference_loss_terms(model, batch, &cfg, ref_pair, Some((step, mb_idx)))?;
+                let loss = terms.loss.clone();
+                *terms_slot.borrow_mut() = Some(terms);
+                Ok(loss)
             },
             &t.leaves,
         )?;
         let grads = widen_saved_grads(grads, t.n_lora)?;
-        let (rw, rl) = rewards_slot
+        let terms = terms_slot
             .into_inner()
             .ok_or_else(|| Error::Internal("preference_loss_terms did not record rewards".into()))?;
-        Ok((loss_sum, grads, rw, rl))
+        terms.check_operands(batch, hooks.pair_indices)?;
+        Ok((loss_sum, grads, terms.chosen, terms.rejected))
     }
 
     fn step_batch_inner(

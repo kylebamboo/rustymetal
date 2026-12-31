@@ -2,10 +2,7 @@
 //! DPO (single-model zero-extra-RAM reference pass with auto content-addressed ref cache), SimPO,
 //! and ORPO training over LoRA, QLoRA, DoRA, QDoRA, and LoRA+ adapters (`docs/FP_CONTRACT_DPO.md`).
 
-use rustymetal::dpo::{
-    DpoConfig, PreferenceLossKind, check_dpo_init_adapter_anchor,
-    requires_sequential_backward_for_active,
-};
+use rustymetal::dpo::requires_sequential_backward_for_active;
 use rustymetal::lora::{
     DeltaNormClamp, DeltaNormMode, DpoMemoryMode, EmaCliConfig, LoraConfig, ScheduleTrainShape,
     estimate_memory_for_schedule, parse_merge_dtype,
@@ -18,26 +15,32 @@ use rustymetal::{Error, Result};
 use rustymetal::lora::yield_ctl;
 #[path = "dpo_train_support/mod.rs"]
 mod dpo_support;
-use dpo_support::DpoArgs;
+use dpo_support::{DpoArgs, objective_args::{ObjectiveArgs, ReferenceArgs, cli_error}};
 
 const HELP: &str = "\
-rustymetal dpo-train — deterministic DPO, SimPO & ORPO preference optimization (LoRA / QLoRA / DoRA / QDoRA / LoRA+)
+rustymetal dpo-train — deterministic DPO, SimPO, ORPO, APO-Down & token-weighted preference optimization (LoRA / QLoRA / DoRA / QDoRA / LoRA+)
 
 usage:
   rustymetal dpo-train [OPTIONS] --out <adapter-dir> <model-dir-or.gguf>
 
 preference loss options:
-  --loss dpo|simpo|orpo            Preference objective (default: dpo)
-  --beta B                         Inverse temperature > 0 (default: 0.1 for dpo, 2.0 for simpo)
-  --gamma G                        Target reward margin >= 0 for simpo (default: 0.5)
+  --loss dpo|simpo|orpo|apo-down|token-weighted            Preference objective (default: dpo)
+  --beta B                         Inverse temperature > 0 (default: 0.1 for dpo/apo-down, 2.0 for simpo/token-weighted)
+  --gamma G                        Target reward margin >= 0 for simpo/token-weighted (default: 0.5)
   --lambda L                       Preference log-odds weight >= 0 for orpo (default: 0.1)
   --label-smoothing EPS            cDPO label smoothing in [0, 0.5) for dpo/simpo (default: 0.0)
-  --init-adapter DIR               Optional SFT warm-start adapter (requires --ref-from-init-adapter or --allow-base-ref on --loss dpo)
-  --ref-from-init-adapter          Score the frozen init adapter as pi_ref (requires --loss dpo and --init-adapter; uses auto or explicit ref cache)
-  --allow-base-ref                 Explicitly allow anchoring --init-adapter against the base model on --loss dpo (mutually exclusive with --ref-from-init-adapter)
-  --cache-ref-logprobs FILE        Explicit fail-closed F32 reference NLL cache (.safetensors, --loss dpo only; default: auto <out>/ref_nlls_<data>_<ref>.safetensors)
+  apo-down: --gamma, --lambda and --label-smoothing are disallowed.
+  token-weighted: requires --data with chosen_weights and rejected_weights over encoded completion
+                  tokens including chat turn-close (none added with --raw). Reference flags,
+                  --lambda and --label-smoothing are disallowed.
+  --resume restores the bound apo-down or token-weighted objective. Explicit settings must match.
+
+  --init-adapter DIR               Optional SFT warm-start adapter (requires --ref-from-init-adapter or --allow-base-ref on --loss dpo or apo-down)
+  --ref-from-init-adapter          Score the frozen init adapter as pi_ref (requires dpo or apo-down and --init-adapter; uses auto or explicit ref cache)
+  --allow-base-ref                 Explicitly allow anchoring --init-adapter against the base model on dpo or apo-down (mutually exclusive with --ref-from-init-adapter)
+  --cache-ref-logprobs FILE        Explicit fail-closed F32 reference NLL cache (.safetensors, dpo or apo-down; default: auto <out>/ref_nlls_<data>_<ref>.safetensors)
   --rewrite-ref-logprobs           Recompute and atomically replace --cache-ref-logprobs (requires --cache-ref-logprobs)
-  --no-ref-cache                   Disable auto content-addressed DPO reference NLL caching (--loss dpo only)
+  --no-ref-cache                   Disable auto content-addressed DPO reference NLL caching (dpo or apo-down)
   --raw                            Encode prompt/chosen/rejected without a chat template
 
 training, resume & optimiser options:
@@ -112,9 +115,16 @@ adapter rank, DoRA, IA3, targets & export options:
 
 fn usage() -> ! {
     eprintln!(
-        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--resume DIR | --init-adapter DIR] [--ref-from-init-adapter | --allow-base-ref] [--cache-ref-logprobs FILE | --no-ref-cache] [--rewrite-ref-logprobs] [--max-steps-this-run K] [--save-trainer-state] [--ema-decay D] [--ema-start-step N] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [--raw] [--dora] [--dora-skip-normed] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] [--telemetry-jsonl PATH] [--trace-kernels PATH] [--trace-kernels-steps SPEC] --out <dir> <model>"
+        "usage: dpo_train [--loss dpo|simpo|orpo|apo-down|token-weighted] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--resume DIR | --init-adapter DIR] [--ref-from-init-adapter | --allow-base-ref] [--cache-ref-logprobs FILE | --no-ref-cache] [--rewrite-ref-logprobs] [--max-steps-this-run K] [--save-trainer-state] [--ema-decay D] [--ema-start-step N] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [--raw] [--dora] [--dora-skip-normed] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] [--telemetry-jsonl PATH] [--trace-kernels PATH] [--trace-kernels-steps SPEC] --out <dir> <model>"
     );
     std::process::exit(2)
+}
+
+fn parse_number(s: &str) -> f64 {
+    s.parse().unwrap_or_else(|_| {
+        eprintln!("expected a number, got {s:?}");
+        usage()
+    })
 }
 
 #[allow(dead_code)]
@@ -206,8 +216,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut steps_opt, mut lr_opt) = (None::<usize>, None::<f32>);
     let (mut sched_kind_opt, mut warmup_opt, mut min_lr_opt) = (None::<LrScheduleKind>, None::<usize>, None::<f32>);
     let mut loraplus_opt = None::<f32>;
-    let mut loss_kind = PreferenceLossKind::Dpo;
-    let (mut beta_opt, mut gamma_opt, mut lambda_opt, mut smooth_opt) = (None::<f32>, None::<f32>, None::<f32>, None::<f32>);
+    let mut objective = ObjectiveArgs::default();
     let (mut resume, mut init_adapter, mut raw_mode) = (None::<String>, None::<String>, false);
     let (mut max_steps_this_run, mut save_trainer_state_flag) = (None::<usize>, false);
     let (mut cache_ref_logprobs, mut rewrite_ref_logprobs, mut no_ref_cache) = (None::<String>, false, false);
@@ -254,12 +263,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
                 usage()
             })
         };
-        let num = |s: String| -> f64 {
-            s.parse().unwrap_or_else(|_| {
-                eprintln!("expected a number, got {s:?}");
-                usage()
-            })
-        };
+        let num = |s: String| parse_number(&s);
         match flag_name {
             "--cpu" => cpu = true,
             "--low-mem" => low_mem = true,
@@ -313,11 +317,14 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             }
             "--rslora" => cfg.use_rslora = true,
             "--peft-experts" => peft_experts = true,
-            "--loss" => loss_kind = val("dpo, simpo, or orpo").parse()?,
-            "--beta" => beta_opt = Some(num(val("a positive number")) as f32),
-            "--gamma" => gamma_opt = Some(num(val("a non-negative number")) as f32),
-            "--lambda" => lambda_opt = Some(num(val("a non-negative number")) as f32),
-            "--label-smoothing" => smooth_opt = Some(num(val("a number in [0, 0.5)")) as f32),
+            "--loss" => objective.kind = Some(val("a preference objective").parse().map_err(|e| match e {
+                Error::InvalidArgument(msg) => cli_error(msg),
+                other => other,
+            })?),
+            "--beta" => objective.beta.push(val("a positive number")),
+            "--gamma" => objective.gamma.push(val("a non-negative number")),
+            "--lambda" => objective.lambda = Some(val("a non-negative number")),
+            "--label-smoothing" => objective.smoothing = Some(val("a number in [0, 0.5)")),
             "--init-adapter" => init_adapter = Some(val("an adapter directory")),
             "--ref-from-init-adapter" => ref_from_init_adapter = true,
             "--loraplus-lr-ratio" => loraplus_opt = Some(num(val("a positive ratio")) as f32),
@@ -415,6 +422,9 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             usage();
         }
     }
+    if resume.is_some() && init_adapter.is_some() {
+        return Err(cli_error("--resume and --init-adapter are mutually exclusive"));
+    }
     if targets_spec.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("routed-experts")) {
         return Err(Error::InvalidArgument("dpo-train: --targets routed-experts is not supported".into()));
     }
@@ -457,29 +467,6 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     if batch_zero || batch_opt == Some(0) {
         usage();
     }
-    telemetry_cfg.validate_flags("dpo-train", preflight_only, cpu)?;
-    if telemetry_cfg.is_any_enabled() {
-        let mut reserved: Vec<&std::path::Path> = vec![std::path::Path::new(&model_path)];
-        if !out.is_empty() {
-            reserved.push(std::path::Path::new(&out));
-        }
-        for s in [&data, &resume, &init_adapter, &save_merged, &cache_ref_logprobs].into_iter().flatten() {
-            reserved.push(std::path::Path::new(s));
-        }
-        if let Some(yp) = yield_cfg.yield_on_file.as_deref() {
-            reserved.push(yp);
-        }
-        telemetry_cfg.validate_paths("dpo-train", &reserved)?;
-        telemetry_cfg.validate_step_window_preload(
-            "dpo-train",
-            resume.as_deref().map(std::path::Path::new),
-            steps_opt,
-            max_steps_this_run,
-        )?;
-    }
-    if resume.is_some() && init_adapter.is_some() {
-        return Err(Error::InvalidArgument("--resume and --init-adapter are mutually exclusive".into()));
-    }
     let has_creation_flag = cfg.use_dora
         || cfg.dora_skip_normed
         || use_ia3
@@ -506,6 +493,38 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         return Err(Error::InvalidArgument(
             "--resume loads an existing adapter and trainer state and cannot be combined with adapter-creation flags".into(),
         ));
+    }
+    let (dpo_cfg, saved_objective, no_ref_cache) = objective.resolve(
+        ReferenceArgs {
+            explicit_cache: cache_ref_logprobs.is_some(),
+            rewrite: rewrite_ref_logprobs,
+            no_cache: no_ref_cache,
+            from_init: ref_from_init_adapter,
+            allow_base: allow_base_ref,
+        },
+        resume.as_deref().map(std::path::Path::new),
+        init_adapter.is_some(),
+        data.is_some(),
+    )?;
+    telemetry_cfg.validate_flags("dpo-train", preflight_only, cpu)?;
+    if telemetry_cfg.is_any_enabled() {
+        let mut reserved: Vec<&std::path::Path> = vec![std::path::Path::new(&model_path)];
+        if !out.is_empty() {
+            reserved.push(std::path::Path::new(&out));
+        }
+        for s in [&data, &resume, &init_adapter, &save_merged, &cache_ref_logprobs].into_iter().flatten() {
+            reserved.push(std::path::Path::new(s));
+        }
+        if let Some(yp) = yield_cfg.yield_on_file.as_deref() {
+            reserved.push(yp);
+        }
+        telemetry_cfg.validate_paths("dpo-train", &reserved)?;
+        telemetry_cfg.validate_step_window_preload(
+            "dpo-train",
+            resume.as_deref().map(std::path::Path::new),
+            steps_opt,
+            max_steps_this_run,
+        )?;
     }
     if max_steps_this_run == Some(0) {
         return Err(Error::InvalidArgument("--max-steps-this-run must be >= 1".into()));
@@ -538,58 +557,10 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         return Err(Error::InvalidArgument("--merged-dtype requires --save-merged <dir>".into()));
     }
     yield_cfg.validate_cli("dpo-train")?;
-    if no_ref_cache && loss_kind != PreferenceLossKind::Dpo {
-        return Err(Error::InvalidArgument("dpo-train: --no-ref-cache is only valid with --loss dpo".into()));
-    }
-    if no_ref_cache && cache_ref_logprobs.is_some() {
-        return Err(Error::InvalidArgument("dpo-train: --no-ref-cache cannot be combined with --cache-ref-logprobs".into()));
-    }
-    if ref_from_init_adapter {
-        if loss_kind != PreferenceLossKind::Dpo {
-            return Err(Error::InvalidArgument("--ref-from-init-adapter is only valid with --loss dpo".into()));
-        }
-        if init_adapter.is_none() {
-            return Err(Error::InvalidArgument("--ref-from-init-adapter requires --init-adapter <dir>".into()));
-        }
-        if no_ref_cache {
-            return Err(Error::InvalidArgument("dpo-train: --ref-from-init-adapter cannot be combined with --no-ref-cache".into()));
-        }
-    }
-    check_dpo_init_adapter_anchor(loss_kind, init_adapter.is_some(), ref_from_init_adapter, allow_base_ref)?;
-    if cache_ref_logprobs.is_some() && loss_kind != PreferenceLossKind::Dpo {
-        return Err(Error::InvalidArgument("--cache-ref-logprobs is only valid with --loss dpo".into()));
-    }
-    if rewrite_ref_logprobs && loss_kind != PreferenceLossKind::Dpo {
-        return Err(Error::InvalidArgument("--rewrite-ref-logprobs is only valid with --loss dpo".into()));
-    }
-    if rewrite_ref_logprobs && cache_ref_logprobs.is_none() {
-        return Err(Error::InvalidArgument("--rewrite-ref-logprobs requires --cache-ref-logprobs <file>".into()));
-    }
-    let dpo_cfg = match loss_kind {
-        PreferenceLossKind::Dpo => {
-            if gamma_opt.is_some() || lambda_opt.is_some() {
-                return Err(Error::InvalidArgument("--gamma and --lambda are not valid with --loss dpo".into()));
-            }
-            DpoConfig { kind: PreferenceLossKind::Dpo, beta: beta_opt.unwrap_or(0.1), gamma: 0.0, lambda: 0.0, label_smoothing: smooth_opt.unwrap_or(0.0) }
-        }
-        PreferenceLossKind::Simpo => {
-            if lambda_opt.is_some() {
-                return Err(Error::InvalidArgument("--lambda is not valid with --loss simpo".into()));
-            }
-            DpoConfig { kind: PreferenceLossKind::Simpo, beta: beta_opt.unwrap_or(2.0), gamma: gamma_opt.unwrap_or(0.5), lambda: 0.0, label_smoothing: smooth_opt.unwrap_or(0.0) }
-        }
-        PreferenceLossKind::Orpo => {
-            if beta_opt.is_some() || gamma_opt.is_some() || smooth_opt.is_some() {
-                return Err(Error::InvalidArgument("--beta, --gamma, and --label-smoothing are not valid with --loss orpo".into()));
-            }
-            DpoConfig::orpo(lambda_opt.unwrap_or(0.1))
-        }
-    };
-    dpo_cfg.validate()?;
-
     dpo_support::run(DpoArgs {
         cfg,
         dpo_cfg,
+        saved_objective,
         delta_norm_clamp,
         yield_cfg,
         periodic_cfg,

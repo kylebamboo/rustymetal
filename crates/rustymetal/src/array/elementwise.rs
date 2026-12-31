@@ -62,7 +62,7 @@ impl Array {
     /// infinite maxima replaced by 0, so `logsumexp` never computes inf - inf (all -inf rows
     /// give -inf, rows with +inf give +inf). `log_softmax` of an all -inf row is still NaN
     /// (docs/FP_CONTRACT.md).
-    fn lse_shift(&self, axis: isize) -> Result<Array> {
+    pub(crate) fn lse_shift(&self, axis: isize) -> Result<Array> {
         let m = self.try_max_axes(&[axis], true)?;
         let dev = self.device();
         let inf = Array::scalar(f32::INFINITY, dev)?.try_astype(self.dtype())?;

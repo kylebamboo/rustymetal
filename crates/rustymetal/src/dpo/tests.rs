@@ -124,9 +124,9 @@ fn dpo_seq_vs_joint_snap(tag: &str, dev: Device, cfg: &DpoConfig, dropout: f64, 
     let rw_seq = RefCell::new(None);
     let (l_seq, g_seq) = value_and_grad(
         |_| {
-            let (lsum, rw, rl) = preference_loss_terms(&m, &batch, cfg, ref_nlls, dctx)?;
-            *rw_seq.borrow_mut() = Some((rw, rl));
-            Ok(lsum)
+            let terms = preference_loss_terms(&m, &batch, cfg, ref_nlls, dctx)?;
+            *rw_seq.borrow_mut() = Some((terms.chosen, terms.rejected));
+            Ok(terms.loss)
         },
         &leaves,
     )
@@ -136,9 +136,9 @@ fn dpo_seq_vs_joint_snap(tag: &str, dev: Device, cfg: &DpoConfig, dropout: f64, 
     let (l_joint, g_joint) = value_and_grad(
         |_| {
             let (nll_w, nll_l) = joint_nll_sums(&m, &batch, dctx)?;
-            let (lsum, rw, rl) = terms_from_nlls(&m, &batch, cfg, ref_nlls, &nll_w, &nll_l)?;
-            *rw_joint.borrow_mut() = Some((rw, rl));
-            Ok(lsum)
+            let terms = terms_from_scores(&m, &batch, cfg, ref_nlls, &nll_w, &nll_l)?;
+            *rw_joint.borrow_mut() = Some((terms.chosen, terms.rejected));
+            Ok(terms.loss)
         },
         &leaves,
     )

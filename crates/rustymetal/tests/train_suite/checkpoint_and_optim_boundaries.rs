@@ -629,3 +629,12 @@ fn preflight_activation_estimate_handles_zero_and_overflowing_training_shapes() 
         }
     }
 }
+
+#[path = "checkpoint_and_optim_boundaries/preference_objective.rs"]
+mod preference_objective;
+
+#[test]
+fn preference_objective_v1_binding() {
+    let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    preference_objective::run();
+}

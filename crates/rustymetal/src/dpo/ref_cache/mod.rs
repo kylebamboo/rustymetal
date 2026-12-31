@@ -59,15 +59,18 @@ pub fn check_dpo_init_adapter_anchor(
             "dpo-train: --allow-base-ref and --ref-from-init-adapter are mutually exclusive".into(),
         ));
     }
-    if allow_base_ref && (loss_kind != PreferenceLossKind::Dpo || !has_init_adapter) {
+    if allow_base_ref && loss_kind == PreferenceLossKind::ApoDown && !has_init_adapter {
+        return Err(Error::InvalidArgument("dpo-train: --allow-base-ref requires --init-adapter <dir>".into()));
+    }
+    if allow_base_ref && (!loss_kind.uses_reference_nlls() || !has_init_adapter) {
         return Err(Error::InvalidArgument(
             "dpo-train: --allow-base-ref requires --loss dpo and --init-adapter <dir>".into(),
         ));
     }
-    if loss_kind == PreferenceLossKind::Dpo && has_init_adapter && !ref_from_init_adapter && !allow_base_ref {
-        return Err(Error::InvalidArgument(
-            "dpo-train: --init-adapter with --loss dpo requires --ref-from-init-adapter (recommended for SFT->DPO) or explicit --allow-base-ref".into(),
-        ));
+    if loss_kind.uses_reference_nlls() && has_init_adapter && !ref_from_init_adapter && !allow_base_ref {
+        return Err(Error::InvalidArgument(format!(
+            "dpo-train: --init-adapter with --loss {} requires --ref-from-init-adapter (recommended for SFT->DPO) or explicit --allow-base-ref", loss_kind.as_str(),
+        )));
     }
     Ok(())
 }

@@ -4,6 +4,7 @@ use rustymetal::dpo::ref_cache::{NONE_SHA256, PI_REF_BASE, PI_REF_INIT_ADAPTER};
 use rustymetal::dpo::{DpoTrainer, RefPolicyMode};
 use rustymetal::json::{self, Json};
 use rustymetal::lora::checkpoint::{
+    PreferenceObjective,
     CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, LatestCheckpoint, MAX_JSON_BYTES,
     PeriodicCheckpointConfig, PeriodicSaveResult, SaveReason, SavedTrainPlan,
     TrainerCheckpointMeta, save_peft_atomic_and_unlink_stale, save_periodic_checkpoint,
@@ -74,11 +75,13 @@ pub(super) fn load_dpo_ref_meta(dir: &Path) -> Result<Option<(RefPolicyMode, Str
     Ok(Some((mode, init_sha.to_string())))
 }
 
+
 pub(super) struct DpoCheckpointCtx<'a> {
     pub(super) out: &'a Path,
     pub(super) save_trainer_state: bool,
     pub(super) periodic_cfg: PeriodicCheckpointConfig,
     pub(super) digests: Option<&'a (String, String, String)>,
+    pub(super) objective: Option<&'a PreferenceObjective>,
     pub(super) ref_meta_to_save: Option<&'a (String, String)>,
     pub(super) uses_external_data: bool,
     pub(super) raw_mode: bool,
@@ -117,7 +120,7 @@ impl DpoCheckpointCtx<'_> {
             schedule: self.schedule,
             train_plan: Some(self.active_plan.clone()),
         };
-        trainer.save_checkpoint_with_reason(dir, model, &meta, Some(reason))?;
+        trainer.save_checkpoint_with_objective(dir, model, &meta, Some(reason), self.objective)?;
         if let Some((pi_ref, init_sha)) = self.ref_meta_to_save {
             save_dpo_ref_meta_atomic(dir, pi_ref, init_sha)?;
         }

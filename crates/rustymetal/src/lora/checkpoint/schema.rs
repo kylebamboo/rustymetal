@@ -2,6 +2,8 @@
 //! and model architecture fingerprinting (`docs/FP_CONTRACT_LORA_RESUME.md`).
 
 use super::ema_schema::EmaCheckpointState;
+use super::preference_objective::PREFERENCE_OBJECTIVE;
+use super::PreferenceObjective;
 use super::train_plan::SavedTrainPlan;
 use crate::dpo::chat::ChatDelimiters;
 use crate::json::{self, Json};
@@ -127,6 +129,7 @@ pub struct TrainerState {
     pub save_reason: Option<SaveReason>,
     pub train_plan: Option<SavedTrainPlan>,
     pub ema: Option<EmaCheckpointState>,
+    pub preference_objective: Option<PreferenceObjective>,
     pub adamw: AdamWState,
     pub params: Vec<ParamManifestEntry>,
 }
@@ -189,97 +192,11 @@ pub(crate) fn dtype_str(dt: Dtype) -> &'static str {
     }
 }
 
-/// Compute a deterministic SHA-256 `checkpoint_id` binding PEFT weights/config, base model,
-/// dataset, step cursor, dropout seed, schedule, AdamW config, and parameter manifest.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compute_checkpoint_id(
-    adapter_model_sha256: &str,
-    adapter_config_sha256: &str,
-    base_model_sha256: &str,
-    tokenizer_sha256: &str,
-    model_arch_fingerprint: &str,
-    peft_type: &str,
-    peft_experts: bool,
-    seed: u64,
-    dropout_bits: u64,
-    completed_steps: u32,
-    dropout_step: u32,
-    next_example_idx: usize,
-    dataset_len: usize,
-    dataset_sha256: &str,
-    uses_external_data: bool,
-    raw_mode: bool,
-    no_append_eos: bool,
-    batch: usize,
-    accum: usize,
-    lr_schedule: &LrScheduleState,
-    adamw: &AdamWState,
-    params: &[ParamManifestEntry],
-    wsp_patch_digest: Option<&str>,
-    train_plan: Option<&SavedTrainPlan>,
-    ema: Option<&EmaCheckpointState>,
-) -> String {
-    let mut h = Sha256::new();
-    h.update_len_prefixed(b"rustymetal.lora-checkpoint-id.v1");
-    for s in [
-        adapter_model_sha256,
-        adapter_config_sha256,
-        base_model_sha256,
-        tokenizer_sha256,
-        model_arch_fingerprint,
-        peft_type,
-        dataset_sha256,
-        lr_schedule.kind.as_str(),
-    ] {
-        h.update_len_prefixed(s.as_bytes());
-    }
-    h.update(&[
-        u8::from(peft_experts),
-        u8::from(uses_external_data),
-        u8::from(raw_mode),
-        u8::from(no_append_eos),
-    ]);
-    h.update_u64_le(seed);
-    h.update_u64_le(dropout_bits);
-    h.update_u32_le(completed_steps);
-    h.update_u32_le(dropout_step);
-    h.update_u64_le(next_example_idx as u64);
-    h.update_u64_le(dataset_len as u64);
-    h.update_u64_le(batch as u64);
-    h.update_u64_le(accum as u64);
-    h.update_u32_le(lr_schedule.max_lr_bits);
-    h.update_u32_le(lr_schedule.min_lr_bits);
-    h.update_u64_le(lr_schedule.warmup_steps as u64);
-    h.update_u64_le(lr_schedule.total_steps as u64);
-    h.update_u32_le(adamw.b1_bits);
-    h.update_u32_le(adamw.b2_bits);
-    h.update_u32_le(adamw.eps_bits);
-    h.update_u32_le(adamw.weight_decay_bits);
-    h.update_u32_le(adamw.loraplus_lr_ratio_bits);
-    h.update_u64_le(adamw.lr_mults_bits.len() as u64);
-    for &b in &adamw.lr_mults_bits {
-        h.update_u32_le(b);
-    }
-    h.update_u64_le(adamw.wd_mults_bits.len() as u64);
-    for &b in &adamw.wd_mults_bits {
-        h.update_u32_le(b);
-    }
-    h.update_u64_le(params.len() as u64);
-    for p in params {
-        h.update_len_prefixed(p.name.as_bytes());
-        h.update_len_prefixed(p.dtype.as_bytes());
-        h.update_len_prefixed(p.saved_storage_dtype.as_deref().unwrap_or("").as_bytes());
-        h.update_u64_le(p.shape.len() as u64);
-        for &d in &p.shape {
-            h.update_u64_le(d as u64);
-        }
-    }
-    if let Some(hex) = wsp_patch_digest {
-        h.update_len_prefixed(b"wsp_patch_digest");
-        h.update_len_prefixed(hex.as_bytes());
-    }
-    SavedTrainPlan::update_checkpoint_id(train_plan, &mut h);
-    EmaCheckpointState::update_checkpoint_id(ema, &mut h);
+/// Bind the consumed manifest in v1 order, preserving the EMA-only identity bytes.
+pub(crate) fn compute_checkpoint_id(state: &TrainerState) -> String {
+    let mut h = super::identity::checkpoint_id_prefix(state);
+    EmaCheckpointState::update_checkpoint_id(state.ema.as_ref(), &mut h);
+    PreferenceObjective::update_checkpoint_id(state.preference_objective.as_ref(), &mut h);
     h.finalize_hex()
 }
 
@@ -453,6 +370,9 @@ impl TrainerState {
         if let Some(ema) = &self.ema { fields.push(("ema".into(), ema.to_json_value())); }
         if let Some(reason) = self.save_reason { fields.push(("save_reason".into(), s(reason.as_str()))); }
         if let Some(plan) = &self.train_plan { fields.push(("train_plan".into(), plan.to_json_value())); }
+        if let Some(objective) = &self.preference_objective {
+            fields.push((PREFERENCE_OBJECTIVE.into(), objective.to_json()));
+        }
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = String::from("{\n");
         for (i, (k, v)) in fields.iter().enumerate() {
@@ -503,7 +423,7 @@ impl TrainerState {
             "uses_external_data",
             "version",
         ];
-        const OPT_TOP_KEYS: &[&str] = &["ema", "optimizer_kind", "save_reason", "train_plan", "wsp_patch_digest"];
+        const OPT_TOP_KEYS: &[&str] = &["ema", "optimizer_kind", PREFERENCE_OBJECTIVE, "save_reason", "train_plan", "wsp_patch_digest"];
         const LR_KEYS: &[&str] = &["kind", "max_lr_bits", "min_lr_bits", "total_steps", "warmup_steps"];
         const ADAMW_KEYS: &[&str] = &[
             "b1_bits",
@@ -735,6 +655,7 @@ impl TrainerState {
                 save_reason,
                 train_plan,
                 ema,
+                preference_objective: j.get(PREFERENCE_OBJECTIVE).map(PreferenceObjective::from_json).transpose()?,
                 adamw,
                 params,
             },

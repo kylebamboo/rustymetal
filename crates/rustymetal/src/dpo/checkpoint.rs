@@ -2,15 +2,14 @@
 //! (`adapter_model.safetensors`, `adapter_config.json`, `optimizer_state.safetensors`,
 //! `trainer_state.json`) for 0-ULP cooperative yield-resume parity.
 
-use super::{DpoConfig, DpoTrainer};
-use crate::lora::LoraTrainer;
+use super::{DpoConfig, DpoTrainer, PreferenceLossKind};
 use crate::lora::checkpoint::{
-    ResumeExpectations, SaveReason, TrainerCheckpointMeta, TrainerState,
-    save_trainer_checkpoint_parts,
+    ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceObjective, ResumeExpectations, SaveReason,
+    TrainerCheckpointMeta, TrainerState, load_with_objective, save_trainer_checkpoint_parts,
 };
 use crate::nn::LlamaModel;
 use crate::optim::LrSchedule;
-use crate::Result;
+use crate::{Error, Result};
 use std::path::Path;
 
 /// State returned by [`DpoTrainer::from_checkpoint`] after installing the restored adapter.
@@ -47,6 +46,25 @@ impl DpoTrainer {
         meta: &TrainerCheckpointMeta,
         save_reason: Option<SaveReason>,
     ) -> Result<()> {
+        self.save_checkpoint_with_objective(dir, model, meta, save_reason, None)
+    }
+
+    /// Save the consumed objective alongside the optimizer and adapter in one v1 checkpoint.
+    pub fn save_checkpoint_with_objective(
+        &self,
+        dir: impl AsRef<Path>,
+        model: &LlamaModel,
+        meta: &TrainerCheckpointMeta,
+        save_reason: Option<SaveReason>,
+        objective: Option<&PreferenceObjective>,
+    ) -> Result<()> {
+        check_objective(self.config, objective)?;
+        if let Some(PreferenceObjective::ApoDown { reference, .. }) = objective
+            && (reference.uses_cache() != self.has_ref_cache()
+                || self.restored_ref_route.is_some_and(|route| route != *reference))
+        {
+            return Err(Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into()));
+        }
         self.ensure_no_pending()?;
         save_trainer_checkpoint_parts(
             dir.as_ref(),
@@ -57,6 +75,7 @@ impl DpoTrainer {
             self.ema(),
             meta,
             save_reason,
+            objective,
             None::<fn(&[&Path]) -> Result<()>>,
         )
     }
@@ -68,13 +87,29 @@ impl DpoTrainer {
         config: DpoConfig,
         expect: &ResumeExpectations,
     ) -> Result<LoadedDpoCheckpoint> {
+        Self::from_checkpoint_with_objective(dir, model, config, expect, None)
+    }
+
+    /// Restore after verifying the actual manifest still matches the previously admitted objective.
+    pub fn from_checkpoint_with_objective(
+        dir: impl AsRef<Path>,
+        model: &mut LlamaModel,
+        config: DpoConfig,
+        expect: &ResumeExpectations,
+        objective: Option<&PreferenceObjective>,
+    ) -> Result<LoadedDpoCheckpoint> {
+        check_objective(config, objective)?;
         config.validate()?;
         let mut dpo_expect = expect.clone();
         dpo_expect.reject_routed_experts = true;
         dpo_expect.require_frozen_lm_head_for_selective = true;
-        let loaded = LoraTrainer::from_checkpoint(dir, model, &dpo_expect)?;
+        let loaded = load_with_objective(dir.as_ref(), model, &dpo_expect, Some(objective))?;
         let (opt, loraplus_lr_ratio, dropout_step, ema) = loaded.trainer.into_parts();
-        let trainer = DpoTrainer::from_restored(opt, config, loraplus_lr_ratio, dropout_step, ema);
+        let route = match &loaded.state.preference_objective {
+            Some(PreferenceObjective::ApoDown { reference, .. }) => Some(*reference),
+            _ => None,
+        };
+        let trainer = DpoTrainer::from_restored(opt, config, loraplus_lr_ratio, dropout_step, ema, route);
         Ok(LoadedDpoCheckpoint {
             trainer,
             schedule: loaded.schedule,
@@ -89,4 +124,20 @@ impl DpoTrainer {
             state: loaded.state,
         })
     }
+}
+
+
+fn check_objective(config: DpoConfig, objective: Option<&PreferenceObjective>) -> Result<()> {
+    let matches = match (config.kind, objective) {
+        (PreferenceLossKind::ApoDown, Some(PreferenceObjective::ApoDown { beta_bits, .. })) =>
+            config.beta.to_bits() == *beta_bits,
+        (PreferenceLossKind::TokenWeighted, Some(PreferenceObjective::TokenWeighted { beta_bits, gamma_bits, .. })) =>
+            config.beta.to_bits() == *beta_bits && config.gamma.to_bits() == *gamma_bits,
+        (PreferenceLossKind::Dpo | PreferenceLossKind::Simpo | PreferenceLossKind::Orpo, None) => true,
+        _ => false,
+    };
+    if !matches {
+        return Err(Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into()));
+    }
+    Ok(())
 }

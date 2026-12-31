@@ -1,4 +1,4 @@
-//! Deterministic preference optimization (`DPO`, `SimPO`, `ORPO`) over LoRA, QLoRA, DoRA, QDoRA,
+//! Deterministic preference optimization (DPO, SimPO, ORPO, APO-Down, token-weighted) over LoRA, QLoRA, DoRA, QDoRA,
 //! and IA³ adapters (`docs/FP_CONTRACT_DPO.md`).
 //!
 //! - **DPO** (`PreferenceLossKind::Dpo`): uses a single resident [`crate::nn::LlamaModel`],
@@ -6,22 +6,31 @@
 //!   duplicate base weights.
 //! - **SimPO** (`PreferenceLossKind::Simpo`): reference-free length-normalized margin objective.
 //! - **ORPO** (`PreferenceLossKind::Orpo`): reference-free joint SFT + log-odds-ratio objective.
+//! - **APO-Down**: anchored zero-offset loss using the v1 reference NLL cache or live base policy.
+//! - **Token-weighted**: reference-free margin objective normalized by each side's weight mass.
 //!
 //! Every loss primitive and gradient update is Tier T2 (`Device::Gpu == Device::Cpu` 0-ULP).
 
 use crate::lora::{Batch, completion_mask};
+use crate::lora::checkpoint::{APO_DOWN, TOKEN_WEIGHTED};
 use crate::{Error, Result};
 
 pub mod chat;
 mod checkpoint;
 mod loss;
+mod objective;
 pub mod ref_cache;
 #[cfg(test)]
 mod tests;
 mod trainer;
+mod weights;
 
 pub use checkpoint::LoadedDpoCheckpoint;
-pub use loss::{RefPolicyMode, log_sigmoid_f32, log1mexp_neg_f32, policy_pair_nll_sums, preference_batch_loss, ref_pair_nll_sums};
+pub use loss::{
+    PackedPreferenceScores, RefPolicyMode, log_sigmoid_f32, log1mexp_neg_f32,
+    policy_pair_nll_sums, preference_batch_loss, ref_pair_nll_sums, score_preference_side,
+};
+pub use objective::check_apo_down_step0;
 pub use ref_cache::{
     InitAdapterSnapshot, PI_REF_INIT_ADAPTER, RefCacheKey, auto_ref_cache_path,
     check_cached_dynamic_ntk_schedule, check_dpo_init_adapter_anchor, compute_ref_nlls,
@@ -33,6 +42,8 @@ pub use trainer::{
     requires_sequential_backward_for_active,
 };
 
+pub use weights::{WeightedPreferencePair, weights_sha256};
+
 /// Preference optimization objective (`docs/FP_CONTRACT_DPO.md` §3).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum PreferenceLossKind {
@@ -40,6 +51,24 @@ pub enum PreferenceLossKind {
     Dpo,
     Simpo,
     Orpo,
+    ApoDown,
+    TokenWeighted,
+}
+
+impl PreferenceLossKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dpo => "dpo",
+            Self::Simpo => "simpo",
+            Self::Orpo => "orpo",
+            Self::ApoDown => APO_DOWN,
+            Self::TokenWeighted => TOKEN_WEIGHTED,
+        }
+    }
+
+    pub fn uses_reference_nlls(self) -> bool {
+        matches!(self, Self::Dpo | Self::ApoDown)
+    }
 }
 
 impl std::str::FromStr for PreferenceLossKind {
@@ -50,8 +79,10 @@ impl std::str::FromStr for PreferenceLossKind {
             "dpo" => Ok(Self::Dpo),
             "simpo" => Ok(Self::Simpo),
             "orpo" => Ok(Self::Orpo),
-            other => Err(Error::InvalidArgument(format!(
-                "unknown preference --loss {other:?} (expected dpo, simpo, or orpo)"
+            APO_DOWN => Ok(Self::ApoDown),
+            TOKEN_WEIGHTED => Ok(Self::TokenWeighted),
+            _ => Err(Error::InvalidArgument(format!(
+                "unknown preference --loss {s:?} (expected dpo, simpo, orpo, apo-down, or token-weighted)"
             ))),
         }
     }
@@ -61,9 +92,10 @@ impl std::str::FromStr for PreferenceLossKind {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DpoConfig {
     pub kind: PreferenceLossKind,
-    /// Inverse temperature `beta > 0` for DPO (default `0.1`) and SimPO (default `2.0`).
+    /// Inverse temperature `beta > 0` for DPO and APO-Down (default `0.1`) and
+    /// SimPO and token-weighted (default `2.0`).
     pub beta: f32,
-    /// Target reward margin `gamma >= 0` for SimPO (default `0.5`).
+    /// Target reward margin `gamma >= 0` for SimPO and token-weighted (default `0.5`).
     pub gamma: f32,
     /// Log-odds preference weight `lambda >= 0` for ORPO (default `0.1`).
     pub lambda: f32,
@@ -93,9 +125,33 @@ impl DpoConfig {
         DpoConfig { kind: PreferenceLossKind::Orpo, beta: 0.1, gamma: 0.0, lambda, label_smoothing: 0.0 }
     }
 
+    pub fn apo_down(beta: f32) -> Self {
+        Self { kind: PreferenceLossKind::ApoDown, ..Self::dpo(beta) }
+    }
+
+    pub fn token_weighted(beta: f32, gamma: f32) -> Self {
+        Self { kind: PreferenceLossKind::TokenWeighted, ..Self::simpo(beta, gamma) }
+    }
+
     /// Validate hyper-parameters fail-closed before training or loss evaluation.
     pub fn validate(&self) -> Result<()> {
         match self.kind {
+            PreferenceLossKind::ApoDown | PreferenceLossKind::TokenWeighted => {
+                if !(self.beta.is_normal() && self.beta > 0.0) {
+                    return Err(Error::InvalidArgument("dpo-train: --beta must be finite and > 0 after F32 conversion and denormal flushing".into()));
+                }
+                if !self.gamma.is_finite() || self.gamma.is_sign_negative() || self.gamma.is_subnormal() {
+                    return Err(Error::InvalidArgument("dpo-train: --gamma must be finite and >= 0 after F32 conversion and denormal flushing".into()));
+                }
+                if self.label_smoothing != 0.0 {
+                    return Err(Error::InvalidArgument("dpo-train: --label-smoothing is not supported with --loss apo-down or token-weighted".into()));
+                }
+                for (flag, value) in [("--lambda", self.lambda), ("--gamma", if self.kind == PreferenceLossKind::ApoDown { self.gamma } else { 0.0 })] {
+                    if value != 0.0 {
+                        return Err(Error::InvalidArgument(format!("dpo-train: {flag} is not valid with --loss {}", self.kind.as_str())));
+                    }
+                }
+            }
             PreferenceLossKind::Dpo => {
                 if !(self.beta.is_finite() && self.beta > 0.0) {
                     return Err(Error::InvalidArgument(format!("DPO beta {} must be finite and > 0", self.beta)));
@@ -174,6 +230,7 @@ pub struct PreferenceBatch {
     pub(crate) chosen_counts: Vec<usize>,
     pub(crate) rejected_counts: Vec<usize>,
     singleton_prompt_len: Option<usize>,
+    weighted: Option<weights::WeightedRows>,
 }
 
 impl PreferenceBatch {
@@ -200,6 +257,7 @@ impl PreferenceBatch {
             chosen_counts: c_cnts,
             rejected_counts: r_cnts,
             singleton_prompt_len,
+            weighted: None,
         })
     }
 
