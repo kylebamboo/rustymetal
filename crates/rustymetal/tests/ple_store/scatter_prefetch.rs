@@ -194,8 +194,10 @@ fn scatter_straddle_partial_eof_two_shards_and_gemma4_wide_rows() {
     for blk in 0..(wide_cols / 32) {
         let base = iq4_off + blk * 18;
         wide_shard[base..base + 2].copy_from_slice(&0x3800_u16.to_le_bytes()); // 0.5
-        for j in 0..16u8 {
-            wide_shard[base + 2 + j as usize] = ((j + (blk as u8)) & 0xf) | ((((15 - j) + (blk as u8)) & 0xf) << 4);
+        for j in 0..16 {
+            let low = (j + blk) & 0xf;
+            let high = (15 - j + blk) & 0xf;
+            wide_shard[base + 2 + j] = (low | (high << 4)) as u8;
         }
     }
     let wide_descs = BTreeMap::from([
