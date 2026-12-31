@@ -552,6 +552,8 @@ LoRA dropout: [FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md).
 MoE expert LoRA: [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md).
 Dense merge and export: [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md).
 [Serving load-time fusion](FP_CONTRACT_LORA_MERGE.md#serving-load-time-fusion) specifies the same-dtype merge path and the adapter content identity used for KV persistence.
+Dense LoRA Riemannion updates and transport follow the [Riemannion contract](FP_CONTRACT_RIEMANNION.md).
+
 Preference optimisation (DPO, SimPO, ORPO, APO-Down, token-weighted): [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md).
 Full dense fine-tuning: [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md).
 Host `f64` learning-rate schedules (`constant` / `cosine` / `linear`): [FP_CONTRACT_LR_SCHEDULE.md](FP_CONTRACT_LR_SCHEDULE.md).

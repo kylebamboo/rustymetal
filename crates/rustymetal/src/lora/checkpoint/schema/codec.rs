@@ -21,18 +21,18 @@ impl TrainerState {
                 u(self.lr_schedule.warmup_steps as u64),
             ),
         ]);
-        let adamw_obj = Json::Object(vec![
-            ("b1_bits".into(), u(u64::from(self.adamw.b1_bits))),
-            ("b2_bits".into(), u(u64::from(self.adamw.b2_bits))),
-            ("eps_bits".into(), u(u64::from(self.adamw.eps_bits))),
+        let adamw_obj = adamw.as_ref().map_or(Json::Null, |adamw| Json::Object(vec![
+            ("b1_bits".into(), u(u64::from(adamw.b1_bits))),
+            ("b2_bits".into(), u(u64::from(adamw.b2_bits))),
+            ("eps_bits".into(), u(u64::from(adamw.eps_bits))),
             (
                 "loraplus_lr_ratio_bits".into(),
-                u(u64::from(self.adamw.loraplus_lr_ratio_bits)),
+                u(u64::from(adamw.loraplus_lr_ratio_bits)),
             ),
             (
                 "lr_mults_bits".into(),
                 Json::Array(
-                    self.adamw
+                    adamw
                         .lr_mults_bits
                         .iter()
                         .map(|&b| u(u64::from(b)))
@@ -42,7 +42,7 @@ impl TrainerState {
             (
                 "wd_mults_bits".into(),
                 Json::Array(
-                    self.adamw
+                    adamw
                         .wd_mults_bits
                         .iter()
                         .map(|&b| u(u64::from(b)))
@@ -51,9 +51,9 @@ impl TrainerState {
             ),
             (
                 "weight_decay_bits".into(),
-                u(u64::from(self.adamw.weight_decay_bits)),
+                u(u64::from(adamw.weight_decay_bits)),
             ),
-        ]);
+        ]));
         let params_arr = Json::Array(
             self.params
                 .iter()
@@ -120,6 +120,9 @@ impl TrainerState {
                 self.wsp_patch_digest.as_deref().map_or(Json::Null, s),
             ),
         ];
+        if let Some(r) = &self.riemannion {
+            fields.push(("riemannion".into(), r.to_json()));
+        }
         if let Some(nb) = &self.nb_lora {
             fields.push(("nb_lora".into(), nb.to_json_value()));
         }
@@ -190,6 +193,7 @@ impl TrainerState {
             "nb_lora",
             "optimizer_kind",
             PREFERENCE_OBJECTIVE,
+            "riemannion",
             "save_reason",
             "train_plan",
             "wsp_patch_digest",
@@ -307,10 +311,10 @@ impl TrainerState {
         }
         let optimizer_kind = match j.get("optimizer_kind") {
             None => OPTIMIZER_KIND_ADAMW.to_string(),
-            Some(Json::String(s)) if s == OPTIMIZER_KIND_ADAMW => s.clone(),
+            Some(Json::String(s)) if crate::optim::OptimizerKind::parse_cli(s).is_some() => s.clone(),
             Some(Json::String(s)) => {
                 return Err(Error::Format(format!(
-                    "trainer_state.json: unsupported optimizer_kind {s:?} (expected {OPTIMIZER_KIND_ADAMW:?})"
+                    "trainer_state.json: unsupported optimizer_kind {s:?} (expected adamw or riemannion)"
                 )));
             }
             Some(_) => {
@@ -369,34 +373,26 @@ impl TrainerState {
         let adamw_j = j
             .get("adamw")
             .ok_or_else(|| Error::Format("trainer_state.json: missing field 'adamw'".into()))?;
-        check_obj(adamw_j, ADAMW_KEYS, &[], "adamw")?;
-        let parse_u32_arr = |val: &Json, key: &str| -> Result<Vec<u32>> {
-            let arr = val.get(key).and_then(Json::as_array).ok_or_else(|| {
-                Error::Format(format!(
-                    "trainer_state.json: field 'adamw.{key}' must be an array"
-                ))
-            })?;
-            arr.iter()
-                .map(|x| {
-                    x.as_u64()
-                        .and_then(|v| u32::try_from(v).ok())
-                        .ok_or_else(|| {
-                            Error::Format(format!(
-                                "trainer_state.json: field 'adamw.{key}' entries must be u32"
-                            ))
-                        })
-                })
-                .collect()
+        let adamw = if adamw_j.is_null() {
+            None
+        } else {
+            check_obj(adamw_j, ADAMW_KEYS, &[], "adamw")?;
+            Some(AdamWState {
+                b1_bits: req_u32(adamw_j, "b1_bits")?,
+                b2_bits: req_u32(adamw_j, "b2_bits")?,
+                eps_bits: req_u32(adamw_j, "eps_bits")?,
+                weight_decay_bits: req_u32(adamw_j, "weight_decay_bits")?,
+                loraplus_lr_ratio_bits: req_u32(adamw_j, "loraplus_lr_ratio_bits")?,
+                lr_mults_bits: parse_bits_vec(adamw_j, "lr_mults_bits", "adamw")?,
+                wd_mults_bits: parse_bits_vec(adamw_j, "wd_mults_bits", "adamw")?,
+            })
         };
-        let adamw = AdamWState {
-            b1_bits: req_u32(adamw_j, "b1_bits")?,
-            b2_bits: req_u32(adamw_j, "b2_bits")?,
-            eps_bits: req_u32(adamw_j, "eps_bits")?,
-            weight_decay_bits: req_u32(adamw_j, "weight_decay_bits")?,
-            loraplus_lr_ratio_bits: req_u32(adamw_j, "loraplus_lr_ratio_bits")?,
-            lr_mults_bits: parse_u32_arr(adamw_j, "lr_mults_bits")?,
-            wd_mults_bits: parse_u32_arr(adamw_j, "wd_mults_bits")?,
-        };
+        let riemannion = j.get("riemannion").map(RiemannionState::from_json).transpose()?;
+        if adamw.is_some() == riemannion.is_some() {
+            return Err(Error::Format(
+                "trainer_state.json: expected exactly one optimizer payload".into(),
+            ));
+        }
 
         let params_j = j.get("params").and_then(Json::as_array).ok_or_else(|| {
             Error::Format("trainer_state.json: field 'params' must be an array".into())
@@ -497,6 +493,7 @@ impl TrainerState {
                 .map(NbCheckpointState::from_json)
                 .transpose()?,
             adamw,
+            riemannion,
             params,
         };
         super::super::nb_state::check_extensions(&state)?;

@@ -183,11 +183,11 @@ fn g9_adamw_wd_mults_zero_grad_0ulp_invariance_and_trainer_wiring() {
         let lt = LoraTrainer::new(&m_dora, 0.1, 0.1).unwrap();
         let dt = DpoTrainer::new(&m_dora, DpoConfig::dpo(0.1), 0.1, 0.1).unwrap();
         let want_dora_wd = vec![1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-        assert_eq!(lt.opt.wd_mults(), Some(want_dora_wd.as_slice()));
-        assert_eq!(dt.opt.wd_mults(), Some(want_dora_wd.as_slice()));
+        assert_eq!(lt.adamw().unwrap().wd_mults(), Some(want_dora_wd.as_slice()));
+        assert_eq!(dt.adamw().unwrap().wd_mults(), Some(want_dora_wd.as_slice()));
         let ad_params = m_dora.adapter.as_ref().unwrap().params();
-        check_five_zero_grad_steps(&lt.opt, &ad_params, &format!("LoraTrainer DoRA+saved {dev:?}"));
-        check_five_zero_grad_steps(&dt.opt, &ad_params, &format!("DpoTrainer DoRA+saved {dev:?}"));
+        check_five_zero_grad_steps(lt.adamw().unwrap(), &ad_params, &format!("LoraTrainer DoRA+saved {dev:?}"));
+        check_five_zero_grad_steps(dt.adamw().unwrap(), &ad_params, &format!("DpoTrainer DoRA+saved {dev:?}"));
 
         // LoraTrainer & DpoTrainer with IA3: every ia3_l has wd_mult = 0.0.
         let (_, _, mut m_ia3) = build_dense_model(903, 1, false, false, true, dev);
@@ -195,9 +195,9 @@ fn g9_adamw_wd_mults_zero_grad_0ulp_invariance_and_trainer_wiring() {
         let lt_ia3 = LoraTrainer::new(&m_ia3, 0.1, 0.1).unwrap();
         let dt_ia3 = DpoTrainer::new(&m_ia3, DpoConfig::dpo(0.1), 0.1, 0.1).unwrap();
         let ia3_params = m_ia3.adapter.as_ref().unwrap().params();
-        assert_eq!(lt_ia3.opt.wd_mults(), Some(vec![0.0f32; ia3_params.len()].as_slice()));
-        assert_eq!(dt_ia3.opt.wd_mults(), Some(vec![0.0f32; ia3_params.len()].as_slice()));
-        check_five_zero_grad_steps(&lt_ia3.opt, &ia3_params, &format!("LoraTrainer IA3 {dev:?}"));
+        assert_eq!(lt_ia3.adamw().unwrap().wd_mults(), Some(vec![0.0f32; ia3_params.len()].as_slice()));
+        assert_eq!(dt_ia3.adamw().unwrap().wd_mults(), Some(vec![0.0f32; ia3_params.len()].as_slice()));
+        check_five_zero_grad_steps(lt_ia3.adamw().unwrap(), &ia3_params, &format!("LoraTrainer IA3 {dev:?}"));
     }
 }
 
@@ -318,16 +318,16 @@ fn g10_inkling2_loop_lr_scaling_and_per_pass_dropout_keys() {
     let want_lp8 = vec![1.0, 8.0, 1.0, inv3, inv3_x8, inv3, 1.0, 8.0, 1.0];
 
     let mut lt = LoraTrainer::new(&m_gpu, 1e-3, 0.01).unwrap();
-    assert_eq!(lt.opt.lr_mults(), Some(want_base.as_slice()));
+    assert_eq!(lt.adamw().unwrap().lr_mults(), Some(want_base.as_slice()));
     lt.set_loraplus_lr_ratio(&m_gpu, 8.0).unwrap();
-    assert_eq!(lt.opt.lr_mults(), Some(want_lp8.as_slice()));
+    assert_eq!(lt.adamw().unwrap().lr_mults(), Some(want_lp8.as_slice()));
     lt.set_loraplus_lr_ratio(&m_gpu, 1.0).unwrap();
-    assert_eq!(lt.opt.lr_mults(), Some(want_base.as_slice()), "ratio=1.0 must preserve loop core scaling");
+    assert_eq!(lt.adamw().unwrap().lr_mults(), Some(want_base.as_slice()), "ratio=1.0 must preserve loop core scaling");
 
     let mut dt = DpoTrainer::new(&m_gpu, DpoConfig::dpo(0.1), 1e-3, 0.01).unwrap();
-    assert_eq!(dt.opt.lr_mults(), Some(want_base.as_slice()));
+    assert_eq!(dt.adamw().unwrap().lr_mults(), Some(want_base.as_slice()));
     dt.set_loraplus_lr_ratio(&m_gpu, 8.0).unwrap();
-    assert_eq!(dt.opt.lr_mults(), Some(want_lp8.as_slice()));
+    assert_eq!(dt.adamw().unwrap().lr_mults(), Some(want_lp8.as_slice()));
 
     // Dropout keys: pass == 0 matches unlooped key 0-ULP; passes 0, 1, 2 draw distinct masks.
     let ad = m_cpu.adapter.as_ref().unwrap();

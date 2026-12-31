@@ -82,9 +82,9 @@ fn lora_and_dpo_telemetry_only_match_the_uninstrumented_adamw_update() {
         )
         .unwrap();
         let mut opt = if preference {
-            dpo.opt.clone()
+            dpo.adamw().unwrap().clone()
         } else {
-            lora.opt().clone()
+            lora.adamw().unwrap().clone()
         };
         let expected = opt.step(&params, &grads).unwrap();
         let mut roots: Vec<_> = expected.iter().rev().collect();
@@ -191,8 +191,8 @@ fn lora_dora_clamp_preserves_factor_balance_magnitude_and_moments() {
             .unwrap();
         assert_eq!(norm_after, expected_norm);
     }
-    let (m, v) = trainer.opt().moments();
-    let (expected_m, expected_v) = baseline.opt().moments();
+    let (m, v) = trainer.adamw().unwrap().moments();
+    let (expected_m, expected_v) = baseline.adamw().unwrap().moments();
     assert_eq!((bits(m), bits(v)), (bits(expected_m), bits(expected_v)));
     trainer.set_delta_norm_clamp(None);
     assert_eq!(trainer.delta_norm_clamp(), None);
@@ -235,7 +235,7 @@ fn lora_norm_ignores_ia3_and_rejects_overflow_before_commit() {
     let mut trainer = LoraTrainer::new(&lora, 1e20, 0.0).unwrap();
     let before = bits(&lora.adapter.as_ref().unwrap().params());
     let before_state = trainer
-        .opt()
+        .adamw().unwrap()
         .state()
         .iter()
         .map(|p| p.to_bits().unwrap())
@@ -248,14 +248,14 @@ fn lora_norm_ignores_ia3_and_rejects_overflow_before_commit() {
     assert_eq!(bits(&lora.adapter.as_ref().unwrap().params()), before);
     assert_eq!(
         trainer
-            .opt()
+            .adamw().unwrap()
             .state()
             .iter()
             .map(|p| p.to_bits().unwrap())
             .collect::<Vec<_>>(),
         before_state
     );
-    assert_eq!(trainer.opt().steps(), 0);
+    assert_eq!(trainer.adamw().unwrap().steps(), 0);
 }
 
 fn cmd(command: &str, args: &[&str]) -> Output {

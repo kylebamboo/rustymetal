@@ -106,7 +106,7 @@ fn resume_rejects_bad_checkpoint_identity_and_keeps_model_unchanged() {
     assert_eq!(logits(&model, &TOKENS), baseline);
 
     let resumed = LoraTrainer::from_checkpoint(&dir, &mut model, &expect).unwrap();
-    assert_eq!(resumed.trainer.opt().steps(), 0);
+    assert_eq!(resumed.trainer.adamw().unwrap().steps(), 0);
     assert_eq!(resumed.schedule, meta.schedule);
 }
 
@@ -143,7 +143,7 @@ fn checkpoint_refuses_symlink_and_failed_staging_preserves_every_published_file(
         assert!(fs::symlink_metadata(&state).unwrap().is_symlink());
         assert_eq!(snapshot(), good);
     }
-    assert_eq!(trainer.opt().steps(), 0);
+    assert_eq!(trainer.adamw().unwrap().steps(), 0);
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn checkpoint_refuses_to_replace_resumable_state_with_an_invalid_beta() {
     let assert_resumable = || {
         let mut fresh = build_dense(DenseKind::TiedF32, Device::Cpu);
         let resumed = LoraTrainer::from_checkpoint(&dir, &mut fresh, &expect).unwrap();
-        assert_eq!(resumed.trainer.opt().steps(), 0);
+        assert_eq!(resumed.trainer.adamw().unwrap().steps(), 0);
         assert_eq!(resumed.schedule, meta.schedule);
     };
     let assert_refused = |model: &LlamaModel, trainer: &LoraTrainer, meta: &TrainerCheckpointMeta, reason: &str| {
@@ -173,7 +173,7 @@ fn checkpoint_refuses_to_replace_resumable_state_with_an_invalid_beta() {
     };
     assert_resumable();
 
-    let valid = trainer.opt.clone();
+    let valid = trainer.adamw().unwrap().clone();
     let mut invalid = [valid.clone(), valid.clone(), valid.clone(), valid.clone(), valid.clone()];
     invalid[0].b1 = 1.0;
     invalid[1].b2 = 1.0;
@@ -187,10 +187,10 @@ fn checkpoint_refuses_to_replace_resumable_state_with_an_invalid_beta() {
         "lora checkpoint: weight_decay -1 must be finite and >= 0",
         "lora checkpoint: lr NaN must be finite and >= 0",
     ]) {
-        trainer.opt = opt;
+        *trainer.adamw_mut().unwrap() = opt;
         assert_refused(&model, &trainer, &meta, reason);
     }
-    trainer.opt = valid.clone();
+    *trainer.adamw_mut().unwrap() = valid.clone();
     let mut bad_meta = meta.clone();
     bad_meta.schedule.max_lr = -1.0;
     assert_refused(&model, &trainer, &bad_meta, "max_lr -1 must be finite and >= 0");
@@ -201,15 +201,15 @@ fn checkpoint_refuses_to_replace_resumable_state_with_an_invalid_beta() {
     let params = model.adapter.as_ref().unwrap().params();
     let mut bad_params = params.clone();
     bad_params[0] = Array::scalar(0.0, Device::Cpu).unwrap();
-    trainer.opt = AdamW::new(&bad_params, valid.lr, valid.weight_decay).unwrap();
+    *trainer.adamw_mut().unwrap() = AdamW::new(&bad_params, valid.lr, valid.weight_decay).unwrap();
     assert_refused(&model, &trainer, &meta, "lora checkpoint: optimizer moment shape does not match parameter 0");
     bad_params[0] = params[0].on(Device::Gpu);
-    trainer.opt = AdamW::new(&bad_params, valid.lr, valid.weight_decay).unwrap();
+    *trainer.adamw_mut().unwrap() = AdamW::new(&bad_params, valid.lr, valid.weight_decay).unwrap();
     assert_refused(&model, &trainer, &meta, "lora checkpoint: optimizer moment device does not match parameter 0");
-    trainer.opt = AdamW::new(&params[1..], valid.lr, valid.weight_decay).unwrap();
+    *trainer.adamw_mut().unwrap() = AdamW::new(&params[1..], valid.lr, valid.weight_decay).unwrap();
     assert_refused(&model, &trainer, &meta, "lora checkpoint: adapter params and optimizer moments mismatch");
 
-    trainer.opt = valid;
+    *trainer.adamw_mut().unwrap() = valid;
     model.adapter.as_mut().unwrap().config.alpha = f64::NAN;
     assert_refused(&model, &trainer, &meta, "lora_alpha NaN is not finite");
     assert_resumable();
@@ -231,14 +231,14 @@ fn checkpoint_refuses_completed_steps_past_total_steps_and_allows_terminal_equal
     let assert_resumable = || {
         let mut fresh = build_dense(DenseKind::TiedF32, Device::Cpu);
         let resumed = LoraTrainer::from_checkpoint(&dir, &mut fresh, &expect).unwrap();
-        assert_eq!(resumed.trainer.opt().steps(), 0);
+        assert_eq!(resumed.trainer.adamw().unwrap().steps(), 0);
         assert_eq!(resumed.schedule, initial_schedule);
     };
     let mut mask = [true; TOKENS.len()];
     mask[0] = false;
 
     trainer.step(&mut model, &TOKENS, &mask).unwrap();
-    assert_eq!(trainer.opt().steps(), 1);
+    assert_eq!(trainer.adamw().unwrap().steps(), 1);
     assert_eq!(trainer.dropout_step(), 1);
     meta.next_example_idx = meta.batch * meta.accum;
 
@@ -269,7 +269,7 @@ fn checkpoint_refuses_completed_steps_past_total_steps_and_allows_terminal_equal
     assert_eq!(peek_one.lr_schedule.total_steps, 1);
 
     trainer.step(&mut model, &TOKENS, &mask).unwrap();
-    assert_eq!(trainer.opt().steps(), 2);
+    assert_eq!(trainer.adamw().unwrap().steps(), 2);
     assert_eq!(trainer.dropout_step(), 2);
     meta.next_example_idx = 2 * meta.batch * meta.accum;
 

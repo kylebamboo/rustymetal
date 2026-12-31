@@ -34,6 +34,7 @@ mod parity;
 mod periodic;
 mod periodic_boundaries;
 mod periodic_forks;
+mod riemannion;
 mod sac;
 mod sac_profile;
 mod security_and_mutants;
@@ -263,10 +264,10 @@ pub fn run_steps(
 pub fn capture_result(model: &LlamaModel, trainer: &LoraTrainer, stats: Vec<StepStats>) -> RunResult {
     let ad = model.adapter.as_ref().unwrap();
     let param_bits = ad.params().iter().map(|a| a.to_bits().unwrap()).collect();
-    let (ms, vs) = trainer.opt().moments();
+    let (ms, vs) = trainer.adamw().unwrap().moments();
     let m_bits = ms.iter().map(|a| a.to_bits().unwrap()).collect();
     let v_bits = vs.iter().map(|a| a.to_bits().unwrap()).collect();
-    RunResult { stats, param_bits, m_bits, v_bits, t: trainer.opt().steps() }
+    RunResult { stats, param_bits, m_bits, v_bits, t: trainer.adamw().unwrap().steps() }
 }
 
 pub fn assert_zero_ulp(label: &str, a: &RunResult, b: &RunResult) {

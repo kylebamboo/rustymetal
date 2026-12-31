@@ -1,5 +1,6 @@
 //! LoRA / QLoRA memory estimation and dense-float base model inspection for `merge_into`.
 
+use super::RiemannionMemory;
 use super::training_memory::{
     DpoMemoryMode, EmaMemoryFootprint, ScheduleTrainShape, TrainingMemorySpec, chunked_logit_bytes,
     estimate_exact_activations_and_logits,
@@ -28,6 +29,8 @@ pub struct LoraMemoryEstimate {
     pub total_trainable_elements: usize,
     /// `f32` trainable weights + AdamW `m` and `v` buffers (`12 * total_trainable_elements`).
     pub master_and_optim_bytes: u64,
+    pub optim_staging_and_workspace_bytes: u64,
+    pub optim_allocation_padding_bytes: u64,
     /// `f32` gradients + accumulation buffers (`8 * total_trainable_elements`).
     pub grad_and_accum_bytes: u64,
     /// Frozen F32 NB-LoRA basis storage, counted once per covered physical layer.
@@ -61,6 +64,8 @@ impl LoraMemoryEstimate {
             self.resident_base_weight_bytes,
             self.master_and_optim_bytes,
             self.null_basis_bytes,
+            self.optim_staging_and_workspace_bytes,
+            self.optim_allocation_padding_bytes,
             peak_transient,
             self.pool_bytes,
         ]
@@ -83,6 +88,8 @@ impl LoraMemoryEstimate {
             trainable_state_bytes: self
                 .master_and_optim_bytes
                 .saturating_add(self.grad_and_accum_bytes)
+                .saturating_add(self.optim_staging_and_workspace_bytes)
+                .saturating_add(self.optim_allocation_padding_bytes)
                 .saturating_add(self.null_basis_bytes),
             activation_bytes: extra_transient,
             pool_bytes: self.pool_bytes,
@@ -171,6 +178,13 @@ pub fn estimate_memory_for_schedule_with_ema(
     schedule: &TrainingCheckpointSchedule,
     shape: ScheduleTrainShape,
     ema_footprint: Option<EmaMemoryFootprint>,
+) -> Result<LoraMemoryEstimate> {
+    estimate_memory_for_schedule_with_optimizer(model, config, schedule, shape, ema_footprint, None)
+}
+
+pub fn estimate_memory_for_schedule_with_optimizer(
+    model: &LlamaModel, config: &LoraConfig, schedule: &TrainingCheckpointSchedule, shape: ScheduleTrainShape,
+    ema_footprint: Option<EmaMemoryFootprint>, riemannion: Option<RiemannionMemory>,
 ) -> Result<LoraMemoryEstimate> {
     match schedule {
         TrainingCheckpointSchedule::Interval(_) => {}
@@ -389,7 +403,10 @@ pub fn estimate_memory_for_schedule_with_ema(
         lora_param_elements: lora_elems,
         saved_param_elements: saved_elems,
         total_trainable_elements: total,
-        master_and_optim_bytes: n.saturating_mul(12).saturating_add(ema_persistent),
+        master_and_optim_bytes: riemannion.map_or(n.saturating_mul(12), RiemannionMemory::master_and_optim_bytes)
+            .saturating_add(ema_persistent),
+        optim_staging_and_workspace_bytes: riemannion.map_or(0, |r| r.staging_and_workspace_bytes),
+        optim_allocation_padding_bytes: riemannion.map_or(0, |r| r.allocation_padding_bytes(ema_footprint.is_some())),
         grad_and_accum_bytes: n.saturating_mul(8),
         null_basis_bytes,
         activation_bytes: activation_bytes.saturating_add(fold_scratch),

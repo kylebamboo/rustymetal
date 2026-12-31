@@ -37,7 +37,7 @@ use rustymetal::lora::telemetry::{
 use rustymetal::lora::{
     DEFAULT_TRAIN_STEPS, DpoMemoryMode, EmaMemoryFootprint,
     Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, ScheduleTrainShape,
-    estimate_memory_for_schedule_with_ema, save_merged_checkpoint,
+    estimate_memory_for_schedule_with_optimizer, save_merged_checkpoint,
     save_merged_checkpoint_with_path_check,
     validate_save_merged_ema_overlap,
 };
@@ -81,6 +81,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         warmup_opt,
         min_lr_opt,
         loraplus_opt,
+        optimizer,
         batch_opt,
         accum_opt,
         resume,
@@ -204,6 +205,16 @@ pub(super) fn run(args: Args) -> Result<()> {
             path, device, base_override, offload_active, st, legacy_checkpoint_every, false, false, (w, w), &facts, skip_preflight,
         );
     }
+    if preflight_only && let Some((r, ema)) = optimizer.memory {
+        let sched = resolve_detached_checkpoint_schedule(
+            train_plan_cli.sac, train_plan_cli.checkpoint_layers, legacy_checkpoint_every, pre_topo.as_ref(),
+        )?;
+        let widths = { let w = estimate_detached_width_lora(path, data.as_deref(), raw_mode, no_append_eos)?; (w, w) };
+        return rustymetal::lora::train_probe::run_detached_riemannion_preflight(
+            path, device, r, resolved_ema_cfg.map(|_| ema), &sched,
+            batch_opt.unwrap_or(1), false, false, widths, &facts, skip_preflight,
+        );
+    }
     if preflight_only && (resolved_ema_cfg.is_some() || train_plan_cli.sac) {
         let sched = resolve_detached_checkpoint_schedule(train_plan_cli.sac, train_plan_cli.checkpoint_layers, legacy_checkpoint_every, pre_topo.as_ref())?;
         return run_fresh_ema_preflight_lora(
@@ -256,40 +267,24 @@ pub(super) fn run(args: Args) -> Result<()> {
             allow_routed_experts,
         )?;
     }
-    if preflight_only && let Some(dir) = resume.as_ref().or(init_adapter.as_ref()) {
+    if preflight_only && let Some(dir) = &init_adapter {
         let dir = Path::new(dir);
         let cfg_path = dir.join(rustymetal::lora::CONFIG_FILE);
         let json = rustymetal::json::parse_bytes(&rustymetal::wsp::read_bounded_file(&cfg_path, 16 << 20)?)?;
-        let (adapter_cfg, loaded_ia3) = if json.get("peft_type").and_then(rustymetal::json::Json::as_str) == Some("IA3") {
-            let ad = LoraAdapter::load(dir, &model)?;
-            (ad.config.clone(), Some(ad))
+        let adapter_cfg = if json.get("peft_type").and_then(rustymetal::json::Json::as_str) == Some("IA3") {
+            LoraAdapter::load(dir, &model)?.config.clone()
         } else {
-            (LoraConfig::from_json(&json)?, None)
+            LoraConfig::from_json(&json)?
         };
-        let (batch, raw, no_eos) = if resume.is_some() {
-            let state = peek_trainer_state_metadata(dir)?;
-            if state.uses_external_data && data.is_none() {
-                return Err(Error::InvalidArgument(format!("--resume: checkpoint in {} requires --data <file>", dir.display())));
-            }
-            (state.batch, raw_mode || state.raw_mode, no_append_eos || state.no_append_eos)
-        } else {
-            (batch_opt.unwrap_or(1), raw_mode, no_append_eos)
-        };
-        let (examples, _) = encode_dataset(&tok, &data, raw, no_eos)?;
+        let (examples, _) = encode_dataset(&tok, &data, raw_mode, no_append_eos)?;
         let max_seq = examples.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
-        let ema_fp = resolved_ema_cfg
-            .map(|_| match loaded_ia3.as_ref() {
-                Some(ad) => Ok(EmaMemoryFootprint::from_adapter(ad, peft_experts)),
-                None => EmaMemoryFootprint::from_model_and_config(&model, &adapter_cfg, peft_experts),
-            })
-            .transpose()?;
         let need = phase_b_need_with_ema(
             &model,
             &adapter_cfg,
             &TrainingCheckpointSchedule::Interval(legacy_checkpoint_every),
             max_seq,
-            batch,
-            ema_fp,
+            batch_opt.unwrap_or(1),
+            None,
         )?;
         return rustymetal::preflight::run_with_facts(&need, &facts, skip_preflight, true);
     }
@@ -350,6 +345,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         expect.min_lr = min_lr_opt;
         expect.warmup_steps = warmup_opt;
         expect.loraplus_lr_ratio = loraplus_opt;
+        expect.optimizer_kind = Some(optimizer.kind);
         expect.cli_cmd = Some("lora-train");
         expect.expected_checkpoint_every = explicit_checkpoint_every;
         expect.expected_grad_checkpoint = grad_checkpoint;
@@ -475,7 +471,11 @@ pub(super) fn run(args: Args) -> Result<()> {
         let (examples, delim) = encode_dataset(&tok, &data, raw_mode, no_append_eos)?;
         let sched = LrSchedule::new(sched_kind, lr, min_lr, warmup_steps, steps)?;
         memory.phase("optimizer_setup");
-        let mut trainer = LoraTrainer::new(&model, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
+        let mut trainer = if optimizer.memory.is_some() {
+            LoraTrainer::new_riemannion(&model, lr, Default::default())?
+        } else {
+            LoraTrainer::new(&model, lr, 0.0)?
+        }.with_loraplus(&model, loraplus_lr_ratio)?;
         if let Some(ema_cfg) = resolved_ema_cfg {
             trainer.enable_ema(&model, ema_cfg)?;
         }
@@ -566,12 +566,13 @@ pub(super) fn run(args: Args) -> Result<()> {
     }
     let active_schedule = model.training_checkpoint_schedule();
     let active_plan = SavedTrainPlan::from_schedule(active_schedule.clone());
-    let mem_est = estimate_memory_for_schedule_with_ema(
+    let mem_est = estimate_memory_for_schedule_with_optimizer(
         &model,
         &active_cfg,
         &active_schedule,
         ScheduleTrainShape { seq_len: max_seq.saturating_sub(1).max(1), batch, dpo: DpoMemoryMode::None },
         ema_footprint,
+        rustymetal::lora::RiemannionMemory::for_optimizer(trainer.optimizer())?,
     )?;
     let mode_tag = if is_ia3 {
         "IA3"
@@ -598,8 +599,9 @@ pub(super) fn run(args: Args) -> Result<()> {
 
     let adapter_ref = model.adapter.as_ref().ok_or_else(|| Error::Internal("missing adapter".into()))?;
     let n_params: usize = adapter_ref.params().iter().map(|p| p.size()).sum();
-    let est_mb = (n_params as f64 * 12.0) / (1u64 << 20) as f64;
-    eprintln!("trainable: {:.2}M params (~{est_mb:.1} MiB f32 params + AdamW state)", n_params as f64 / 1e6);
+    let (per_elem, optimizer_name) = if optimizer.memory.is_some() { (8.0, "Riemannion") } else { (12.0, "AdamW") };
+    let est_mb = (n_params as f64 * per_elem) / (1u64 << 20) as f64;
+    eprintln!("trainable: {:.2}M params (~{est_mb:.1} MiB f32 params + {optimizer_name} state)", n_params as f64 / 1e6);
     if adapter_ref.has_moe_experts() && !effective_peft_experts {
         eprintln!("note: saving packed 3-D switch_mlp MoE expert adapters (pass --peft-experts for 2-D PEFT/Unsloth per-expert keys, or --targets attn)");
     }

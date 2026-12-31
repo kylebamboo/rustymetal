@@ -13,7 +13,9 @@ mod nb_state;
 mod optim_io;
 mod periodic;
 mod preference_objective;
+mod riemannion_schema;
 mod schema;
+pub use riemannion_schema::RiemannionState;
 mod train_plan;
 
 pub use ema_export::verify_ema_export_dir_present;
@@ -21,6 +23,7 @@ pub use nb_state::{DPO_NB_RESUME, NB_RESUME_BANK_REQUIRED, NB_RESUME_LEGACY, NbC
 pub use ema_schema::{EMA_PAYLOAD_DOMAIN, EMA_STATE_FORMAT, EMA_STATE_VERSION, EmaCheckpointState};
 pub(crate) use ema_io::verify_ema_state_file;
 pub(crate) use ema_schema::is_ema_schema_error;
+pub(crate) use fs::{open_safe_regular_file as open_bounded_checkpoint_file, read_capped_regular_file as read_bounded_checkpoint_file};
 pub use fs::{
     MAX_JSON_BYTES, save_peft_atomic, save_peft_atomic_and_unlink_stale, unlink_stale_sidecars,
     write_atomic_file_checked,
@@ -50,7 +53,10 @@ use super::{
 };
 use crate::json;
 use crate::nn::LlamaModel;
-use crate::optim::{AdamW, LrSchedule, LrScheduleKind};
+use crate::optim::{
+    AdamW, LrSchedule, LrScheduleKind, OptimizerKind, TrainerOptimizer,
+    RIEMANNION_BETA, RIEMANNION_MATH_VERSION, RIEMANNION_NS_STEPS,
+};
 use crate::{Array, Dtype, Error, Result};
 use ema_export::{PlannedEmaRetirement, StagedEmaExport};
 use ema_provenance::probe_prior_ema_export_status;
@@ -59,11 +65,11 @@ use ema_schema::{
     EMA_META_KEY_PARAM_COUNT, EMA_META_KEY_UPDATES, EMA_META_KEY_VERSION,
 };
 use fs::{
-    StagedGuard, check_required_files, ensure_safe_existing_dir, ensure_safe_output_dir,
+    StagedGuard, check_required_file, check_required_files, ensure_safe_existing_dir, ensure_safe_output_dir,
     read_capped_regular_file, rename_one_staged, sync_dir, verify_staged_files_ready,
 };
 pub(crate) use preference_objective::{APO_DOWN, TOKEN_WEIGHTED};
-use identity::{compute_checkpoint_id, verify_checkpoint_id, verify_cli_checkpoint_id};
+use identity::{compute_checkpoint_id, verify_checkpoint_id};
 use schema::{dtype_str, model_wsp_patch_digest, short16};
 use std::path::Path;
 
@@ -108,6 +114,7 @@ pub struct ResumeExpectations {
     pub warmup_steps: Option<usize>,
     pub loraplus_lr_ratio: Option<f32>,
     pub weight_decay: Option<f32>,
+    pub optimizer_kind: Option<OptimizerKind>,
     pub seed: Option<u64>,
     /// When `false` (CLI `--resume`), refuses checkpoints with `completed_steps == total_steps`.
     pub allow_completed: bool,
@@ -160,6 +167,7 @@ impl ResumeExpectations {
             warmup_steps: None,
             loraplus_lr_ratio: None,
             weight_decay: None,
+            optimizer_kind: None,
             seed: None,
             allow_completed: false,
             cli_cmd: None,
@@ -230,25 +238,30 @@ impl TrainerState {
 /// Only `trainer_state.json` is required.
 pub fn peek_trainer_state_metadata(dir: &Path) -> Result<TrainerState> {
     ensure_safe_existing_dir(dir)?;
-    read_trainer_state(dir, true, None).map(|(state, _)| state)
-}
-
-pub(crate) fn peek_trainer_state_for_resume(
-    cmd: &str,
-    dir: &Path,
-    metadata_only: bool,
-) -> Result<TrainerState> {
-    ensure_safe_existing_dir(dir)?;
-    if !metadata_only {
-        check_required_files(dir)?;
-    }
-    read_trainer_state(dir, metadata_only, Some(cmd)).map(|(state, _)| state)
+    let (state, _) = read_trainer_state(dir, true)?;
+    verify_checkpoint_id(&state)?;
+    Ok(state)
 }
 
 pub(super) fn peek_trainer_state_with_presence(dir: &Path, allow_completed: bool) -> Result<(TrainerState, bool)> {
+    let result = read_trainer_state_for_load(dir, allow_completed)?;
+    verify_checkpoint_id(&result.0)?;
+    Ok(result)
+}
+
+pub(super) use riemannion_schema::peek_trainer_state_for_cli;
+
+pub(super) fn peek_trainer_step_window(dir: &Path) -> Result<(usize, usize)> {
     ensure_safe_existing_dir(dir)?;
+    let (state, _) = read_trainer_state(dir, true)?;
+    Ok((state.completed_steps as usize, state.lr_schedule.total_steps))
+}
+
+pub(super) fn read_trainer_state_for_load(dir: &Path, allow_completed: bool) -> Result<(TrainerState, bool)> {
+    ensure_safe_existing_dir(dir)?;
+    let result = read_trainer_state(dir, allow_completed)?;
     check_required_files(dir)?;
-    read_trainer_state(dir, allow_completed, None)
+    Ok(result)
 }
 
 pub(super) fn check_trainer_state_not_completed(
@@ -268,23 +281,12 @@ pub(super) fn check_trainer_state_not_completed(
     Ok(())
 }
 
-fn read_trainer_state(
-    dir: &Path,
-    allow_completed: bool,
-    cli_cmd: Option<&str>,
-) -> Result<(TrainerState, bool)> {
+fn read_trainer_state(dir: &Path, allow_completed: bool) -> Result<(TrainerState, bool)> {
+    check_required_file(dir, TRAINER_STATE_FILE)?;
     let state_path = dir.join(TRAINER_STATE_FILE);
     let bytes = read_capped_regular_file(&state_path, MAX_JSON_BYTES)?;
     let parsed = json::parse_bytes(&bytes)?;
     let (state, wsp_patch_digest_present) = TrainerState::from_json_with_presence(&parsed)?;
-    if let Some(cmd) = cli_cmd {
-        if cmd == "dpo-train" && state.nb_lora.is_some() {
-            return Err(Error::Unsupported(format!("{cmd}: {DPO_NB_RESUME}")));
-        }
-        verify_cli_checkpoint_id(cmd, dir, &state)?;
-    } else if state.preference_objective.is_some() {
-        verify_checkpoint_id(&state).map_err(|err| Error::Format(format!("trainer_state.json: preference_objective binding: {err}")))?;
-    }
     let step_done = state.completed_steps as usize;
     let total_steps = state.lr_schedule.total_steps;
     if step_done > total_steps {
@@ -294,6 +296,7 @@ fn read_trainer_state(
         )));
     }
     check_trainer_state_not_completed(dir, &state, allow_completed)?;
+    state.verify_optimizer_tag(true)?;
     Ok((state, wsp_patch_digest_present))
 }
 
@@ -308,7 +311,7 @@ pub fn save_trainer_checkpoint(
     save_trainer_checkpoint_parts(
         dir,
         model,
-        trainer.opt(),
+        trainer.optimizer(),
         trainer.loraplus_lr_ratio(),
         trainer.dropout_step(),
         trainer.ema(),
@@ -331,7 +334,7 @@ pub fn save_trainer_checkpoint_with_reason(
     save_trainer_checkpoint_parts(
         dir,
         model,
-        trainer.opt(),
+        trainer.optimizer(),
         trainer.loraplus_lr_ratio(),
         trainer.dropout_step(),
         trainer.ema(),
@@ -359,7 +362,7 @@ where
     save_trainer_checkpoint_parts(
         dir,
         model,
-        trainer.opt(),
+        trainer.optimizer(),
         trainer.loraplus_lr_ratio(),
         trainer.dropout_step(),
         trainer.ema(),
@@ -375,7 +378,7 @@ where
 pub(crate) fn save_trainer_checkpoint_parts<F>(
     dir: &Path,
     model: &LlamaModel,
-    opt: &AdamW,
+    opt: &TrainerOptimizer,
     loraplus_lr_ratio: f32,
     dropout_step: u32,
     ema_opt: Option<&EmaState>,
@@ -409,7 +412,7 @@ where
     }
     let completed_steps = opt.steps();
     if completed_steps != dropout_step {
-        return Err(Error::InvalidArgument(format!("lora checkpoint: AdamW steps ({completed_steps}) != dropout_step ({dropout_step})")));
+        return Err(Error::InvalidArgument(format!("lora checkpoint: {} steps ({completed_steps}) != dropout_step ({dropout_step})", if opt.kind() == OptimizerKind::AdamW { "AdamW" } else { "Riemannion" })));
     }
     let expected_next = (completed_steps as usize)
         .checked_mul(meta.batch)
@@ -428,23 +431,35 @@ where
             "lora checkpoint: completed_steps ({completed_steps}) > lr_schedule.total_steps ({total_steps})"
         )));
     }
-    AdamW::validate_hyperparameters(opt.lr, opt.b1, opt.b2, opt.eps, opt.weight_decay, "lora checkpoint")?;
     let params = ad.params();
     let param_names = ad.param_names();
     let saved_dtypes = ad.param_saved_storage_dtypes();
-    let (m_arrs, v_arrs) = opt.moments();
-    if params.len() != param_names.len() || params.len() != m_arrs.len() || params.len() != v_arrs.len() {
+    let m_arrs = opt.momentum();
+    let v_arrs = if let Some(o) = opt.adamw() {
+        AdamW::validate_hyperparameters(o.lr, o.b1, o.b2, o.eps, o.weight_decay, "lora checkpoint")?;
+        Some(o.moments().1)
+    } else {
+        None
+    };
+    if let Some(o) = opt.riemannion() {
+        o.config().validate(o.lr)?;
+        super::riemannion_elig::validate_riemannion_adapter(model, ad, loraplus_lr_ratio, false)?;
+        crate::optim::Riemannion::validate_full_rank_pairs(&params)?;
+    }
+    if params.len() != param_names.len() || params.len() != m_arrs.len() || v_arrs.is_some_and(|v| params.len() != v.len()) {
         return Err(Error::InvalidArgument("lora checkpoint: adapter params and optimizer moments mismatch".into()));
     }
-    for (k, (p, (m, v))) in params.iter().zip(m_arrs.iter().zip(v_arrs)).enumerate() {
-        if m.dtype() != Dtype::F32 || v.dtype() != Dtype::F32 {
-            return Err(Error::InvalidArgument(format!("lora checkpoint: optimizer moments at {k} must have dtype F32")));
-        }
-        if m.shape() != p.shape() || v.shape() != p.shape() {
-            return Err(Error::InvalidArgument(format!("lora checkpoint: optimizer moment shape does not match parameter {k}")));
-        }
-        if m.device() != p.device() || v.device() != p.device() {
-            return Err(Error::InvalidArgument(format!("lora checkpoint: optimizer moment device does not match parameter {k}")));
+    for moment in std::iter::once(m_arrs).chain(v_arrs) {
+        for (k, (p, m)) in params.iter().zip(moment).enumerate() {
+            if m.dtype() != Dtype::F32 {
+                return Err(Error::InvalidArgument(format!("lora checkpoint: optimizer moments at {k} must have dtype F32")));
+            }
+            if m.shape() != p.shape() {
+                return Err(Error::InvalidArgument(format!("lora checkpoint: optimizer moment shape does not match parameter {k}")));
+            }
+            if m.device() != p.device() {
+                return Err(Error::InvalidArgument(format!("lora checkpoint: optimizer moment device does not match parameter {k}")));
+            }
         }
     }
 
@@ -499,15 +514,26 @@ where
 
     let lr_mults_vec = ad.param_lr_mults_for_model(model, loraplus_lr_ratio)?;
     let wd_mults_vec = ad.param_wd_mults();
-    let adamw_state = AdamWState {
-        b1_bits: opt.b1.to_bits(),
-        b2_bits: opt.b2.to_bits(),
-        eps_bits: opt.eps.to_bits(),
-        weight_decay_bits: opt.weight_decay.to_bits(),
+    let lr_mults_bits: Vec<_> = lr_mults_vec.iter().map(|c| c.to_bits()).collect();
+    let wd_mults_bits: Vec<_> = wd_mults_vec.iter().map(|c| c.to_bits()).collect();
+    let adamw_state = opt.adamw().map(|o| AdamWState {
+        b1_bits: o.b1.to_bits(),
+        b2_bits: o.b2.to_bits(),
+        eps_bits: o.eps.to_bits(),
+        weight_decay_bits: o.weight_decay.to_bits(),
         loraplus_lr_ratio_bits: loraplus_lr_ratio.to_bits(),
-        lr_mults_bits: lr_mults_vec.iter().map(|&c| c.to_bits()).collect(),
-        wd_mults_bits: wd_mults_vec.iter().map(|&c| c.to_bits()).collect(),
-    };
+        lr_mults_bits: lr_mults_bits.clone(),
+        wd_mults_bits: wd_mults_bits.clone(),
+    });
+    let riemannion_state = opt.riemannion().map(|o| RiemannionState {
+        math_version: RIEMANNION_MATH_VERSION,
+        beta_bits: RIEMANNION_BETA.to_bits(),
+        ns_steps: RIEMANNION_NS_STEPS,
+        weight_decay_bits: o.config().weight_decay.to_bits(),
+        grad_clip_bits: o.config().grad_clip.map(f32::to_bits),
+        lr_mults_bits,
+        wd_mults_bits,
+    });
     let lr_sched_state = LrScheduleState::from_schedule(meta.schedule);
     let peft_type = if ad.is_ia3() { "IA3".to_string() } else { "LORA".to_string() };
     let dropout_bits = ad.config.dropout.to_bits();
@@ -559,7 +585,7 @@ where
         batch: meta.batch,
         accum: meta.accum,
         lr_schedule: lr_sched_state,
-        optimizer_kind: OPTIMIZER_KIND_ADAMW.to_string(),
+        optimizer_kind: opt.kind().as_str().into(),
         save_reason,
         train_plan: meta.train_plan.clone(),
         ema: ema_ckpt_state,
@@ -570,6 +596,7 @@ where
             state_sha256: String::new(),
         }),
         adamw: adamw_state,
+        riemannion: riemannion_state,
         params: manifest,
     };
     state.checkpoint_id = compute_checkpoint_id(&state);
@@ -578,23 +605,25 @@ where
     let steps_str = completed_steps.to_string();
     let count_str = param_names.len().to_string();
     let staged_opt = {
-        let mut opt_owned_names: Vec<String> = Vec::with_capacity(param_names.len() * 2);
-        for name in &param_names {
-            opt_owned_names.push(format!("m.{name}"));
-            opt_owned_names.push(format!("v.{name}"));
+        let m_names: Vec<_> = param_names.iter().map(|name| format!("m.{name}")).collect();
+        let v_names: Vec<_> = v_arrs.into_iter().flat_map(|_| param_names.iter().map(|name| format!("v.{name}"))).collect();
+        let mut opt_refs = Vec::with_capacity(m_names.len() + v_names.len());
+        for (k, m) in m_arrs.iter().enumerate() {
+            opt_refs.push((m_names[k].as_str(), m));
+            if let Some(v) = v_arrs {
+                opt_refs.push((v_names[k].as_str(), &v[k]));
+            }
         }
-        let mut opt_refs: Vec<(&str, &Array)> = Vec::with_capacity(param_names.len() * 2);
-        for (k, (mk, vk)) in m_arrs.iter().zip(v_arrs).enumerate() {
-            opt_refs.push((opt_owned_names[2 * k].as_str(), mk));
-            opt_refs.push((opt_owned_names[2 * k + 1].as_str(), vk));
-        }
-        let opt_meta = [
+        let mut opt_meta = vec![
             ("format", OPTIMIZER_STATE_FORMAT),
             ("version", OPTIMIZER_STATE_VERSION),
             ("checkpoint_id", state.checkpoint_id.as_str()),
             ("completed_steps", steps_str.as_str()),
             ("param_count", count_str.as_str()),
         ];
+        if state.riemannion.is_some() {
+            opt_meta.push(("optimizer_kind", OptimizerKind::Riemannion.as_str()));
+        }
         let mut so = StagedGuard::create(dir, OPTIMIZER_STATE_FILE)?;
         state.optimizer_state_sha256 = so.write_safetensors_and_sync(&opt_refs, &opt_meta)?;
         so

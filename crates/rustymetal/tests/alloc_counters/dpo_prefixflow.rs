@@ -102,7 +102,7 @@ fn step_bits(model: &LlamaModel, trainer: &DpoTrainer, stats: DpoStepStats) -> R
     let params_and_moments = params
         .iter()
         .chain(installed)
-        .chain(trainer.opt.state())
+        .chain(trainer.optimizer().state())
         .map(Array::to_bits)
         .collect::<Result<_>>()?;
     Ok(StepBits {
@@ -118,7 +118,7 @@ fn step_bits(model: &LlamaModel, trainer: &DpoTrainer, stats: DpoStepStats) -> R
         ]
         .map(f32::to_bits),
         counts: [stats.pairs, stats.clamped_lora_modules],
-        steps: trainer.opt.steps(),
+        steps: trainer.optimizer().steps(),
         params_and_moments,
     })
 }

@@ -2,6 +2,7 @@
 //! fresh/warm-start EMA `--preflight-only` (ZERO `ReadOnlyMap::map_file`, honoring GGUF offload
 //! placement and Qwen4 schedule/`84.00 GiB` ceiling checks).
 
+use crate::lora::RiemannionMemory;
 use super::headers::{TrainHeaderTopology, inspect_train_header};
 use crate::gguf::GgufHeaderPlan;
 use crate::lora::checkpoint::TrainerState;
@@ -61,6 +62,7 @@ pub(crate) fn detached_phase_b_need(
     total_trainable: u64,
     extra_trainable_bytes: u64,
     extra_activation_bytes: u64,
+    riemannion: Option<RiemannionMemory>,
     ema_fp: Option<EmaMemoryFootprint>,
     schedule: &TrainingCheckpointSchedule,
     batch: usize,
@@ -80,12 +82,11 @@ pub(crate) fn detached_phase_b_need(
         schedule.is_sac(),
         facts,
     )?;
-    let master_and_optim = total_trainable
-        .saturating_mul(12)
+    let master_and_optim = riemannion.map_or(total_trainable.saturating_mul(12), RiemannionMemory::master_and_optim_bytes)
         .saturating_add(ema_fp.map_or(0, |fp| fp.persistent_shadow_bytes));
     let grad_and_accum = total_trainable.saturating_mul(8);
-    let trainable_state_bytes = master_and_optim
-        .saturating_add(grad_and_accum)
+    let trainable_state_bytes = master_and_optim.saturating_add(grad_and_accum)
+        .saturating_add(riemannion.map_or(0, |r| r.staging_and_workspace_bytes.saturating_add(r.allocation_padding_bytes(ema_fp.is_some()))))
         .saturating_add(extra_trainable_bytes);
     let retained_grad_bytes = total_trainable.saturating_mul(4);
 
@@ -245,6 +246,9 @@ pub fn detached_resume_need(
         total_trainable,
         0,
         0,
+        state.riemannion.as_ref().map(|r| {
+            RiemannionMemory::from_shapes(state.params.iter().map(|p| p.shape.as_slice()), r.grad_clip_bits.is_some())
+        }).transpose()?,
         ema_fp,
         &schedule,
         state.batch,
@@ -280,6 +284,9 @@ pub fn run_detached_resume_preflight_with_base_weights(
         total_trainable,
         0,
         0,
+        state.riemannion.as_ref().map(|r| {
+            RiemannionMemory::from_shapes(state.params.iter().map(|p| p.shape.as_slice()), r.grad_clip_bits.is_some())
+        }).transpose()?,
         ema_fp,
         &schedule,
         state.batch,
@@ -367,6 +374,7 @@ pub fn run_detached_fresh_plan_preflight(
         total_trainable,
         0,
         0,
+        None,
         ema_fp,
         schedule,
         batch,
@@ -403,6 +411,7 @@ pub fn detached_fresh_ema_need(
         ema_fp.total_elements,
         0,
         0,
+        None,
         Some(ema_fp),
         schedule,
         batch,
@@ -468,6 +477,7 @@ pub fn detached_null_basis_need(
         basis_bytes,
         plan.fold_scratch_bytes(schedule),
         None,
+        None,
         schedule,
         batch,
         false,
@@ -489,4 +499,19 @@ pub fn detached_null_basis_need(
     } else {
         Ok(steady)
     }
+}
+
+/// Preflight a Riemannion warm-start without mapping model weights or adapter tensors.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_detached_riemannion_preflight(
+    model_path: &Path, device: Device, riemannion: RiemannionMemory, ema_fp: Option<EmaMemoryFootprint>,
+    schedule: &TrainingCheckpointSchedule, batch: usize, is_dpo: bool, needs_online_ref: bool,
+    widths: (usize, usize), facts: &Facts, skip_preflight: bool,
+) -> Result<()> {
+    let need = detached_phase_b_need(
+        model_path, device, None, false, riemannion.elements, 0, 0, Some(riemannion), ema_fp,
+        schedule, batch, is_dpo, needs_online_ref, widths, Some(facts),
+    )?;
+    run_with_facts(&need, facts, skip_preflight, true)
 }

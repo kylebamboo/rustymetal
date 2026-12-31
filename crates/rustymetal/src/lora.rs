@@ -65,6 +65,8 @@ pub mod null_basis;
 mod probe;
 mod draft_train;
 pub use draft_train::train_draft_head;
+#[doc(hidden)]
+pub mod riemannion_elig;
 mod saved;
 pub mod telemetry;
 mod train;

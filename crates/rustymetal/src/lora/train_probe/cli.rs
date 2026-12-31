@@ -5,7 +5,7 @@ use crate::json::{self, Json};
 use crate::lora::checkpoint::{
     ERR_LORA_PREFERENCE_RESUME, ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH,
     ERR_RESUME_SAC_NEEDS_SAVED_PLAN, MAX_JSON_BYTES, SavedTrainPlan, TrainerState,
-    is_ema_schema_error, peek_trainer_state_for_resume, verify_ema_state_file,
+    peek_trainer_state_for_cli, verify_ema_state_file,
 };
 use crate::lora::telemetry::TelemetryCliConfig;
 use crate::lora::{
@@ -22,7 +22,7 @@ pub use super::detached::{
     detached_fresh_ema_need, detached_null_basis_need, detached_resume_need,
     resolve_detached_checkpoint_schedule,
     run_detached_fresh_ema_preflight, run_detached_fresh_plan_preflight,
-    run_detached_resume_preflight, run_detached_resume_preflight_with_base_weights,
+    run_detached_resume_preflight, run_detached_resume_preflight_with_base_weights, run_detached_riemannion_preflight,
 };
 use kernels::metal::sys::fs::{open_nofollow, open_read_nonblock};
 use std::io::Read;
@@ -234,13 +234,7 @@ impl TrainPlanCliConfig {
 
     /// Verify bounded resume metadata and its identity before mapping model weights.
     pub fn peek_resume_state(cmd: &str, resume_dir: &Path, metadata_only: bool) -> Result<TrainerState> {
-        peek_trainer_state_for_resume(cmd, resume_dir, metadata_only).map_err(|e| {
-            if is_ema_schema_error(&e) {
-                Error::InvalidArgument(format!("{cmd}: {}", err_resume_invalid_ema(resume_dir)))
-            } else {
-                e
-            }
-        })
+        peek_trainer_state_for_cli(cmd, resume_dir, metadata_only, metadata_only)
     }
 
     /// Stage 2: single verified manifest snapshot `--resume` peek, CLI-vs-saved `train_plan`

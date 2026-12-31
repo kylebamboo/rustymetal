@@ -280,7 +280,7 @@ fn run_lora_ema_suite(dev: Device, label: &str) {
             .map(|p| (p.size() * 4).max(1).div_ceil(16384) * 16384)
             .sum();
         let mut tr_alloc = LoraTrainer::new(&m_alloc, 2e-3, 0.0).unwrap();
-        rustymetal::eval(&tr_alloc.opt().state()).unwrap();
+        rustymetal::eval(&tr_alloc.adamw().unwrap().state()).unwrap();
         rustymetal::alloc::clear_cache();
         let live_before = rustymetal::alloc::live_bytes();
         let bufs_before = rustymetal::alloc::live_buffers();
@@ -470,8 +470,8 @@ fn run_lora_ema_suite(dev: Device, label: &str) {
         "{label}: live adapter weights must be 0-ULP invariant"
     );
     assert_eq!(
-        arrays_bits(&tr_off.opt().state().into_iter().cloned().collect::<Vec<_>>()),
-        arrays_bits(&tr_on.opt().state().into_iter().cloned().collect::<Vec<_>>()),
+        arrays_bits(&tr_off.adamw().unwrap().state().into_iter().cloned().collect::<Vec<_>>()),
+        arrays_bits(&tr_on.adamw().unwrap().state().into_iter().cloned().collect::<Vec<_>>()),
         "{label}: AdamW moments must be 0-ULP invariant"
     );
 
@@ -536,7 +536,7 @@ fn run_lora_ema_suite(dev: Device, label: &str) {
             "{label}: --init-adapter <ckpt>/ema must load exact EMA shadows"
         );
         let fresh_tr = LoraTrainer::new(&m_init, 1e-3, 0.0).unwrap();
-        assert_eq!(fresh_tr.opt().steps(), 0);
+        assert_eq!(fresh_tr.adamw().unwrap().steps(), 0);
         assert!(fresh_tr.ema().is_none());
     }
 

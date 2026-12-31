@@ -16,6 +16,7 @@ use rustymetal::lora::yield_ctl;
 #[path = "dpo_train_support/mod.rs"]
 mod dpo_support;
 use dpo_support::{DpoArgs, objective_args::{DpoObjectiveInput, ObjectiveArgs, ReferenceArgs, cli_error}};
+use rustymetal::lora::train_probe::optimizer_cli as optimizer;
 
 const HELP: &str = "\
 rustymetal dpo-train — deterministic DPO, SimPO, ORPO, APO-Down & token-weighted preference optimization (LoRA / QLoRA / DoRA / QDoRA / LoRA+)
@@ -56,8 +57,9 @@ training, resume & optimiser options:
   --yield-on-file PATH             Poll PATH (existing file or non-empty dir) at completed step boundaries; flush checkpoint and exit 75
   --min-hold-secs N                Minimum wall-clock seconds before honoring --yield-on-file (default: 300; 0 for immediate test yields)
   --data FILE.jsonl                JSONL {\"prompt\": ..., \"chosen\": ..., \"rejected\": ...} (default: 3 built-in triples)
-  --steps N                        AdamW optimiser steps (default: 60)
-  --lr X                           Peak AdamW learning rate (default: 5e-5)
+  --optimizer <adamw|riemannion>    Optimizer (AdamW default; resume inherits)
+  --steps N                        Optimizer steps (default: 60)
+  --lr X                           Peak learning rate (default: 5e-5)
   --max-lora-frob X                Clamp each proposed LoRA delta to this finite positive threshold
   --max-lora-frob-mode abs|rms     Clamp metric (default: abs; rms divides by sqrt(output width)) (requires --max-lora-frob)
   --lr-schedule KIND               constant | cosine | linear decay after warmup (default: constant)
@@ -205,6 +207,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             eprintln!("{msg}");
             std::process::exit(2);
         }
+        Err(ref e) if optimizer::exit_message(e).is_some() => {
+            if let Some(msg) = optimizer::exit_message(e) { eprintln!("dpo-train: {msg}"); }
+            std::process::exit(2);
+        }
         result => result,
     }
 }
@@ -219,6 +225,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut sched_kind_opt, mut warmup_opt, mut min_lr_opt) = (None::<LrScheduleKind>, None::<usize>, None::<f32>);
     let mut loraplus_opt = None::<f32>;
     let mut objective = ObjectiveArgs::default();
+    let mut optimizer_kind = None;
     let (mut resume, mut init_adapter, mut raw_mode) = (None::<String>, None::<String>, false);
     let (mut max_steps_this_run, mut save_trainer_state_flag) = (None::<usize>, false);
     let (mut cache_ref_logprobs, mut rewrite_ref_logprobs, mut no_ref_cache) = (None::<String>, false, false);
@@ -295,6 +302,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
                     || args.next(),
                 )?);
             }
+            "--optimizer" => optimizer_kind = Some(optimizer::parse(inline_val.take().map(str::to_owned).or_else(|| args.next()))?),
             "--resume" => resume = Some(val("a checkpoint directory")),
             "--max-steps-this-run" => max_steps_this_run = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--save-trainer-state" => save_trainer_state_flag = true,
@@ -473,6 +481,11 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     if batch_zero || batch_opt == Some(0) {
         usage();
     }
+    let optimizer = optimizer::select(
+        "dpo-train", optimizer_kind, std::path::Path::new(&model_path), resume.as_deref(), init_adapter.as_deref(),
+        loraplus_opt, max_lora_frob.is_some(), false, use_ia3, cfg.use_dora,
+        train_norms || train_lm_head || !extra_saved.is_empty(),
+    )?;
     let has_creation_flag = cfg.use_dora
         || cfg.dora_skip_normed
         || use_ia3
@@ -585,6 +598,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         warmup_opt,
         min_lr_opt,
         loraplus_opt,
+        optimizer,
         batch_opt,
         accum_opt,
         resume,

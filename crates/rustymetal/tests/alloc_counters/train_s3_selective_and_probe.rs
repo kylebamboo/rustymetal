@@ -274,7 +274,7 @@ fn verify_dpo_schedule_matrix(
             let raw_loss_bits = raw_loss.to_bits().unwrap()[0];
             let raw_grad_bits = eval_bits(&raw_grads);
             let st = tr.apply(&mut m).unwrap();
-            let state_bits = snapshot_bits(&m, &tr.opt.state());
+            let state_bits = snapshot_bits(&m, &tr.optimizer().state());
             let entry = DpoStepBitSnapshot {
                 raw_loss: raw_loss_bits,
                 step_loss: st.loss.to_bits(),
@@ -445,7 +445,7 @@ fn lora_selective_mask_exact_schedule() {
             let raw_loss_bits = raw_loss.to_bits().unwrap()[0];
             let raw_grad_bits = eval_bits(&raw_grads);
             let st = tr.apply(&mut m).unwrap();
-            let state_bits = snapshot_bits(&m, &tr.opt().state());
+            let state_bits = snapshot_bits(&m, &tr.optimizer().state());
             let cur = (raw_loss_bits, st.loss.to_bits(), st.grad_norm.to_bits(), raw_grad_bits, state_bits);
             match &base {
                 None => base = Some(cur),
@@ -467,11 +467,11 @@ fn train_s3_probe_actual_loss_and_peak() {
     let mut m = build_qwen3_3l(Device::Cpu, 0.1);
     let tr = LoraTrainer::new(&m, 1e-3, 0.0).unwrap();
     // Pre-probe lazy AdamW materialization + pool clear.
-    let opt_state = tr.opt().state();
+    let opt_state = tr.optimizer().state();
     rustymetal::eval(&opt_state).unwrap();
     alloc::clear_cache();
     let m_static_live = alloc::live_bytes();
-    let before_bits = snapshot_bits(&m, &tr.opt().state());
+    let before_bits = snapshot_bits(&m, &tr.optimizer().state());
 
     // LoRA mean & summed NLL probe steps under ProbeGuard.
     {
@@ -489,9 +489,9 @@ fn train_s3_probe_actual_loss_and_peak() {
     }
     assert_eq!(m.checkpoint_every, 0);
     assert_eq!(m.checkpoint_mask(), None);
-    assert_eq!(tr.opt().steps(), 0);
+    assert_eq!(tr.optimizer().steps(), 0);
     assert_eq!(tr.dropout_step(), 0);
-    assert_eq!(snapshot_bits(&m, &tr.opt().state()), before_bits);
+    assert_eq!(snapshot_bits(&m, &tr.optimizer().state()), before_bits);
     assert_eq!(alloc::cached_bytes(), 0);
     assert_eq!(alloc::live_bytes(), m_static_live);
 
@@ -503,11 +503,11 @@ fn train_s3_probe_actual_loss_and_peak() {
         (DpoConfig::orpo(0.1), false),
     ] {
         let dtr = DpoTrainer::new(&m, dcfg, 1e-3, 0.0).unwrap();
-        let d_opt = dtr.opt.state();
+        let d_opt = dtr.optimizer().state();
         rustymetal::eval(&d_opt).unwrap();
         alloc::clear_cache();
         let d_static = alloc::live_bytes();
-        let d_before = snapshot_bits(&m, &dtr.opt.state());
+        let d_before = snapshot_bits(&m, &dtr.optimizer().state());
         {
             let mut guard = ProbeGuard::enter(&mut m);
             guard
@@ -522,9 +522,9 @@ fn train_s3_probe_actual_loss_and_peak() {
         }
         assert_eq!(m.checkpoint_every, 0);
         assert_eq!(m.checkpoint_mask(), None);
-        assert_eq!(dtr.opt.steps(), 0);
+        assert_eq!(dtr.optimizer().steps(), 0);
         assert_eq!(dtr.dropout_step(), 0);
-        assert_eq!(snapshot_bits(&m, &dtr.opt.state()), d_before);
+        assert_eq!(snapshot_bits(&m, &dtr.optimizer().state()), d_before);
         assert_eq!(alloc::cached_bytes(), 0);
         assert_eq!(alloc::live_bytes(), d_static);
     }
@@ -536,7 +536,7 @@ fn train_probe_guard_restores_state_on_fault() {
     let mut m = build_qwen3_3l(Device::Cpu, 0.0);
     m.checkpoint_every = 2;
     let tr = LoraTrainer::new(&m, 1e-3, 0.0).unwrap();
-    let opt_state = tr.opt().state();
+    let opt_state = tr.optimizer().state();
     rustymetal::eval(&opt_state).unwrap();
     alloc::clear_cache();
     let m_static_live = alloc::live_bytes();

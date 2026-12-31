@@ -69,7 +69,7 @@ impl DpoTrainer {
         save_trainer_checkpoint_parts(
             dir.as_ref(),
             model,
-            &self.opt,
+            self.optimizer(),
             self.loraplus_lr_ratio(),
             self.dropout_step(),
             self.ema(),

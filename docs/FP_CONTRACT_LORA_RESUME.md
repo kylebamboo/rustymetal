@@ -619,3 +619,24 @@ deriving a complement. Training resume checks the effective basis identity
 before weight mapping, including with `--skip-preflight`.
 
 An NB-LoRA manifest cannot contain `ema` or `preference_objective` in Slice 1.
+
+## Riemannion optimizer state
+
+Both adapter trainers can save the single tangent state described in the
+[Riemannion contract](FP_CONTRACT_RIEMANNION.md). Its v1 manifest sets
+`optimizer_kind` to `riemannion`, carries a null `adamw`, and adds a
+`riemannion` object. The object binds `math_version`, `beta_bits`,
+`weight_decay_bits`, `ns_steps`, nullable `grad_clip_bits`, and the
+ordered `lr_mults_bits` and `wd_mults_bits` arrays after the optional
+EMA bytes. The sidecar has the sixth metadata entry
+`optimizer_kind="riemannion"` and contains one F32 `m.<canon_name>`
+tensor per canonical factor. Its length is `data_start + 4 * sum(numel)`.
+The reader preserves finite signed zeros on the owned, bounded path.
+
+Legacy manifests with no optimizer tag still resolve to AdamW. Both
+AdamW encodings retain their existing checkpoint ID framing. A known
+tag that disagrees with a payload bound by the saved ID reports a
+checkpoint ID mismatch. Unknown tags, a dual payload, a missing payload,
+and malformed optimizer objects report schema errors. Checkpoint binding
+precedes CLI optimizer mismatch, optimizer sidecar loading, and adapter
+installation.

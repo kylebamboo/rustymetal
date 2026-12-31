@@ -426,6 +426,7 @@ fn profile_atomic_io_and_live_revalidation() {
         pinned_batch: None,
         accum: 1,
         ema_footprint: None,
+        riemannion: None,
     };
     let k1 = key_base.compute_hex();
     assert_eq!(k1.len(), 64);
@@ -607,7 +608,7 @@ fn train_probe_guard_restores_state_on_alloc_fault() {
     LoraAdapter::new(&m, lcfg).unwrap().install_into(&mut m).unwrap();
     m.checkpoint_every = 2;
     let tr = LoraTrainer::new(&m, 1e-3, 0.0).unwrap();
-    let opt_state = tr.opt().state();
+    let opt_state = tr.optimizer().state();
     crate::eval(&opt_state).unwrap();
     crate::alloc::clear_cache();
 

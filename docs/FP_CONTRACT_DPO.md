@@ -1,5 +1,7 @@
 # Floating-Point Contract: Preference Optimization (`DPO`, `SimPO`, `ORPO`, `APO-Down`, `Token-Weighted`)
 
+The optional Riemannion update follows the [Riemannion contract](FP_CONTRACT_RIEMANNION.md).
+
 Companion contract to [`FP_CONTRACT.md`](FP_CONTRACT.md) ("LoRA" and "Autodiff"),
 [`FP_CONTRACT_CHUNKED_LOSS.md`](FP_CONTRACT_CHUNKED_LOSS.md), and
 [`FP_CONTRACT_DORA.md`](FP_CONTRACT_DORA.md). Every operation in `rustymetal::dpo` (`rustymetal dpo-train`)

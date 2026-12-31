@@ -5,6 +5,7 @@ mod ema;
 mod prefixflow;
 mod probe;
 mod sequential;
+mod update;
 #[cfg(test)]
 mod tests;
 
@@ -16,12 +17,13 @@ use super::objective::TOKEN_REF_ERROR;
 use super::{DpoConfig, DpoStepStats, PreferenceBatch, PreferenceLossKind, PreferencePair};
 use crate::grad::value_and_grad;
 use crate::lora::{
-    DeltaNormClamp, DeltaNormSummary, EmaState, Trainable, UpdateFaultForTest, leaf_ids,
+    DeltaNormClamp, DeltaNormSummary, EmaConfig, EmaState, Trainable, UpdateFaultForTest, leaf_ids,
     scalar_value, widen_saved_grads,
 };
 use crate::lora::checkpoint::{ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceReferenceKind};
 use crate::nn::LlamaModel;
-use crate::optim::AdamW;
+use crate::lora::riemannion_elig::{create_trainer_optimizer, riemannion_refusal};
+use crate::optim::{AdamW, OptimizerKind, Riemannion, RiemannionConfig, TrainerOptimizer};
 use crate::{Array, BinaryOp, Dtype, Error, Result};
 use prefixflow::PrefixFlowProbe;
 use std::cell::RefCell;
@@ -89,7 +91,7 @@ pub fn requires_sequential_backward_for_active(model: &LlamaModel, schedule_acti
 /// AdamW preference trainer supporting single-pair (`step_pair`), batched (`step_batch`), and
 /// gradient-accumulated (`accumulate` + `apply`, or `step_accum`) updates across DPO, SimPO, and ORPO.
 pub struct DpoTrainer {
-    pub opt: AdamW,
+    opt: TrainerOptimizer,
     pub config: DpoConfig,
     loraplus_lr_ratio: f32,
     delta_norm_clamp: Option<DeltaNormClamp>,
@@ -116,17 +118,22 @@ fn trainable(model: &LlamaModel) -> Result<crate::lora::Trainable> {
 impl DpoTrainer {
     /// Create a preference trainer for `model`'s installed adapter (`model.adapter`).
     pub fn new(model: &LlamaModel, config: DpoConfig, lr: f32, weight_decay: f32) -> Result<Self> {
+        Self::new_with_optimizer(model, config, lr, weight_decay, None)
+    }
+
+    pub fn new_riemannion(model: &LlamaModel, config: DpoConfig, lr: f32, riemannion: RiemannionConfig) -> Result<Self> {
+        Self::new_with_optimizer(model, config, lr, riemannion.weight_decay, Some(riemannion))
+    }
+
+    pub fn new_with_optimizer(
+        model: &LlamaModel, config: DpoConfig, lr: f32, weight_decay: f32, riemannion: Option<RiemannionConfig>,
+    ) -> Result<Self> {
         config.validate()?;
         if model.adapter.as_ref().is_some_and(|ad| ad.config.routed_experts.is_some()) {
             return Err(Error::Unsupported("DPO training does not support routed-experts adapters".into()));
         }
         let t = trainable(model)?;
-        let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
-        let mut opt = AdamW::new(&t.masters, lr, weight_decay)?.with_wd_mults(ad.param_wd_mults())?;
-        let lr_mults = ad.param_lr_mults_for_model(model, 1.0)?;
-        if lr_mults.iter().any(|&c| c != 1.0) {
-            opt.set_lr_mults(lr_mults)?;
-        }
+        let opt = create_trainer_optimizer(model, &t.masters, lr, weight_decay, riemannion)?;
         Ok(DpoTrainer { opt, config, loraplus_lr_ratio: 1.0, delta_norm_clamp: None, accum: None, dropout_step: 0, ref_cache: None, ema: None, fault_for_test: None, restored_ref_route: None })
     }
 
@@ -172,7 +179,7 @@ impl DpoTrainer {
                 ref_l.device()
             )));
         }
-        if let Some(st) = self.opt.state().first()
+        if let Some(st) = self.optimizer().state().first()
             && ref_w.device() != st.device()
         {
             return Err(Error::InvalidArgument(format!(
@@ -207,12 +214,20 @@ impl DpoTrainer {
         Ok(())
     }
 
+    pub fn optimizer(&self) -> &TrainerOptimizer { &self.opt }
+    pub fn optimizer_mut(&mut self) -> &mut TrainerOptimizer { &mut self.opt }
+    pub fn optimizer_kind(&self) -> OptimizerKind { self.opt.kind() }
+    pub fn adamw(&self) -> Option<&AdamW> { self.opt.adamw() }
+    pub fn adamw_mut(&mut self) -> Option<&mut AdamW> { self.opt.adamw_mut() }
+    pub fn riemannion(&self) -> Option<&Riemannion> { self.opt.riemannion() }
+    pub fn riemannion_mut(&mut self) -> Option<&mut Riemannion> { self.opt.riemannion_mut() }
+
     pub fn lr(&self) -> f32 {
-        self.opt.lr
+        self.opt.lr()
     }
 
     pub fn set_lr(&mut self, lr: f32) {
-        self.opt.lr = lr;
+        self.opt.set_lr(lr);
     }
 
     /// Configure an optional symmetric low-rank delta clamp.
@@ -237,11 +252,18 @@ impl DpoTrainer {
 
     pub fn set_loraplus_lr_ratio(&mut self, model: &LlamaModel, ratio: f32) -> Result<()> {
         let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
+        let Some(opt) = self.opt.adamw_mut() else {
+            return if ratio.to_bits() == 1.0f32.to_bits() {
+                Ok(())
+            } else {
+                Err(riemannion_refusal("--loraplus-lr-ratio must equal 1"))
+            };
+        };
         let mults = ad.param_lr_mults_for_model(model, ratio)?;
         if mults.iter().all(|&c| c == 1.0) {
-            self.opt.clear_lr_mults();
+            opt.clear_lr_mults();
         } else {
-            self.opt.set_lr_mults(mults)?;
+            opt.set_lr_mults(mults)?;
         }
         self.loraplus_lr_ratio = ratio;
         Ok(())
@@ -263,9 +285,28 @@ impl DpoTrainer {
     }
 
     pub fn dropout_step(&self) -> u32 { self.dropout_step }
+    pub fn ema(&self) -> Option<&EmaState> { self.ema.as_ref() }
+    pub fn enable_ema(&mut self, model: &LlamaModel, config: EmaConfig) -> Result<()> {
+        self.no_pending()?;
+        if self.dropout_step != 0 || self.optimizer().steps() != 0 {
+            return Err(Error::InvalidArgument("ema: cannot enable EMA after optimizer steps have completed".into()));
+        }
+        if self.ema.is_some() {
+            return Err(Error::InvalidArgument("ema: already enabled on this trainer".into()));
+        }
+        let t = trainable(model)?;
+        self.ema = Some(EmaState::new_for_optimizer_params(config, &t.masters, self.opt.momentum())?);
+        Ok(())
+    }
+    pub fn with_ema(mut self, model: &LlamaModel, config: EmaConfig) -> Result<Self> {
+        self.enable_ema(model, config)?;
+        Ok(self)
+    }
+    #[doc(hidden)]
+    pub fn inject_update_fault_for_test(&mut self, fault: UpdateFaultForTest) { self.fault_for_test = Some(fault); }
     pub(super) fn ensure_no_pending(&self) -> Result<()> { self.no_pending() }
     pub(super) fn from_restored(
-        opt: AdamW, config: DpoConfig, loraplus_lr_ratio: f32, dropout_step: u32,
+        opt: TrainerOptimizer, config: DpoConfig, loraplus_lr_ratio: f32, dropout_step: u32,
         ema: Option<EmaState>, restored_ref_route: Option<PreferenceReferenceKind>,
     ) -> Self {
         DpoTrainer {
@@ -276,86 +317,6 @@ impl DpoTrainer {
 
     pub fn discard(&mut self) {
         self.accum = None;
-    }
-
-    fn update(
-        &mut self,
-        model: &mut LlamaModel,
-        t: &Trainable,
-        loss: &Array,
-        grads: &[Array],
-        rs: RewardStats,
-    ) -> Result<DpoStepStats> {
-        let next_step = self.dropout_step.checked_add(1).ok_or_else(|| Error::Unsupported("more than 2^32 optimizer steps".into()))?;
-        let norm = crate::optim::grad_norm(grads)?;
-        let mut opt = self.opt.clone();
-        let mut new_masters = opt.step(&t.masters, grads)?;
-        let new_saved_masters = new_masters.split_off(t.n_lora);
-        let mut new_lora = new_masters;
-        let delta = DeltaNormSummary::build(
-            model.adapter.as_ref(), &mut new_lora, model.device, self.delta_norm_clamp,
-        )?;
-        let new_model_ws: Vec<Array> = new_saved_masters
-            .iter()
-            .zip(&t.saved_dtypes)
-            .map(|(m, &dt)| if dt == Dtype::F32 { Ok(m.clone()) } else { m.try_astype(dt)?.try_contiguous() })
-            .collect::<Result<_>>()?;
-        // Reverse (deepest-layer-first) root order: `eval::order::depth_first` pops `roots[0]`
-        // first, so each layer's checkpoint replay is evaluated and freed before the next
-        // (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
-        let mut all: Vec<&Array> = new_lora
-            .iter()
-            .rev()
-            .chain(new_saved_masters.iter().rev())
-            .chain(new_model_ws.iter().rev())
-            .collect();
-        all.extend([loss, &norm]);
-        all.extend(opt.state());
-        all.extend(delta.roots());
-        crate::eval(&all)?;
-        let loss = scalar_value(loss)?;
-        let grad_norm = scalar_value(&norm)?;
-        if !loss.is_finite() || !grad_norm.is_finite() {
-            return Err(Error::Internal(format!(
-                "dpo_train: non-finite loss or grad_norm (loss={}, grad_norm={})",
-                loss, grad_norm
-            )));
-        }
-        let (max_lora_frob, max_lora_rms_frob, clamped_lora_modules) = delta.resolve(&mut new_lora)?;
-        let fault = self.fault_for_test.take();
-        if fault == Some(UpdateFaultForTest::FailEmaCandidate) {
-            return Err(Error::Internal("ema: injected candidate preparation failure".into()));
-        }
-        let prepared_ema = self
-            .ema
-            .as_ref()
-            .map(|ema| ema.prepare_update(u64::from(next_step), &new_lora, &new_saved_masters))
-            .transpose()?;
-        if fault == Some(UpdateFaultForTest::FailBeforeLiveInstall) {
-            return Err(Error::Internal("ema: injected live-install rejection".into()));
-        }
-        let stats = DpoStepStats {
-            loss,
-            grad_norm,
-            chosen_reward: rs.rw_mean,
-            rejected_reward: rs.rl_mean,
-            margin: rs.rw_mean - rs.rl_mean,
-            reward_acc: rs.reward_acc,
-            pairs: rs.pairs,
-            max_lora_frob,
-            max_lora_rms_frob,
-            clamped_lora_modules,
-        };
-        let mut ad = model.adapter.take().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
-        let res = ad.apply_updated_params(new_lora, new_saved_masters, new_model_ws, model);
-        model.adapter = Some(ad);
-        res?;
-        self.opt = opt;
-        self.dropout_step = next_step;
-        if let (Some(ema), Some(prepared)) = (&mut self.ema, prepared_ema) {
-            ema.commit(prepared);
-        }
-        Ok(stats)
     }
 
     pub(in crate::dpo) fn gather_cached_refs(

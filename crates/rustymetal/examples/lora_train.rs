@@ -17,6 +17,7 @@ use rustymetal::{Error, Result};
 
 #[path = "lora_train_support/mod.rs"]
 mod support;
+use rustymetal::lora::train_probe::optimizer_cli as optimizer;
 use support::Args;
 
 const WSP_PATCH_FLAG: &str = "--wsp-patch";
@@ -40,7 +41,7 @@ training, resume & optimiser options:
                                       Incompatible with --optimizer riemannion
   --resume DIR                     Resume exact 0-ULP training from DIR (adapter + optimizer_state.safetensors + trainer_state.json)
                                    (mutually exclusive with --init-adapter and all adapter-creation flags; auto-implies --save-trainer-state)
-  --init-adapter DIR               Warm-start from an existing PEFT adapter with fresh AdamW state (t=0, cursor=0)
+  --init-adapter DIR               Warm-start from an existing PEFT adapter with fresh optimizer state (t=0, cursor=0)
                                    (mutually exclusive with --resume and all adapter-creation flags; ignores trainer sidecars)
   --max-steps-this-run K           Run at most K optimiser steps in this invocation (K >= 1; stops at min(--steps, start + K);
                                    auto-implies --save-trainer-state so the next slice can --resume bit-identically)
@@ -62,8 +63,9 @@ training, resume & optimiser options:
   --data FILE.jsonl                JSONL {\"prompt\": ..., \"response\": ..., \"append_eos\"?: bool} dataset (default: 3 built-in pairs)
   --raw                            Encode prompt/response verbatim without a chat template
   --no-append-eos                  Omit trailing ChatDelimiters.turn_close (\"\" under --raw; per-row \"append_eos\" overrides)
-  --steps N                        Global AdamW optimiser horizon (total_steps for LrSchedule; default: 60)
-  --lr X                           Peak AdamW learning rate (default: 1e-3; use 1e-4..3e-4 on real datasets)
+  --optimizer <adamw|riemannion>    Optimizer (AdamW default; resume inherits)
+  --steps N                        Global optimizer horizon (total_steps for LrSchedule; default: 60)
+  --lr X                           Peak learning rate (default: 1e-3; use 1e-4..3e-4 on real datasets)
   --max-lora-frob X                Clamp each proposed LoRA delta to this finite positive threshold
   --max-lora-frob-mode abs|rms     Clamp metric (default: abs; rms divides by sqrt(output width)) (requires --max-lora-frob)
   --lr-schedule KIND               constant | cosine | linear decay after warmup (default: constant)
@@ -186,6 +188,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             eprintln!("{msg}");
             std::process::exit(2);
         }
+        Err(ref e) if optimizer::exit_message(e).is_some() => {
+            if let Some(msg) = optimizer::exit_message(e) { eprintln!("lora-train: {msg}"); }
+            std::process::exit(2);
+        }
         result => result,
     }
 }
@@ -199,6 +205,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut steps_opt, mut lr_opt) = (None::<usize>, None::<f32>);
     let (mut sched_kind_opt, mut warmup_opt, mut min_lr_opt) = (None::<LrScheduleKind>, None::<usize>, None::<f32>);
     let mut loraplus_opt = None::<f32>;
+    let mut optimizer_kind = None;
     let (mut batch_opt, mut accum_opt) = (None::<usize>, None::<usize>);
     let mut batch_raws: Vec<String> = Vec::new();
     let (mut resume, mut init_adapter) = (None::<String>, None::<String>);
@@ -268,7 +275,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             })
         };
         match flag_name {
-            "--null-basis" | "--null-basis-id" | "--null-basis-mode" | "--optimizer" => {
+            "--null-basis" | "--null-basis-id" | "--null-basis-mode" => {
                 nb.parse(flag_name, inline_val.take(), || args.next())?;
             }
             "--cpu" => cpu = true,
@@ -298,6 +305,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
                     || args.next(),
                 )?);
             }
+            "--optimizer" => optimizer_kind = Some(optimizer::parse(inline_val.take().map(str::to_owned).or_else(|| args.next()))?),
             "--resume" => resume = Some(val("a checkpoint directory")),
             "--init-adapter" => init_adapter = Some(val("an adapter directory")),
             "--max-steps-this-run" => max_steps_this_run = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
@@ -449,7 +457,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             usage();
         }
     }
-    nb.validate(&seen_flags, targets_spec.as_deref(), resume.is_some())?;
+    nb.validate(&seen_flags, targets_spec.as_deref(), resume.is_some(), optimizer_kind)?;
     let Some(model_path) = model_path else { usage() };
     let out = match out {
         Some(o) => o,
@@ -514,6 +522,11 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             max_steps_this_run,
         )?;
     }
+    let optimizer = optimizer::select(
+        "lora-train", optimizer_kind, std::path::Path::new(&model_path), resume.as_deref(), init_adapter.as_deref(),
+        loraplus_opt, max_lora_frob.is_some(), !offload.is_default(), use_ia3, cfg.use_dora,
+        train_norms || train_lm_head || !extra_saved.is_empty(),
+    )?;
     if resume.is_some() && init_adapter.is_some() {
         return Err(Error::InvalidArgument("--resume and --init-adapter are mutually exclusive".into()));
     }
@@ -604,6 +617,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         warmup_opt,
         min_lr_opt,
         loraplus_opt,
+        optimizer,
         batch_opt,
         accum_opt,
         resume,

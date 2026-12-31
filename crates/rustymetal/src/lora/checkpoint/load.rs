@@ -16,7 +16,7 @@ use super::train_plan::{
 };
 use super::{
     LoadedTrainerCheckpoint, ResumeExpectations, drift_err, optim_io, param_err,
-    peek_trainer_state_with_presence, torn_err,
+    read_trainer_state_for_load, torn_err,
 };
 use crate::lora::{
     CONFIG_FILE, ERR_EMA_RESUME_MISMATCH, ERR_EMA_RESUME_WITHOUT_EMA,
@@ -24,7 +24,7 @@ use crate::lora::{
     err_resume_invalid_ema,
 };
 use crate::nn::{ERR_SELECTIVE_FROZEN_LM_HEAD, LlamaModel};
-use crate::optim::AdamW;
+use crate::optim::{AdamW, Riemannion, TrainerOptimizer};
 use crate::{Dtype, Error, Result};
 use std::path::Path;
 
@@ -65,7 +65,7 @@ pub(super) fn load_trainer_checkpoint_inner(
     // Allow completed metadata through to the pinned generation/EMA checks so a completed
     // concurrent replacement cannot mask `<cmd>: --resume: invalid EMA state in <dir>` behind
     // an ordinary `"already completed"` diagnostic.
-    let (state, wsp_patch_digest_present) = peek_trainer_state_with_presence(dir, true)
+    let (state, wsp_patch_digest_present) = read_trainer_state_for_load(dir, true)
         .map_err(|e| {
             if expect.cli_cmd.is_some() && is_ema_schema_error(&e) {
                 Error::InvalidArgument(cli_msg(expect.cli_cmd, &err_resume_invalid_ema(dir)))
@@ -347,11 +347,15 @@ pub(super) fn load_trainer_checkpoint_inner(
     if let Some(v) = expect.warmup_steps && v != state.lr_schedule.warmup_steps {
         return Err(drift_err("lr_schedule.warmup_steps", state.lr_schedule.warmup_steps, v));
     }
-    if let Some(v) = expect.loraplus_lr_ratio && v.to_bits() != state.adamw.loraplus_lr_ratio_bits {
-        return Err(drift_err("loraplus_lr_ratio", f32::from_bits(state.adamw.loraplus_lr_ratio_bits), v));
+    let loraplus_bits = state.adamw.as_ref().map_or(1.0f32.to_bits(), |a| a.loraplus_lr_ratio_bits);
+    let wd_bits = state.adamw.as_ref().map(|a| a.weight_decay_bits)
+        .or_else(|| state.riemannion.as_ref().map(|r| r.weight_decay_bits))
+        .ok_or_else(|| Error::Format("trainer_state.json: missing optimizer payload".into()))?;
+    if let Some(v) = expect.loraplus_lr_ratio && v.to_bits() != loraplus_bits {
+        return Err(drift_err("loraplus_lr_ratio", f32::from_bits(loraplus_bits), v));
     }
-    if let Some(v) = expect.weight_decay && v.to_bits() != state.adamw.weight_decay_bits {
-        return Err(drift_err("weight_decay", f32::from_bits(state.adamw.weight_decay_bits), v));
+    if let Some(v) = expect.weight_decay && v.to_bits() != wd_bits {
+        return Err(drift_err("weight_decay", f32::from_bits(wd_bits), v));
     }
     if let Some(v) = expect.seed && v != state.seed {
         return Err(drift_err("seed", state.seed, v));
@@ -450,29 +454,34 @@ pub(super) fn load_trainer_checkpoint_inner(
     }
 
     // 5. Re-derive and bit-assert lr_mults / wd_mults.
-    let loraplus_ratio = f32::from_bits(state.adamw.loraplus_lr_ratio_bits);
+    let loraplus_ratio = f32::from_bits(loraplus_bits);
+    let (lr_mults_bits, wd_mults_bits) = match (&state.adamw, &state.riemannion) {
+        (Some(a), None) => (&a.lr_mults_bits, &a.wd_mults_bits),
+        (None, Some(r)) => (&r.lr_mults_bits, &r.wd_mults_bits),
+        _ => return Err(Error::Format("trainer_state.json: expected exactly one optimizer block".into())),
+    };
     let cur_lr_mults = adapter.param_lr_mults_for_model(model, loraplus_ratio)?;
-    if state.adamw.lr_mults_bits.len() != cur_lr_mults.len() {
+    if lr_mults_bits.len() != cur_lr_mults.len() {
         return Err(param_err(
             "lr_mults",
-            state.adamw.lr_mults_bits.len().min(cur_lr_mults.len()),
-            format!("len {} != {}", state.adamw.lr_mults_bits.len(), cur_lr_mults.len()),
+            lr_mults_bits.len().min(cur_lr_mults.len()),
+            format!("len {} != {}", lr_mults_bits.len(), cur_lr_mults.len()),
         ));
     }
-    for (k, (&eb, &cur)) in state.adamw.lr_mults_bits.iter().zip(&cur_lr_mults).enumerate() {
+    for (k, (&eb, &cur)) in lr_mults_bits.iter().zip(&cur_lr_mults).enumerate() {
         if eb != cur.to_bits() {
             return Err(param_err("lr_mults", k, format!("0x{eb:08x} != 0x{:08x}", cur.to_bits())));
         }
     }
     let cur_wd_mults = adapter.param_wd_mults();
-    if state.adamw.wd_mults_bits.len() != cur_wd_mults.len() {
+    if wd_mults_bits.len() != cur_wd_mults.len() {
         return Err(param_err(
             "wd_mults",
-            state.adamw.wd_mults_bits.len().min(cur_wd_mults.len()),
-            format!("len {} != {}", state.adamw.wd_mults_bits.len(), cur_wd_mults.len()),
+            wd_mults_bits.len().min(cur_wd_mults.len()),
+            format!("len {} != {}", wd_mults_bits.len(), cur_wd_mults.len()),
         ));
     }
-    for (k, (&eb, &cur)) in state.adamw.wd_mults_bits.iter().zip(&cur_wd_mults).enumerate() {
+    for (k, (&eb, &cur)) in wd_mults_bits.iter().zip(&cur_wd_mults).enumerate() {
         if eb != cur.to_bits() {
             return Err(param_err("wd_mults", k, format!("0x{eb:08x} != 0x{:08x}", cur.to_bits())));
         }
@@ -480,19 +489,20 @@ pub(super) fn load_trainer_checkpoint_inner(
 
     // 6. Verify deterministic checkpoint_id (including train_plan & optional EMA) BEFORE opening
     //    optimizer_state.safetensors or ema_state.safetensors (owned F32 arrays, zero mmap).
-    let expected_ckpt_id = compute_checkpoint_id(&state);
-    if expected_ckpt_id != state.checkpoint_id {
+    if let Err(e) = super::identity::verify_checkpoint_id(&state) {
         if expect.cli_cmd.is_some() && ema_involved {
-            return Err(Error::InvalidArgument(cli_msg(
-                expect.cli_cmd,
-                &err_resume_invalid_ema(dir),
-            )));
+            return Err(Error::InvalidArgument(cli_msg(expect.cli_cmd, &err_resume_invalid_ema(dir))));
         }
-        return Err(Error::Format(format!(
-            "trainer_state.json: checkpoint_id mismatch ({} != {})",
-            short16(&state.checkpoint_id),
-            short16(&expected_ckpt_id)
-        )));
+        return Err(e);
+    }
+    let optimizer_kind = state.payload_kind();
+    if let Some(cli) = expect.optimizer_kind && cli != optimizer_kind {
+        return Err(Error::InvalidArgument(cli_msg(expect.cli_cmd, &format!(
+            "--optimizer {} does not match checkpoint optimizer_kind {}", cli.as_str(), optimizer_kind.as_str(),
+        ))));
+    }
+    if state.riemannion.is_some() {
+        crate::lora::riemannion_elig::validate_riemannion_adapter(model, &adapter, loraplus_ratio, false)?;
     }
     let (m_arrs, v_arrs) = optim_io::load_optimizer_state(
         dir,
@@ -502,6 +512,7 @@ pub(super) fn load_trainer_checkpoint_inner(
         &param_names,
         &param_shapes,
         model.device,
+        optimizer_kind,
     )?;
     let ema_state = if state.ema.is_some() {
         let loaded_ema = ema_io::load_ema_state(
@@ -526,18 +537,19 @@ pub(super) fn load_trainer_checkpoint_inner(
 
     let schedule = state.lr_schedule.to_schedule()?;
     let opt_lr_mults = if cur_lr_mults.iter().all(|&c| c == 1.0) { None } else { Some(cur_lr_mults) };
-    let opt = AdamW::from_state(
-        state.completed_steps,
-        m_arrs,
-        v_arrs,
-        schedule.max_lr,
-        f32::from_bits(state.adamw.b1_bits),
-        f32::from_bits(state.adamw.b2_bits),
-        f32::from_bits(state.adamw.eps_bits),
-        f32::from_bits(state.adamw.weight_decay_bits),
-        opt_lr_mults,
-        Some(cur_wd_mults),
-    )?;
+    let opt = if let Some(r) = &state.riemannion {
+        TrainerOptimizer::Riemannion(Riemannion::from_state(
+            &params, schedule.max_lr, r.config(), state.completed_steps, m_arrs,
+        )?)
+    } else if let Some(a) = &state.adamw {
+        TrainerOptimizer::AdamW(AdamW::from_state(
+            state.completed_steps, m_arrs, v_arrs, schedule.max_lr,
+            f32::from_bits(a.b1_bits), f32::from_bits(a.b2_bits), f32::from_bits(a.eps_bits),
+            f32::from_bits(wd_bits), opt_lr_mults, Some(cur_wd_mults),
+        )?)
+    } else {
+        return Err(Error::Format("trainer_state.json: missing optimizer payload".into()));
+    };
     let trainer = LoraTrainer::from_restored(opt, loraplus_ratio, state.dropout_step, ema_state);
 
     // 7. All checks passed: install adapter and (if modern) checkpoint schedule atomically.

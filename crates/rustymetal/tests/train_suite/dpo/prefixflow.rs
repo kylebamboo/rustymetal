@@ -86,8 +86,8 @@ pub(super) fn check_prefixflow_parity(
             "{dev:?}: initial embedding"
         );
         assert_eq!(
-            prefixflow_bits(stock_trainer.opt.state()),
-            prefixflow_bits(candidate_trainer.opt.state())
+            prefixflow_bits(stock_trainer.optimizer().state()),
+            prefixflow_bits(candidate_trainer.optimizer().state())
         );
 
         let mut stock_events = Vec::new();
@@ -194,12 +194,12 @@ pub(super) fn check_prefixflow_parity(
                 "{context}: adapter parameters"
             );
             assert_eq!(
-                prefixflow_bits(candidate_trainer.opt.state()),
-                prefixflow_bits(stock_trainer.opt.state()),
+                prefixflow_bits(candidate_trainer.optimizer().state()),
+                prefixflow_bits(stock_trainer.optimizer().state()),
                 "{context}: AdamW moments"
             );
             for (model, trainer) in [(&stock, &stock_trainer), (&candidate, &candidate_trainer)] {
-                assert_eq!(trainer.opt.steps(), step, "{context}: optimizer step");
+                assert_eq!(trainer.optimizer().steps(), step, "{context}: optimizer step");
                 assert_eq!(trainer.dropout_step(), step, "{context}: trainer step");
                 assert_eq!(
                     model.training_checkpoint_schedule(),

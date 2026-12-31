@@ -136,7 +136,7 @@ fn t8_inprocess_dpo_periodic_fork_zero_ulp() {
         .save_checkpoint_with_reason(&out_dir, &m_full, &make_dpo_meta(next_full), Some(SaveReason::Completed))
         .unwrap();
     let full_loss_bits = full_last.unwrap().loss.to_bits();
-    let full_lr_bits = tr_full.opt.lr.to_bits();
+    let full_lr_bits = tr_full.optimizer().lr().to_bits();
     let full_weights = std::fs::read(out_dir.join(WEIGHTS_FILE)).unwrap();
     let full_optim = std::fs::read(out_dir.join(OPTIMIZER_STATE_FILE)).unwrap();
 
@@ -169,7 +169,7 @@ fn t8_inprocess_dpo_periodic_fork_zero_ulp() {
             "DPO fork {fork_step}: final loss not 0-ULP"
         );
         assert_eq!(
-            tr.opt.lr.to_bits(),
+            tr.optimizer().lr().to_bits(),
             full_lr_bits,
             "DPO fork {fork_step}: effective lr not 0-ULP"
         );

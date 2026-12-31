@@ -1,3 +1,4 @@
+use rustymetal::optim::OptimizerKind;
 use super::super::WSP_PATCH_FLAG;
 use rustymetal::lora::null_basis::NullBasisMode;
 use rustymetal::{Error, Result};
@@ -23,13 +24,6 @@ impl NbArgs {
         inline: Option<&str>,
         next: impl FnOnce() -> Option<String>,
     ) -> Result<()> {
-        if flag == "--optimizer" {
-            let value = inline.map(str::to_owned).or_else(next);
-            if value.as_deref() != Some("riemannion") {
-                return Err(cli("unknown flag --optimizer"));
-            }
-            return Ok(());
-        }
         let seen = match flag {
             "--null-basis" => self.path.is_some(),
             "--null-basis-id" => self.id.is_some(),
@@ -77,8 +71,13 @@ impl NbArgs {
         Ok(())
     }
 
-    pub fn validate(&self, flags: &[String], targets: Option<&str>, resume: bool) -> Result<()> {
-        let riemannion = flags.iter().any(|flag| flag == "--optimizer");
+    pub fn validate(
+        &self,
+        flags: &[String],
+        targets: Option<&str>,
+        resume: bool,
+        optimizer_kind: Option<OptimizerKind>,
+    ) -> Result<()> {
         if self.path.is_none() {
             if self.id.is_some() || self.mode.is_some() {
                 return Err(cli(
@@ -90,9 +89,6 @@ impl NbArgs {
                 .find(|f| DEFERRED_EMA_FLAGS.contains(&f.as_str()))
             {
                 return Err(cli(format_args!("unknown flag {flag}")));
-            }
-            if riemannion {
-                return Err(cli("unknown flag --optimizer"));
             }
             return Ok(());
         }
@@ -117,7 +113,7 @@ impl NbArgs {
                 "--targets routed-experts" => {
                     targets.is_some_and(|t| t.trim().eq_ignore_ascii_case("routed-experts"))
                 }
-                "--optimizer riemannion" => riemannion,
+                "--optimizer riemannion" => optimizer_kind == Some(OptimizerKind::Riemannion),
                 _ => flags.iter().any(|f| f == flag),
             };
             if present {

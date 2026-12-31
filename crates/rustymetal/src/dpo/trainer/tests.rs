@@ -50,10 +50,10 @@ fn snapshot(m: &LlamaModel, tr: &DpoTrainer) -> Result<Snap> {
     let ad = m.adapter.as_ref().ok_or_else(|| Error::Internal("missing adapter".into()))?;
     let ad_bits: Vec<Vec<u32>> = ad.params().iter().map(Array::to_bits).collect::<Result<_>>()?;
     let saved_bits = m.layers[0].input_norm.weight.to_bits()?;
-    let (ms, vs) = tr.opt.moments();
+    let (ms, vs) = tr.adamw().unwrap().moments();
     let m_bits: Vec<Vec<u32>> = ms.iter().map(Array::to_bits).collect::<Result<_>>()?;
     let v_bits: Vec<Vec<u32>> = vs.iter().map(Array::to_bits).collect::<Result<_>>()?;
-    Ok((ad_bits, saved_bits, m_bits, v_bits, tr.opt.steps(), tr.dropout_step))
+    Ok((ad_bits, saved_bits, m_bits, v_bits, tr.optimizer().steps(), tr.dropout_step))
 }
 
 fn assert_dpo_refusal(res: Result<DpoStepStats>, label: &str) {
@@ -100,7 +100,7 @@ fn dpo_trainer_refuses_non_finite_loss_or_grad_norm_with_bitwise_rollback() -> R
         let mut tr = DpoTrainer::new(&m, DpoConfig::simpo(2.0, 0.5), 1e-2, 0.01)?;
         let st0 = tr.step_pair(&mut m, pair.clone())?;
         assert!(st0.loss.is_finite() && st0.grad_norm.is_finite());
-        assert_eq!((tr.opt.steps(), tr.dropout_step), (1, 1));
+        assert_eq!((tr.optimizer().steps(), tr.dropout_step), (1, 1));
         let before = snapshot(&m, &tr)?;
 
         let t = trainable(&m)?;

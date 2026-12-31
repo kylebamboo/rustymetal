@@ -1,6 +1,8 @@
 //! Deterministic dense LoRA `merge_into` / `merge_attached`, standalone Hugging Face safetensors
 //! export, and ordinary-LoRA vs QLoRA memory estimation (docs/FP_CONTRACT_LORA_MERGE.md).
 
+mod riemannion_memory;
+pub use riemannion_memory::RiemannionMemory;
 mod inspect;
 mod patch;
 mod sac_memory;
@@ -8,7 +10,7 @@ mod training_memory;
 
 pub use inspect::{
     LoraMemoryEstimate, TrainShape, estimate_memory, estimate_memory_for,
-    estimate_memory_for_schedule, estimate_memory_for_schedule_with_ema,
+    estimate_memory_for_schedule, estimate_memory_for_schedule_with_ema, estimate_memory_for_schedule_with_optimizer,
 };
 pub use sac_memory::{
     SacLayerRootWidths, sac_layer_floor_saved_bytes, sac_layer_saved_bytes,

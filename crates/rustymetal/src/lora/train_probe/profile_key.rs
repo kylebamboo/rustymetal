@@ -1,7 +1,7 @@
 //! Canonical SHA-256 profile key for Mode-A training auto-probe cache entries
 //! (`approved-spec.md` §4.4).
 
-use crate::lora::EmaMemoryFootprint;
+use crate::lora::{EmaMemoryFootprint, RiemannionMemory};
 use crate::sha256::Sha256;
 
 /// Profile cache schema version (`1`).
@@ -33,6 +33,7 @@ pub struct TrainProfileKeyInputs {
     pub accum: usize,
     /// Optional enabled Tail-EMA memory footprint (`None` keeps the exact default T3 key).
     pub ema_footprint: Option<EmaMemoryFootprint>,
+    pub riemannion: Option<RiemannionMemory>,
 }
 
 impl TrainProfileKeyInputs {
@@ -91,6 +92,12 @@ impl TrainProfileKeyInputs {
             h.update_u64_le(ema.persistent_shadow_bytes);
             h.update_u64_le(ema.update_scratch_bytes);
             h.update_u64_le(ema.save_scratch_bytes);
+        }
+        if let Some(r) = self.riemannion {
+            h.update_len_prefixed(b"riemannion");
+            h.update_u64_le(r.master_and_optim_bytes());
+            h.update_u64_le(r.staging_and_workspace_bytes);
+            h.update_u64_le(r.allocation_padding_bytes(self.ema_footprint.is_some()));
         }
         h.finalize_hex()
     }

@@ -293,7 +293,7 @@ fn train_plan_t1_fork_matches_autotune_and_static() {
     for (a, b) in m_full.adapter.as_ref().unwrap().params().iter().zip(m_fork.adapter.as_ref().unwrap().params()) {
         assert_eq!(a.to_bits().unwrap(), b.to_bits().unwrap(), "LoRA T1 periodic fork 0-ULP adapter parity");
     }
-    for (a, b) in tr_full.opt().state().iter().zip(loaded.trainer.opt().state()) {
+    for (a, b) in tr_full.adamw().unwrap().state().iter().zip(loaded.trainer.adamw().unwrap().state()) {
         assert_eq!(a.to_bits().unwrap(), b.to_bits().unwrap(), "LoRA T1 periodic fork 0-ULP AdamW parity");
     }
 
@@ -362,7 +362,7 @@ fn train_plan_t1_fork_matches_autotune_and_static() {
     for (a, b) in md_full.adapter.as_ref().unwrap().params().iter().zip(md_fork.adapter.as_ref().unwrap().params()) {
         assert_eq!(a.to_bits().unwrap(), b.to_bits().unwrap(), "DPO yield fork 0-ULP adapter parity");
     }
-    for (a, b) in dtr_full.opt.state().iter().zip(dloaded.trainer.opt.state()) {
+    for (a, b) in dtr_full.optimizer().state().iter().zip(dloaded.trainer.optimizer().state()) {
         assert_eq!(a.to_bits().unwrap(), b.to_bits().unwrap(), "DPO yield fork 0-ULP AdamW parity");
     }
 }

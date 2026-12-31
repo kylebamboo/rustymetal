@@ -6,6 +6,8 @@ pub mod cli;
 mod detached;
 pub mod headers;
 pub mod profile;
+#[doc(hidden)]
+pub mod optimizer_cli;
 pub mod profile_key;
 mod sac_roots;
 pub mod selection;
@@ -29,7 +31,7 @@ pub use cli::{
     format_adapter_kernel_flags,
     resolve_detached_checkpoint_schedule, run_detached_fresh_ema_preflight,
     run_detached_fresh_plan_preflight, run_detached_resume_preflight,
-    run_detached_resume_preflight_with_base_weights,
+    run_detached_resume_preflight_with_base_weights, run_detached_riemannion_preflight,
 };
 pub use profile::{
     TRAIN_PROFILE_MAX_BYTES, TrainProfileV1, default_train_profile_dir,

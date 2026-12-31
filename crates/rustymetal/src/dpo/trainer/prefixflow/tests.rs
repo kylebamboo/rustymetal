@@ -79,12 +79,12 @@ fn snapshot(model: &LlamaModel, trainer: &DpoTrainer) -> Result<Snapshot> {
             .collect::<Result<_>>()?,
         leaves: t.leaves.iter().map(Array::to_bits).collect::<Result<_>>()?,
         state: trainer
-            .opt
+            .optimizer()
             .state()
             .into_iter()
             .map(Array::to_bits)
             .collect::<Result<_>>()?,
-        steps: (trainer.opt.steps(), trainer.dropout_step),
+        steps: (trainer.optimizer().steps(), trainer.dropout_step),
     })
 }
 

@@ -769,6 +769,7 @@ pub(super) fn run_phase_b_and_profile_key() {
         pinned_batch: None,
         accum: 1,
         ema_footprint: None,
+        riemannion: None,
     };
     let k_off = base_key.compute_hex();
     let mut k_on_a = base_key.clone();

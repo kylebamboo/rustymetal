@@ -63,6 +63,7 @@ pub(super) struct DpoArgs {
     pub(super) warmup_opt: Option<usize>,
     pub(super) min_lr_opt: Option<f32>,
     pub(super) loraplus_opt: Option<f32>,
+    pub(super) optimizer: super::optimizer::Selection,
     pub(super) batch_opt: Option<usize>,
     pub(super) accum_opt: Option<usize>,
     pub(super) resume: Option<String>,
@@ -111,6 +112,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         warmup_opt,
         min_lr_opt,
         loraplus_opt,
+        optimizer,
         batch_opt,
         accum_opt,
         resume,
@@ -253,6 +255,20 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             path, device, None, false, st, legacy_checkpoint_every, true, needs_online_ref, widths, &facts, skip_preflight,
         );
     }
+    if preflight_only && let Some((r, ema)) = optimizer.memory {
+        let sched = resolve_detached_checkpoint_schedule(
+            train_plan_cli.sac, train_plan_cli.checkpoint_layers, legacy_checkpoint_every, pre_topo.as_ref(),
+        )?;
+        let prepared = match prepared {
+            Some(data) => data,
+            None => PreferenceData::read(path, None, dpo_cfg.kind, effective_raw)?,
+        };
+        let widths = widths(&prepared.pairs);
+        return rustymetal::lora::train_probe::run_detached_riemannion_preflight(
+            path, device, r, resolved_ema_cfg.map(|_| ema), &sched,
+            batch_opt.unwrap_or(1), true, dpo_cfg.kind.uses_reference_nlls() && no_ref_cache, widths, &facts, skip_preflight,
+        );
+    }
     if preflight_only && (resolved_ema_cfg.is_some() || train_plan_cli.sac) {
         let needs_online_ref = dpo_cfg.kind.uses_reference_nlls() && no_ref_cache;
         let sched = resolve_detached_checkpoint_schedule(
@@ -374,6 +390,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         expect.min_lr = min_lr_opt;
         expect.warmup_steps = warmup_opt;
         expect.loraplus_lr_ratio = loraplus_opt;
+        expect.optimizer_kind = Some(optimizer.kind);
         expect.cli_cmd = Some("dpo-train");
         expect.expected_checkpoint_every = explicit_checkpoint_every;
         expect.expected_grad_checkpoint = grad_checkpoint;
@@ -428,7 +445,11 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             )?;
         }
         let sched = LrSchedule::new(sched_kind, lr, min_lr, warmup_steps, steps)?;
-        let mut trainer = DpoTrainer::new(&model, dpo_cfg, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
+        let mut trainer = if optimizer.memory.is_some() {
+            DpoTrainer::new_riemannion(&model, dpo_cfg, lr, Default::default())?
+        } else {
+            DpoTrainer::new(&model, dpo_cfg, lr, 0.0)?
+        }.with_loraplus(&model, loraplus_lr_ratio)?;
         if let Some(ema_cfg) = resolved_ema_cfg {
             trainer.enable_ema(&model, ema_cfg)?;
         }
@@ -528,6 +549,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     };
     let need_b = phase_b_need_with_ema(
         &model, &active_cfg, &active_schedule, chosen_width, rejected_width, batch, needs_online_ref, ema_footprint,
+        rustymetal::lora::RiemannionMemory::for_optimizer(trainer.optimizer())?,
     )?;
     eprintln!(
         "loaded in {:.2?} ({} layers, {device:?}, {:?} + {mode_tag} on {} base, {:.2} GiB base weights)",

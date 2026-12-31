@@ -119,7 +119,7 @@ fn t8_periodic_fork_equivalence_zero_ulp_lora_and_dpo() {
     )
     .unwrap();
     let full_res = capture_result(&m_full, &tr_full, full_stats.clone());
-    let full_final_lr = tr_full.opt().lr.to_bits();
+    let full_final_lr = tr_full.adamw().unwrap().lr.to_bits();
     let full_weights_bytes = std::fs::read(out_dir.join(WEIGHTS_FILE)).unwrap();
     let full_optim_bytes = std::fs::read(out_dir.join(OPTIMIZER_STATE_FILE)).unwrap();
 
@@ -156,7 +156,7 @@ fn t8_periodic_fork_equivalence_zero_ulp_lora_and_dpo() {
         let tail_stats =
             run_steps(&mut m, &mut loaded.trainer, loaded.schedule, &examples, batch, accum, pad, fork_step, 6, &mut next);
         assert_eq!(next, next_full, "fork {fork_step}: next_example_idx mismatch");
-        assert_eq!(loaded.trainer.opt().lr.to_bits(), full_final_lr, "fork {fork_step}: final lr mismatch");
+        assert_eq!(loaded.trainer.adamw().unwrap().lr.to_bits(), full_final_lr, "fork {fork_step}: final lr mismatch");
         assert_eq!(
             tail_stats.last().unwrap().loss.to_bits(),
             full_stats.last().unwrap().loss.to_bits(),
@@ -683,7 +683,7 @@ fn t8_keep_last_pruning_symlink_refusal_no_double_save_schema_and_cli_matrix() {
     assert_eq!(loaded_legacy.state.checkpoint_id, st_a.checkpoint_id);
 
     // Unknown `optimizer_kind` and invalid `save_reason` fail closed with Error::Format.
-    let bad_opt = state_text.replace("\"optimizer_kind\": \"adamw\"", "\"optimizer_kind\": \"riemannion\"");
+    let bad_opt = state_text.replace("\"optimizer_kind\": \"adamw\"", "\"optimizer_kind\": \"sgd\"");
     assert!(
         rustymetal::lora::checkpoint::TrainerState::from_json(&json::parse(&bad_opt).unwrap())
             .unwrap_err()

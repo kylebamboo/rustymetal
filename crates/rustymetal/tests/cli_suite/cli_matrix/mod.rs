@@ -780,3 +780,13 @@ fn nb_lora_headers_and_preflight() {
 fn nb_lora_resume_contract() {
     nb_lora::resume_contract();
 }
+
+#[test] fn train_p2_preference_flags() { train_p2::flags(); }
+#[test] fn train_p2_weighted_data() { train_p2::data(); }
+#[test] fn train_p2_objective_resume() { train_p2::resume(); }
+
+mod train_p2_4b_optimizer;
+#[test]
+fn train_p2_4b_optimizer_contract() {
+    train_p2_4b_optimizer::run_contract();
+}

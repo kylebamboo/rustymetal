@@ -8,7 +8,7 @@ use rustymetal::lora::checkpoint::{PreferenceReferenceKind, model_arch_fingerpri
 use rustymetal::lora::telemetry::AutoProbeEvent;
 use rustymetal::lora::{
     DpoMemoryMode, EmaMemoryFootprint, LoraConfig, LoraMemoryEstimate, ScheduleTrainShape,
-    estimate_memory_for_schedule_with_ema,
+    estimate_memory_for_schedule_with_optimizer,
 };
 use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
 use rustymetal::lora::train_probe::headers::hash_model_header_and_samples_sha256;
@@ -22,9 +22,11 @@ use rustymetal::preflight::{Facts, Need, assess};
 use rustymetal::{Error, Result};
 use std::path::Path;
 
-fn need_from_est(est: &LoraMemoryEstimate) -> (Need, u64) {
+fn need_from_est(est: &LoraMemoryEstimate, riemannion: Option<rustymetal::lora::RiemannionMemory>) -> (Need, u64) {
     let need = est.to_preflight_need();
-    let transient = need.activation_bytes;
+    let transient = need.activation_bytes
+        .saturating_add(est.optim_staging_and_workspace_bytes)
+        .saturating_add(riemannion.map_or(0, rustymetal::lora::RiemannionMemory::workspace_padding_bytes));
     (need, transient)
 }
 
@@ -64,6 +66,7 @@ pub(super) fn run_dpo_autotune(
         (true, true, true) => PreferenceReferenceKind::InitCache.as_str(),
         (true, true, false) => PreferenceReferenceKind::BaseCache.as_str(),
     };
+    let riemannion = rustymetal::lora::RiemannionMemory::for_optimizer(trainer.optimizer())?;
     let key_inputs_base = TrainProfileKeyInputs {
         rustymetal_git_sha: id.rustymetal_git_sha,
         trainer: "dpo-train".into(),
@@ -84,6 +87,7 @@ pub(super) fn run_dpo_autotune(
         pinned_batch,
         accum,
         ema_footprint,
+        riemannion,
     };
 
     let mut allowed_batches = [true; 5];
@@ -94,7 +98,7 @@ pub(super) fn run_dpo_autotune(
     }
 
     let needs_online_ref = dpo_cfg.kind.uses_reference_nlls() && !use_ref_cache;
-    let opt_state = trainer.opt.state();
+    let opt_state = trainer.optimizer().state();
     let req = TrainAutotuneRequest {
         cmd: "dpo-train",
         recalibrate: plan_cli.recalibrate,
@@ -128,7 +132,7 @@ pub(super) fn run_dpo_autotune(
                     rejected_seq_len: rw,
                 }
             };
-            let est = estimate_memory_for_schedule_with_ema(
+            let est = estimate_memory_for_schedule_with_optimizer(
                 m,
                 active_cfg,
                 &sched,
@@ -138,8 +142,9 @@ pub(super) fn run_dpo_autotune(
                     dpo: dpo_mode,
                 },
                 ema_footprint,
+                riemannion,
             )?;
-            Ok(need_from_est(&est))
+            Ok(need_from_est(&est, riemannion))
         },
         |m, b, mask| {
             let sched = TrainingCheckpointSchedule::Mask(mask.to_vec());
@@ -157,7 +162,7 @@ pub(super) fn run_dpo_autotune(
                     rejected_seq_len: rejected_width,
                 }
             };
-            let est = estimate_memory_for_schedule_with_ema(
+            let est = estimate_memory_for_schedule_with_optimizer(
                 m,
                 active_cfg,
                 &sched,
@@ -167,8 +172,9 @@ pub(super) fn run_dpo_autotune(
                     dpo: dpo_mode,
                 },
                 ema_footprint,
+                riemannion,
             )?;
-            let (need, _) = need_from_est(&est);
+            let (need, _) = need_from_est(&est, riemannion);
             Ok(assess(&need, facts).level)
         },
         |m, b, width, cur_budget| {

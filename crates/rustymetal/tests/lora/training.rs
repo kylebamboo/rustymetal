@@ -73,10 +73,10 @@ fn lora_trainer_refuses_non_finite_loss_or_grad_norm_with_bitwise_rollback() {
     let snapshot = |m: &LlamaModel, tr: &LoraTrainer| {
         let ad_bits: Vec<Vec<u32>> = m.adapter.as_ref().unwrap().params().iter().map(bits).collect();
         let saved_bits = bits(&m.layers[0].input_norm.weight);
-        let (ms, vs) = tr.opt().moments();
+        let (ms, vs) = tr.adamw().unwrap().moments();
         let m_bits: Vec<Vec<u32>> = ms.iter().map(bits).collect();
         let v_bits: Vec<Vec<u32>> = vs.iter().map(bits).collect();
-        (ad_bits, saved_bits, m_bits, v_bits, tr.opt().steps(), tr.dropout_step())
+        (ad_bits, saved_bits, m_bits, v_bits, tr.adamw().unwrap().steps(), tr.dropout_step())
     };
     let assert_refusal = |res: rustymetal::Result<lora::StepStats>, label: &str| match res {
         Err(Error::Internal(msg)) => assert!(
@@ -99,7 +99,7 @@ fn lora_trainer_refuses_non_finite_loss_or_grad_norm_with_bitwise_rollback() {
         let mut tr = LoraTrainer::new(&m, 1e-2, 0.01).unwrap();
         let st0 = tr.step(&mut m, &toks, &mask).unwrap();
         assert!(st0.loss.is_finite() && st0.grad_norm.is_finite());
-        assert_eq!((tr.opt().steps(), tr.dropout_step()), (1, 1));
+        assert_eq!((tr.adamw().unwrap().steps(), tr.dropout_step()), (1, 1));
         let before = snapshot(&m, &tr);
 
         // Poison frozen final norm (untracked by adapter) so forward/backward goes non-finite.

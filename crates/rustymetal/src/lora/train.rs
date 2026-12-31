@@ -9,7 +9,8 @@ use super::batch::{
 use crate::array::NodeIds;
 use crate::grad::value_and_grad;
 use crate::nn::LlamaModel;
-use crate::optim::AdamW;
+use crate::lora::riemannion_elig::{create_trainer_optimizer, riemannion_refusal, validate_riemannion_adapter};
+use crate::optim::{AdamW, OptimizerKind, Riemannion, RiemannionConfig, TrainerOptimizer, RIEMANNION_NONFINITE};
 use crate::{Array, BinaryOp, Dtype, Error, Result};
 use std::cell::RefCell;
 
@@ -58,7 +59,7 @@ struct Accum {
 /// ([`LoraTrainer::accumulate`] then [`LoraTrainer::apply`], or [`LoraTrainer::step_accum`])
 /// per update. All state lives in the trainer.
 pub struct LoraTrainer {
-    pub opt: AdamW,
+    opt: TrainerOptimizer,
     loraplus_lr_ratio: f32,
     delta_norm_clamp: Option<DeltaNormClamp>,
     loop_aux_exit_weight: f32,
@@ -126,6 +127,17 @@ pub(crate) fn scalar_value(a: &Array) -> Result<f32> {
     a.to_vec()?.first().copied().ok_or_else(|| Error::Internal("empty scalar".into()))
 }
 
+/// Release checkpoint replay graphs before allocating Riemannion QR/NS workspace.
+pub(crate) fn eval_riemannion_gradients(grads: &[Array], loss: &Array, norm: &Array) -> Result<()> {
+    let mut roots: Vec<&Array> = grads.iter().rev().collect();
+    roots.extend([loss, norm]);
+    crate::eval(&roots)?;
+    if !scalar_value(loss)?.is_finite() || !scalar_value(norm)?.is_finite() {
+        return Err(Error::Internal(RIEMANNION_NONFINITE.into()));
+    }
+    Ok(())
+}
+
 /// Boundaries of the evaluated micro-batches and optimizer update in an accumulated step.
 pub enum AccumulationEvent {
     MicroBatchStart(usize),
@@ -137,16 +149,21 @@ pub enum AccumulationEvent {
 impl LoraTrainer {
     /// AdamW state for `model`'s adapter (including any `modules_to_save` f32 masters).
     pub fn new(model: &LlamaModel, lr: f32, weight_decay: f32) -> Result<LoraTrainer> {
+        Self::new_with_optimizer(model, lr, weight_decay, None)
+    }
+
+    pub fn new_riemannion(model: &LlamaModel, lr: f32, riemannion: RiemannionConfig) -> Result<Self> {
+        Self::new_with_optimizer(model, lr, riemannion.weight_decay, Some(riemannion))
+    }
+
+    pub fn new_with_optimizer(
+        model: &LlamaModel, lr: f32, weight_decay: f32, riemannion: Option<RiemannionConfig>,
+    ) -> Result<Self> {
         if let Some(ad) = &model.adapter {
             super::routed::check_training_mode(model, &ad.config)?;
         }
         let t = trainable(model)?;
-        let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
-        let mut opt = AdamW::new(&t.masters, lr, weight_decay)?.with_wd_mults(ad.param_wd_mults())?;
-        let lr_mults = ad.param_lr_mults_for_model(model, 1.0)?;
-        if lr_mults.iter().any(|&c| c != 1.0) {
-            opt.set_lr_mults(lr_mults)?;
-        }
+        let opt = create_trainer_optimizer(model, &t.masters, lr, weight_decay, riemannion)?;
         Ok(LoraTrainer { opt, loraplus_lr_ratio: 1.0, delta_norm_clamp: None, loop_aux_exit_weight: 0.0, accum: None, dropout_step: 0, ema: None, fault_for_test: None })
     }
 
@@ -194,11 +211,18 @@ impl LoraTrainer {
     /// masters; `docs/FP_CONTRACT_DORA.md` §1).
     pub fn set_loraplus_lr_ratio(&mut self, model: &LlamaModel, ratio: f32) -> Result<()> {
         let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
+        let Some(opt) = self.opt.adamw_mut() else {
+            return if ratio.to_bits() == 1.0f32.to_bits() {
+                Ok(())
+            } else {
+                Err(riemannion_refusal("--loraplus-lr-ratio must equal 1"))
+            };
+        };
         let mults = ad.param_lr_mults_for_model(model, ratio)?;
         if mults.iter().all(|&c| c == 1.0) {
-            self.opt.clear_lr_mults();
+            opt.clear_lr_mults();
         } else {
-            self.opt.set_lr_mults(mults)?;
+            opt.set_lr_mults(mults)?;
         }
         self.loraplus_lr_ratio = ratio;
         Ok(())
@@ -210,24 +234,27 @@ impl LoraTrainer {
         Ok(self)
     }
 
-    /// Current AdamW learning rate.
+    pub fn optimizer(&self) -> &TrainerOptimizer { &self.opt }
+    pub fn optimizer_mut(&mut self) -> &mut TrainerOptimizer { &mut self.opt }
+    pub fn optimizer_kind(&self) -> OptimizerKind { self.opt.kind() }
+    pub fn adamw(&self) -> Option<&AdamW> { self.opt.adamw() }
+    pub fn adamw_mut(&mut self) -> Option<&mut AdamW> { self.opt.adamw_mut() }
+    pub fn riemannion(&self) -> Option<&Riemannion> { self.opt.riemannion() }
+    pub fn riemannion_mut(&mut self) -> Option<&mut Riemannion> { self.opt.riemannion_mut() }
+
+    /// Current optimizer learning rate.
     pub fn lr(&self) -> f32 {
-        self.opt.lr
+        self.opt.lr()
     }
 
-    /// Set the AdamW learning rate for subsequent optimiser updates (e.g. from [`crate::optim::LrSchedule`]).
+    /// Set the learning rate for subsequent optimiser updates (e.g. from [`crate::optim::LrSchedule`]).
     pub fn set_lr(&mut self, lr: f32) {
-        self.opt.lr = lr;
+        self.opt.set_lr(lr);
     }
 
     /// Completed optimiser steps used as the Philox dropout step counter.
     pub fn dropout_step(&self) -> u32 {
         self.dropout_step
-    }
-
-    /// Read-only reference to the AdamW optimiser state.
-    pub fn opt(&self) -> &AdamW {
-        &self.opt
     }
 
     /// Enable detached in-RAM FP32 Tail-EMA shadow parameters on a freshly constructed trainer
@@ -244,7 +271,7 @@ impl LoraTrainer {
             return Err(Error::InvalidArgument("ema: already enabled on this trainer".into()));
         }
         let t = trainable(model)?;
-        self.ema = Some(EmaState::new_for_optimizer_params(config, &t.masters, self.opt.moments().0)?);
+        self.ema = Some(EmaState::new_for_optimizer_params(config, &t.masters, self.opt.momentum())?);
         Ok(())
     }
 
@@ -273,11 +300,11 @@ impl LoraTrainer {
         self.no_pending()
     }
 
-    pub(crate) fn from_restored(opt: AdamW, loraplus_lr_ratio: f32, dropout_step: u32, ema: Option<EmaState>) -> Self {
+    pub(crate) fn from_restored(opt: TrainerOptimizer, loraplus_lr_ratio: f32, dropout_step: u32, ema: Option<EmaState>) -> Self {
         LoraTrainer { opt, loraplus_lr_ratio, delta_norm_clamp: None, loop_aux_exit_weight: 0.0, accum: None, dropout_step, ema, fault_for_test: None }
     }
 
-    pub(crate) fn into_parts(self) -> (AdamW, f32, u32, Option<EmaState>) {
+    pub(crate) fn into_parts(self) -> (TrainerOptimizer, f32, u32, Option<EmaState>) {
         (self.opt, self.loraplus_lr_ratio, self.dropout_step, self.ema)
     }
 
@@ -319,8 +346,12 @@ impl LoraTrainer {
             grads
         };
         let norm = crate::optim::grad_norm(grads)?;
-        let mut opt = self.opt.clone();
-        let mut new_masters = opt.step(&t.masters, grads)?;
+        if self.optimizer_kind() == OptimizerKind::Riemannion {
+            let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
+            validate_riemannion_adapter(model, ad, self.loraplus_lr_ratio, self.delta_norm_clamp.is_some())?;
+            eval_riemannion_gradients(grads, loss, &norm)?;
+        }
+        let (opt, mut new_masters) = self.opt.stage_step(&t.masters, grads)?;
         let new_saved_masters = new_masters.split_off(t.n_lora);
         let mut new_lora = new_masters;
         if let Some(mask) = &mask {

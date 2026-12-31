@@ -69,18 +69,20 @@ fn checkpoint_id_prefix(state: &TrainerState) -> Sha256 {
     h.update_u32_le(lr_schedule.min_lr_bits);
     h.update_u64_le(lr_schedule.warmup_steps as u64);
     h.update_u64_le(lr_schedule.total_steps as u64);
-    h.update_u32_le(adamw.b1_bits);
-    h.update_u32_le(adamw.b2_bits);
-    h.update_u32_le(adamw.eps_bits);
-    h.update_u32_le(adamw.weight_decay_bits);
-    h.update_u32_le(adamw.loraplus_lr_ratio_bits);
-    h.update_u64_le(adamw.lr_mults_bits.len() as u64);
-    for &b in &adamw.lr_mults_bits {
-        h.update_u32_le(b);
-    }
-    h.update_u64_le(adamw.wd_mults_bits.len() as u64);
-    for &b in &adamw.wd_mults_bits {
-        h.update_u32_le(b);
+    if let Some(adamw) = adamw {
+        h.update_u32_le(adamw.b1_bits);
+        h.update_u32_le(adamw.b2_bits);
+        h.update_u32_le(adamw.eps_bits);
+        h.update_u32_le(adamw.weight_decay_bits);
+        h.update_u32_le(adamw.loraplus_lr_ratio_bits);
+        h.update_u64_le(adamw.lr_mults_bits.len() as u64);
+        for &b in &adamw.lr_mults_bits {
+            h.update_u32_le(b);
+        }
+        h.update_u64_le(adamw.wd_mults_bits.len() as u64);
+        for &b in &adamw.wd_mults_bits {
+            h.update_u32_le(b);
+        }
     }
     h.update_u64_le(params.len() as u64);
     for p in params {
@@ -108,6 +110,9 @@ pub(super) fn compute_checkpoint_id(state: &TrainerState) -> String {
     if let Some(nb) = &state.nb_lora {
         h.update_len_prefixed(b"nb_lora_basis_sha256");
         h.update_len_prefixed(nb.basis_sha256.as_bytes());
+    }
+    if let Some(r) = &state.riemannion {
+        r.bind(&mut h);
     }
     h.finalize_hex()
 }

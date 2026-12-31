@@ -86,22 +86,22 @@ fn t5_seven_non_equivalent_mutants_diverge_from_contiguous() {
     // Mutant (b): reset AdamW t=0
     {
         let (mut m, l) = load_clean();
-        let (ms, vs) = l.trainer.opt().moments();
+        let (ms, vs) = l.trainer.adamw().unwrap().moments();
         let opt = AdamW::from_state(
             0,
             ms.to_vec(),
             vs.to_vec(),
             sched.max_lr,
-            l.trainer.opt().b1,
-            l.trainer.opt().b2,
-            l.trainer.opt().eps,
-            l.trainer.opt().weight_decay,
-            l.trainer.opt().lr_mults().map(|s| s.to_vec()),
-            l.trainer.opt().wd_mults().map(|s| s.to_vec()),
+            l.trainer.adamw().unwrap().b1,
+            l.trainer.adamw().unwrap().b2,
+            l.trainer.adamw().unwrap().eps,
+            l.trainer.adamw().unwrap().weight_decay,
+            l.trainer.adamw().unwrap().lr_mults().map(|s| s.to_vec()),
+            l.trainer.adamw().unwrap().wd_mults().map(|s| s.to_vec()),
         )
         .unwrap();
         let mut tr = l.trainer;
-        tr.opt = opt;
+        *tr.adamw_mut().unwrap() = opt;
         let mut next = l.next_example_idx;
         run_steps(&mut m, &mut tr, l.schedule, &examples, 2, 2, 0, 3, 6, &mut next);
         assert_ne!(capture_result(&m, &tr, vec![]).param_bits, gold.param_bits, "mutant (b) t=0 must diverge");
@@ -127,23 +127,23 @@ fn t5_seven_non_equivalent_mutants_diverge_from_contiguous() {
     // Mutant (e): zero m/v moments
     {
         let (mut m, l) = load_clean();
-        let (ms, vs) = l.trainer.opt().moments();
+        let (ms, vs) = l.trainer.adamw().unwrap().moments();
         let z = |a: &Array| Array::from_slice(&vec![0.0f32; a.size()], a.shape(), dev).unwrap();
         let opt = AdamW::from_state(
-            l.trainer.opt().steps(),
+            l.trainer.adamw().unwrap().steps(),
             ms.iter().map(z).collect(),
             vs.iter().map(z).collect(),
             sched.max_lr,
-            l.trainer.opt().b1,
-            l.trainer.opt().b2,
-            l.trainer.opt().eps,
-            l.trainer.opt().weight_decay,
-            l.trainer.opt().lr_mults().map(|s| s.to_vec()),
-            l.trainer.opt().wd_mults().map(|s| s.to_vec()),
+            l.trainer.adamw().unwrap().b1,
+            l.trainer.adamw().unwrap().b2,
+            l.trainer.adamw().unwrap().eps,
+            l.trainer.adamw().unwrap().weight_decay,
+            l.trainer.adamw().unwrap().lr_mults().map(|s| s.to_vec()),
+            l.trainer.adamw().unwrap().wd_mults().map(|s| s.to_vec()),
         )
         .unwrap();
         let mut tr = l.trainer;
-        tr.opt = opt;
+        *tr.adamw_mut().unwrap() = opt;
         let mut next = l.next_example_idx;
         run_steps(&mut m, &mut tr, l.schedule, &examples, 2, 2, 0, 3, 6, &mut next);
         assert_ne!(capture_result(&m, &tr, vec![]).param_bits, gold.param_bits, "mutant (e) zero m/v must diverge");
@@ -152,8 +152,8 @@ fn t5_seven_non_equivalent_mutants_diverge_from_contiguous() {
     // Mutant (f): drop lr_mults/wd_mults
     {
         let (mut m, mut l) = load_clean();
-        l.trainer.opt.clear_lr_mults();
-        l.trainer.opt.clear_wd_mults();
+        l.trainer.adamw_mut().unwrap().clear_lr_mults();
+        l.trainer.adamw_mut().unwrap().clear_wd_mults();
         let mut next = l.next_example_idx;
         run_steps(&mut m, &mut l.trainer, l.schedule, &examples, 2, 2, 0, 3, 6, &mut next);
         assert_ne!(capture_result(&m, &l.trainer, vec![]).param_bits, gold.param_bits, "mutant (f) drop mults must diverge");

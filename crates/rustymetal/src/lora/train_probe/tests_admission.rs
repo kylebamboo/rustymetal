@@ -71,11 +71,12 @@ fn headers_symlink_and_gemma4_topology_parity() {
             kind: crate::optim::LrScheduleKind::Constant, max_lr_bits: 1e-3f32.to_bits(),
             min_lr_bits: 0, warmup_steps: 0, total_steps: 4,
         },
-        adamw: crate::lora::checkpoint::AdamWState {
+        adamw: Some(crate::lora::checkpoint::AdamWState {
             b1_bits: 0.9f32.to_bits(), b2_bits: 0.999f32.to_bits(), eps_bits: 1e-8f32.to_bits(),
             weight_decay_bits: 0, loraplus_lr_ratio_bits: 1.0f32.to_bits(),
             lr_mults_bits: vec![], wd_mults_bits: vec![],
-        },
+        }),
+        riemannion: None,
         adapter_model_sha256: "0".repeat(64), adapter_config_sha256: "0".repeat(64),
         optimizer_state_sha256: "0".repeat(64), wsp_patch_digest: None,
         train_plan: Some(SavedTrainPlan::Mask { ckpt_mask: vec![false, false, true, false] }),
@@ -617,4 +618,19 @@ fn dpo_eval_batch_grad_refuses_selective_trainable_lm_head() {
         matches!(err_p, Error::InvalidArgument(ref s) if s == crate::nn::ERR_SELECTIVE_FROZEN_LM_HEAD),
         "got: {err_p}"
     );
+}
+
+#[test]
+fn riemannion_profile_key_binds_optimizer_workspace_and_ema() {
+    use crate::lora::{EmaMemoryFootprint, RiemannionMemory};
+    let mut key = super::tests_fixtures::base_key_inputs(None, 512);
+    let adamw = key.compute_hex();
+    key.riemannion = Some(RiemannionMemory::from_shapes([&[2, 128][..], &[32, 2][..]], false).unwrap());
+    let plain = key.compute_hex();
+    assert_ne!(plain, adamw);
+    key.riemannion = Some(RiemannionMemory::from_shapes([&[2, 128][..], &[32, 2][..]], true).unwrap());
+    let clipped = key.compute_hex();
+    assert_ne!(clipped, plain);
+    key.ema_footprint = Some(EmaMemoryFootprint::from_param_specs(&[(1024, false)], false));
+    assert_ne!(key.compute_hex(), clipped);
 }

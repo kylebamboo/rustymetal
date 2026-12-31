@@ -4,6 +4,7 @@
 use super::fs::{hash_file_from_start, open_safe_regular_file};
 use super::schema::{OPTIMIZER_STATE_FORMAT, OPTIMIZER_STATE_VERSION};
 use crate::lora::OPTIMIZER_STATE_FILE;
+use crate::optim::OptimizerKind;
 use crate::safetensors::{MAX_HEADER_BYTES, TensorInfo, parse_header};
 use crate::{Array, Device, Error, Result};
 use std::collections::HashMap;
@@ -32,7 +33,10 @@ pub(super) fn load_optimizer_state(
     param_names: &[String],
     param_shapes: &[Vec<usize>],
     device: Device,
+    kind: OptimizerKind,
 ) -> Result<(Vec<Array>, Vec<Array>)> {
+    let riemannion = kind == OptimizerKind::Riemannion;
+    let prefixes: &[(bool, &str)] = if riemannion { &[(false, "m.")] } else { &[(false, "m."), (true, "v.")] };
     let path = dir.join(OPTIMIZER_STATE_FILE);
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let mut file = open_safe_regular_file(&path)?;
@@ -81,7 +85,7 @@ pub(super) fn load_optimizer_state(
             .try_fold(1usize, |acc, &d| acc.checked_mul(d))
             .ok_or_else(|| Error::Format(format!("{OPTIMIZER_STATE_FILE}: param {k} element count overflows")))?;
         let pair_bytes = elems
-            .checked_mul(8)
+            .checked_mul(4 * prefixes.len())
             .ok_or_else(|| Error::Format(format!("{OPTIMIZER_STATE_FILE}: param {k} byte size overflows")))?;
         expected_data_bytes = expected_data_bytes
             .checked_add(pair_bytes)
@@ -100,7 +104,7 @@ pub(super) fn load_optimizer_state(
     const META_KEYS: &[&str] = &["format", "version", "checkpoint_id", "completed_steps", "param_count"];
     let mut meta_map: HashMap<&str, &str> = HashMap::with_capacity(metadata.len());
     for (k, v) in &metadata {
-        if !META_KEYS.contains(&k.as_str()) {
+        if !(META_KEYS.contains(&k.as_str()) || riemannion && k == "optimizer_kind") {
             return Err(Error::Format(format!("{OPTIMIZER_STATE_FILE}: unknown __metadata__ key {k:?}")));
         }
         if meta_map.insert(k.as_str(), v.as_str()).is_some() {
@@ -111,6 +115,9 @@ pub(super) fn load_optimizer_state(
         if !meta_map.contains_key(req) {
             return Err(Error::Format(format!("{OPTIMIZER_STATE_FILE}: missing __metadata__ key {req:?}")));
         }
+    }
+    if riemannion && meta_map.get("optimizer_kind").copied() != Some(kind.as_str()) {
+        return Err(Error::Format(format!("{OPTIMIZER_STATE_FILE}: invalid or missing __metadata__ optimizer_kind")));
     }
     if meta_map.get("format").copied() != Some(OPTIMIZER_STATE_FORMAT) {
         return Err(Error::Format(format!(
@@ -147,7 +154,7 @@ pub(super) fn load_optimizer_state(
 
     let expected_tensors = param_names
         .len()
-        .checked_mul(2)
+        .checked_mul(prefixes.len())
         .ok_or_else(|| Error::Format(format!("{OPTIMIZER_STATE_FILE}: tensor count overflows")))?;
     if tensors.len() != expected_tensors {
         return Err(Error::Format(format!(
@@ -158,12 +165,12 @@ pub(super) fn load_optimizer_state(
 
     let by_name: HashMap<&str, &TensorInfo> = tensors.iter().map(|t| (t.name.as_str(), t)).collect();
     let mut m_out = Vec::with_capacity(param_names.len());
-    let mut v_out = Vec::with_capacity(param_names.len());
+    let mut v_out = if riemannion { Vec::new() } else { Vec::with_capacity(param_names.len()) };
     let mut raw_buf = Vec::<u8>::new();
     let mut f32_buf = Vec::<f32>::new();
 
     for (k, (name, shape)) in param_names.iter().zip(param_shapes).enumerate() {
-        for (is_v, prefix) in [(false, "m."), (true, "v.")] {
+        for &(is_v, prefix) in prefixes {
             let tname = format!("{prefix}{name}");
             let info = by_name.get(tname.as_str()).ok_or_else(|| {
                 Error::Format(format!("{OPTIMIZER_STATE_FILE}: missing tensor {tname:?} at param {k}"))

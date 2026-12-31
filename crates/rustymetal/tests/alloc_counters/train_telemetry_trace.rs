@@ -56,13 +56,13 @@ type StateSnap = (Vec<Vec<u32>>, Vec<Vec<u32>>, Vec<Vec<u32>>);
 
 fn snap_lora(m: &LlamaModel, tr: &LoraTrainer) -> StateSnap {
     let params = m.adapter.as_ref().unwrap().params().iter().map(|a| a.to_bits().unwrap()).collect();
-    let (ms, vs) = tr.opt().moments();
+    let (ms, vs) = tr.adamw().unwrap().moments();
     (params, ms.iter().map(|a| a.to_bits().unwrap()).collect(), vs.iter().map(|a| a.to_bits().unwrap()).collect())
 }
 
 fn snap_dpo(m: &LlamaModel, tr: &DpoTrainer) -> StateSnap {
     let params = m.adapter.as_ref().unwrap().params().iter().map(|a| a.to_bits().unwrap()).collect();
-    let (ms, vs) = tr.opt.moments();
+    let (ms, vs) = tr.adamw().unwrap().moments();
     (params, ms.iter().map(|a| a.to_bits().unwrap()).collect(), vs.iter().map(|a| a.to_bits().unwrap()).collect())
 }
 

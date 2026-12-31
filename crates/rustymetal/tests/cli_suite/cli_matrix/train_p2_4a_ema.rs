@@ -69,7 +69,7 @@ fn assert_reaches_missing_model(args: &[&str], expected_cmd: &str) {
     );
 }
 
-fn build_tiny_ckpt(dir: &Path, total_steps: usize, ema: Option<EmaConfig>) {
+pub(super) fn build_tiny_ckpt(dir: &Path, total_steps: usize, ema: Option<EmaConfig>) {
     let dev = Device::Cpu;
     let (v, d, inter, layers) = (64usize, 32usize, 64usize, 2usize);
     let cfg_json = format!(
@@ -131,7 +131,7 @@ fn build_tiny_ckpt(dir: &Path, total_steps: usize, ema: Option<EmaConfig>) {
     tr.save_checkpoint(dir, &m, &meta).unwrap();
 }
 
-fn write_tiny_hf_header_model(dir: &Path) {
+pub(super) fn write_tiny_hf_header_model(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     let cfg = r#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":32,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":16,"intermediate_size":64,"vocab_size":256,"rms_norm_eps":1e-6,"tie_word_embeddings":false,"rope_theta":10000.0}"#;
     fs::write(dir.join("config.json"), cfg).unwrap();

@@ -142,6 +142,9 @@ pub(super) fn incompatible_extension(ema: bool, preference: bool) -> Option<&'st
 }
 
 pub(super) fn check_extensions(state: &TrainerState) -> Result<()> {
+    if state.nb_lora.is_some() && state.riemannion.is_some() {
+        return Err(invalid("NB-LoRA cannot be combined with riemannion"));
+    }
     if state.nb_lora.is_some()
         && let Some(reason) =
             incompatible_extension(state.ema.is_some(), state.preference_objective.is_some())

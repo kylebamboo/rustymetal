@@ -617,7 +617,7 @@ fn run_atomic_failed_step_suite(dev: Device, label: &str) {
     tr_try.accumulate(&m_try, &b0).unwrap();
     tr_try.accumulate(&m_try, &b1).unwrap();
     let snap_live = m_try.adapter.as_ref().unwrap().params().iter().map(|a| a.to_bits().unwrap()).collect::<Vec<_>>();
-    let snap_opt = tr_try.opt().state().iter().map(|a| a.to_bits().unwrap()).collect::<Vec<_>>();
+    let snap_opt = tr_try.adamw().unwrap().state().iter().map(|a| a.to_bits().unwrap()).collect::<Vec<_>>();
     let snap_ema = tr_try.ema().unwrap().shadows().iter().map(|a| a.to_bits().unwrap()).collect::<Vec<_>>();
     let snap_updates = tr_try.ema().unwrap().updates();
     let snap_step = tr_try.dropout_step();
@@ -632,7 +632,7 @@ fn run_atomic_failed_step_suite(dev: Device, label: &str) {
             "{label}/LoRA {fault:?}: live weights must be bit-identical"
         );
         assert_eq!(
-            tr_try.opt().state().iter().map(|a| a.to_bits().unwrap()).collect::<Vec<_>>(),
+            tr_try.adamw().unwrap().state().iter().map(|a| a.to_bits().unwrap()).collect::<Vec<_>>(),
             snap_opt,
             "{label}/LoRA {fault:?}: AdamW moments must be bit-identical"
         );

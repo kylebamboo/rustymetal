@@ -72,24 +72,22 @@ pub(super) fn ensure_safe_existing_dir(dir: &Path) -> Result<()> {
 /// Require a complete checkpoint directory for training resume.
 pub(super) fn check_required_files(dir: &Path) -> Result<()> {
     for file in [TRAINER_STATE_FILE, OPTIMIZER_STATE_FILE, CONFIG_FILE, WEIGHTS_FILE] {
-        let path = dir.join(file);
-        match std::fs::symlink_metadata(&path) {
-            Ok(md) => {
-                if md.file_type().is_symlink() || !md.is_file() {
-                    return Err(unsafe_file(&path));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::Io(format!(
-                    "--resume: missing {file} in {} (use --init-adapter {} for fresh AdamW)",
-                    dir.display(),
-                    dir.display()
-                )));
-            }
-            Err(e) => return Err(io_err(&path, e)),
-        }
+        check_required_file(dir, file)?;
     }
     Ok(())
+}
+
+pub(super) fn check_required_file(dir: &Path, file: &str) -> Result<()> {
+    let path = dir.join(file);
+    match std::fs::symlink_metadata(&path) {
+        Ok(md) if !md.file_type().is_symlink() && md.is_file() => Ok(()),
+        Ok(_) => Err(unsafe_file(&path)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::Io(format!(
+            "--resume: missing {file} in {} (use --init-adapter {} for fresh AdamW)",
+            dir.display(), dir.display(),
+        ))),
+        Err(e) => Err(io_err(&path, e)),
+    }
 }
 
 /// Ensure an output directory exists and is a real directory (never following a symlinked target).
@@ -126,7 +124,7 @@ pub(super) fn ensure_safe_target_file(path: &Path) -> Result<()> {
 
 /// Open an existing regular file with `symlink_metadata` pre-check + `O_NOFOLLOW` + `fstat` re-check.
 /// Refuses symlinks, FIFOs, sockets, devices, and directories without blocking.
-pub(super) fn open_safe_regular_file(path: &Path) -> Result<File> {
+pub(crate) fn open_safe_regular_file(path: &Path) -> Result<File> {
     let md = std::fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;
     if md.file_type().is_symlink() || !md.is_file() {
         return Err(unsafe_file(path));
@@ -147,7 +145,7 @@ pub(super) fn open_safe_regular_file(path: &Path) -> Result<File> {
 }
 
 /// Read a regular file with `O_NOFOLLOW` and a hard `max_bytes` cap (`MAX_JSON_BYTES` = 16 MiB).
-pub(super) fn read_capped_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_capped_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     let file = open_safe_regular_file(path)?;
     let len = file.metadata().map_err(|e| io_err(path, e))?.len();
     if len > max_bytes as u64 {

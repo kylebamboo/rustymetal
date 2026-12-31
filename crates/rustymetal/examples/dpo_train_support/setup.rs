@@ -7,7 +7,7 @@ use rustymetal::lora::train_probe::headers::TrainHeaderTopology;
 use rustymetal::lora::train_probe::run_detached_fresh_plan_preflight;
 use rustymetal::lora::{
     DpoMemoryMode, EmaMemoryFootprint, Ia3Config, LoraAdapter, LoraConfig, ScheduleTrainShape,
-    estimate_ema_footprint_from_headers_with_plan, estimate_memory_for_schedule_with_ema,
+    estimate_ema_footprint_from_headers_with_plan, estimate_memory_for_schedule_with_optimizer,
     parse_layers_spec,
 };
 use rustymetal::nn::{ERR_SAC_UNSUPPORTED_MODEL, LlamaModel, TrainingCheckpointSchedule};
@@ -25,6 +25,7 @@ pub(super) fn phase_b_need_with_ema(
     batch: usize,
     needs_online_ref: bool,
     ema_footprint: Option<EmaMemoryFootprint>,
+    riemannion: Option<rustymetal::lora::RiemannionMemory>,
 ) -> Result<rustymetal::preflight::Need> {
     let seq_bwd = requires_sequential_backward_for_active(model, schedule.is_active());
     let dpo = if seq_bwd {
@@ -37,12 +38,13 @@ pub(super) fn phase_b_need_with_ema(
     } else {
         DpoMemoryMode::Joint { chosen_seq_len, rejected_seq_len }
     };
-    let mem_est = estimate_memory_for_schedule_with_ema(
+    let mem_est = estimate_memory_for_schedule_with_optimizer(
         model,
         cfg,
         schedule,
         ScheduleTrainShape { seq_len: chosen_seq_len.max(rejected_seq_len), batch, dpo },
         ema_footprint,
+        riemannion,
     )?;
     Ok(mem_est.to_preflight_need())
 }

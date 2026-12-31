@@ -22,6 +22,7 @@ pub(in super::super) struct Args {
     pub(in super::super) warmup_opt: Option<usize>,
     pub(in super::super) min_lr_opt: Option<f32>,
     pub(in super::super) loraplus_opt: Option<f32>,
+    pub(in super::super) optimizer: super::super::optimizer::Selection,
     pub(in super::super) batch_opt: Option<usize>,
     pub(in super::super) accum_opt: Option<usize>,
     pub(in super::super) resume: Option<String>,

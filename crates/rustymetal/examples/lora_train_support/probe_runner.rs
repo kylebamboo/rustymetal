@@ -4,7 +4,7 @@ use rustymetal::lora::checkpoint::model_arch_fingerprint;
 use rustymetal::lora::telemetry::AutoProbeEvent;
 use rustymetal::lora::{
     DpoMemoryMode, EmaMemoryFootprint, LoraConfig, LoraMemoryEstimate, LoraTrainer,
-    ScheduleTrainShape, estimate_memory_for_schedule_with_ema,
+    ScheduleTrainShape, estimate_memory_for_schedule_with_optimizer,
 };
 use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
 use rustymetal::lora::train_probe::headers::hash_model_header_and_samples_sha256;
@@ -18,9 +18,11 @@ use rustymetal::tokenizer::Tokenizer;
 use rustymetal::Result;
 use std::path::Path;
 
-fn need_from_est(est: &LoraMemoryEstimate) -> (Need, u64) {
+fn need_from_est(est: &LoraMemoryEstimate, riemannion: Option<rustymetal::lora::RiemannionMemory>) -> (Need, u64) {
     let need = est.to_preflight_need();
-    let transient = need.activation_bytes;
+    let transient = need.activation_bytes
+        .saturating_add(est.optim_staging_and_workspace_bytes)
+        .saturating_add(riemannion.map_or(0, rustymetal::lora::RiemannionMemory::workspace_padding_bytes));
     (need, transient)
 }
 
@@ -77,6 +79,7 @@ pub(super) fn run_lora_autotune(
     if let Some(basis) = model.adapter.as_ref().and_then(|ad| ad.nb_basis_sha256()) {
         adapter_flags.push_str(&format!(";nb_lora_basis_sha256={basis}"));
     }
+    let riemannion = rustymetal::lora::RiemannionMemory::for_optimizer(trainer.optimizer())?;
     let key_inputs_base = TrainProfileKeyInputs {
         rustymetal_git_sha: id.rustymetal_git_sha,
         trainer: "lora-train".into(),
@@ -101,8 +104,9 @@ pub(super) fn run_lora_autotune(
         pinned_batch,
         accum,
         ema_footprint,
+        riemannion,
     };
-    let opt_state = trainer.opt().state();
+    let opt_state = trainer.optimizer().state();
     let req = TrainAutotuneRequest {
         cmd: "lora-train",
         recalibrate: plan_cli.recalibrate,
@@ -121,7 +125,7 @@ pub(super) fn run_lora_autotune(
         |_b| true,
         |m, b, width, mask| {
             let sched = TrainingCheckpointSchedule::Mask(mask.to_vec());
-            let est = estimate_memory_for_schedule_with_ema(
+            let est = estimate_memory_for_schedule_with_optimizer(
                 m,
                 active_cfg,
                 &sched,
@@ -131,12 +135,13 @@ pub(super) fn run_lora_autotune(
                     dpo: DpoMemoryMode::None,
                 },
                 ema_footprint,
+                riemannion,
             )?;
-            Ok(need_from_est(&est))
+            Ok(need_from_est(&est, riemannion))
         },
         |m, b, mask| {
             let sched = TrainingCheckpointSchedule::Mask(mask.to_vec());
-            let est = estimate_memory_for_schedule_with_ema(
+            let est = estimate_memory_for_schedule_with_optimizer(
                 m,
                 active_cfg,
                 &sched,
@@ -146,8 +151,9 @@ pub(super) fn run_lora_autotune(
                     dpo: DpoMemoryMode::None,
                 },
                 ema_footprint,
+                riemannion,
             )?;
-            let (need, _) = need_from_est(&est);
+            let (need, _) = need_from_est(&est, riemannion);
             Ok(assess(&need, facts).level)
         },
         |m, b, width, _budget| {

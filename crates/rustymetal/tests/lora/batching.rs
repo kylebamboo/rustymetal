@@ -349,7 +349,7 @@ fn failed_steps_leave_no_trace() {
         for s in 0..3 {
             if fail {
                 let p0: Vec<Vec<u32>> = m.adapter.as_ref().unwrap().params().iter().map(bits).collect();
-                let steps = tr.opt.steps();
+                let steps = tr.optimizer().steps();
                 assert!(tr.step_accum(&mut m, &[good[0].clone(), bad.clone()]).is_err());
                 assert_eq!(tr.pending(), (0, 0));
                 assert!(tr.step_batch(&mut m, &bad).is_err());
@@ -357,7 +357,7 @@ fn failed_steps_leave_no_trace() {
                 assert!(tr.accumulate(&m, &bad).is_err());
                 assert_eq!(tr.pending(), (1, good[0].targets()), "a failed micro-batch was added");
                 tr.discard();
-                assert_eq!(tr.opt.steps(), steps);
+                assert_eq!(tr.optimizer().steps(), steps);
                 assert_eq!(m.adapter.as_ref().unwrap().params().iter().map(bits).collect::<Vec<_>>(), p0);
             }
             let st = if s == 1 { tr.step_batch(&mut m, &good[1]) } else { tr.step_accum(&mut m, &good) }.unwrap();

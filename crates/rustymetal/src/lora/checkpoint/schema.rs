@@ -1,6 +1,7 @@
 //! Strict RFC 8259 `trainer_state.json` schema, deterministic checkpoint IDs, dataset hashing,
 //! and model architecture fingerprinting (`docs/FP_CONTRACT_LORA_RESUME.md`).
 
+use super::riemannion_schema::{RiemannionState, parse_bits_vec};
 use super::ema_schema::EmaCheckpointState;
 use super::preference_objective::PREFERENCE_OBJECTIVE;
 use super::PreferenceObjective;
@@ -132,7 +133,8 @@ pub struct TrainerState {
     pub ema: Option<EmaCheckpointState>,
     pub preference_objective: Option<PreferenceObjective>,
     pub nb_lora: Option<NbCheckpointState>,
-    pub adamw: AdamWState,
+    pub adamw: Option<AdamWState>,
+    pub riemannion: Option<RiemannionState>,
     pub params: Vec<ParamManifestEntry>,
 }
 

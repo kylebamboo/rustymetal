@@ -325,7 +325,7 @@ fn stage0_trace_preserves_exact_replay_and_plan_keys() {
             .map(bits)
             .collect::<Vec<_>>();
         let adam = trainer
-            .opt()
+            .adamw().unwrap()
             .state()
             .into_iter()
             .map(bits)

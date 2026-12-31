@@ -23,7 +23,7 @@ pub use trace::{
     KernelTraceFile, KernelTraceGuard, KernelTraceHeader, KernelTraceWriter, StepKernelTrace,
 };
 
-use crate::lora::checkpoint::peek_trainer_state_metadata;
+use crate::lora::checkpoint::peek_trainer_step_window;
 use crate::{Error, Result};
 use std::fs::File;
 use std::io::Write;
@@ -194,8 +194,7 @@ impl TelemetryCliConfig {
             return Ok(());
         }
         let (start_step, total_steps) = if let Some(rdir) = resume {
-            let state = peek_trainer_state_metadata(rdir)?;
-            (state.completed_steps as usize, state.lr_schedule.total_steps)
+            peek_trainer_step_window(rdir)?
         } else {
             (0usize, steps_opt.unwrap_or(60))
         };

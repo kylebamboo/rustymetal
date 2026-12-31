@@ -107,7 +107,7 @@ fn write_synth_resume_state(dir: &Path, completed_steps: u32, total_steps: usize
         train_plan: None,
         nb_lora: None,
         ema: None,
-        adamw: AdamWState {
+        adamw: Some(AdamWState {
             b1_bits: 0.9_f32.to_bits(),
             b2_bits: 0.999_f32.to_bits(),
             eps_bits: 1e-8_f32.to_bits(),
@@ -115,7 +115,8 @@ fn write_synth_resume_state(dir: &Path, completed_steps: u32, total_steps: usize
             loraplus_lr_ratio_bits: 1.0_f32.to_bits(),
             lr_mults_bits: vec![1.0_f32.to_bits()],
             wd_mults_bits: vec![1.0_f32.to_bits()],
-        },
+        }),
+        riemannion: None,
         params: vec![ParamManifestEntry {
             name: "base_model.model.layers.0.self_attn.q_proj.lora_A.weight".into(),
             shape: vec![2, 4],
