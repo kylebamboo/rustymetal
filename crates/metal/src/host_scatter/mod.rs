@@ -9,6 +9,8 @@
 use crate::{Error, Result};
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::thread::ThreadId;
 
 #[cfg(target_os = "macos")]
 mod darwin_nocache;
@@ -54,6 +56,9 @@ pub const DEFAULT_WAVE_SLOTS: usize = 256;
 /// Maximum vectors per Darwin `preadv` coalesced span (`<= Darwin IOV_MAX = 1024`).
 pub const MAX_SPAN_IOVS: usize = 32;
 
+/// Maximum entries dequeued per `GetQueuedCompletionStatusEx` call.
+#[allow(dead_code)]
+pub(crate) const IOCP_BATCH_CAPACITY: usize = 64;
 /// Bounded IOCP cleanup drain wait timeout (`5 s` per poll; never `INFINITE`).
 #[allow(dead_code)]
 pub(crate) const DRAIN_WAIT_MS: u32 = 5_000;
@@ -479,6 +484,101 @@ impl BoundedDrainTracker {
             }
         }
     }
+}
+
+/// Non-reentrant exclusive execution gate shared across scatter backends.
+///
+/// Serializes concurrent threads cleanly while rejecting same-thread reentrant calls (for example
+/// nested `read_scatter` inside an `on_slot` callback) immediately with `ErrorKind::ResourceBusy`
+/// instead of deadlocking.
+pub(crate) struct WaveGate {
+    owner: Mutex<Option<ThreadId>>,
+    cv: Condvar,
+}
+
+impl WaveGate {
+    pub(crate) const fn new() -> Self {
+        Self { owner: Mutex::new(None), cv: Condvar::new() }
+    }
+
+    pub(crate) fn acquire(&self) -> io::Result<WaveGateGuard<'_>> {
+        let me = std::thread::current().id();
+        let mut owner = self.owner.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(holder) = *owner {
+            if holder == me {
+                return Err(io::Error::new(
+                    ErrorKind::ResourceBusy,
+                    "reentrant scatter read inside on_slot callback is not permitted",
+                ));
+            }
+            owner = self.cv.wait(owner).unwrap_or_else(PoisonError::into_inner);
+        }
+        *owner = Some(me);
+        Ok(WaveGateGuard { gate: self })
+    }
+}
+
+pub(crate) struct WaveGateGuard<'a> {
+    gate: &'a WaveGate,
+}
+
+impl Drop for WaveGateGuard<'_> {
+    fn drop(&mut self) {
+        let mut owner = self.gate.owner.lock().unwrap_or_else(PoisonError::into_inner);
+        *owner = None;
+        self.gate.cv.notify_one();
+    }
+}
+
+/// Production IOCP wave-reap decision loop shared by `windows_iocp::execute_iocp_wave` and
+/// cross-OS regression tests.
+///
+/// - Accounts every removed packet in `0..n` via [`IocpBatchAccountant::process_batch`].
+/// - On over-count (`n > entries.len()` or `removed > pending_iocp`), immediately poisons and
+///   leaks resources without trusting subsequent drain counts.
+/// - When a batch records an error and packets remain pending, preserves the first error and
+///   switches immediately to bounded cancellation/drain (never re-entering `INFINITE` wait).
+#[cfg(any(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"), test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drive_iocp_reap_loop<C, E>(
+    ctx: &mut C,
+    pending_iocp: usize,
+    entries: &mut [E],
+    mut wait_infinite: impl FnMut(&mut C, &mut [E]) -> io::Result<usize>,
+    mut handle_entry: impl FnMut(&mut C, &E) -> io::Result<()>,
+    mut set_pending: impl FnMut(&mut C, usize),
+    mut cancel_and_bounded_drain_or_leak: impl FnMut(&mut C) -> bool,
+    mut poison_and_leak_immediately: impl FnMut(&mut C),
+) -> io::Result<()> {
+    let mut accountant = IocpBatchAccountant::new(pending_iocp);
+    while accountant.pending_iocp > 0 {
+        let n = match wait_infinite(ctx, entries) {
+            Ok(n) => n,
+            Err(err) => {
+                set_pending(ctx, accountant.pending_iocp);
+                let _ = cancel_and_bounded_drain_or_leak(ctx);
+                return Err(err);
+            }
+        };
+        if n > entries.len() {
+            set_pending(ctx, accountant.pending_iocp);
+            poison_and_leak_immediately(ctx);
+            return Err(io::Error::other("IOCP removed count exceeded entries buffer"));
+        }
+        let batch_ok = accountant.process_batch(&entries[..n], |entry| handle_entry(ctx, entry));
+        set_pending(ctx, accountant.pending_iocp);
+        if !batch_ok {
+            poison_and_leak_immediately(ctx);
+            return Err(io::Error::other("IOCP protocol corruption: removed > pending_iocp"));
+        }
+        if let Some(err) = accountant.first_err.take() {
+            if accountant.pending_iocp > 0 {
+                let _ = cancel_and_bounded_drain_or_leak(ctx);
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 /// Live probe indicating whether Linux `io_uring_setup` is usable in the current environment.

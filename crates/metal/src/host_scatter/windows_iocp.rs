@@ -8,8 +8,9 @@
 
 use super::{
     AlignedBounceSlab, AlignedDiskRead, BOUNCE_SLOT_STRIDE, BoundedDrainTracker, DEFAULT_WAVE_SLOTS,
-    DIRECT_ALIGN, DRAIN_WAIT_MS, DrainStepDecision, IocpBatchAccountant, ScatterBackendKind,
-    ScatterReadBackend, drain_or_leak_resources, nofollow_refusal, validate_aligned_reads,
+    DIRECT_ALIGN, DRAIN_WAIT_MS, DrainStepDecision, IOCP_BATCH_CAPACITY, ScatterBackendKind,
+    ScatterReadBackend, WaveGate, drain_or_leak_resources, drive_iocp_reap_loop, nofollow_refusal,
+    validate_aligned_reads,
 };
 use crate::win32_abi::{
     ByHandleFileInformation, ERROR_INVALID_PARAMETER, FILE_ATTRIBUTE_DIRECTORY,
@@ -188,21 +189,35 @@ struct IocpState {
     slabs: Vec<AlignedBounceSlab>,
     pending_iocp: usize,
     poisoned: bool,
-    kind: ScatterBackendKind,
 }
 
 impl IocpState {
+    fn poison_and_leak_immediately(&mut self) {
+        self.poisoned = true;
+        let _ = drain_or_leak_resources(
+            &mut self.pending_iocp,
+            &mut self.poisoned,
+            &mut self.slabs,
+            &mut self.res,
+            &mut self.shards,
+            |_| {},
+            |_| false,
+        );
+    }
+
     fn cancel_and_drain_or_leak(&mut self) -> bool {
-        if self.pending_iocp == 0 {
+        if self.pending_iocp == 0 && !self.poisoned {
             return true;
         }
-        for sh in &self.shards {
-            // SAFETY: `sh.handle` is a live file handle; null overlapped cancels all thread I/O on it.
-            let _ = unsafe { CancelIoEx(sh.handle.as_raw_handle(), ptr::null()) };
+        if self.pending_iocp > 0 {
+            for sh in &self.shards {
+                // SAFETY: `sh.handle` is a live file handle; null overlapped cancels all thread I/O on it.
+                let _ = unsafe { CancelIoEx(sh.handle.as_raw_handle(), ptr::null()) };
+            }
         }
         let iocp_raw = self.res.as_ref().map_or(ptr::null_mut(), |r| r.iocp.as_raw_handle());
         let mut tracker = BoundedDrainTracker::default();
-        let mut entries = [OverlappedEntry::default(); 64];
+        let mut entries = [OverlappedEntry::default(); IOCP_BATCH_CAPACITY];
 
         drain_or_leak_resources(
             &mut self.pending_iocp,
@@ -217,7 +232,7 @@ impl IocpState {
                 }
                 while *pending > 0 {
                     let mut removed: u32 = 0;
-                    // SAFETY: `iocp_raw` is valid; `entries` has capacity 64; finite `DRAIN_WAIT_MS`.
+                    // SAFETY: `iocp_raw` is valid; `entries` has `IOCP_BATCH_CAPACITY` capacity; finite `DRAIN_WAIT_MS`.
                     let ok = unsafe {
                         GetQueuedCompletionStatusEx(
                             iocp_raw,
@@ -244,7 +259,7 @@ impl IocpState {
 
 impl Drop for IocpState {
     fn drop(&mut self) {
-        if self.pending_iocp > 0 {
+        if self.pending_iocp > 0 || self.poisoned {
             let _ = self.cancel_and_drain_or_leak();
         }
     }
@@ -252,7 +267,9 @@ impl Drop for IocpState {
 
 /// Windows IOCP scatter backend (`WinIocpUnbuffered` or `WinIocpBuffered`).
 pub struct WindowsIocpScatter {
+    kind: ScatterBackendKind,
     shard_lens: Vec<u64>,
+    wave_gate: WaveGate,
     state: Mutex<IocpState>,
 }
 
@@ -297,14 +314,15 @@ impl WindowsIocpScatter {
         let slab = AlignedBounceSlab::new(DEFAULT_WAVE_SLOTS * BOUNCE_SLOT_STRIDE)?;
         let overlapped_pool = vec![Overlapped::default(); DEFAULT_WAVE_SLOTS].into_boxed_slice();
         Ok(Self {
+            kind,
             shard_lens,
+            wave_gate: WaveGate::new(),
             state: Mutex::new(IocpState {
                 res: Some(IocpResources { iocp, overlapped_pool }),
                 shards,
                 slabs: vec![slab],
                 pending_iocp: 0,
                 poisoned: false,
-                kind,
             }),
         })
     }
@@ -312,7 +330,7 @@ impl WindowsIocpScatter {
 
 impl ScatterReadBackend for WindowsIocpScatter {
     fn kind(&self) -> ScatterBackendKind {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).kind
+        self.kind
     }
 
     fn shard_count(&self) -> usize {
@@ -329,15 +347,16 @@ impl ScatterReadBackend for WindowsIocpScatter {
         on_slot: &mut dyn FnMut(usize, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         let expected = validate_aligned_reads(reads, &self.shard_lens, BOUNCE_SLOT_STRIDE)?;
-        if reads.is_empty() {
-            return Ok(());
-        }
+        let _gate = self.wave_gate.acquire()?;
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if st.poisoned {
+        if st.poisoned || st.pending_iocp > 0 {
             return Err(io::Error::new(
                 ErrorKind::BrokenPipe,
-                "IOCP scatter backend is poisoned after unconfirmed cleanup drain",
+                "IOCP scatter backend is poisoned or has unresolved pending operations",
             ));
+        }
+        if reads.is_empty() {
+            return Ok(());
         }
 
         for wave_start in (0..reads.len()).step_by(DEFAULT_WAVE_SLOTS) {
@@ -365,24 +384,40 @@ impl ScatterReadBackend for WindowsIocpScatter {
     }
 }
 
+struct IocpWaveGuard<'a> {
+    st: &'a mut IocpState,
+    active: bool,
+}
+
+impl Drop for IocpWaveGuard<'_> {
+    fn drop(&mut self) {
+        if self.active && (self.st.pending_iocp > 0 || self.st.poisoned) {
+            let _ = self.st.cancel_and_drain_or_leak();
+        }
+    }
+}
+
 fn execute_iocp_wave(
     st: &mut IocpState,
     reads: &[AlignedDiskRead],
     expected: &[usize],
 ) -> io::Result<()> {
+    let mut guard = IocpWaveGuard { st, active: true };
     let mut progress = vec![0usize; reads.len()];
     let mut active_slots: Vec<usize> = (0..reads.len()).collect();
 
     while !active_slots.is_empty() {
         let to_issue = core::mem::take(&mut active_slots);
         let mut first_err: Option<io::Error> = None;
-        let base_ptr = st
+        let base_ptr = guard
+            .st
             .slabs
             .first()
             .ok_or_else(|| io::Error::new(ErrorKind::BrokenPipe, "missing bounce slab"))?
             .as_mut_ptr();
 
         for &slot in &to_issue {
+            let st = &mut *guard.st;
             let r = reads[slot];
             let done = progress[slot];
             let rem_valid = expected[slot] - done;
@@ -408,15 +443,15 @@ fn execute_iocp_wave(
                 offset_high: (off >> 32) as u32,
                 ..Overlapped::default()
             };
-            let mut sync_read: u32 = 0;
             // SAFETY: `base_ptr + slot * BOUNCE_SLOT_STRIDE + done` is valid for `req_len`
-            // writable bytes and `ov` lives inside the fixed `Box<[Overlapped]>`.
+            // writable bytes, `lpNumberOfBytesRead` is NULL per Win32 overlapped `ReadFile`
+            // contract, and `ov` lives inside the fixed `Box<[Overlapped]>`.
             let ok = unsafe {
                 ReadFile(
                     sh.handle.as_raw_handle(),
                     base_ptr.add(slot * BOUNCE_SLOT_STRIDE + done).cast::<c_void>(),
                     req_len as u32,
-                    &raw mut sync_read,
+                    ptr::null_mut(),
                     &raw mut *ov,
                 )
             };
@@ -425,13 +460,14 @@ fn execute_iocp_wave(
             match classify_readfile_result(ok, last_err, sh.skip_on_success) {
                 ReadFileOutcome::Pending => st.pending_iocp += 1,
                 ReadFileOutcome::SyncComplete => {
+                    let sync_read = ov.internal_high;
                     if sync_read == 0 {
                         first_err.get_or_insert_with(|| {
                             io::Error::new(ErrorKind::UnexpectedEof, "premature sync EOF in ReadFile")
                         });
                         break;
                     }
-                    let got = (sync_read as usize).min(rem_valid);
+                    let got = sync_read.min(rem_valid);
                     progress[slot] += got;
                     if progress[slot] < expected[slot] {
                         active_slots.push(slot);
@@ -453,47 +489,44 @@ fn execute_iocp_wave(
         }
 
         if let Some(err) = first_err {
-            let _ = st.cancel_and_drain_or_leak();
+            let _ = guard.st.cancel_and_drain_or_leak();
             return Err(err);
         }
 
-        let mut entries = [OverlappedEntry::default(); 64];
-        let mut accountant = IocpBatchAccountant::new(st.pending_iocp);
-        let pool_base = st
+        let mut entries = [OverlappedEntry::default(); IOCP_BATCH_CAPACITY];
+        let pool_base = guard
+            .st
             .res
             .as_ref()
             .map_or(0usize, |r| r.overlapped_pool.as_ptr() as usize);
-        let iocp_raw = st
+        let iocp_raw = guard
+            .st
             .res
             .as_ref()
             .map_or(ptr::null_mut(), |r| r.iocp.as_raw_handle());
-
-        while accountant.pending_iocp > 0 {
-            let mut removed: u32 = 0;
-            // SAFETY: `iocp_raw` is valid; `entries` holds 64 `OVERLAPPED_ENTRY` records.
-            let ok = unsafe {
-                GetQueuedCompletionStatusEx(
-                    iocp_raw,
-                    entries.as_mut_ptr(),
-                    entries.len() as u32,
-                    &raw mut removed,
-                    INFINITE,
-                    0,
-                )
-            };
-            if ok == 0 {
-                let err = io::Error::last_os_error();
-                st.pending_iocp = accountant.pending_iocp;
-                let _ = st.cancel_and_drain_or_leak();
-                return Err(err);
-            }
-            let n = removed as usize;
-            if n > entries.len() {
-                st.pending_iocp = accountant.pending_iocp;
-                let _ = st.cancel_and_drain_or_leak();
-                return Err(io::Error::other("IOCP removed count exceeded entries buffer"));
-            }
-            let batch_ok = accountant.process_batch(&entries[..n], |entry| {
+        let pending_start = guard.st.pending_iocp;
+        let mut ctx = (&mut *guard.st, &mut progress, &mut active_slots);
+        drive_iocp_reap_loop(
+            &mut ctx,
+            pending_start,
+            &mut entries,
+            |_ctx, buf| {
+                let mut removed: u32 = 0;
+                // SAFETY: `iocp_raw` is valid; `buf` holds `IOCP_BATCH_CAPACITY` records.
+                let ok = unsafe {
+                    GetQueuedCompletionStatusEx(
+                        iocp_raw,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        &raw mut removed,
+                        INFINITE,
+                        0,
+                    )
+                };
+                if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(removed as usize) }
+            },
+            |ctx, entry| {
+                let (st, progress, active_slots) = ctx;
                 let ov_addr = entry.lp_overlapped as usize;
                 let stride = size_of::<Overlapped>();
                 if ov_addr < pool_base || !(ov_addr - pool_base).is_multiple_of(stride) {
@@ -535,16 +568,12 @@ fn execute_iocp_wave(
                     active_slots.push(slot);
                 }
                 Ok(())
-            });
-            st.pending_iocp = accountant.pending_iocp;
-            if !batch_ok {
-                let _ = st.cancel_and_drain_or_leak();
-                return Err(io::Error::other("IOCP protocol corruption: removed > pending_iocp"));
-            }
-        }
-        if let Some(err) = accountant.first_err {
-            return Err(err);
-        }
+            },
+            |ctx, p| ctx.0.pending_iocp = p,
+            |ctx| ctx.0.cancel_and_drain_or_leak(),
+            |ctx| ctx.0.poison_and_leak_immediately(),
+        )?;
     }
+    guard.active = false;
     Ok(())
 }

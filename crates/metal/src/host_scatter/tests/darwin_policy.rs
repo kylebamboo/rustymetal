@@ -7,7 +7,7 @@ use super::super::darwin_nocache::{
 use super::super::pread_pool::{PreadShard, PreadWorkerPool};
 use super::super::{AlignedDiskRead, ScatterBackendKind, ScatterReadBackend};
 use crate::fs_ops::{self, FileId, NOFOLLOW_REFUSAL_MSG};
-use crate::posix_consts::{ERRNO_EINVAL, ERRNO_ENOTSUP};
+use crate::posix_consts::{ERRNO_EINVAL, ERRNO_ENOTSUP, ERRNO_EPERM};
 use crate::tmp_path::TmpPath;
 use std::fs::File;
 use std::io::{self, ErrorKind};
@@ -37,6 +37,7 @@ struct RecordingOps {
     fail_reopen_idx: Option<usize>,
     fail_file_id_on_reopen: Option<usize>,
     fail_pool_start_at_worker: Option<usize>,
+    fail_worker_init_at: Option<(usize, i32)>,
     on_before_reopen: Option<Box<dyn FnMut(usize)>>,
     pool_starts: usize,
     partial_alive_counter: Option<Arc<AtomicUsize>>,
@@ -56,6 +57,7 @@ impl RecordingOps {
             fail_reopen_idx: None,
             fail_file_id_on_reopen: None,
             fail_pool_start_at_worker: None,
+            fail_worker_init_at: None,
             on_before_reopen: None,
             pool_starts: 0,
             partial_alive_counter: None,
@@ -148,6 +150,34 @@ impl DarwinOpenOps for RecordingOps {
                     s.fetch_sub(1, Ordering::AcqRel);
                 })
             });
+            return res.map(|p| Box::new(p) as Box<dyn ScatterReadBackend>);
+        }
+        if let Some((fail_worker_id, errno)) = self.fail_worker_init_at {
+            let started = Arc::new(AtomicUsize::new(0));
+            let started_c = Arc::clone(&started);
+            self.partial_alive_counter = Some(started);
+            let res = PreadWorkerPool::build_with_hooks(
+                shards,
+                kind,
+                4,
+                true,
+                move |id, task| {
+                    let s = Arc::clone(&started_c);
+                    std::thread::Builder::new().name(format!("rmx-qos-err-{id}")).spawn(move || {
+                        s.fetch_add(1, Ordering::AcqRel);
+                        task();
+                        s.fetch_sub(1, Ordering::AcqRel);
+                    })
+                },
+                move |id| {
+                    if id == fail_worker_id {
+                        Err(io::Error::from_raw_os_error(errno))
+                    } else {
+                        Ok(())
+                    }
+                },
+                None,
+            );
             return res.map(|p| Box::new(p) as Box<dyn ScatterReadBackend>);
         }
         let pool = PreadWorkerPool::from_darwin_shards(shards, kind)?;
@@ -428,4 +458,19 @@ fn darwin_open_policy_distinguishes_non_control_failures() {
     assert_eq!(ops.pool_starts, 1);
     let alive = ops.partial_alive_counter.expect("counter installed");
     assert_eq!(alive.load(Ordering::Acquire), 0, "started helpers must be joined on partial startup failure");
+
+    // 5. Second-worker QoS/init failure after spawning returns Io with original errno, joins all
+    // workers cleanly (`alive == 0`), and publishes no backend or reads.
+    let mut ops = RecordingOps::new();
+    ops.fail_worker_init_at = Some((1, ERRNO_EPERM));
+    let err = open_darwin_scatter_backend_with(&paths, DarwinCachePolicy::Preferred, &mut ops)
+        .err()
+        .unwrap();
+    let DarwinScatterOpenError::Io(io_err) = err else {
+        panic!("expected DarwinScatterOpenError::Io on worker init failure, got {err:?}");
+    };
+    assert_eq!(io_err.raw_os_error(), Some(ERRNO_EPERM));
+    assert_eq!(ops.pool_starts, 1);
+    let alive = ops.partial_alive_counter.expect("counter installed");
+    assert_eq!(alive.load(Ordering::Acquire), 0, "all spawned workers must be joined on init error");
 }

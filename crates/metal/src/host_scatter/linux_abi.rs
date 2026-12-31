@@ -31,7 +31,8 @@ pub(crate) const IORING_REGISTER_FILES: u32 = 2;
 pub(crate) const IORING_UNREGISTER_FILES: u32 = 3;
 pub(crate) const IORING_REGISTER_SYNC_CANCEL: u32 = 24;
 
-pub(crate) const IORING_ASYNC_CANCEL_ANY: u32 = 1 << 1;
+pub(crate) const IORING_ASYNC_CANCEL_ALL: u32 = 1 << 0;
+pub(crate) const IORING_ASYNC_CANCEL_ANY: u32 = 1 << 2;
 pub(crate) const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
 pub(crate) const IOSQE_FIXED_FILE: u8 = 1 << 0;
 
@@ -45,6 +46,7 @@ pub(crate) const MAP_POPULATE: c_int = 0x08000;
 pub(crate) const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 
 pub(crate) const MAX_DRAIN_EINTR: usize = 64;
+pub(crate) const MAX_DRAIN_ZERO_PROGRESS: usize = 64;
 
 // Linux errno constants (explicit for cross-OS testability of pure tier-selection helpers).
 pub(crate) const LINUX_EPERM: i32 = 1;
@@ -232,7 +234,8 @@ pub(crate) struct SqSubmitTracker {
 }
 
 impl SqSubmitTracker {
-    /// Reject any new wave once the ring is poisoned or permanently retired.
+    /// Reject any new wave once the ring is poisoned, permanently retired, or still has
+    /// unresolved in-flight or unsubmitted SQEs (for example after a caught unwind).
     pub(crate) fn ensure_usable(&self) -> io::Result<()> {
         if self.poisoned {
             return Err(io::Error::new(
@@ -244,6 +247,12 @@ impl SqSubmitTracker {
             return Err(io::Error::new(
                 ErrorKind::BrokenPipe,
                 "io_uring scatter backend is retired after partial SQE submission failure",
+            ));
+        }
+        if self.inflight > 0 || self.published_unsubmitted > 0 {
+            return Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "io_uring scatter backend has unresolved in-flight or unsubmitted SQEs",
             ));
         }
         Ok(())
@@ -367,4 +376,69 @@ pub(crate) unsafe fn sys_io_uring_register(
         )
     };
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r as c_int) }
+}
+
+/// Probe whether `io_uring_setup` succeeds on this Linux kernel/container.
+#[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn probe_io_uring_available() -> bool {
+    let mut params = IoUringParams::default();
+    match sys_io_uring_setup(2, &mut params) {
+        Ok(fd) => {
+            // SAFETY: `fd` was just returned by `io_uring_setup` and is owned here.
+            let _ = unsafe { close(fd) };
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) struct LinuxShard {
+    pub file: std::fs::File,
+    pub len: u64,
+    pub direct_io: bool,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn open_linux_shard(path: &std::path::Path) -> io::Result<LinuxShard> {
+    use super::nofollow_refusal;
+    use crate::fs_ops::{self, is_nofollow_err};
+    use crate::posix_consts::{
+        ERRNO_EINVAL, ERRNO_ENOTSUP, ERRNO_EPERM, O_CLOEXEC, O_DIRECT, O_NOFOLLOW, O_NONBLOCK,
+    };
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let probe = match fs_ops::open_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if is_nofollow_err(&e) => return Err(nofollow_refusal()),
+        Err(e) => return Err(e),
+    };
+    let meta = probe.metadata()?;
+    if !meta.is_file() {
+        return Err(nofollow_refusal());
+    }
+    let len = meta.len();
+    let probe_id = fs_ops::file_id(&probe)?;
+    if crate::sys::is_tmpfs_or_ramfs(&probe).unwrap_or(false) {
+        return Ok(LinuxShard { file: probe, len, direct_io: false });
+    }
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_DIRECT)
+        .open(path)
+    {
+        Ok(direct) => {
+            let dm = direct.metadata()?;
+            if !dm.is_file() || fs_ops::file_id(&direct)? != probe_id {
+                return Err(nofollow_refusal());
+            }
+            Ok(LinuxShard { file: direct, len, direct_io: true })
+        }
+        Err(e) if is_nofollow_err(&e) => Err(nofollow_refusal()),
+        Err(e) if matches!(e.raw_os_error(), Some(ERRNO_EINVAL | ERRNO_ENOTSUP | ERRNO_EPERM)) => {
+            Ok(LinuxShard { file: probe, len, direct_io: false })
+        }
+        Err(e) => Err(e),
+    }
 }

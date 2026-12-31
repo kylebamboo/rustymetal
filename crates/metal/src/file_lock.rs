@@ -257,15 +257,20 @@ mod tests {
 
     #[test]
     fn darwin_nofile_raise_clamps_to_open_max_and_hard_limit_without_lowering() {
+        // Darwin SDK `<sys/resource.h>` defines `RLIM_INFINITY` as `((1ULL << 63) - 1)`.
+        const DARWIN_RLIM_INFINITY: u64 = (1_u64 << 63) - 1;
         // Finite hard limit below target clamps to hard limit, preserving rlim_max.
         assert_eq!(
             plan_darwin_nofile_raise(RLimit { rlim_cur: 256, rlim_max: 4096 }, DARWIN_OPEN_MAX),
             Some(RLimit { rlim_cur: 4096, rlim_max: 4096 })
         );
-        // Darwin RLIM_INFINITY (u64::MAX) clamps strictly to DARWIN_OPEN_MAX (10_240).
+        // Darwin RLIM_INFINITY clamps strictly to DARWIN_OPEN_MAX (10_240).
         assert_eq!(
-            plan_darwin_nofile_raise(RLimit { rlim_cur: 256, rlim_max: u64::MAX }, 65_536),
-            Some(RLimit { rlim_cur: DARWIN_OPEN_MAX, rlim_max: u64::MAX })
+            plan_darwin_nofile_raise(
+                RLimit { rlim_cur: 256, rlim_max: DARWIN_RLIM_INFINITY },
+                65_536
+            ),
+            Some(RLimit { rlim_cur: DARWIN_OPEN_MAX, rlim_max: DARWIN_RLIM_INFINITY })
         );
         // Target below DARWIN_OPEN_MAX and below rlim_max raises to exact target.
         assert_eq!(
@@ -274,7 +279,10 @@ mod tests {
         );
         // Pre-existing higher soft limit is never lowered.
         assert_eq!(
-            plan_darwin_nofile_raise(RLimit { rlim_cur: 16_384, rlim_max: u64::MAX }, DARWIN_OPEN_MAX),
+            plan_darwin_nofile_raise(
+                RLimit { rlim_cur: 16_384, rlim_max: DARWIN_RLIM_INFINITY },
+                DARWIN_OPEN_MAX
+            ),
             None
         );
         // Target <= current soft limit is a no-op.

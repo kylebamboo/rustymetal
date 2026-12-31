@@ -24,10 +24,13 @@ const STATE_QUARANTINED: u8 = 3;
 /// [`AlignedBounceSlab`]) that can be registered directly with `IORING_REGISTER_BUFFERS`.
 ///
 /// # Safety
-/// - `as_mut_ptr()` MUST return a non-null pointer aligned to at least [`DIRECT_ALIGN`] (`4096`),
-///   valid for `byte_len()` writable bytes for the entire lifetime of `self`.
-/// - `byte_len()` MUST be non-zero, a multiple of [`DIRECT_ALIGN`], and constant over `self`'s
-///   lifetime.
+/// - `as_mut_ptr()` MUST return the same stable, non-null pointer on every call for the entire
+///   lifetime of `self`, aligned to at least [`DIRECT_ALIGN`] (`4096`).
+/// - That pointer MUST refer to a single allocated object of `byte_len()` bytes that is valid for
+///   both reads and writes and **fully initialized** for the entire lifetime of `self` (including
+///   before any scatter read and after any partial fill).
+/// - `byte_len()` MUST be non-zero, a multiple of [`DIRECT_ALIGN`], `<= isize::MAX as usize`, and
+///   constant over `self`'s lifetime.
 /// - Exclusive ownership of the backing allocation is transferred into [`RegisteredSlabHandle::new`]:
 ///   callers MUST NOT retain side-channel pointers or aliases that read, mutate, or free the
 ///   backing memory outside [`SlabConsumerLease`] or the attached ring.
@@ -53,20 +56,30 @@ unsafe impl Send for AlignedBounceSlab {}
 unsafe impl Sync for AlignedBounceSlab {}
 
 impl AlignedBounceSlab {
-    /// Allocate a zeroed page-aligned bounce slab of `byte_len` bytes (`byte_len > 0`, multiple
-    /// of [`DIRECT_ALIGN`]).
+    /// Allocate a zero-initialized page-aligned bounce slab of `byte_len` bytes (`byte_len > 0`,
+    /// `<= isize::MAX`, multiple of [`DIRECT_ALIGN`]).
     pub fn new(byte_len: usize) -> io::Result<Self> {
-        if byte_len == 0 || !byte_len.is_multiple_of(DIRECT_ALIGN) {
+        if byte_len == 0
+            || byte_len > isize::MAX as usize
+            || !byte_len.is_multiple_of(DIRECT_ALIGN)
+        {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
-                format!("bounce slab byte_len ({byte_len}) must be a non-zero multiple of {DIRECT_ALIGN}"),
+                format!(
+                    "bounce slab byte_len ({byte_len}) must be a non-zero <= isize::MAX multiple of {DIRECT_ALIGN}"
+                ),
             ));
         }
         let os_page = crate::sys::vm_page_size().unwrap_or(DIRECT_ALIGN);
         let align = os_page.max(DIRECT_ALIGN);
-        let map_len = byte_len.checked_next_multiple_of(align).ok_or_else(|| {
-            io::Error::new(ErrorKind::InvalidInput, "bounce slab size overflow")
-        })?;
+        let map_len = byte_len
+            .checked_next_multiple_of(align)
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| {
+                io::Error::new(ErrorKind::InvalidInput, "bounce slab size overflow")
+            })?;
+        // OS anonymous mappings (`mmap(MAP_ANON/MAP_ANONYMOUS)` / `VirtualAlloc`) guarantee
+        // zero-initialized pages, satisfying `RegisteredSlab`'s initialized-memory contract.
         let ptr = crate::sys::map_anon_aligned(map_len, align).ok_or_else(|| {
             io::Error::new(ErrorKind::OutOfMemory, "failed to allocate aligned bounce slab")
         })?;
@@ -100,8 +113,9 @@ impl Drop for AlignedBounceSlab {
     }
 }
 
-// SAFETY: `AlignedBounceSlab::new` guarantees non-null `>= DIRECT_ALIGN` alignment, constant
-// non-zero `DIRECT_ALIGN`-multiple `byte_len`, and unique ownership of its anonymous mapping.
+// SAFETY: `AlignedBounceSlab::new` guarantees one stable, non-null, `>= DIRECT_ALIGN`-aligned,
+// zero-initialized anonymous mapping with constant non-zero `byte_len <= isize::MAX` and unique
+// ownership for the entire lifetime of `self`.
 unsafe impl RegisteredSlab for AlignedBounceSlab {
     fn as_mut_ptr(&self) -> *mut u8 {
         self.ptr
@@ -113,12 +127,21 @@ unsafe impl RegisteredSlab for AlignedBounceSlab {
 }
 
 struct RegisteredSlabInner {
-    slab: Box<dyn RegisteredSlab>,
+    _slab: Box<dyn RegisteredSlab>,
+    base: *mut u8,
     start: usize,
     end: usize,
     ring_attached: AtomicBool,
     access_state: AtomicU8,
 }
+
+// SAFETY: `RegisteredSlabInner` owns `_slab: Box<dyn RegisteredSlab>` (`Send + Sync`) and caches
+// its validated stable `base` pointer once; all reads/writes through `base` are serialized by the
+// atomic `access_state` machine (`Idle` / `DmaInFlight` / `ConsumerActive` / `Quarantined`).
+unsafe impl Send for RegisteredSlabInner {}
+// SAFETY: shared references only coordinate through atomic state transitions and expose `&[u8]`
+// strictly while `ConsumerActive` excludes concurrent DMA.
+unsafe impl Sync for RegisteredSlabInner {}
 
 /// Exclusive lease controller around a [`RegisteredSlab`] enforcing single-ring attachment,
 /// mutual exclusion between kernel DMA and CPU/GPU consumers, and permanent quarantine on
@@ -129,19 +152,21 @@ pub struct RegisteredSlabHandle {
 }
 
 impl RegisteredSlabHandle {
-    /// Take exclusive ownership of `slab` after validating alignment, non-zero length, and bounds.
+    /// Take exclusive ownership of `slab` after validating alignment, non-zero length,
+    /// `len <= isize::MAX`, and address bounds.
     pub fn new(slab: Box<dyn RegisteredSlab>) -> io::Result<Self> {
         let ptr = slab.as_mut_ptr();
         let len = slab.byte_len();
         let start = ptr as usize;
         if ptr.is_null()
             || len == 0
+            || len > isize::MAX as usize
             || !start.is_multiple_of(DIRECT_ALIGN)
             || !len.is_multiple_of(DIRECT_ALIGN)
         {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
-                "registered slab must be non-null, non-empty, and 4096-byte aligned",
+                "registered slab must be non-null, non-empty, <= isize::MAX, and 4096-byte aligned",
             ));
         }
         let end = start.checked_add(len).ok_or_else(|| {
@@ -149,7 +174,8 @@ impl RegisteredSlabHandle {
         })?;
         Ok(Self {
             inner: Arc::new(RegisteredSlabInner {
-                slab,
+                _slab: slab,
+                base: ptr,
                 start,
                 end,
                 ring_attached: AtomicBool::new(false),
@@ -159,7 +185,7 @@ impl RegisteredSlabHandle {
     }
 
     pub fn as_mut_ptr(&self) -> *mut u8 {
-        self.inner.slab.as_mut_ptr()
+        self.inner.base
     }
 
     pub fn byte_len(&self) -> usize {
@@ -238,7 +264,7 @@ pub struct SlabConsumerLease {
 
 impl SlabConsumerLease {
     pub fn as_ptr(&self) -> *const u8 {
-        self.inner.slab.as_mut_ptr().cast_const()
+        self.inner.base.cast_const()
     }
 
     pub fn byte_len(&self) -> usize {
@@ -246,8 +272,9 @@ impl SlabConsumerLease {
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `SlabConsumerLease` was acquired from `Idle -> ConsumerActive`, excluding any
-        // concurrent DMA wave on this slab, and `self.inner` keeps the backing allocation alive.
+        // SAFETY: `RegisteredSlab` guarantees a single stable, readable, fully initialized
+        // allocation of `byte_len <= isize::MAX` bytes for the lifetime of `self.inner`;
+        // `SlabConsumerLease` was acquired via `Idle -> ConsumerActive`, excluding concurrent DMA.
         unsafe { core::slice::from_raw_parts(self.as_ptr(), self.byte_len()) }
     }
 }
@@ -485,11 +512,11 @@ fn detach_slab_slice(slabs: &[RegisteredSlabHandle]) {
 
 /// Fail-safe DMA/IOCP cleanup helper mirroring `cuda/slot.rs::drain_or_leak`.
 ///
-/// If `*inflight == 0`, returns `true` immediately. Otherwise runs `try_drain(inflight)`; if
-/// drain confirms `*inflight == 0`, returns `true`. If drain cannot be confirmed, marks
-/// `*poisoned = true`, runs `on_quarantine(slabs)`, and intentionally leaks `slabs`, `ring`,
-/// and `handles` via `core::mem::forget` so live kernel DMA/IOCP buffers are never unmapped or
-/// double-freed.
+/// If `*inflight == 0 && !*poisoned`, returns `true` immediately. Otherwise if `!*poisoned`, runs
+/// `try_drain(inflight)`; if drain confirms `*inflight == 0`, returns `true`. If already poisoned
+/// or drain cannot be confirmed, marks `*poisoned = true`, runs `on_quarantine(slabs)`, and
+/// intentionally leaks `slabs`, `ring`, and `handles` via `core::mem::forget` so live kernel
+/// DMA/IOCP buffers are never unmapped or double-freed.
 #[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn drain_or_leak_resources<S, R, H>(
     inflight: &mut usize,
@@ -500,10 +527,10 @@ pub(crate) fn drain_or_leak_resources<S, R, H>(
     mut on_quarantine: impl FnMut(&[S]),
     mut try_drain: impl FnMut(&mut usize) -> bool,
 ) -> bool {
-    if *inflight == 0 {
+    if *inflight == 0 && !*poisoned {
         return true;
     }
-    if try_drain(inflight) && *inflight == 0 {
+    if !*poisoned && try_drain(inflight) && *inflight == 0 {
         return true;
     }
     *poisoned = true;

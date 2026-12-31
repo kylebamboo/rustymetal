@@ -640,7 +640,7 @@ pub(super) fn validate_extent_cli(
 pub(super) fn raise_nofile_budget() {
     #[cfg(target_os = "macos")]
     {
-        let _ = kernels::metal::sys::raise_nofile_soft_limit(10_240);
+        let _ = kernels::metal::sys::raise_nofile_soft_limit(kernels::metal::sys::DARWIN_OPEN_MAX);
     }
 }
 

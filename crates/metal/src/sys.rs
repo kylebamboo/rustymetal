@@ -6,7 +6,7 @@ pub use crate::clonefile::clone_file_exclusive;
 pub use crate::dir_ops::{
     create_dir_at_private, open_dir_at_nofollow, remove_empty_dir_at, rename_exclusive_at, unlink_at,
 };
-pub use crate::file_lock::{FileLock, FileLockKind, nofile_limit, raise_nofile_soft_limit};
+pub use crate::file_lock::{DARWIN_OPEN_MAX, FileLock, FileLockKind, nofile_limit, raise_nofile_soft_limit};
 pub use crate::file_nocache::{set_file_nocache, set_file_rdahead};
 pub use crate::fs_ops as fs;
 pub use crate::host_scatter as scatter;

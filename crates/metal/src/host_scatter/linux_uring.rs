@@ -5,93 +5,30 @@
 //! `SqSubmitTracker`, and applies `drain_or_leak_resources` + slab quarantine on unconfirmed drain.
 
 use super::linux_abi::{
-    IORING_ASYNC_CANCEL_ANY, IORING_ENTER_GETEVENTS, IORING_FEAT_SINGLE_MMAP, IORING_OFF_CQ_RING,
-    IORING_OFF_SQ_RING, IORING_OFF_SQES, IORING_OP_READ, IORING_OP_READ_FIXED,
-    IORING_REGISTER_BUFFERS, IORING_REGISTER_FILES, IORING_REGISTER_SYNC_CANCEL,
-    IORING_SETUP_SUBMIT_ALL, IORING_UNREGISTER_BUFFERS, IORING_UNREGISTER_FILES, IOSQE_FIXED_FILE,
-    IoUringCqe, IoUringParams, IoUringSqe, IoUringSyncCancelReg, IoVec, KernelTimespec,
-    LINUX_EINVAL, MAP_FAILED, MAP_POPULATE, MAP_SHARED, MAX_DRAIN_EINTR, PROT_READ, PROT_WRITE,
-    SqSubmitTracker, close, mmap, munmap, should_downgrade_to_read_op, sys_io_uring_enter,
-    sys_io_uring_register, sys_io_uring_setup,
+    IORING_ASYNC_CANCEL_ALL, IORING_ASYNC_CANCEL_ANY, IORING_ENTER_GETEVENTS,
+    IORING_FEAT_SINGLE_MMAP, IORING_OFF_CQ_RING, IORING_OFF_SQ_RING, IORING_OFF_SQES,
+    IORING_OP_READ, IORING_OP_READ_FIXED, IORING_REGISTER_BUFFERS, IORING_REGISTER_FILES,
+    IORING_REGISTER_SYNC_CANCEL, IORING_SETUP_SUBMIT_ALL, IORING_UNREGISTER_BUFFERS,
+    IORING_UNREGISTER_FILES, IOSQE_FIXED_FILE, IoUringCqe, IoUringParams, IoUringSqe,
+    IoUringSyncCancelReg, IoVec, KernelTimespec, LINUX_EINVAL, LinuxShard, MAP_FAILED,
+    MAP_POPULATE, MAP_SHARED, MAX_DRAIN_EINTR, MAX_DRAIN_ZERO_PROGRESS, PROT_READ, PROT_WRITE,
+    SqSubmitTracker, close, mmap, munmap, open_linux_shard, should_downgrade_to_read_op,
+    sys_io_uring_enter, sys_io_uring_register, sys_io_uring_setup,
 };
+pub(crate) use super::linux_abi::probe_io_uring_available;
 use super::{
     AlignedBounceSlab, AlignedDiskRead, BOUNCE_SLOT_STRIDE, DEFAULT_WAVE_SLOTS, DIRECT_ALIGN,
-    RegisteredSlabHandle, RegisteredSlabSet, ScatterBackendKind, ScatterReadBackend,
-    drain_or_leak_resources, nofollow_refusal, quarantine_slab_slice, validate_aligned_reads,
+    RegisteredSlabHandle, RegisteredSlabSet, ScatterBackendKind, ScatterReadBackend, WaveGate,
+    drain_or_leak_resources, quarantine_slab_slice, validate_aligned_reads,
 };
-use crate::fs_ops::{self, is_nofollow_err};
-use crate::posix_consts::{
-    ERRNO_EINTR, ERRNO_EINVAL, ERRNO_ENOTSUP, ERRNO_EPERM, O_CLOEXEC, O_DIRECT, O_NOFOLLOW,
-    O_NONBLOCK,
-};
+use crate::posix_consts::ERRNO_EINTR;
 use core::ffi::{c_int, c_void};
 use core::ptr;
-use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
-
-/// Probe whether `io_uring_setup` succeeds on this Linux kernel/container.
-pub(crate) fn probe_io_uring_available() -> bool {
-    let mut params = IoUringParams::default();
-    match sys_io_uring_setup(2, &mut params) {
-        Ok(fd) => {
-            // SAFETY: `fd` was just returned by `io_uring_setup` and is owned here.
-            let _ = unsafe { close(fd) };
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-struct LinuxShard {
-    file: File,
-    len: u64,
-    direct_io: bool,
-}
-
-fn open_linux_shard(path: &Path) -> io::Result<LinuxShard> {
-    let probe = match fs_ops::open_nofollow(path) {
-        Ok(f) => f,
-        Err(e) if is_nofollow_err(&e) => return Err(nofollow_refusal()),
-        Err(e) => return Err(e),
-    };
-    let meta = probe.metadata()?;
-    if !meta.is_file() {
-        return Err(nofollow_refusal());
-    }
-    let len = meta.len();
-    let probe_id = fs_ops::file_id(&probe)?;
-    if crate::sys::is_tmpfs_or_ramfs(&probe).unwrap_or(false) {
-        return Ok(LinuxShard { file: probe, len, direct_io: false });
-    }
-    match OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_DIRECT)
-        .open(path)
-    {
-        Ok(direct) => {
-            let dm = direct.metadata()?;
-            if !dm.is_file() || fs_ops::file_id(&direct)? != probe_id {
-                return Err(nofollow_refusal());
-            }
-            Ok(LinuxShard { file: direct, len, direct_io: true })
-        }
-        Err(e) if is_nofollow_err(&e) => Err(nofollow_refusal()),
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(ERRNO_EINVAL | ERRNO_ENOTSUP | ERRNO_EPERM)
-            ) =>
-        {
-            Ok(LinuxShard { file: probe, len, direct_io: false })
-        }
-        Err(e) => Err(e),
-    }
-}
 
 struct RingMappings {
     ring_fd: c_int,
@@ -233,7 +170,7 @@ impl RingMappings {
     fn try_sync_cancel(&self) {
         let cancel = IoUringSyncCancelReg {
             fd: -1,
-            flags: IORING_ASYNC_CANCEL_ANY,
+            flags: IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL,
             timeout: KernelTimespec { tv_sec: 1, tv_nsec: 0 },
             ..IoUringSyncCancelReg::default()
         };
@@ -268,7 +205,6 @@ struct IoUringState {
     bounce_slabs: Vec<AlignedBounceSlab>,
     registered_slabs: Option<RegisteredSlabSet>,
     tracker: SqSubmitTracker,
-    kind: ScatterBackendKind,
     wave_slots: usize,
 }
 
@@ -282,17 +218,28 @@ impl IoUringState {
         }
         ring.try_sync_cancel();
         let mut eintr_retries = 0usize;
+        let mut zero_progress = 0usize;
         while self.tracker.inflight > 0 {
-            let reaped = drain_ready_cqes(ring, &mut self.tracker, |_, _| {});
+            let reaped = match drain_ready_cqes(ring, &mut self.tracker, |_, _| {}) {
+                Ok(n) => n,
+                Err(_) => return false,
+            };
             if self.tracker.inflight == 0 {
                 return true;
             }
             if reaped > 0 {
                 eintr_retries = 0;
+                zero_progress = 0;
                 continue;
             }
             match sys_io_uring_enter(ring.ring_fd, 0, 1, IORING_ENTER_GETEVENTS) {
-                Ok(_) => eintr_retries = 0,
+                Ok(_) => {
+                    eintr_retries = 0;
+                    zero_progress += 1;
+                    if zero_progress >= MAX_DRAIN_ZERO_PROGRESS {
+                        return false;
+                    }
+                }
                 Err(e) if e.raw_os_error() == Some(ERRNO_EINTR) => {
                     eintr_retries += 1;
                     if eintr_retries >= MAX_DRAIN_EINTR {
@@ -306,16 +253,17 @@ impl IoUringState {
     }
 
     fn drain_or_leak(&mut self) -> bool {
+        if self.tracker.inflight == 0 && !self.tracker.poisoned {
+            return true;
+        }
+        if !self.tracker.poisoned {
+            let drained = self.drain_inflight_cqes();
+            if drained && self.tracker.inflight == 0 && !self.tracker.poisoned {
+                return true;
+            }
+        }
         let mut inflight = self.tracker.inflight;
-        let mut poisoned = self.tracker.poisoned;
-        if inflight == 0 {
-            return true;
-        }
-        let drained = self.drain_inflight_cqes();
-        inflight = self.tracker.inflight;
-        if drained && inflight == 0 {
-            return true;
-        }
+        let mut poisoned = true;
         if let Some(set) = self.registered_slabs.take() {
             let mut handles = set.into_handles_for_leak();
             let _ = drain_or_leak_resources(
@@ -347,7 +295,7 @@ impl IoUringState {
 
 impl Drop for IoUringState {
     fn drop(&mut self) {
-        if self.tracker.inflight > 0 {
+        if self.tracker.inflight > 0 || self.tracker.poisoned {
             let _ = self.drain_or_leak();
         }
         if !self.tracker.poisoned {
@@ -365,7 +313,7 @@ fn drain_ready_cqes(
     ring: &RingMappings,
     tracker: &mut SqSubmitTracker,
     mut on_cqe: impl FnMut(u64, i32),
-) -> usize {
+) -> io::Result<usize> {
     let mask = ring.cq_mask();
     let mut head = ring.cq_head().load(Ordering::Relaxed);
     let tail = ring.cq_tail().load(Ordering::Acquire);
@@ -380,15 +328,17 @@ fn drain_ready_cqes(
     }
     if count > 0 {
         ring.cq_head().store(head, Ordering::Release);
-        let _ = tracker.record_reaped(count);
+        tracker.record_reaped(count)?;
     }
-    count
+    Ok(count)
 }
 
 /// Linux `io_uring` scatter backend supporting both owned bounce waves and external registered
 /// slabs (`cuda-s5b`).
 pub struct IoUringScatter {
+    kind: ScatterBackendKind,
     shard_lens: Vec<u64>,
+    wave_gate: WaveGate,
     state: Mutex<IoUringState>,
 }
 
@@ -419,14 +369,15 @@ impl IoUringScatter {
         };
 
         Ok(Self {
+            kind,
             shard_lens,
+            wave_gate: WaveGate::new(),
             state: Mutex::new(IoUringState {
                 ring: Some(ring),
                 shards,
                 bounce_slabs: vec![slab],
                 registered_slabs: None,
                 tracker: SqSubmitTracker::default(),
-                kind,
                 wave_slots,
             }),
         })
@@ -439,6 +390,12 @@ impl IoUringScatter {
         slabs: Vec<RegisteredSlabHandle>,
         queue_depth: Option<usize>,
     ) -> io::Result<Self> {
+        if slabs.len() > usize::from(u16::MAX) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("registered slab count {} exceeds u16::MAX ({})", slabs.len(), u16::MAX),
+            ));
+        }
         let slab_set = RegisteredSlabSet::attach(slabs)?;
         let shards: Vec<LinuxShard> =
             shard_paths.iter().map(|p| open_linux_shard(p)).collect::<io::Result<_>>()?;
@@ -458,14 +415,15 @@ impl IoUringScatter {
         }
 
         Ok(Self {
+            kind: ScatterBackendKind::IoUringFixed,
             shard_lens,
+            wave_gate: WaveGate::new(),
             state: Mutex::new(IoUringState {
                 ring: Some(ring),
                 shards,
                 bounce_slabs: Vec::new(),
                 registered_slabs: Some(slab_set),
                 tracker: SqSubmitTracker::default(),
-                kind: ScatterBackendKind::IoUringFixed,
                 wave_slots: qd,
             }),
         })
@@ -485,6 +443,10 @@ impl IoUringScatter {
                 "dst_offsets length must match reads length",
             ));
         }
+        let buf_idx = u16::try_from(slab_idx).map_err(|_| {
+            io::Error::new(ErrorKind::InvalidInput, "registered slab_idx exceeds u16::MAX")
+        })?;
+        let _gate = self.wave_gate.acquire()?;
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.tracker.ensure_usable()?;
         let slab = st
@@ -524,7 +486,7 @@ impl IoUringScatter {
 
         let dma_guard = slab.try_begin_dma()?;
         let base_ptr = slab.as_mut_ptr();
-        let res = execute_uring_waves(&mut st, reads, &expected, base_ptr, Some(slab_idx as u16), |i| {
+        let res = execute_uring_waves(&mut st, reads, &expected, base_ptr, Some(buf_idx), |i| {
             dst_offsets[i]
         });
         if st.tracker.poisoned {
@@ -538,7 +500,7 @@ impl IoUringScatter {
 
 impl ScatterReadBackend for IoUringScatter {
     fn kind(&self) -> ScatterBackendKind {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).kind
+        self.kind
     }
 
     fn shard_count(&self) -> usize {
@@ -555,18 +517,19 @@ impl ScatterReadBackend for IoUringScatter {
         on_slot: &mut dyn FnMut(usize, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         let expected = validate_aligned_reads(reads, &self.shard_lens, BOUNCE_SLOT_STRIDE)?;
+        let _gate = self.wave_gate.acquire()?;
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.tracker.ensure_usable()?;
         if reads.is_empty() {
             return Ok(());
         }
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        st.tracker.ensure_usable()?;
         let wave_slots = st.wave_slots;
         let base_ptr = st
             .bounce_slabs
             .first()
             .ok_or_else(|| io::Error::new(ErrorKind::BrokenPipe, "missing bounce slab"))?
             .as_mut_ptr();
-        let buf_index = if st.kind == ScatterBackendKind::IoUringFixed { Some(0u16) } else { None };
+        let buf_index = if self.kind == ScatterBackendKind::IoUringFixed { Some(0u16) } else { None };
 
         for wave_start in (0..reads.len()).step_by(wave_slots) {
             let wave_end = (wave_start + wave_slots).min(reads.len());
@@ -592,6 +555,24 @@ impl ScatterReadBackend for IoUringScatter {
     }
 }
 
+struct UringWaveGuard<'a> {
+    st: &'a mut IoUringState,
+    active: bool,
+}
+
+impl Drop for UringWaveGuard<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && (self.st.tracker.inflight > 0
+                || self.st.tracker.published_unsubmitted > 0
+                || self.st.tracker.poisoned)
+        {
+            let drained = self.st.drain_or_leak();
+            self.st.tracker.finish_submit_failure(drained);
+        }
+    }
+}
+
 fn execute_uring_waves(
     st: &mut IoUringState,
     reads: &[AlignedDiskRead],
@@ -600,22 +581,27 @@ fn execute_uring_waves(
     buf_index: Option<u16>,
     dst_off_for: impl Fn(usize) -> usize,
 ) -> io::Result<()> {
+    let mut guard = UringWaveGuard { st, active: true };
     let mut progress = vec![0usize; reads.len()];
     let mut pending: Vec<usize> = (0..reads.len()).collect();
+    let mut pending_head = 0usize;
 
-    while !pending.is_empty() {
-        let wave_cap = st.wave_slots;
-        let batch_len = pending.len().min(wave_cap);
-        let batch: Vec<usize> = pending.drain(..batch_len).collect();
+    while pending_head < pending.len() {
+        let wave_cap = guard.st.wave_slots;
+        let batch_end = (pending_head + wave_cap).min(pending.len());
+        let batch_start = pending_head;
+        pending_head = batch_end;
+        let batch_len = batch_end - batch_start;
 
         // Publish SQEs for this batch.
         {
+            let st = &mut *guard.st;
             let Some(ring) = st.ring.as_ref() else {
                 return Err(io::Error::new(ErrorKind::BrokenPipe, "io_uring ring unavailable"));
             };
             let mask = ring.sq_mask();
             let mut tail = ring.sq_tail().load(Ordering::Relaxed);
-            for &idx in &batch {
+            for &idx in &pending[batch_start..batch_end] {
                 let r = reads[idx];
                 let done = progress[idx];
                 let rem_valid = expected[idx] - done;
@@ -649,24 +635,29 @@ fn execute_uring_waves(
                 tail = tail.wrapping_add(1);
             }
             ring.sq_tail().store(tail, Ordering::Release);
-            st.tracker.record_published(batch.len())?;
+            st.tracker.record_published(batch_len)?;
         }
 
         // Submit all published SQEs, handling partial accepts and EINTR.
-        while st.tracker.published_unsubmitted > 0 {
-            let ring_fd = st.ring.as_ref().map_or(-1, |r| r.ring_fd);
-            let to_submit = st.tracker.published_unsubmitted as u32;
+        while guard.st.tracker.published_unsubmitted > 0 {
+            let ring_fd = guard.st.ring.as_ref().map_or(-1, |r| r.ring_fd);
+            let to_submit = guard.st.tracker.published_unsubmitted as u32;
             match sys_io_uring_enter(ring_fd, to_submit, 0, 0) {
-                Ok(n) if n > 0 => st.tracker.record_submitted(n)?,
+                Ok(n) if n > 0 => {
+                    if let Err(e) = guard.st.tracker.record_submitted(n) {
+                        let _ = guard.st.drain_or_leak();
+                        return Err(e);
+                    }
+                }
                 Ok(_) => {
-                    let drained = st.drain_or_leak();
-                    st.tracker.finish_submit_failure(drained);
+                    let drained = guard.st.drain_or_leak();
+                    guard.st.tracker.finish_submit_failure(drained);
                     return Err(io::Error::other("io_uring_enter returned 0 progress"));
                 }
                 Err(e) if e.raw_os_error() == Some(ERRNO_EINTR) => continue,
                 Err(e) => {
-                    let drained = st.drain_or_leak();
-                    st.tracker.finish_submit_failure(drained);
+                    let drained = guard.st.drain_or_leak();
+                    guard.st.tracker.finish_submit_failure(drained);
                     return Err(e);
                 }
             }
@@ -675,42 +666,57 @@ fn execute_uring_waves(
         // Reap all inflight CQEs before inspecting errors or retrying short reads.
         let mut first_err: Option<io::Error> = None;
         let mut retry_indices: Vec<usize> = Vec::new();
-        while st.tracker.inflight > 0 {
-            let mut reaped_now = 0usize;
-            if let Some(ring) = st.ring.as_ref() {
-                reaped_now = drain_ready_cqes(ring, &mut st.tracker, |ud, res| {
-                    let idx = ud as usize;
-                    if idx >= reads.len() {
-                        first_err.get_or_insert_with(|| io::Error::other("invalid io_uring user_data"));
-                        return;
-                    }
-                    if res < 0 {
-                        first_err.get_or_insert_with(|| io::Error::from_raw_os_error(-res));
-                    } else if res == 0 {
-                        first_err.get_or_insert_with(|| {
-                            io::Error::new(ErrorKind::UnexpectedEof, "premature EOF in io_uring read")
-                        });
-                    } else {
-                        let got = (res as usize).min(expected[idx] - progress[idx]);
-                        progress[idx] += got;
-                        if progress[idx] < expected[idx] {
-                            retry_indices.push(idx);
+        while guard.st.tracker.inflight > 0 {
+            let reap_res = {
+                let st = &mut *guard.st;
+                match st.ring.as_ref() {
+                    Some(ring) => drain_ready_cqes(ring, &mut st.tracker, |ud, res| {
+                        let idx = ud as usize;
+                        if idx >= reads.len() {
+                            first_err.get_or_insert_with(|| {
+                                io::Error::other("invalid io_uring user_data")
+                            });
+                            return;
                         }
-                    }
-                });
-            }
-            if st.tracker.inflight == 0 {
+                        if res < 0 {
+                            first_err.get_or_insert_with(|| io::Error::from_raw_os_error(-res));
+                        } else if res == 0 {
+                            first_err.get_or_insert_with(|| {
+                                io::Error::new(
+                                    ErrorKind::UnexpectedEof,
+                                    "premature EOF in io_uring read",
+                                )
+                            });
+                        } else {
+                            let got = (res as usize).min(expected[idx] - progress[idx]);
+                            progress[idx] += got;
+                            if progress[idx] < expected[idx] {
+                                retry_indices.push(idx);
+                            }
+                        }
+                    }),
+                    None => Ok(0),
+                }
+            };
+            let reaped_now = match reap_res {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = guard.st.drain_or_leak();
+                    return Err(e);
+                }
+            };
+            if guard.st.tracker.inflight == 0 {
                 break;
             }
             if reaped_now > 0 {
                 continue;
             }
-            let ring_fd = st.ring.as_ref().map_or(-1, |r| r.ring_fd);
+            let ring_fd = guard.st.ring.as_ref().map_or(-1, |r| r.ring_fd);
             match sys_io_uring_enter(ring_fd, 0, 1, IORING_ENTER_GETEVENTS) {
                 Ok(_) => {}
                 Err(e) if e.raw_os_error() == Some(ERRNO_EINTR) => continue,
                 Err(e) => {
-                    let _ = st.drain_or_leak();
+                    let _ = guard.st.drain_or_leak();
                     return Err(e);
                 }
             }
@@ -721,5 +727,6 @@ fn execute_uring_waves(
         }
         pending.extend(retry_indices);
     }
+    guard.active = false;
     Ok(())
 }

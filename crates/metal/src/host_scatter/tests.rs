@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 mod darwin_policy;
+mod hardening;
 
 use super::linux_abi::{
     IoCqringOffsets, IoSqringOffsets, IoUringCqe, IoUringParams, IoUringSqe, IoUringSyncCancelReg,
