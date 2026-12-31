@@ -20,8 +20,7 @@ fn tiny_tokenizer() -> Tokenizer {
 }
 
 fn make_state_with_close_seq(tok: &Tokenizer, close_seq: Vec<u32>, max_new: usize) -> LoopGuardState {
-    let mut cfg = LoopGuardConfig::default();
-    cfg.close_ratio = 0.50;
+    let cfg = LoopGuardConfig { close_ratio: 0.50, ..Default::default() };
     let mut st = LoopGuardState::new(
         cfg,
         ThoughtProtocol::XmlThink { prefilled_open: true },
@@ -52,10 +51,12 @@ fn loop_guard_four_forced_tokens_replay_four_b2_t1_steps() {
         assert_eq!(graph_capture_decode_active(), capture_mode);
 
         let mut g0 = make_state_with_close_seq(&tok, close_seq.clone(), 64);
-        let mut params = SamplerChainParams::default();
-        params.mirostat = 2;
-        params.mirostat_tau = 5.0;
-        params.mirostat_eta = 0.1;
+        let params = SamplerChainParams {
+            mirostat: 2,
+            mirostat_tau: 5.0,
+            mirostat_eta: 0.1,
+            ..Default::default()
+        };
         let mut sampler0 = SamplerState::new(&params, DryBreakers::default(), &[]);
 
         // Prime thought tokens until a 3-repeat cycle triggers on the trigger step.

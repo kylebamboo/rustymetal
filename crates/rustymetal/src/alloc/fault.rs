@@ -6,6 +6,9 @@ pub(super) fn check() -> crate::Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) use test_impl::*;
+
+#[cfg(test)]
 mod test_impl {
     use std::cell::Cell;
 
@@ -46,6 +49,3 @@ mod test_impl {
         }
     }
 }
-
-#[cfg(test)]
-pub(crate) use test_impl::*;
