@@ -70,7 +70,9 @@ git push origin main && git push origin vX.Y.Z # the only step that publishes (a
 ```
 
 Pushing a `v*` tag triggers [`.github/workflows/pypi.yml`](../.github/workflows/pypi.yml), which builds the macOS
-`arm64` CLI wheel and publishes it to PyPI via OIDC Trusted Publishing.
+`arm64` (`macosx_14_0_arm64`), Linux `x86_64` (`manylinux_2_28_x86_64`, `--features cuda`), and Windows `x86_64`
+(`win_amd64`, `--features cuda`) CLI wheels, verifies them with `scripts/pypi_wheel_audit.py`, and publishes them to
+PyPI via OIDC Trusted Publishing.
 
 Release notes: copy the matching section of CHANGELOG.md into the GitHub release (`gh release create vX.Y.Z
 --notes-file ...`); add the Verification section and the Known issues.
@@ -112,8 +114,10 @@ dylib must list only `_rx_*` symbols and must include `_rx_abi_version`. Outputs
 
 [`pyproject.toml`](../pyproject.toml) packages the stripped `rustymetal` CLI binary as a Python wheel via `maturin`
 (`maturin>=1.7,<2.0`, `bindings = "bin"`, `manifest-path = "crates/rustymetal/Cargo.toml"`,
-`targets = [{ name = "rustymetal", kind = "bin" }]`, `strip = true`, `locked = true`, `requires-python = ">=3.9"`).
-Metadata (`version`, `description`, `readme`, `license`) is read dynamically from `crates/rustymetal/Cargo.toml`.
+`targets = [{ name = "rustymetal", kind = "bin" }]`, `strip = true`, `locked = true`, `requires-python = ">=3.9"`,
+`dependencies = []`). Metadata (`version`, `description`, `readme`, `license`) is read dynamically from
+`crates/rustymetal/Cargo.toml`. Optional extra `cuda-nvrtc` declares
+`nvidia-cuda-nvrtc-cu12>=12.4,<13; sys_platform == 'linux' or sys_platform == 'win32'` for Linux/Windows NVRTC JIT.
 The wheel ships only the `rustymetal` CLI executable (usable via `uvx rustymetal`, `uv tool install rustymetal`, or
 `pip install rustymetal`); it does not include `librustymetal_capi` or the `crates/capi/python/rustymetal` `ctypes`
 bindings.
@@ -124,12 +128,34 @@ manual `workflow_dispatch`:
 1. **`macos-metal` (`macos-15`)**: installs stable Rust for `aarch64-apple-darwin`, runs `PyO3/maturin-action@v1` with
    `MACOSX_DEPLOYMENT_TARGET=14.0`, `--release --out dist --compatibility pypi`, and `sccache: "true"`, and uploads
    `dist/*.whl` as the `wheels-macos-arm64` artifact.
-2. **`publish` (`ubuntu-latest`, `needs: [macos-metal]`, `if: startsWith(github.ref, 'refs/tags/v')`)**: downloads
-   `wheels-*` into `dist`, installs `uv`, and runs `uv publish dist/*.whl` in GitHub Actions `environment: pypi` with
-   `permissions: id-token: write` (OIDC Trusted Publishing).
+2. **`linux-cuda` (`ubuntu-latest`, `needs: [macos-metal]`, container `nvidia/cuda:12.8.0-devel-rockylinux8`)**:
+   installs native build tools, stable Rust, `maturin>=1.7,<2.0`, and `auditwheel`; runs
+   `scripts/pypi_wheel_audit.py toolkit /usr/local/cuda/bin/nvcc`, `python3.11 -B -m unittest scripts.test_pypi_wheel_audit`,
+   and `cargo test --release -p rustymetal-metal --features cuda --lib cuda::nvrtc`; builds
+   `maturin build --release --features cuda --out dist --compatibility manylinux_2_28` with
+   `CARGO_TARGET_DIR=target/pypi-wheel` and `CARGO_PROFILE_RELEASE_DEBUG=0`; runs
+   `scripts/pypi_wheel_audit.py wheel dist manylinux_2_28_x86_64 --native-target-dir "$CARGO_TARGET_DIR"` (verifying
+   ZIP/`METADATA`/`WHEEL`/`RECORD`, `< 100 MiB` wheel cap, `readelf -d` / `auditwheel show` compatibility and banned
+   CUDA shared-library links, embedded fatbins when `.cu` sources exist, and an isolated-venv `--version` /
+   `device-info` smoke test; on `workflow_dispatch`, also downloads and audits `wheels-macos-arm64`); and uploads
+   `dist/*.whl` as `wheels-linux-cuda`.
+3. **`windows-cuda` (`windows-latest`)**: installs stable Rust (`x86_64-pc-windows-msvc`), Python 3.11, and
+   `maturin>=1.7,<2.0`; downloads and SHA-256-verifies `cuda_12.8.0_571.96_windows.exe` to extract `nvcc.exe` and
+   `cudart` headers; activates the VS 2022 MSVC 14.44 toolset (`vcvarsall.bat x64 -vcvars_ver=14.44`); runs
+   `scripts/pypi_wheel_audit.py toolkit`, `cuda::nvrtc`, and the Windows `dynlib` unit test; builds
+   `maturin build --release --features cuda --out dist --compatibility pypi --target x86_64-pc-windows-msvc`; audits
+   `dist` via `scripts/pypi_wheel_audit.py wheel dist win_amd64 --native-target-dir "%CARGO_TARGET_DIR%"` (`dumpbin /dependents`,
+   fatbins, isolated-venv smoke test); and uploads `dist/*.whl` as `wheels-windows-cuda`.
+4. **`publish` (`ubuntu-latest`, `needs: [macos-metal, linux-cuda, windows-cuda]`,
+   `if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')`)**: checks out the tagged source,
+   downloads `wheels-*` into `artifacts`, runs
+   `python scripts/pypi_wheel_audit.py prepare-publish artifacts dist "$GITHUB_REF_NAME"` (verifying tag-to-version
+   equality, all three named wheels, integrity checks, and writing `dist/SHA256SUMS.txt`), uploads `dist/SHA256SUMS.txt`
+   as `wheel-checksums`, installs `uv`, and runs `uv publish dist/*.whl` in GitHub Actions `environment: pypi` with
+   `permissions: contents: read, id-token: write` (OIDC Trusted Publishing).
 
-Triggering the workflow manually via `workflow_dispatch` builds and uploads the wheel artifact without running the
-`publish` job.
+Triggering the workflow manually via `workflow_dispatch` builds, audits, and uploads the wheel artifacts without running
+the `publish` job.
 
 ## Rollback
 

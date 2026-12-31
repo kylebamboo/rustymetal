@@ -10,14 +10,15 @@
   `self_phys_footprint`, `pid_rusage`, `signal_term_verified`). Across platforms it exposes safe
   `metal::sys::fs` filesystem helpers (`open_nofollow`, positional `read_at`/`write_at`,
   `FileId`/`FileStamp`, `sync_dir`, `FileLock`) and `metal::cuda` — the zero-dependency CUDA Driver
-  API (`libcuda.so.1` / `nvcuda.dll`) and NVRTC (`libnvrtc.so*` / `nvrtc64_*.dll`) FFI/HAL scaffold,
+  API (`libcuda.so.1` / `nvcuda.dll`) and NVRTC (`libnvrtc.so.{13,12}` / `nvrtc64_{130,120}_0.dll`) FFI/HAL scaffold,
   `[SlotArg; 32]` parameter validator, and content-addressed `PtxCache` (`RXCU` v1) enabled on glibc
   Linux (`x86_64` / `aarch64`) and Windows (`x86_64-pc-windows-msvc`) via `--features cuda`
   (forwarded by `crates/kernels`, `crates/rustymetal`, and `crates/capi`).
 - `crates/reference`: the spec. `ops` (GPU-semantics f32 primitives), owned transcendentals, fixed-tree
   reductions, quantisation formats, random numbers, sorting.
-- `crates/kernels`: MSL twins of the reference, a pipeline cache, contract probes, and the `fpcheck`
-  and `spillcheck` binaries.
+- `crates/kernels`: MSL twins of the reference, a pipeline cache, build-time CUDA fatbin embedding
+  (`build.rs` / `cuda_embed` under `--features cuda` on Linux/Windows), contract probes, and the
+  `fpcheck` and `spillcheck` binaries.
 - `crates/policy`: source-level checks for the engineering rules (std only; `cargo test -p policy`).
   It also keeps the macOS GPU shader archive cache bounded (`gpu_cache`): every process that opens a
   Metal device makes macOS leave a ~7 MB `gpuarchiver-<hex>` folder under
@@ -63,23 +64,41 @@ workspace, and runs the policy, reference, Metal wrapper and C ABI CPU checks.
 Enabling `--features cuda` on glibc Linux (`x86_64` / `aarch64`) or Windows (`x86_64-pc-windows-msvc`)
 swaps `linux_stub` for `metal::cuda`, a HAL scaffold that loads the CUDA driver and NVRTC on demand.
 The driver uses `libcuda.so.1` on Linux and loads `nvcuda.dll` with
-`LOAD_LIBRARY_SEARCH_SYSTEM32` (`0x0800`) on Windows. NVRTC uses the strict absolute
-`RUSTYMETAL_NVRTC_LIB` override if set. Otherwise it checks `CUDA_PATH`, the installed CLI's
-Python package layouts, and fixed library names for CUDA 13 then 12. Explicit candidates must
-be regular files with a non-reparse, non-symlink final component. Windows uses `0x0900` for
-these paths and `0x1000` for library names. A missing driver reports `Error::NoDevice` and
-missing NVRTC reports `Error::Unsupported`. On Linux and Windows,
-`pip install 'rustymetal[cuda-nvrtc]'` installs the optional CUDA 12 NVRTC package for JIT.
+`LOAD_LIBRARY_SEARCH_SYSTEM32` (`0x0800`) on Windows. NVRTC (`crates/metal/src/cuda/nvrtc.rs`) uses
+the strict absolute `RUSTYMETAL_NVRTC_LIB` override if set (rejecting relative, NUL-containing,
+symlink/reparse, or non-regular paths with `Error::InvalidArgument` and failing without fallback if
+loading fails). Otherwise it checks `CUDA_PATH` (`<CUDA_PATH>/lib64` on Linux, `<CUDA_PATH>\bin` on
+Windows), the installed CLI's Python package layouts (`<exe>/../{lib,lib64}/python3.<minor>/site-packages/nvidia/cuda_nvrtc/lib`
+on Linux, up to 16 dirs highest minor first with `lib` before `lib64`; `<exe_dir>\nvidia\cuda_nvrtc\bin`
+then `<exe_dir>\..\Lib\site-packages\nvidia\cuda_nvrtc\bin` on Windows), and fixed library names for
+CUDA 13 then 12 (`libnvrtc.so.13`/`libnvrtc.so.12` on Linux; `nvrtc64_130_0.dll`/`nvrtc64_120_0.dll`
+on Windows). Explicit candidates must be regular files with a non-reparse, non-symlink final
+component. Windows normalizes `/` to `\` on non-verbatim paths and uses `0x0900` for explicit paths
+and `0x1000` for library names. A missing driver reports `Error::NoDevice` and missing NVRTC reports
+`Error::Unsupported`. On Linux and Windows, `pip install 'rustymetal[cuda-nvrtc]'` installs the
+optional CUDA 12 NVRTC package for JIT.
+
+When building `crates/kernels` (or downstream workspace crates) with `--features cuda` on Linux or
+Windows, `crates/kernels/build.rs` (`cuda_embed`) locates `nvcc` (`NVCC` > `CUDA_PATH/bin` >
+`CUDA_HOME/bin` > absolute `PATH` entries, clearing `NVCC_PREPEND_FLAGS` and `NVCC_APPEND_FLAGS`)
+and compiles `crates/kernels/src/cuda/*.cu` (Exact T2) and `crates/kernels/src/cuda/fast/*.cu` (Fast
+T1) for `compute_80` PTX plus `RUSTYMETAL_CUDA_ARCHS` (comma-separated `sm_<digits>`, default
+`sm_80,sm_86,sm_89,sm_90,sm_120`) into content-addressed embedded fatbins
+(`cuda_embed::EMBEDDED_CUDA_DOMAINS`, currently empty until `.cu` sources land). Missing `nvcc`
+fails the `--features cuda` build unless `RUSTYMETAL_CUDA_ALLOW_NVRTC_ONLY=1` is set on a
+non-release profile (`PROFILE=release` forbids it).
+
 Compiled PTX/CUBIN entries are cached in a symlink-safe `PtxCache`
 (`RUSTYMETAL_CUDA_CACHE_DIR`, else `$XDG_CACHE_HOME/rustymetal/cuda-cache` >
 `$HOME/.cache/rustymetal/cuda-cache` > UID-scoped temp dir on Unix, or absolute
 `%LOCALAPPDATA%\rustymetal\cuda-cache` / `%USERPROFILE%\AppData\Local\rustymetal\cuda-cache` on
 Windows, returning `None` to skip implicit disk caching when unresolved on Windows), and generated
 MSL kernel fusion is disabled in `rustymetal::eval` (`eval.rs`). Pure-Rust ABI layouts, `SlotTable`
-validation, `NvrtcCompileOptions`, module-image validation, Win32 ABI layout assertions, and
-`PtxCache` tests compile and run with no CUDA SDK installed. Stream graph capture entry
-(`begin_capture` / `end_capture`) is disabled in Slice C2 (`Error::Unsupported`), and CUDA compute
-kernels plus NVIDIA hardware 0-ULP verification are not yet wired.
+validation, `NvrtcCompileOptions`, `cuda::nvrtc` resolution, module-image validation, Win32 ABI
+layout assertions, `PtxCache` tests (and non-CUDA `crates/kernels` `cuda_embed` unit tests) compile
+and run with no CUDA SDK installed. Stream graph capture entry (`begin_capture` / `end_capture`) is
+disabled in Slice C2 (`Error::Unsupported`), and CUDA compute kernels plus NVIDIA hardware 0-ULP
+verification are not yet wired.
 
 ## Engineering rules
 

@@ -19,11 +19,17 @@ Naming note: the fast execution path below (`ExecMode::Fast`, `crates/kernels/sr
 and is not a cross-generation guarantee in the sense of the T1 row above: it is deterministic for
 a given chip, OS, and dispatch configuration (T0) and characterised empirically.
 
-CUDA fatbin builds compile exact sources in `crates/kernels/src/cuda/` with
-`--fmad=false --ftz=true --prec-div=true --prec-sqrt=true -DRX_CUDA_EXACT=1`.
+CUDA fatbin builds (`crates/kernels/build.rs`, `crates/kernels/src/cuda_embed/build_support.rs`)
+compile exact sources in `crates/kernels/src/cuda/*.cu` with
+`--fatbin -std=c++17 --compress-mode=size --fmad=false --ftz=true --prec-div=true --prec-sqrt=true -DRX_CUDA_EXACT=1`.
 These sources carry the T2 requirement of 0 ULP (bit-for-bit) against `reference`.
-Fast sources in `crates/kernels/src/cuda/fast/` use
-`--use_fast_math -DRX_CUDA_FAST=1` in separate compiler invocations.
+Fast sources in `crates/kernels/src/cuda/fast/*.cu` compile in separate `nvcc` invocations with
+`--fatbin -std=c++17 --compress-mode=size --use_fast_math -DRX_CUDA_FAST=1`.
+Both tiers clear `NVCC_PREPEND_FLAGS` and `NVCC_APPEND_FLAGS` before invoking `nvcc`, emit a
+`compute_80` PTX floor (`-gencode arch=compute_80,code=compute_80`) plus CUBIN targets from
+`RUSTYMETAL_CUDA_ARCHS` (default `sm_80,sm_86,sm_89,sm_90,sm_120`), and forbid
+`RUSTYMETAL_CUDA_ALLOW_NVRTC_ONLY=1` in release builds. (`crates/kernels/src/cuda/` holds `.gitkeep`
+only until `.cu` kernel sources land.)
 
 ## Dual-Mode Execution Policy (`ExecMode::Fast` vs `ExecMode::Exact`)
 

@@ -75,10 +75,14 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
     `GetFileInformationByHandle` `FileId`/`FileStamp`, independent `ReOpenFile` positional I/O
     (with `NtQueryObject` handle-rights guard), `GetFinalPathNameByHandleW(VOLUME_NAME_GUID)`
     `dir_ops`, `FlushFileBuffers` `sync_dir`, and `ERROR_USER_MAPPED_FILE` replace diagnostics.
-  - Adds hardened Windows `DynLib` in `crates/metal/src/cuda/dynlib.rs`: loads `nvcuda.dll` strictly
-    with `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` (`0x0800`, never CWD), lazily probes
-    `nvrtc64_130_0.dll` / `nvrtc64_120_0.dll` from `%CUDA_PATH%\bin` or exe/wheel
-    `nvidia\cuda_nvrtc\bin` with `0x0900` after non-reparse regular-file verification then `0x1000`,
+  - Adds hardened Windows `DynLib` in `crates/metal/src/cuda/dynlib.rs` (with shared policy in
+    `crates/metal/src/cuda/nvrtc.rs`): loads `nvcuda.dll` strictly with
+    `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` (`0x0800`, never CWD), lazily resolves
+    `nvrtc64_130_0.dll` / `nvrtc64_120_0.dll` via strict absolute `RUSTYMETAL_NVRTC_LIB` (or
+    `%CUDA_PATH%\bin`, `<exe_dir>\nvidia\cuda_nvrtc\bin`, and
+    `<exe_dir>\..\Lib\site-packages\nvidia\cuda_nvrtc\bin` with non-reparse regular-file
+    verification, `/` -> `\` normalization on non-verbatim paths, and `0x0900`, then `0x1000`,
+    returning `Error::Unsupported` when absent or `Error::InvalidArgument` on an invalid override),
     and uses `extern "system"` for `cu*` / `extern "C"` for `nvrtc*` with zero `transmute`.
   - Exposes safe `crates/metal::sys::fs`, migrates all non-test `std::os::{unix,fd}` sites across
     `crates/rustymetal/src/**` (including `lora::telemetry`, `lora::checkpoint::periodic`,
@@ -220,8 +224,11 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
     `CompileOptions`) and pass-through `autorelease_pool`. (HAL/FFI scaffold only; CUDA compute kernels
     and NVIDIA hardware 0-ULP verification are not yet wired.)
   - Adds RAII `DynLib` (`dlopen`/`dlsym`/`dlclose`, zero `transmute`) loaders for `libcuda.so.1`
-    (`cuInit(0)`) and `libnvrtc.so.{12,13}` / `libnvrtc.so`, failing closed with `Error::NoDevice` when
-    absent.
+    (`cuInit(0)`, failing closed with `Error::NoDevice` when absent) and shared lazy NVRTC
+    resolution (`crates/metal/src/cuda/nvrtc.rs`: strict absolute `RUSTYMETAL_NVRTC_LIB`,
+    `<CUDA_PATH>/lib64`, `<exe>/../{lib,lib64}/python3.<minor>/site-packages/nvidia/cuda_nvrtc/lib`,
+    then `libnvrtc.so.13` / `libnvrtc.so.12`, failing closed with `Error::Unsupported` when absent or
+    `Error::InvalidArgument` on an invalid override).
   - Implements primary-context `Device` (`load_ptx`, `load_module_bytes` with `validate_module_image`
     bounds-checking ELF64 little-endian CUBINs, fatbin v2 `0xba55ed50`, rejecting pointer-bearing
     `__fatBinC_Wrapper_t` `0x466243b1`, requiring NUL-terminated PTX, and passing
