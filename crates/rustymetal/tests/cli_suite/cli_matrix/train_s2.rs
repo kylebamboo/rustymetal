@@ -8,6 +8,7 @@ use rustymetal::lora::checkpoint::{
     AdamWState, LrScheduleState, OPTIMIZER_KIND_ADAMW, ParamManifestEntry, SaveReason, TrainerState,
 };
 use rustymetal::optim::LrScheduleKind;
+use rustymetal::sha256::Sha256;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::symlink;
@@ -69,9 +70,9 @@ fn write_padded_split_gguf_header(path: &Path, split_count: u32, pad_mib: usize)
 fn write_synth_resume_state(dir: &Path, completed_steps: u32, total_steps: usize) {
     fs::create_dir_all(dir).unwrap();
     let hex64 = "a".repeat(64);
-    let state = TrainerState {
+    let mut state = TrainerState {
         preference_objective: None,
-        checkpoint_id: hex64.clone(),
+        checkpoint_id: String::new(),
         adapter_model_sha256: hex64.clone(),
         adapter_config_sha256: hex64.clone(),
         optimizer_state_sha256: hex64.clone(),
@@ -121,6 +122,67 @@ fn write_synth_resume_state(dir: &Path, completed_steps: u32, total_steps: usize
             saved_storage_dtype: None,
         }],
     };
+
+    // Mirror the v1 identity framing so resume reaches trace-step validation.
+    // This fixture has no WSP, train plan, EMA, or preference objective extension.
+    let mut id = Sha256::new();
+    id.update_len_prefixed(b"rustymetal.lora-checkpoint-id.v1");
+    let schedule = &state.lr_schedule;
+    for field in [
+        state.adapter_model_sha256.as_str(),
+        state.adapter_config_sha256.as_str(),
+        state.base_model_sha256.as_str(),
+        state.tokenizer_sha256.as_str(),
+        state.model_arch_fingerprint.as_str(),
+        state.peft_type.as_str(),
+        state.dataset_sha256.as_str(),
+        schedule.kind.as_str(),
+    ] {
+        id.update_len_prefixed(field.as_bytes());
+    }
+    id.update(&[
+        u8::from(state.peft_experts),
+        u8::from(state.uses_external_data),
+        u8::from(state.raw_mode),
+        u8::from(state.no_append_eos),
+    ]);
+    id.update_u64_le(state.seed);
+    id.update_u64_le(state.dropout_bits);
+    id.update_u32_le(state.completed_steps);
+    id.update_u32_le(state.dropout_step);
+    id.update_u64_le(state.next_example_idx as u64);
+    id.update_u64_le(state.dataset_len as u64);
+    id.update_u64_le(state.batch as u64);
+    id.update_u64_le(state.accum as u64);
+    id.update_u32_le(schedule.max_lr_bits);
+    id.update_u32_le(schedule.min_lr_bits);
+    id.update_u64_le(schedule.warmup_steps as u64);
+    id.update_u64_le(schedule.total_steps as u64);
+
+    let adamw = &state.adamw;
+    id.update_u32_le(adamw.b1_bits);
+    id.update_u32_le(adamw.b2_bits);
+    id.update_u32_le(adamw.eps_bits);
+    id.update_u32_le(adamw.weight_decay_bits);
+    id.update_u32_le(adamw.loraplus_lr_ratio_bits);
+    for multipliers in [&adamw.lr_mults_bits, &adamw.wd_mults_bits] {
+        id.update_u64_le(multipliers.len() as u64);
+        for &bits in multipliers {
+            id.update_u32_le(bits);
+        }
+    }
+    id.update_u64_le(state.params.len() as u64);
+    for param in &state.params {
+        id.update_len_prefixed(param.name.as_bytes());
+        id.update_len_prefixed(param.dtype.as_bytes());
+        let saved_dtype = param.saved_storage_dtype.as_deref().unwrap_or("");
+        id.update_len_prefixed(saved_dtype.as_bytes());
+        id.update_u64_le(param.shape.len() as u64);
+        for &dim in &param.shape {
+            id.update_u64_le(dim as u64);
+        }
+    }
+    state.checkpoint_id = id.finalize_hex();
     fs::write(dir.join(TRAINER_STATE_FILE), state.to_json()).unwrap();
 }
 
@@ -552,7 +614,6 @@ pub(super) fn run_contract() {
             assert_exit2_exact(&[cmd, diag_flag, MISSING, "--out", out_s, MISSING], &expected);
             assert_exit2_exact(&[cmd, diag_flag, data_s, "--data", data_s, "--out", out_s, MISSING], &expected);
             assert_exit2_exact(&[cmd, diag_flag, res_s, "--resume", res_s, "--out", out_s, MISSING], &expected);
-            assert_exit2_exact(&[cmd, diag_flag, init_s, "--init-adapter", init_s, "--out", out_s, MISSING], &expected);
             assert_exit2_exact(&[cmd, diag_flag, out_s, "--out", out_s, MISSING], &expected);
             assert_exit2_exact(&[cmd, diag_flag, inside_ckpt_s, "--out", out_s, MISSING], &expected);
             assert_exit2_exact(&[cmd, diag_flag, merged_s, "--save-merged", merged_s, "--out", out_s, MISSING], &expected);
@@ -566,14 +627,12 @@ pub(super) fn run_contract() {
             assert_exit2_exact(&[cmd, diag_flag, hard_idx_s2_s, "--out", out_s, idx_snap_s], &expected);
             assert_exit2_exact(&[cmd, diag_flag, ext_gguf_s2_s, "--out", out_s, gguf_s1_s], &expected);
             assert_exit2_exact(&[cmd, diag_flag, hard_gguf_s2_s, "--out", out_s, gguf_s1_s], &expected);
-            assert_exit2_exact(
-                &[cmd, diag_flag, ext_adapter_s, "--init-adapter", init_s, "--out", out_s, MISSING],
-                &expected,
-            );
-            assert_exit2_exact(
-                &[cmd, diag_flag, hard_adapter_s, "--init-adapter", init_s, "--out", out_s, MISSING],
-                &expected,
-            );
+            for target in [init_s, ext_adapter_s, hard_adapter_s] {
+                let mut args = vec![cmd, diag_flag, target, "--init-adapter", init_s];
+                args.extend((cmd == "dpo-train").then_some("--allow-base-ref"));
+                args.extend(["--out", out_s, MISSING]);
+                assert_exit2_exact(&args, &expected);
+            }
             assert_exit2_exact(
                 &[cmd, diag_flag, ext_opt_s, "--resume", res_s, "--out", out_s, MISSING],
                 &expected,
