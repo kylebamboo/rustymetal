@@ -10,13 +10,14 @@ use kernels::metal::cuda::{
 };
 use std::collections::HashMap;
 
-/// Synthetic valid 64-bit little-endian ELF CUBIN image (`validate_module_image` passes).
+/// Synthetic valid 64-bit little-endian EM_CUDA (190) ELF CUBIN image.
 pub fn synthetic_elf64_cubin(tag: &[u8]) -> Vec<u8> {
     let mut buf = vec![0u8; 64 + tag.len()];
     buf[0..4].copy_from_slice(b"\x7fELF");
     buf[4] = 2; // ELFCLASS64
     buf[5] = 1; // ELFDATA2LSB
     buf[6] = 1; // EV_CURRENT
+    buf[18..20].copy_from_slice(&190u16.to_le_bytes()); // EM_CUDA
     buf[64..].copy_from_slice(tag);
     buf
 }

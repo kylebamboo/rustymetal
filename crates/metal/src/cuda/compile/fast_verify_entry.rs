@@ -2,14 +2,20 @@
 //! module shared via `fast_verify.rs`.
 
 use super::{CorePtxError, PtxToken};
+use std::collections::{HashMap, VecDeque};
 
 pub(super) type EntryLayoutBody<'a> = (Vec<(usize, usize)>, &'a [PtxToken]);
 
 fn is_valid_ptx_ident(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('.')
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'%'))
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    let valid_start = first.is_ascii_alphabetic() || matches!(first, b'_' | b'$' | b'%');
+    valid_start
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'%'))
 }
 
 fn parse_single_param(param_tokens: &[PtxToken]) -> Result<(usize, usize), CorePtxError> {
@@ -19,7 +25,9 @@ fn parse_single_param(param_tokens: &[PtxToken]) -> Result<(usize, usize), CoreP
         )));
     }
     let mut explicit_align: Option<usize> = None;
-    let mut vec_mult: usize = 1;
+    let mut ptr_seen = false;
+    let mut space_seen = false;
+    let mut vec_mult: Option<usize> = None;
     let mut elem_bytes: Option<usize> = None;
     let mut param_name_seen = false;
     let mut array_len: usize = 1;
@@ -30,6 +38,11 @@ fn parse_single_param(param_tokens: &[PtxToken]) -> Result<(usize, usize), CoreP
             PtxToken::Word(w) if w == ".align" => {
                 if param_name_seen {
                     return Err(CorePtxError::AbiMismatch(".align after parameter name".into()));
+                }
+                if explicit_align.is_some() {
+                    return Err(CorePtxError::AbiMismatch(
+                        "duplicate .align modifier in PTX parameter".into(),
+                    ));
                 }
                 let Some(PtxToken::Word(a_tok)) = param_tokens.get(j + 1) else {
                     return Err(CorePtxError::AbiMismatch("missing .align operand".into()));
@@ -45,24 +58,50 @@ fn parse_single_param(param_tokens: &[PtxToken]) -> Result<(usize, usize), CoreP
                 explicit_align = Some(align);
                 j += 2;
             }
+            PtxToken::Word(w) if w == ".ptr" => {
+                if param_name_seen {
+                    return Err(CorePtxError::AbiMismatch(format!("modifier {w:?} after param name")));
+                }
+                if ptr_seen {
+                    return Err(CorePtxError::AbiMismatch("duplicate .ptr modifier in PTX parameter".into()));
+                }
+                ptr_seen = true;
+                j += 1;
+            }
             PtxToken::Word(w)
-                if matches!(w.as_str(), ".ptr" | ".global" | ".shared" | ".const" | ".local") =>
+                if matches!(w.as_str(), ".global" | ".shared" | ".const" | ".local") =>
             {
                 if param_name_seen {
                     return Err(CorePtxError::AbiMismatch(format!("modifier {w:?} after param name")));
                 }
+                if space_seen {
+                    return Err(CorePtxError::AbiMismatch(format!(
+                        "duplicate state-space modifier {w:?} in PTX parameter"
+                    )));
+                }
+                space_seen = true;
                 j += 1;
             }
             PtxToken::Word(w) if w == ".v2" || w == ".v4" => {
                 if param_name_seen {
                     return Err(CorePtxError::AbiMismatch(format!("vector {w:?} after param name")));
                 }
-                vec_mult = if w == ".v2" { 2 } else { 4 };
+                if vec_mult.is_some() {
+                    return Err(CorePtxError::AbiMismatch(format!(
+                        "duplicate vector modifier {w:?} in PTX parameter"
+                    )));
+                }
+                vec_mult = Some(if w == ".v2" { 2 } else { 4 });
                 j += 1;
             }
             PtxToken::Word(w) if w.starts_with('.') => {
                 if param_name_seen {
                     return Err(CorePtxError::AbiMismatch(format!("type {w:?} after param name")));
+                }
+                if elem_bytes.is_some() {
+                    return Err(CorePtxError::AbiMismatch(format!(
+                        "duplicate storage type {w:?} in PTX parameter"
+                    )));
                 }
                 match w.as_str() {
                     ".u8" | ".s8" | ".b8" => elem_bytes = Some(1),
@@ -119,7 +158,7 @@ fn parse_single_param(param_tokens: &[PtxToken]) -> Result<(usize, usize), CoreP
     let scalar = elem_bytes
         .ok_or_else(|| CorePtxError::AbiMismatch("cannot determine PTX param element width".into()))?;
     let unit = scalar
-        .checked_mul(vec_mult)
+        .checked_mul(vec_mult.unwrap_or(1))
         .ok_or_else(|| CorePtxError::AbiMismatch("PTX vector parameter overflow".into()))?;
     let size = unit
         .checked_mul(array_len)
@@ -315,25 +354,23 @@ pub(super) fn parse_entry_layout_and_body<'a>(
     found.ok_or_else(|| CorePtxError::AbiMismatch(format!("missing .entry {expected_entry}")))
 }
 
-struct BodyScanState {
-    stmt_index: usize,
-    dead_after_ret: bool,
-    first_fence_stmt: Option<usize>,
-    first_mma_stmt: Option<usize>,
+enum BodyItem<'a> {
+    Label(&'a str),
+    Stmt(&'a [PtxToken]),
 }
 
-fn scan_ptx_statements(
-    tokens: &[PtxToken],
-    target_suffix: &str,
+fn flatten_ptx_body<'a>(
+    tokens: &'a [PtxToken],
     entry_symbol: &str,
-    state: &mut BodyScanState,
+    out: &mut Vec<BodyItem<'a>>,
 ) -> Result<(), CorePtxError> {
     let mut i = 0usize;
     while i < tokens.len() {
         if let PtxToken::Word(w) = &tokens[i]
-            && w.ends_with(':')
+            && let Some(label) = w.strip_suffix(':')
+            && !label.is_empty()
         {
-            state.dead_after_ret = false;
+            out.push(BodyItem::Label(label));
             i += 1;
             continue;
         }
@@ -352,9 +389,12 @@ fn scan_ptx_statements(
             if depth != 0 {
                 return Err(CorePtxError::Malformed("unclosed nested '{' in PTX body".into()));
             }
-            scan_ptx_statements(&tokens[start..j - 1], target_suffix, entry_symbol, state)?;
+            flatten_ptx_body(&tokens[start..j - 1], entry_symbol, out)?;
             i = j;
             continue;
+        }
+        if matches!(tokens[i], PtxToken::RBrace) {
+            return Err(CorePtxError::Malformed("unmatched '}' in PTX body".into()));
         }
         if matches!(tokens[i], PtxToken::Semi) {
             i += 1;
@@ -382,111 +422,132 @@ fn scan_ptx_statements(
         }
         let stmt = &tokens[stmt_start..i];
         i += 1;
-        if stmt.is_empty() {
-            continue;
-        }
-        for tok in stmt {
-            if let PtxToken::Word(w) = tok {
-                let lower = w.to_ascii_lowercase();
-                for forbidden in [
-                    "multicast",
-                    "cta_group::2",
-                    "cluster.sync",
-                    "barrier.cluster",
-                    "reqnctapercluster",
-                ] {
-                    if lower.contains(forbidden) {
-                        return Err(CorePtxError::AbiMismatch(format!(
-                            "entry {entry_symbol} contains forbidden cluster/multicast token `{w}`"
-                        )));
-                    }
-                }
-            }
-        }
-        let (is_predicated, op_idx) = match &stmt[0] {
-            PtxToken::Word(w) if w.starts_with('@') => (true, 1usize),
-            _ => (false, 0usize),
-        };
-        let Some(PtxToken::Word(op_raw)) = stmt.get(op_idx) else {
-            continue;
-        };
-        let op = op_raw.to_ascii_lowercase();
-        let operands = &stmt[op_idx + 1..];
-        let cur_idx = state.stmt_index;
-        state.stmt_index += 1;
-
-        match target_suffix {
-            "sm_90a" if op.starts_with("tcgen05.") => {
-                return Err(CorePtxError::AbiMismatch(format!(
-                    "sm_90a entry {entry_symbol} contains forbidden tcgen05 token `{op_raw}`"
-                )));
-            }
-            "sm_100a" if op.starts_with("wgmma.") => {
-                return Err(CorePtxError::AbiMismatch(format!(
-                    "sm_100a entry {entry_symbol} contains forbidden wgmma token `{op_raw}`"
-                )));
-            }
-            "sm_120a" if op.starts_with("wgmma.") || op.starts_with("tcgen05.") => {
-                return Err(CorePtxError::AbiMismatch(format!(
-                    "sm_120a entry {entry_symbol} contains forbidden cross-target token `{op_raw}`"
-                )));
-            }
-            _ => {}
-        }
-
-        if !is_predicated && matches!(op.as_str(), "ret" | "exit") {
-            state.dead_after_ret = true;
-            continue;
-        }
-        if state.dead_after_ret {
-            continue;
-        }
-
-        if op == "fence.proxy.async.shared::cta"
-            && operands.is_empty()
-            && state.first_fence_stmt.is_none()
-        {
-            state.first_fence_stmt = Some(cur_idx);
-        }
-        let has_brace_operands = operands.contains(&PtxToken::LBrace)
-            && operands.contains(&PtxToken::RBrace)
-            && operands.contains(&PtxToken::Comma);
-        let has_bracket_operands = operands.contains(&PtxToken::LBracket)
-            && operands.contains(&PtxToken::RBracket)
-            && operands.contains(&PtxToken::Comma);
-        match target_suffix {
-            "sm_90a" => {
-                if (op == "wgmma.mma_async" || op.starts_with("wgmma.mma_async."))
-                    && has_brace_operands
-                    && state.first_mma_stmt.is_none()
-                {
-                    state.first_mma_stmt = Some(cur_idx);
-                }
-            }
-            "sm_100a" => {
-                if op.starts_with("tcgen05.mma.cta_group::1.")
-                    && has_bracket_operands
-                    && state.first_mma_stmt.is_none()
-                {
-                    state.first_mma_stmt = Some(cur_idx);
-                }
-            }
-            "sm_120a" => {
-                if op.starts_with("mma.sync.")
-                    && has_brace_operands
-                    && state.first_mma_stmt.is_none()
-                {
-                    state.first_mma_stmt = Some(cur_idx);
-                }
-            }
-            _ => {
-                return Err(CorePtxError::Malformed(format!(
-                    "unsupported Fast target suffix: {target_suffix:?}"
-                )));
-            }
+        if !stmt.is_empty() {
+            out.push(BodyItem::Stmt(stmt));
         }
     }
     Ok(())
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum BlockAction {
+    UnpredProxyFence,
+    TargetMma,
+}
+
+enum StmtTerm<'a> {
+    None,
+    UncondRet,
+    UncondBra(&'a str),
+    CondBra(&'a str),
+}
+
+#[derive(Default)]
+struct PtxBasicBlock<'a> {
+    has_stmts: bool,
+    actions: Vec<BlockAction>,
+    fallthrough: Option<usize>,
+    branch_label: Option<&'a str>,
+}
+
+fn classify_ptx_stmt<'a>(
+    stmt: &'a [PtxToken],
+    target_suffix: &str,
+    entry_symbol: &str,
+) -> Result<(Option<BlockAction>, StmtTerm<'a>), CorePtxError> {
+    for tok in stmt {
+        if let PtxToken::Word(w) = tok {
+            let lower = w.to_ascii_lowercase();
+            for forbidden in [
+                "multicast",
+                "cta_group::2",
+                "cluster.sync",
+                "barrier.cluster",
+                "reqnctapercluster",
+            ] {
+                if lower.contains(forbidden) {
+                    return Err(CorePtxError::AbiMismatch(format!(
+                        "entry {entry_symbol} contains forbidden cluster/multicast token `{w}`"
+                    )));
+                }
+            }
+        }
+    }
+    let (is_predicated, op_idx) = match &stmt[0] {
+        PtxToken::Word(w) if w.starts_with('@') => (true, 1usize),
+        _ => (false, 0usize),
+    };
+    let Some(PtxToken::Word(op_raw)) = stmt.get(op_idx) else {
+        return Ok((None, StmtTerm::None));
+    };
+    let op = op_raw.to_ascii_lowercase();
+    let operands = &stmt[op_idx + 1..];
+
+    match target_suffix {
+        "sm_90a" if op.starts_with("tcgen05.") => {
+            return Err(CorePtxError::AbiMismatch(format!(
+                "sm_90a entry {entry_symbol} contains forbidden tcgen05 token `{op_raw}`"
+            )));
+        }
+        "sm_100a" if op.starts_with("wgmma.") => {
+            return Err(CorePtxError::AbiMismatch(format!(
+                "sm_100a entry {entry_symbol} contains forbidden wgmma token `{op_raw}`"
+            )));
+        }
+        "sm_120a" if op.starts_with("wgmma.") || op.starts_with("tcgen05.") => {
+            return Err(CorePtxError::AbiMismatch(format!(
+                "sm_120a entry {entry_symbol} contains forbidden cross-target token `{op_raw}`"
+            )));
+        }
+        _ => {}
+    }
+
+    if op == "brx" || op.starts_with("brx.") {
+        return Err(CorePtxError::AbiMismatch(format!(
+            "entry {entry_symbol} contains unresolvable indirect branch `{op_raw}`"
+        )));
+    }
+    if op == "bra" || op.starts_with("bra.") {
+        let [PtxToken::Word(target_label)] = operands else {
+            return Err(CorePtxError::AbiMismatch(format!(
+                "entry {entry_symbol} has unresolvable branch operands for `{op_raw}`"
+            )));
+        };
+        let term = if is_predicated {
+            StmtTerm::CondBra(target_label.as_str())
+        } else {
+            StmtTerm::UncondBra(target_label.as_str())
+        };
+        return Ok((None, term));
+    }
+    if !is_predicated && (op == "ret" || op.starts_with("ret.") || op == "exit") {
+        return Ok((None, StmtTerm::UncondRet));
+    }
+
+    if !is_predicated && op == "fence.proxy.async.shared::cta" && operands.is_empty() {
+        return Ok((Some(BlockAction::UnpredProxyFence), StmtTerm::None));
+    }
+
+    let has_brace_operands = operands.contains(&PtxToken::LBrace)
+        && operands.contains(&PtxToken::RBrace)
+        && operands.contains(&PtxToken::Comma);
+    let has_bracket_operands = operands.contains(&PtxToken::LBracket)
+        && operands.contains(&PtxToken::RBracket)
+        && operands.contains(&PtxToken::Comma);
+    let is_mma = match target_suffix {
+        "sm_90a" => {
+            (op == "wgmma.mma_async" || op.starts_with("wgmma.mma_async.")) && has_brace_operands
+        }
+        "sm_100a" => op.starts_with("tcgen05.mma.cta_group::1.") && has_bracket_operands,
+        "sm_120a" => op.starts_with("mma.sync.") && has_brace_operands,
+        _ => {
+            return Err(CorePtxError::Malformed(format!(
+                "unsupported Fast target suffix: {target_suffix:?}"
+            )));
+        }
+    };
+    let action = if is_mma { Some(BlockAction::TargetMma) } else { None };
+    Ok((action, StmtTerm::None))
 }
 
 pub(super) fn verify_ptx_entry_body(
@@ -495,29 +556,115 @@ pub(super) fn verify_ptx_entry_body(
     body_tokens: &[PtxToken],
     require_async_proxy_fence: bool,
 ) -> Result<(), CorePtxError> {
-    let mut state = BodyScanState {
-        stmt_index: 0,
-        dead_after_ret: false,
-        first_fence_stmt: None,
-        first_mma_stmt: None,
-    };
-    scan_ptx_statements(body_tokens, target_suffix, entry_symbol, &mut state)?;
-    let Some(mma_idx) = state.first_mma_stmt else {
+    let mut items = Vec::new();
+    flatten_ptx_body(body_tokens, entry_symbol, &mut items)?;
+
+    let mut blocks: Vec<PtxBasicBlock<'_>> = vec![PtxBasicBlock::default()];
+    let mut label_to_block: HashMap<&str, usize> = HashMap::new();
+    let mut cur = 0usize;
+    let mut open_fallthrough = true;
+
+    for item in items {
+        match item {
+            BodyItem::Label(name) => {
+                if blocks[cur].has_stmts || !open_fallthrough {
+                    let next = blocks.len();
+                    if open_fallthrough {
+                        blocks[cur].fallthrough = Some(next);
+                    }
+                    blocks.push(PtxBasicBlock::default());
+                    cur = next;
+                    open_fallthrough = true;
+                }
+                if label_to_block.insert(name, cur).is_some() {
+                    return Err(CorePtxError::Malformed(format!(
+                        "duplicate PTX label {name:?} in .entry {entry_symbol}"
+                    )));
+                }
+            }
+            BodyItem::Stmt(stmt) => {
+                if !open_fallthrough {
+                    let next = blocks.len();
+                    blocks.push(PtxBasicBlock::default());
+                    cur = next;
+                    open_fallthrough = true;
+                }
+                let (action, term) = classify_ptx_stmt(stmt, target_suffix, entry_symbol)?;
+                blocks[cur].has_stmts = true;
+                if let Some(act) = action {
+                    blocks[cur].actions.push(act);
+                }
+                match term {
+                    StmtTerm::None => {}
+                    StmtTerm::UncondRet => {
+                        open_fallthrough = false;
+                    }
+                    StmtTerm::UncondBra(lbl) => {
+                        blocks[cur].branch_label = Some(lbl);
+                        open_fallthrough = false;
+                    }
+                    StmtTerm::CondBra(lbl) => {
+                        blocks[cur].branch_label = Some(lbl);
+                        let next = blocks.len();
+                        blocks[cur].fallthrough = Some(next);
+                        blocks.push(PtxBasicBlock::default());
+                        cur = next;
+                        open_fallthrough = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve all branch targets strictly (fail closed on undefined labels).
+    let mut branch_targets: Vec<Option<usize>> = vec![None; blocks.len()];
+    for (idx, blk) in blocks.iter().enumerate() {
+        if let Some(lbl) = blk.branch_label {
+            let Some(&dst) = label_to_block.get(lbl) else {
+                return Err(CorePtxError::AbiMismatch(format!(
+                    "entry {entry_symbol} branches to undefined label {lbl:?}"
+                )));
+            };
+            branch_targets[idx] = Some(dst);
+        }
+    }
+
+    // 2-state forward reachability over (block_id, fenced) from (0, false).
+    let need_fence = require_async_proxy_fence && matches!(target_suffix, "sm_90a" | "sm_100a");
+    let mut visited = vec![[false; 2]; blocks.len()];
+    let mut queue: VecDeque<(usize, bool)> = VecDeque::new();
+    visited[0][0] = true;
+    queue.push_back((0, false));
+    let mut any_reachable_mma = false;
+
+    while let Some((b_idx, mut fenced)) = queue.pop_front() {
+        for &act in &blocks[b_idx].actions {
+            match act {
+                BlockAction::UnpredProxyFence => fenced = true,
+                BlockAction::TargetMma => {
+                    if need_fence && !fenced {
+                        return Err(CorePtxError::AbiMismatch(format!(
+                            "entry {entry_symbol} has reachable {target_suffix} async MMA not dominated by unpredicated fence.proxy.async.shared::cta"
+                        )));
+                    }
+                    any_reachable_mma = true;
+                }
+            }
+        }
+        for next_opt in [blocks[b_idx].fallthrough, branch_targets[b_idx]] {
+            if let Some(next) = next_opt
+                && !visited[next][usize::from(fenced)]
+            {
+                visited[next][usize::from(fenced)] = true;
+                queue.push_back((next, fenced));
+            }
+        }
+    }
+
+    if !any_reachable_mma {
         return Err(CorePtxError::AbiMismatch(format!(
             "entry {entry_symbol} missing reachable {target_suffix} MMA instruction statement"
         )));
-    };
-    if require_async_proxy_fence && matches!(target_suffix, "sm_90a" | "sm_100a") {
-        let Some(fence_idx) = state.first_fence_stmt else {
-            return Err(CorePtxError::AbiMismatch(format!(
-                "entry {entry_symbol} missing reachable fence.proxy.async.shared::cta before async MMA"
-            )));
-        };
-        if fence_idx >= mma_idx {
-            return Err(CorePtxError::AbiMismatch(format!(
-                "entry {entry_symbol} fence.proxy.async.shared::cta must precede async MMA"
-            )));
-        }
     }
     Ok(())
 }

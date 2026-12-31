@@ -188,9 +188,10 @@ pub fn verify_build_artifacts(
         || !cubin_bytes.starts_with(b"\x7fELF")
         || cubin_bytes[4] != 2
         || cubin_bytes[5] != 1
+        || u16::from_le_bytes([cubin_bytes[18], cubin_bytes[19]]) != 190
     {
         return Err(io::Error::other(format!(
-            "{} native artifact is not a valid 64-bit little-endian ELF CUBIN",
+            "{} native artifact is not a valid 64-bit little-endian EM_CUDA (190) ELF CUBIN",
             spec.full_suffix
         )));
     }

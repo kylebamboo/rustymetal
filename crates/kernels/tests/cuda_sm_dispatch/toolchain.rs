@@ -156,6 +156,58 @@ pub fn run_compile_target_matrix() {
         .unwrap_or_else(|e| panic!("witness SASS verification failed for {}: {e}", spec.full_suffix));
     }
 
+    // 1b. Negative: an unsuffixed `sm_120` CUBIN MUST be rejected against `sm_120a` even though
+    // `cuobjdump --dump-elf` prints `64bit elf:` + `sm=120`, because `--dump-sass` reports
+    // `code for sm_120` rather than `code for sm_120a`.
+    {
+        let sm120_src = tmp.join("unsuffixed_sm120.cu");
+        let sm120_cubin = tmp.join("unsuffixed_sm120.cubin");
+        std::fs::write(&sm120_src, suffix_acceptance_witness(FastArchTarget::Sm120a))
+            .expect("write unsuffixed sm_120 witness");
+        let st = nvcc_command(&nvcc)
+            .args([
+                "--cubin",
+                "-std=c++17",
+                "--use_fast_math",
+                "-DRX_CUDA_FAST=1",
+                "-DRX_CUDA_FAST_SM120A=1",
+                "-gencode",
+                "arch=compute_120,code=sm_120",
+                "-o",
+            ])
+            .arg(&sm120_cubin)
+            .arg(&sm120_src)
+            .output()
+            .expect("nvcc unsuffixed sm_120 cubin");
+        assert!(
+            st.status.success(),
+            "unsuffixed sm_120 compile failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let u_elf = Command::new(&cuobjdump)
+            .args(["--dump-elf"])
+            .arg(&sm120_cubin)
+            .output()
+            .expect("unsuffixed sm_120 dump-elf");
+        let u_sass = Command::new(&cuobjdump)
+            .args(["--dump-sass"])
+            .arg(&sm120_cubin)
+            .output()
+            .expect("unsuffixed sm_120 dump-sass");
+        assert!(u_elf.status.success() && u_sass.status.success());
+        assert!(
+            verify_native_tool_report(&NativeToolReport {
+                target: FastArchTarget::Sm120a,
+                entry_symbol: suffix_acceptance_witness_symbol(FastArchTarget::Sm120a),
+                compiler_version: compiler_ver,
+                cuobjdump_header_output: &String::from_utf8_lossy(&u_elf.stdout),
+                disasm_output: &String::from_utf8_lossy(&u_sass.stdout),
+            })
+            .is_err(),
+            "unsuffixed sm_120 CUBIN must be rejected when verifying against sm_120a"
+        );
+    }
+
     // 2. Verify Exact build keeps Exact flags clean AND Fast ABI header refuses `-DRX_CUDA_EXACT=1`.
     let exact_archs = parse_archs(None).expect("default archs");
     let exact_out = tmp.join("matmul_exact.fatbin");

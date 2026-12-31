@@ -1,14 +1,18 @@
 //! Split first-device hardware qualification gates (`--ignored --exact`):
 //! - `first_device_native`: strictly no-NVRTC native embedded CUBIN gate (fails if absent).
 //! - `first_device_jit`: forced NVRTC JIT + `FastPtxCache` gate verifying compiled-byte digest.
-//! - `first_device`: runs `first_device_jit` (plus `first_device_native` if embedded CUBINs exist).
+//! - `first_device`: runs BOTH `first_device_jit` and `first_device_native` unconditionally
+//!   (fails if native embedded CUBINs are absent). On single-mode qualification hosts (e.g., a
+//!   no-NVRTC native-only host or a generic C6 build without embedded suffix CUBINs), run
+//!   `first_device_native` or `first_device_jit` directly with `-- --ignored --exact`.
 
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 mod live {
     use kernels::cuda_embed::build_support::sha256_hex;
     use kernels::cuda_fast::{
         EmbeddedFastArtifact, FastArtifactSource, FastCompilerBackend, FastDenseF16Request,
-        FastRegistry, LiveCudaFastBinder, LiveNvrtcBackend, prepare_and_bind_fast,
+        FastRegistry, LiveCudaFastBinder, LiveNvrtcBackend, exact_c4_identity_snapshot,
+        prepare_and_bind_fast,
     };
     use kernels::metal::MTLSize;
     use kernels::metal::cuda::{
@@ -224,13 +228,22 @@ mod live {
             b_oh[11 * n + c] = Dtype::F16.store(0.5 + (c / 16) as f32 * 0.25) as u16;
         }
         let (_, want_oh) = ref_matmul_f16(m, n, k, &a_oh, &b_oh);
-        let a_oh_buf = ctx.buffer(&a_oh).expect("alloc onehot A");
-        let b_oh_buf = ctx.buffer(&b_oh).expect("alloc onehot B");
+        let (cc_maj, cc_min) = target.cc();
 
-        // Paired Exact BEFORE Fast enablement / cache priming.
-        let exact_before = run_exact_c4(ctx, m, n, k, &a_oh_buf, &b_oh_buf);
+        // Paired Exact-off BEFORE Fast enablement / cache priming on a fresh Context::new()
+        // (no shared Context::pipeline handle with the post-Fast Exact-on check).
+        let (exact_before, prov_before) = {
+            let ctx_exact_off = Context::new().expect("fresh Context::new for Exact-off");
+            let prov = exact_c4_identity_snapshot(cc_maj as u32, cc_min as u32);
+            let a_off = ctx_exact_off.buffer(&a_oh).expect("alloc Exact-off A");
+            let b_off = ctx_exact_off.buffer(&b_oh).expect("alloc Exact-off B");
+            let out = run_exact_c4(&ctx_exact_off, m, n, k, &a_off, &b_off);
+            (out, prov)
+        };
         assert_eq!(exact_before, want_oh, "{mode_label}: Exact-off != reference at 0 ULP");
 
+        let a_oh_buf = ctx.buffer(&a_oh).expect("alloc onehot A");
+        let b_oh_buf = ctx.buffer(&b_oh).expect("alloc onehot B");
         let (out1, src1, dig1) =
             run_fast_once(ctx, target, &registry, m, n, k, &a_oh_buf, &b_oh_buf, emb, comp, acc, cache);
         assert_eq!(src1, Some(expected_first_src), "{mode_label}: 1st run artifact source");
@@ -246,8 +259,17 @@ mod live {
         assert_eq!(out1, out2, "{mode_label}: 0-ULP repeat determinism failed");
         assert_eq!(out1, want_oh, "{mode_label}: 64x64x16 Layout F / K-major core-matrix mismatch");
 
-        // Paired Exact AFTER Fast enablement & cache priming: must match Exact-off AND reference bit-for-bit.
-        let exact_after = run_exact_c4(ctx, m, n, k, &a_oh_buf, &b_oh_buf);
+        // Paired Exact-on AFTER Fast enablement & cache priming on a fresh Context::new():
+        // must preserve C4/C6 Exact provenance and match Exact-off AND reference bit-for-bit.
+        let (exact_after, prov_after) = {
+            let ctx_exact_on = Context::new().expect("fresh Context::new for Exact-on");
+            let prov = exact_c4_identity_snapshot(cc_maj as u32, cc_min as u32);
+            let a_on = ctx_exact_on.buffer(&a_oh).expect("alloc Exact-on A");
+            let b_on = ctx_exact_on.buffer(&b_oh).expect("alloc Exact-on B");
+            let out = run_exact_c4(&ctx_exact_on, m, n, k, &a_on, &b_on);
+            (out, prov)
+        };
+        assert_eq!(prov_after, prov_before, "{mode_label}: Exact C4/C6 provenance drifted after Fast");
         assert_eq!(exact_after, exact_before, "{mode_label}: Exact-on drifted vs Exact-off");
         assert_eq!(exact_after, want_oh, "{mode_label}: Exact-on != reference at 0 ULP");
 
@@ -419,18 +441,12 @@ mod live {
         let _ = std::fs::remove_dir_all(&jit_cache_dir);
     }
 
+    /// Combined device qualification gate requiring BOTH JIT and native embedded CUBIN paths
+    /// unconditionally (fails if embedded CUBINs are absent; run `first_device_native` or
+    /// `first_device_jit` directly on single-mode qualification hosts).
     pub fn run_first_device() {
         run_first_device_jit();
-        let ctx = Context::new().expect("CUDA Context::new");
-        let caps = ctx.device.fast_context_caps().clone();
-        if let (Some(maj), Some(min)) = (caps.sm_major, caps.sm_minor)
-            && let Some(target) = FastArchTarget::from_cc(maj, min)
-            && EmbeddedFastArtifact::from_build_manifest()
-                .iter()
-                .any(|e| e.full_suffix == target.sm_target())
-        {
-            run_first_device_native();
-        }
+        run_first_device_native();
     }
 }
 
