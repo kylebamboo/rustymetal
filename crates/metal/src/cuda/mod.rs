@@ -32,6 +32,8 @@ mod buffer;
 mod device;
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 mod graph;
+#[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
+mod nvrtc;
 
 #[cfg(test)]
 mod tests;

@@ -61,13 +61,16 @@ shader function lookup, and compute-pipeline creation return `Error::NoDevice`. 
 workspace, and runs the policy, reference, Metal wrapper and C ABI CPU checks.
 
 Enabling `--features cuda` on glibc Linux (`x86_64` / `aarch64`) or Windows (`x86_64-pc-windows-msvc`)
-swaps `linux_stub` for `metal::cuda`: a zero-dependency HAL scaffold that lazily loads the CUDA driver
-and NVRTC — via `dlopen`/`dlsym` (`libcuda.so.1` and `libnvrtc.so.{12,13}` / `libnvrtc.so`) on Linux,
-or hardened `LoadLibraryExW` (`nvcuda.dll` strictly with `LOAD_LIBRARY_SEARCH_SYSTEM32` `0x0800`;
-`nvrtc64_130_0.dll` / `nvrtc64_120_0.dll` probed from `%CUDA_PATH%\bin` or exe/wheel
-`nvidia\cuda_nvrtc\bin` with `0x0900` after non-reparse regular-file verification, then `0x1000`,
-never CWD) on Windows — failing closed with `Error::NoDevice` (or `Error::Unsupported` for missing
-Windows NVRTC) when absent. Compiled PTX/CUBIN entries are cached in a symlink-safe `PtxCache`
+swaps `linux_stub` for `metal::cuda`, a HAL scaffold that loads the CUDA driver and NVRTC on demand.
+The driver uses `libcuda.so.1` on Linux and loads `nvcuda.dll` with
+`LOAD_LIBRARY_SEARCH_SYSTEM32` (`0x0800`) on Windows. NVRTC uses the strict absolute
+`RUSTYMETAL_NVRTC_LIB` override if set. Otherwise it checks `CUDA_PATH`, the installed CLI's
+Python package layouts, and fixed library names for CUDA 13 then 12. Explicit candidates must
+be regular files with a non-reparse, non-symlink final component. Windows uses `0x0900` for
+these paths and `0x1000` for library names. A missing driver reports `Error::NoDevice` and
+missing NVRTC reports `Error::Unsupported`. On Linux and Windows,
+`pip install 'rustymetal[cuda-nvrtc]'` installs the optional CUDA 12 NVRTC package for JIT.
+Compiled PTX/CUBIN entries are cached in a symlink-safe `PtxCache`
 (`RUSTYMETAL_CUDA_CACHE_DIR`, else `$XDG_CACHE_HOME/rustymetal/cuda-cache` >
 `$HOME/.cache/rustymetal/cuda-cache` > UID-scoped temp dir on Unix, or absolute
 `%LOCALAPPDATA%\rustymetal\cuda-cache` / `%USERPROFILE%\AppData\Local\rustymetal\cuda-cache` on

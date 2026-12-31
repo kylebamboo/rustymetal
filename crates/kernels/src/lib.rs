@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 pub use metal;
 
 mod archive;
+pub mod cuda_embed;
 mod domains;
 mod generated;
 mod params;
@@ -201,6 +202,11 @@ const FOLD_MUTANT_SOURCES: &[&str] = &[
 
 impl Context {
     pub fn new() -> Result<Self> {
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        if cuda_embed::EMBEDDED_FATBINS_PRESENT {
+            // Keep the manifest and its fatbins live in the stripped CLI binary.
+            std::hint::black_box(cuda_embed::EMBEDDED_CUDA_DOMAINS);
+        }
         Self::with_library_source(&domains::Domain::Core.source(false), 0)
     }
 

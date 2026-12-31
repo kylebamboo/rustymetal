@@ -180,6 +180,7 @@ fn windows_cuda_dynlib_rejects_cwd_plant_and_reports_no_device_or_nvrtc() {
             .arg("windows_cuda_dynlib_rejects_cwd_plant_and_reports_no_device_or_nvrtc")
             .arg("--nocapture")
             .current_dir(&dir)
+            .env_remove("RUSTYMETAL_NVRTC_LIB")
             .env(CHILD_ENV, "1")
             .output()
             .expect("spawn child for CWD DLL plant test");
@@ -235,7 +236,7 @@ fn windows_cuda_dynlib_rejects_cwd_plant_and_reports_no_device_or_nvrtc() {
         if let Err(err) = NvrtcCompiler::load() {
             assert_eq!(
                 err,
-                Error::Unsupported(crate::win32_abi::WINDOWS_NVRTC_MISSING_MSG.into())
+                Error::Unsupported("cuda: nvrtc64_120_0.dll (or libnvrtc.so.12) not found; install CUDA Toolkit or pip install 'rustymetal[cuda-nvrtc]'".into())
             );
         }
     }

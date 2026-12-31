@@ -2,9 +2,8 @@
 //! `Function`, and `ComputePipeline`.
 //!
 //! NVRTC status mapping, `NvrtcCompileOptions`, and `CompileOptions` flag generation compile and
-//! run under tests on both macOS and Linux. On Linux with `--features cuda`, `NvrtcCompiler`
-//! dynamically loads `libnvrtc.so` via `dlopen`/`dlsym` and fails closed with [`Error::NoDevice`]
-//! when absent.
+//! run under tests on macOS, Linux, and Windows. With `--features cuda`, `NvrtcCompiler`
+//! loads NVRTC on demand and reports [`Error::Unsupported`] when absent.
 
 use crate::{Error, LanguageVersion, MathMode, Result};
 use core::cell::Cell;
@@ -279,7 +278,7 @@ mod runtime {
         CUDA_ERROR_NOT_FOUND, CUDA_SUCCESS, CUfunction, CUmodule, CudaDriverApi, DynLib,
         check_cuda,
     };
-    use crate::cuda::slot::MAX_SLOTS;
+    use crate::cuda::{nvrtc, slot::MAX_SLOTS};
     use core::ffi::c_char;
     use std::ffi::CString;
     use std::sync::Arc;
@@ -319,7 +318,6 @@ mod runtime {
     }
 
     fn load_nvrtc_api() -> Result<Arc<NvrtcApi>> {
-        let lib = DynLib::open_nvrtc()?;
         let resolve = |lib: DynLib| -> Option<NvrtcApi> {
             // SAFETY: `lib` is an open NVRTC DSO/DLL and each signature matches `nvrtc.h`.
             unsafe {
@@ -348,23 +346,26 @@ mod runtime {
                 })
             }
         };
-        let Some(api) = resolve(lib) else {
-            #[cfg(target_os = "windows")]
-            return Err(Error::Unsupported(
-                crate::win32_abi::WINDOWS_NVRTC_MISSING_MSG.into(),
-            ));
-            #[cfg(not(target_os = "windows"))]
-            return Err(Error::NoDevice);
-        };
-        Ok(Arc::new(api))
+        let override_path = std::env::var_os("RUSTYMETAL_NVRTC_LIB");
+        nvrtc::resolve(
+            nvrtc::Platform::NATIVE,
+            override_path.as_deref().map(std::path::Path::new),
+            || std::env::var_os("CUDA_PATH").map(std::path::PathBuf::from),
+            || std::env::current_exe().ok(),
+            |path| DynLib::open_nvrtc_candidate(path).and_then(resolve),
+        )
+        .map(Arc::new)
     }
 
+    static NVRTC_API: std::sync::OnceLock<Result<Arc<NvrtcApi>>> = std::sync::OnceLock::new();
+
     fn nvrtc_api() -> Result<&'static NvrtcApi> {
-        static API: std::sync::OnceLock<Result<Arc<NvrtcApi>>> = std::sync::OnceLock::new();
-        match API.get_or_init(load_nvrtc_api) {
-            Ok(api) => Ok(api.as_ref()),
-            Err(e) => Err(e.clone()),
-        }
+        nvrtc::cached_api(&NVRTC_API, load_nvrtc_api)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nvrtc_api_initialized() -> bool {
+        NVRTC_API.get().is_some()
     }
 
     struct ProgramGuard {
@@ -718,3 +719,6 @@ mod runtime {
 pub(crate) use runtime::ModuleInner;
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use runtime::{ComputePipeline, Function, Library, NvrtcCompiler};
+
+#[cfg(all(not(target_os = "macos"), feature = "cuda", test))]
+pub(crate) use runtime::nvrtc_api_initialized;

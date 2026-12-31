@@ -1,15 +1,8 @@
-//! OS-abstracted hardened dynamic library loader for CUDA Driver (`libcuda.so.1` / `nvcuda.dll`)
-//! and NVRTC (`libnvrtc.so*` / `nvrtc64_*.dll`).
-//!
-//! On Windows, `nvcuda.dll` is loaded strictly with `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`
-//! (`0x0800`) to eliminate CWD DLL hijacking; `nvrtc64_130_0.dll` / `nvrtc64_120_0.dll` are probed
-//! lazily from `%CUDA_PATH%\bin` or exe/wheel `nvidia\cuda_nvrtc\bin` with
-//! `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32` (`0x0900`) after non-reparse
-//! regular-file verification, then `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (`0x1000`, never CWD).
+//! Platform loaders for the separate, lazily initialized CUDA driver and NVRTC APIs.
 
 use super::ffi::cast_fn_ptr;
-use crate::{Error, Result};
 use core::ffi::{CStr, c_char, c_void};
+use std::path::Path;
 
 pub(crate) struct DynLib {
     handle: *mut c_void,
@@ -42,12 +35,10 @@ impl DynLib {
         Self::open(c"libcuda.so.1")
     }
 
-    pub(crate) fn open_nvrtc() -> Result<Self> {
-        let candidates: [&CStr; 3] = [c"libnvrtc.so.12", c"libnvrtc.so.13", c"libnvrtc.so"];
-        candidates
-            .iter()
-            .find_map(|name| Self::open(name))
-            .ok_or(Error::NoDevice)
+    pub(super) fn open_nvrtc_candidate(path: &Path) -> Option<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        Self::open(&name)
     }
 
     /// Resolve a symbol from this library and cast it to function pointer `F`.
@@ -130,49 +121,32 @@ impl DynLib {
         Self::open_cuda_driver_with(Self::load_wide)
     }
 
-    fn load_verified_dll_path(path: &std::path::Path) -> Option<Self> {
-        use crate::win32_abi::{LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    pub(super) fn open_nvrtc_candidate_with(
+        path: &Path,
+        load: impl FnOnce(&[u16], u32) -> Option<Self>,
+    ) -> Option<Self> {
+        use crate::win32_abi::{
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
         use std::os::windows::ffi::OsStrExt;
-        if !path.is_absolute() {
-            return None;
-        }
-        // Verify non-reparse regular disk file before loading from an explicit path.
-        let _verified = crate::sys::fs::open_nofollow(path).ok()?;
+        // Explicit candidates have already been checked by the resolver, which retains
+        // the verification handle during this call. Other candidates are fixed DLL names.
+        let flags = if path.is_absolute() {
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+        } else {
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+        };
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return None;
         }
         wide.push(0);
-        Self::load_wide(
-            &wide,
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-        )
+        load(&wide, flags)
     }
 
-    /// Lazily probe `nvrtc64_130_0.dll` / `nvrtc64_120_0.dll` from `%CUDA_PATH%\bin`,
-    /// exe/wheel `nvidia\cuda_nvrtc\bin`, or `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (never CWD).
-    pub(crate) fn open_nvrtc() -> Result<Self> {
-        use crate::win32_abi::{
-            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, WINDOWS_NVRTC_MISSING_MSG,
-            windows_nvrtc_candidate_paths,
-        };
-        let cuda_path = std::env::var_os("CUDA_PATH").map(std::path::PathBuf::from);
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-        for cand in windows_nvrtc_candidate_paths(cuda_path.as_deref(), exe_dir.as_deref()) {
-            if let Some(lib) = Self::load_verified_dll_path(&cand) {
-                return Ok(lib);
-            }
-        }
-        for name in ["nvrtc64_130_0.dll", "nvrtc64_120_0.dll"] {
-            let mut wide: Vec<u16> = name.encode_utf16().collect();
-            wide.push(0);
-            if let Some(lib) = Self::load_wide(&wide, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) {
-                return Ok(lib);
-            }
-        }
-        Err(Error::Unsupported(WINDOWS_NVRTC_MISSING_MSG.into()))
+    pub(super) fn open_nvrtc_candidate(path: &Path) -> Option<Self> {
+        Self::open_nvrtc_candidate_with(path, Self::load_wide)
     }
 
     /// Resolve an ASCII symbol from this DLL via `GetProcAddress` and cast to `F`.

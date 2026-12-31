@@ -37,48 +37,165 @@ jobs:
           name: wheels-macos-arm64
           path: dist/*.whl
 
-  # Post-CUDA Linux wheel job template (enable once the CUDA backend lands):
-  # linux-cuda:
-  #   name: Build Linux x86_64 CUDA wheel
-  #   runs-on: ubuntu-latest
-  #   container:
-  #     image: nvidia/cuda:12.8.0-devel-rockylinux8
-  #   steps:
-  #     - name: Checkout
-  #       uses: actions/checkout@v4
-  #
-  #     - name: Install Rust toolchain
-  #       uses: dtolnay/rust-toolchain@stable
-  #
-  #     - name: Build wheel
-  #       uses: PyO3/maturin-action@v1
-  #       with:
-  #         target: x86_64-unknown-linux-gnu
-  #         manylinux: "2_28"
-  #         args: --release --features cuda --out dist --compatibility pypi
-  #         sccache: "true"
-  #
-  #     - name: Upload wheel
-  #       uses: actions/upload-artifact@v4
-  #       with:
-  #         name: wheels-linux-cuda
-  #         path: dist/*.whl
+  linux-cuda:
+    name: Build Linux x86_64 CUDA wheel
+    runs-on: ubuntu-latest
+    needs: [macos-metal]
+    container:
+      image: nvidia/cuda:12.8.0-devel-rockylinux8
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TARGET_DIR: target/pypi-wheel
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      NVCC: /usr/local/cuda/bin/nvcc
+    steps:
+      - name: Install native build tools
+        run: dnf install -y git gcc gcc-c++ binutils python3.11 python3.11-pip
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Python build tools
+        run: python3.11 -m pip install 'maturin>=1.7,<2.0' auditwheel
+
+      - name: Verify CUDA toolkit and run CPU tests
+        run: |
+          python3.11 scripts/pypi_wheel_audit.py toolkit "$NVCC"
+          python3.11 -B -m unittest scripts.test_pypi_wheel_audit
+          cargo test --release -p rustymetal-metal --features cuda --lib cuda::nvrtc
+
+      - name: Build and audit CUDA wheel
+        run: |
+          maturin build --release --features cuda --out dist --compatibility manylinux_2_28
+          python3.11 scripts/pypi_wheel_audit.py wheel dist manylinux_2_28_x86_64 --native-target-dir "$CARGO_TARGET_DIR"
+
+      - name: Download macOS wheel for dispatch audit
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/download-artifact@v4
+        with:
+          name: wheels-macos-arm64
+          path: macos-wheel
+
+      - name: Audit macOS wheel on dispatch
+        if: github.event_name == 'workflow_dispatch'
+        run: python3.11 scripts/pypi_wheel_audit.py wheel macos-wheel macosx_14_0_arm64
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-cuda
+          path: dist/*.whl
+          if-no-files-found: error
+
+  windows-cuda:
+    name: Build Windows x86_64 CUDA wheel
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: target/pypi-wheel
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install maturin
+        run: python -m pip install 'maturin>=1.7,<2.0'
+
+      - name: Extract pinned CUDA compiler and headers
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'cuda_12.8.0_571.96_windows.exe'
+          $unpacked = Join-Path $env:RUNNER_TEMP 'cuda-12.8.0'
+          $url = 'https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe'
+          curl.exe --fail --location --retry 3 --output $installer $url
+          if ($LASTEXITCODE -ne 0) { throw "CUDA installer download failed" }
+          $expected = '540522788653606ace80869b65ac3acf8a13bea40545bd2f2af69393b5025a80'
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $expected) {
+            throw "CUDA 12.8.0 installer checksum mismatch"
+          }
+          & "$env:ProgramFiles\7-Zip\7z.exe" x $installer "-o$unpacked" 'cuda_nvcc\nvcc\*' 'cuda_cudart\cudart\include\*' -r -y
+          if ($LASTEXITCODE -ne 0) { throw "CUDA compiler extraction failed" }
+          $toolkit = Join-Path $unpacked 'cuda_nvcc\nvcc'
+          $headers = Join-Path $unpacked 'cuda_cudart\cudart\include'
+          Copy-Item -Path "$headers\*" -Destination "$toolkit\include" -Recurse -Force
+          $bin = Join-Path $toolkit 'bin'
+          $nvcc = Join-Path $bin 'nvcc.exe'
+          if (!(Test-Path $nvcc) -or !(Test-Path "$toolkit\include\cuda_runtime.h")) {
+            throw "CUDA compiler or runtime headers are missing"
+          }
+          "CUDA_PATH=$toolkit" >> $env:GITHUB_ENV
+          "NVCC=$nvcc" >> $env:GITHUB_ENV
+          $bin >> $env:GITHUB_PATH
+          Remove-Item -LiteralPath $installer
+
+      - name: Verify toolkit, build and audit CUDA wheel
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_INSTALL=%%I"
+          if not defined VS_INSTALL exit /b 1
+          rem CUDA 12.8 uses the VS 2022 v143 compiler, including on newer VS runners.
+          call "%VS_INSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64 -vcvars_ver=14.44
+          if errorlevel 1 exit /b 1
+          python scripts/pypi_wheel_audit.py toolkit "%NVCC%" || exit /b 1
+          cargo test --release -p rustymetal-metal --features cuda --lib cuda::nvrtc || exit /b 1
+          cargo test --release -p rustymetal-metal --features cuda --lib windows_cuda_dynlib_rejects_cwd_plant_and_reports_no_device_or_nvrtc || exit /b 1
+          maturin build --release --features cuda --out dist --compatibility pypi --target x86_64-pc-windows-msvc || exit /b 1
+          python scripts/pypi_wheel_audit.py wheel dist win_amd64 --native-target-dir "%CARGO_TARGET_DIR%"
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-cuda
+          path: dist/*.whl
+          if-no-files-found: error
 
   publish:
     name: Publish wheels to PyPI
-    needs: [macos-metal]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos-metal, linux-cuda, windows-cuda]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
+      contents: read
       id-token: write
     steps:
-      - name: Download wheels
+      - name: Checkout tagged source
+        uses: actions/checkout@v4
+
+      - name: Download wheel artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: wheels-*
-          path: dist
-          merge-multiple: true
+          path: artifacts
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify release wheels
+        run: python scripts/pypi_wheel_audit.py prepare-publish artifacts dist "$GITHUB_REF_NAME"
+
+      - name: Upload release checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5

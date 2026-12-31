@@ -19,6 +19,12 @@ Naming note: the fast execution path below (`ExecMode::Fast`, `crates/kernels/sr
 and is not a cross-generation guarantee in the sense of the T1 row above: it is deterministic for
 a given chip, OS, and dispatch configuration (T0) and characterised empirically.
 
+CUDA fatbin builds compile exact sources in `crates/kernels/src/cuda/` with
+`--fmad=false --ftz=true --prec-div=true --prec-sqrt=true -DRX_CUDA_EXACT=1`.
+These sources carry the T2 requirement of 0 ULP (bit-for-bit) against `reference`.
+Fast sources in `crates/kernels/src/cuda/fast/` use
+`--use_fast_math -DRX_CUDA_FAST=1` in separate compiler invocations.
+
 ## Dual-Mode Execution Policy (`ExecMode::Fast` vs `ExecMode::Exact`)
 
 Production inference CLIs (`serve`, `generate`, `bench`, `bench-prefill`, `bench-decode`, `bench-long`,

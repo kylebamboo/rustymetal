@@ -1,5 +1,5 @@
 //! Win32 x86_64 MSVC ABI structs, constants, compile-time layout assertions, and pure-Rust
-//! Windows path / error / NVRTC probe helpers.
+//! Windows path and error helpers.
 //!
 //! Compiled on `x86_64-pc-windows-msvc` and under `#[cfg(test)]` on 64-bit hosts so every
 //! `size_of` / `align_of` / `offset_of` invariant and pure-Rust validation rule is verified
@@ -10,7 +10,7 @@
 use core::ffi::c_void;
 use core::mem::offset_of;
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 // ---------------------------------------------------------------------------------------
 // Win32 constants (LLP64-safe fixed-width integers; zero c_long / c_ulong)
@@ -85,9 +85,6 @@ pub(crate) const OBJECT_BASIC_INFORMATION: u32 = 0;
 
 /// Pinned refusal message for reparse points / non-disk handles on Windows (and cross-platform check).
 pub(crate) const NOFOLLOW_REFUSAL_MSG: &str = "refused symlink/reparse point or non-disk handle";
-
-/// Pinned Windows missing-NVRTC diagnostic string.
-pub(crate) const WINDOWS_NVRTC_MISSING_MSG: &str = "CUDA NVRTC library not found (nvrtc64_120_0.dll / nvrtc64_130_0.dll); set CUDA_PATH or install nvidia-cuda-nvrtc-cu12";
 
 // ---------------------------------------------------------------------------------------
 // Win32 x86_64 MSVC ABI structs with compile-time size / align / offset assertions
@@ -397,42 +394,6 @@ pub(crate) fn compute_windows_swap(
     (total, avail, used)
 }
 
-/// Ordered candidate explicit DLL paths for lazy Windows NVRTC probing (`nvrtc64_130_0.dll` /
-/// `nvrtc64_120_0.dll`) from `%CUDA_PATH%\bin\*` and exe/wheel `nvidia\cuda_nvrtc\bin\*`.
-/// Never includes the current working directory.
-pub(crate) fn windows_nvrtc_candidate_paths(
-    cuda_path: Option<&Path>,
-    exe_dir: Option<&Path>,
-) -> Vec<PathBuf> {
-    const DLLS: [&str; 2] = ["nvrtc64_130_0.dll", "nvrtc64_120_0.dll"];
-    let mut out = Vec::new();
-    if let Some(cp) = cuda_path
-        && !cp.as_os_str().is_empty()
-        && cp.is_absolute()
-    {
-        let bin = cp.join("bin");
-        for dll in DLLS {
-            out.push(bin.join(dll));
-        }
-    }
-    if let Some(ed) = exe_dir
-        && !ed.as_os_str().is_empty()
-        && ed.is_absolute()
-    {
-        let wheel_here = ed.join("nvidia").join("cuda_nvrtc").join("bin");
-        for dll in DLLS {
-            out.push(wheel_here.join(dll));
-        }
-        if let Some(parent) = ed.parent() {
-            let wheel_parent = parent.join("nvidia").join("cuda_nvrtc").join("bin");
-            for dll in DLLS {
-                out.push(wheel_parent.join(dll));
-            }
-        }
-    }
-    out
-}
-
 /// Format an `ERROR_USER_MAPPED_FILE` (1224) replace error with the pinned Windows diagnostic.
 pub(crate) fn format_user_mapped_replace_error(dst: &Path) -> crate::Error {
     crate::Error::Io(format!(
@@ -492,19 +453,6 @@ mod tests {
 
         assert_eq!(compute_windows_swap(16, 8, 24, 12), (8, 4, 4));
         assert_eq!(compute_windows_swap(16, 10, 12, 12), (0, 0, 0));
-
-        let cands = windows_nvrtc_candidate_paths(
-            Some(Path::new("/opt/cuda")),
-            Some(Path::new("/app/bin")),
-        );
-        assert_eq!(cands.len(), 6);
-        assert!(cands[0].ends_with("bin/nvrtc64_130_0.dll"));
-        assert!(cands[1].ends_with("bin/nvrtc64_120_0.dll"));
-        assert!(cands.iter().all(|p| p.is_absolute()));
-
-        // Relative CUDA_PATH or exe_dir must never emit CWD-relative DLL paths.
-        assert!(windows_nvrtc_candidate_paths(Some(Path::new(".")), None).is_empty());
-        assert!(windows_nvrtc_candidate_paths(Some(Path::new("cuda")), Some(Path::new("./bin"))).is_empty());
 
         assert!(windows_proc_name_matches("rustymetal.exe", "rustymetal.exe"));
         assert!(windows_proc_name_matches("RUSTYMETAL.EXE", "rustymetal.exe"));
