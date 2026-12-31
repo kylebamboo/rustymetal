@@ -122,16 +122,19 @@ impl LoraBank {
         Ok(Arc::clone(self.packed.get_or_init(|| bank)))
     }
 
-    pub(in crate::serve) fn packed_decode_guard<'model>(
-        &self, model: &'model LlamaModel, slots: &[&EngineSlot], tokens: &[&[u32]],
+    pub(in crate::serve) fn build_step_control_block(
+        slots: &[&EngineSlot],
+        tokens: &[&[u32]],
         paged_block_size: Option<usize>,
-    ) -> Result<LoraBankGuard<'model>> {
-        let mut block = StepControlBlock::new(slots.len(), 0)?;
+        scratch_sink_block: u32,
+    ) -> Result<StepControlBlock> {
+        let mut block = StepControlBlock::new(slots.len(), scratch_sink_block)?;
         for (index, (slot, input)) in slots.iter().zip(tokens).enumerate() {
             let control = &mut block.slots[index];
             control.token_id = input[0];
             let position = u32::try_from(slot.cache.len())
-                .ok().filter(|&pos| pos < u32::MAX)
+                .ok()
+                .filter(|&pos| pos < u32::MAX)
                 .ok_or_else(|| Error::InvalidArgument("step control: position exceeds u32".into()))?;
             control.position = position;
             control.seq_len = position + 1;
@@ -153,6 +156,36 @@ impl LoraBank {
             }
             control.set_lora_heads(&routes)?;
         }
+        Ok(block)
+    }
+
+    pub(in crate::serve) fn bank_scratch_bytes_and_topology(
+        &self,
+        device: Device,
+        bucket: usize,
+    ) -> Result<(usize, u64)> {
+        let bank = self.decode_bank(device)?;
+        Ok((bank.scratch_bytes(bucket)?, bank.topology_hash()))
+    }
+
+    pub(in crate::serve) fn packed_decode_guard_with_control<'model>(
+        &self,
+        model: &'model LlamaModel,
+        block: StepControlBlock,
+        control: crate::Array,
+    ) -> Result<LoraBankGuard<'model>> {
+        let step = LoraBankStep::with_control_array(self.decode_bank(model.device)?, block, control)?;
+        Ok(override_lora_bank(model, step))
+    }
+
+    pub(in crate::serve) fn packed_decode_guard<'model>(
+        &self,
+        model: &'model LlamaModel,
+        slots: &[&EngineSlot],
+        tokens: &[&[u32]],
+        paged_block_size: Option<usize>,
+    ) -> Result<LoraBankGuard<'model>> {
+        let block = Self::build_step_control_block(slots, tokens, paged_block_size, 0)?;
         let step = LoraBankStep::new(self.decode_bank(model.device)?, block, model.device)?;
         Ok(override_lora_bank(model, step))
     }

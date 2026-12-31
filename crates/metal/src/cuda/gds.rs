@@ -226,11 +226,18 @@ impl GdsController {
         let read_res = ops.read(&handle, dst_addr, byte_len, file_offset, dst_offset);
 
         // Deregister buffer strictly before handle and strictly before dropping either owner.
+        let mut dereg_err: Option<&'static str> = None;
         if !ops.deregister_buf(&buf_owner, dst_addr) {
+            ops.on_buf_quarantine(&buf_owner);
             core::mem::forget(buf_owner);
+            dereg_err = Some("cuFileBufDeregister failed; buffer quarantined");
         }
         if !ops.deregister_handle(handle) {
             core::mem::forget(file_owner);
+            dereg_err.get_or_insert("cuFileHandleDeregister failed; handle quarantined");
+        }
+        if let Some(detail) = dereg_err {
+            let _ = self.disable_once(detail);
         }
 
         match read_res {
@@ -259,6 +266,8 @@ pub trait GdsOps<F, B, H> {
         dst_capacity: usize,
     ) -> core::result::Result<(), String>;
     fn deregister_buf(&mut self, buf: &Arc<B>, dst_addr: u64) -> bool;
+    /// Called when `deregister_buf` fails so the backing can be permanently excluded from pool reuse.
+    fn on_buf_quarantine(&mut self, _buf: &Arc<B>) {}
     fn read(
         &mut self,
         handle: &H,
@@ -420,7 +429,8 @@ mod linux_runtime {
     }
 
     impl CuFileBufGuard {
-        pub fn register(
+        #[allow(dead_code)]
+        pub(crate) fn register(
             driver: &'static Driver,
             backing: Arc<BufferBacking>,
             dev_ptr: u64,
@@ -454,7 +464,9 @@ mod linux_runtime {
                     ))
                 };
                 if !st.is_ok() {
-                    // Quarantine backing so `cuMemFree_v2` never frees a still-registered buffer.
+                    // Quarantine backing so `cuMemFree_v2` never frees a still-registered buffer
+                    // and `Storage::drop` can never return it to `POOL`.
+                    backing.flags().mark_non_recyclable();
                     core::mem::forget(backing);
                 }
             }
@@ -522,6 +534,10 @@ mod linux_runtime {
                 (d.cu_file_buf_deregister)(core::ptr::without_provenance(dst_addr as usize))
             };
             st.is_ok()
+        }
+
+        fn on_buf_quarantine(&mut self, buf: &Arc<BufferBacking>) {
+            buf.flags().mark_non_recyclable();
         }
 
         fn read(

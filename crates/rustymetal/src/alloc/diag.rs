@@ -131,3 +131,15 @@ pub fn kernel_trace_active() -> bool {
 pub fn in_place_writes() -> usize {
     crate::eval::IN_PLACE_WRITES.load(Ordering::Relaxed)
 }
+
+static ALLOC_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(super) fn record_alloc_call() {
+    ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Monotonic count of `Storage::alloc*` / `Storage::from_*` allocations since process start.
+pub fn total_alloc_calls() -> u64 {
+    ALLOC_CALLS.load(Ordering::Relaxed)
+}

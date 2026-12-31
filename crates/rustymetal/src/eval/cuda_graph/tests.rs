@@ -1,20 +1,24 @@
 //! CPU killer tests for `CAPTURE_NO_ALLOC`, `DecodeArena`, `CaptureKey` LRU cache & epoch
-//! invalidation, `H5`–`H11` boundary classification, dynamic NTK RoPE refusal, and non-recyclable
-//! backing exclusion from both `POOL` and `PREFILL_SCRATCH`.
+//! invalidation, `H5`–`H11` boundary classification, dynamic NTK RoPE refusal, non-recyclable
+//! backing exclusion from both `POOL` and `PREFILL_SCRATCH`, `DecodeArena::stage_step_control`
+//! device-byte staging & quarantine, `LoraBankStep::with_control_array` fixed topology, and
+//! `DecodeGraphExecutor` indirect-KV drain-before-retire.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::{
     CaptureDecision, CaptureKey, DECODE_GRAPH_CACHE_CAP, DecodeEligibilityInput, DecodeGraphCache,
-    GraphBoundaryReason, KvMode, classify_decode_step, forbid_in_capture,
-    validate_rope_for_capture,
+    DecodeGraphExecutor, GraphBoundaryReason, KvMode, MAX_CAPTURE_FORCED_CLOSE_LEN,
+    classify_decode_step, cuda_graph_decode_enabled, forbid_in_capture,
+    require_cuda_fast_graph_kernels, validate_rope_for_capture,
 };
 use crate::alloc::{self, Storage};
-use crate::eval::decode_arena::{DecodeArena, DecodeArenaConfig};
+use crate::eval::decode_arena::{DecodeArena, DecodeArenaConfig, SCB_WIRE_BYTES};
+use crate::lora::{LoraAdapter, LoraBankStep, LoraLayer, LoraMoeBank, Module};
 use crate::{Array, Device, Dtype, Error};
 use kernels::metal::cuda::{ERR_CAPTURE_DYNAMIC_NTK, ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC};
 use kernels::metal::{HostMem, ResourceOptions, enter_capture_no_alloc};
-use kernels::step_control::{SLOT_ACTIVE, StepControlBlock};
+use kernels::step_control::{MODALITY_ALL, SLOT_ACTIVE, StepControlBlock};
 use reference::rope::Scaling;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,9 +30,26 @@ fn sample_key(bucket: usize, kv_epoch: u64, bank_gen: u64, loop_depth: u32) -> C
         loop_depth,
         kv_mode: KvMode::Paged,
         bank_gen,
+        lora_topology_hash: 0x1234,
         kv_epoch,
         paged_cap: 256,
         dyadic_cap: 64,
+    }
+}
+
+fn small_arena_cfg(bucket: usize, total_kv_blocks: usize) -> DecodeArenaConfig {
+    DecodeArenaConfig {
+        bucket,
+        hidden_size: 32,
+        vocab_size: 64,
+        num_layers: 1,
+        num_kv_heads: 2,
+        head_dim: 16,
+        max_blocks_per_slot: 4,
+        total_kv_blocks,
+        split_k_max: 2,
+        dyadic_cap: 8,
+        lora_scratch_bytes: 256,
     }
 }
 
@@ -45,6 +66,8 @@ fn capture_no_alloc_refuses_every_entry_before_side_effects() {
 
     let live_before = alloc::live_buffers();
     let live_bytes_before = alloc::live_bytes();
+    let alloc_calls_before = alloc::total_alloc_calls();
+    let from_calls_before = Array::total_from_calls();
 
     {
         let _guard = enter_capture_no_alloc();
@@ -70,27 +93,17 @@ fn capture_no_alloc_refuses_every_entry_before_side_effects() {
 
     assert_eq!(alloc::live_buffers(), live_before);
     assert_eq!(alloc::live_bytes(), live_bytes_before);
-    // Normal operations succeed again once guard drops.
+    assert_eq!(alloc::total_alloc_calls(), alloc_calls_before);
+    assert_eq!(Array::total_from_calls(), from_calls_before);
     assert!(pre_storage.write(0, &[7u8; 4]).is_ok());
     assert_eq!(pre_storage.read_bytes(0, 4).unwrap(), [7u8; 4]);
 }
 
 #[test]
-fn invalid_batch_refuses_before_capture() {
+fn invalid_batch_and_arena_extent_overflow_refuse_before_capture() {
     let expected = Error::InvalidArgument("step control: batch size must be in 1..=16".into());
     for bad in [0usize, 17, 32] {
-        let cfg = DecodeArenaConfig {
-            bucket: bad,
-            hidden_size: 64,
-            vocab_size: 128,
-            num_layers: 2,
-            num_kv_heads: 2,
-            head_dim: 32,
-            max_blocks_per_slot: 4,
-            split_k_max: 2,
-            dyadic_cap: 16,
-            lora_scratch_bytes: 0,
-        };
+        let cfg = small_arena_cfg(bad, 0);
         assert_eq!(cfg.validate().unwrap_err(), expected);
         let input = DecodeEligibilityInput {
             active_slots: bad,
@@ -98,6 +111,18 @@ fn invalid_batch_refuses_before_capture() {
             ..Default::default()
         };
         assert_eq!(classify_decode_step(&input).unwrap_err(), expected);
+    }
+
+    // Checked extent arithmetic rejects overflowing configs BEFORE any allocation.
+    let overflow_cases = [
+        DecodeArenaConfig { max_blocks_per_slot: usize::MAX, ..small_arena_cfg(2, 0) },
+        DecodeArenaConfig { head_dim: usize::MAX, ..small_arena_cfg(2, 0) },
+        DecodeArenaConfig { dyadic_cap: usize::MAX, ..small_arena_cfg(2, 0) },
+        DecodeArenaConfig { num_layers: usize::MAX, ..small_arena_cfg(2, 0) },
+        DecodeArenaConfig { lora_scratch_bytes: usize::MAX, ..small_arena_cfg(2, 0) },
+    ];
+    for cfg in overflow_cases {
+        assert!(matches!(cfg.validate(), Err(Error::Allocation { .. })));
     }
 }
 
@@ -132,18 +157,12 @@ fn captured_backing_is_never_reissued_by_pool_or_prefill_cache() {
     alloc::clear_cache();
     assert_eq!(alloc::cached_bytes(), 0);
 
-    // 1. Pooled storage marked non-recyclable (as when bound into a captured graph) skips POOL.put.
     let pooled = Storage::alloc(16 * 1024).unwrap();
     pooled.mark_non_recyclable();
     assert!(pooled.is_non_recyclable());
     drop(pooled);
-    assert_eq!(
-        alloc::cached_bytes(),
-        0,
-        "non-recyclable pooled backing must NEVER return to POOL"
-    );
+    assert_eq!(alloc::cached_bytes(), 0, "non-recyclable pooled backing must NEVER return to POOL");
 
-    // 2. Prefill-scratch storage marked non-recyclable skips PREFILL_SCRATCH cache.
     let scratch = Storage::alloc_prefill_scratch(32 * 1024).unwrap();
     scratch.mark_non_recyclable();
     drop(scratch);
@@ -153,22 +172,9 @@ fn captured_backing_is_never_reissued_by_pool_or_prefill_cache() {
         "non-recyclable prefill scratch must NEVER return to PREFILL_SCRATCH"
     );
 
-    // 3. Indirect KV targets enrolled via DecodeArena are permanently marked non-recyclable.
-    let cfg = DecodeArenaConfig {
-        bucket: 2,
-        hidden_size: 32,
-        vocab_size: 64,
-        num_layers: 1,
-        num_kv_heads: 2,
-        head_dim: 16,
-        max_blocks_per_slot: 4,
-        split_k_max: 2,
-        dyadic_cap: 8,
-        lora_scratch_bytes: 256,
-    };
-    let mut arena = DecodeArena::new(cfg, Device::Gpu).unwrap();
+    let mut arena = DecodeArena::new(small_arena_cfg(2, 16), Device::Gpu).unwrap();
     let kv_target = Arc::new(Storage::alloc(16 * 1024).unwrap());
-    let fp1 = arena.enroll_kv_targets(vec![Arc::clone(&kv_target)]).unwrap();
+    let _fp1 = arena.enroll_kv_targets(vec![Arc::clone(&kv_target)]).unwrap();
     assert!(kv_target.is_non_recyclable());
     arena.seal_non_recyclable();
     assert!(arena.d_scb.is_non_recyclable());
@@ -180,7 +186,6 @@ fn captured_backing_is_never_reissued_by_pool_or_prefill_cache() {
         0,
         "sealed arena and enrolled indirect KV targets must NEVER enter pool on drop"
     );
-    let _ = fp1;
 }
 
 #[test]
@@ -189,7 +194,6 @@ fn capture_key_lru_eviction_drains_and_epochs_only_change_on_address_change() {
     let mut cache: DecodeGraphCache<u64> = DecodeGraphCache::new();
     assert_eq!(DECODE_GRAPH_CACHE_CAP, 8);
 
-    // Fill all 8 LRU slots.
     for i in 0..8u64 {
         let key = sample_key(2, i, 0, 0);
         assert!(cache.get_or_retire_stale(key, 1000 + i, |_| {}).is_none());
@@ -201,25 +205,20 @@ fn capture_key_lru_eviction_drains_and_epochs_only_change_on_address_change() {
     assert_eq!(cache.stats().misses, 8);
     assert_eq!(cache.stats().evictions, 0);
 
-    // Hit key 0 so key 1 becomes the LRU victim.
     assert_eq!(cache.get_or_retire_stale(sample_key(2, 0, 0, 0), 1000, |_| {}), Some(&0));
     assert_eq!(cache.stats().hits, 1);
 
-    // Insert 9th entry -> evicts key 1 via drain/retire hook.
     let mut evicted_ids = Vec::new();
-    let k9 = sample_key(4, 0, 0, 0);
-    cache.insert(k9, 2000, 99, |id| evicted_ids.push(id));
+    cache.insert(sample_key(4, 0, 0, 0), 2000, 99, |id| evicted_ids.push(id));
     assert_eq!(evicted_ids, [1]);
     assert_eq!(cache.stats().evictions, 1);
     assert_eq!(cache.len(), 8);
 
-    // Address-identity change on matching key triggers recapture + retirement of old exec.
     let mut recaptured_ids = Vec::new();
     assert!(cache.get_or_retire_stale(sample_key(2, 0, 0, 0), 9999, |id| recaptured_ids.push(id)).is_none());
     assert_eq!(recaptured_ids, [0]);
     assert_eq!(cache.stats().recaptures, 1);
 
-    // Stable seal / stable-base CoW keep `bump_kv_epoch == false`; capacity/address change sets `true`.
     let stable_seal = DecodeEligibilityInput {
         active_slots: 2,
         tokens_per_slot: vec![1, 1],
@@ -249,7 +248,6 @@ fn capture_key_lru_eviction_drains_and_epochs_only_change_on_address_change() {
         }
     );
 
-    // Retiring stale kv_epoch drains all entries for older epochs.
     let mut retired_epoch = Vec::new();
     let removed = cache.retire_stale_kv_epoch(42, 7, |id| retired_epoch.push(id));
     assert!(removed >= 6);
@@ -257,77 +255,36 @@ fn capture_key_lru_eviction_drains_and_epochs_only_change_on_address_change() {
 }
 
 #[test]
-fn capture_boundaries_use_uncaptured_decode() {
+fn capture_boundaries_and_canonical_padding_validation() {
     let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(MAX_CAPTURE_FORCED_CLOSE_LEN, 8);
     let cases = [
         (
-            DecodeEligibilityInput {
-                active_slots: 2,
-                tokens_per_slot: vec![1, 1],
-                needs_kv_growth: true,
-                ..Default::default()
-            },
+            DecodeEligibilityInput { active_slots: 2, tokens_per_slot: vec![1, 1], needs_kv_growth: true, ..Default::default() },
             CaptureDecision::Uncaptured { reason: GraphBoundaryReason::H5KvGrowth, bump_kv_epoch: true },
         ),
         (
-            DecodeEligibilityInput {
-                active_slots: 2,
-                tokens_per_slot: vec![1, 1],
-                needs_dyadic_seal: true,
-                ..Default::default()
-            },
+            DecodeEligibilityInput { active_slots: 2, tokens_per_slot: vec![1, 1], needs_dyadic_seal: true, ..Default::default() },
             CaptureDecision::Uncaptured { reason: GraphBoundaryReason::H8DyadicSeal, bump_kv_epoch: false },
         ),
         (
-            DecodeEligibilityInput {
-                active_slots: 2,
-                tokens_per_slot: vec![1, 1],
-                needs_cow_prologue: true,
-                ..Default::default()
-            },
+            DecodeEligibilityInput { active_slots: 2, tokens_per_slot: vec![1, 1], needs_cow_prologue: true, ..Default::default() },
             CaptureDecision::Uncaptured { reason: GraphBoundaryReason::H10CowPrologue, bump_kv_epoch: false },
         ),
         (
-            DecodeEligibilityInput {
-                active_slots: 2,
-                tokens_per_slot: vec![1, 3],
-                ..Default::default()
-            },
-            CaptureDecision::Uncaptured {
-                reason: GraphBoundaryReason::H11RaggedOrUnsupported,
-                bump_kv_epoch: false,
-            },
+            DecodeEligibilityInput { active_slots: 2, tokens_per_slot: vec![1, 3], ..Default::default() },
+            CaptureDecision::Uncaptured { reason: GraphBoundaryReason::H11RaggedOrUnsupported, bump_kv_epoch: false },
         ),
         (
-            DecodeEligibilityInput {
-                active_slots: 2,
-                tokens_per_slot: vec![1, 1],
-                has_dora_or_ia3: true,
-                ..Default::default()
-            },
-            CaptureDecision::Uncaptured {
-                reason: GraphBoundaryReason::H11RaggedOrUnsupported,
-                bump_kv_epoch: false,
-            },
+            DecodeEligibilityInput { active_slots: 2, tokens_per_slot: vec![1, 1], has_dora_or_ia3: true, ..Default::default() },
+            CaptureDecision::Uncaptured { reason: GraphBoundaryReason::H11RaggedOrUnsupported, bump_kv_epoch: false },
         ),
         (
-            DecodeEligibilityInput {
-                active_slots: 2,
-                tokens_per_slot: vec![1, 1],
-                loop_guard_close_len: 9,
-                ..Default::default()
-            },
-            CaptureDecision::Uncaptured {
-                reason: GraphBoundaryReason::LoopGuardLongClose,
-                bump_kv_epoch: false,
-            },
+            DecodeEligibilityInput { active_slots: 2, tokens_per_slot: vec![1, 1], loop_guard_close_len: 9, ..Default::default() },
+            CaptureDecision::Uncaptured { reason: GraphBoundaryReason::LoopGuardLongClose, bump_kv_epoch: false },
         ),
         (
-            DecodeEligibilityInput {
-                active_slots: 3,
-                tokens_per_slot: vec![1, 1, 1],
-                ..Default::default()
-            },
+            DecodeEligibilityInput { active_slots: 3, tokens_per_slot: vec![1, 1, 1], ..Default::default() },
             CaptureDecision::Captured { bucket: 4 },
         ),
     ];
@@ -335,27 +292,156 @@ fn capture_boundaries_use_uncaptured_decode() {
         assert_eq!(classify_decode_step(&input).unwrap(), expected);
     }
 
-    // Padded lane validation rejects active padded lanes or wrong sink block.
-    let cfg = DecodeArenaConfig {
-        bucket: 4,
-        hidden_size: 16,
-        vocab_size: 32,
-        num_layers: 1,
-        num_kv_heads: 1,
-        head_dim: 16,
-        max_blocks_per_slot: 4,
-        split_k_max: 2,
-        dyadic_cap: 8,
-        lora_scratch_bytes: 0,
-    };
-    let mut arena = DecodeArena::new(cfg, Device::Gpu).unwrap();
+    // Padded lane validation rejects ANY non-zero slot_flags bit AND out-of-range sink block.
+    let mut arena = DecodeArena::new(small_arena_cfg(4, 100), Device::Gpu).unwrap();
     let mut scb = StepControlBlock::new(3, 99).unwrap();
     assert!(arena.stage_step_control(&scb, 99).is_ok());
 
+    // Out-of-capacity sink block rejected against `total_kv_blocks = 100`.
+    assert!(arena.validate_step_control(&scb, 100).is_err());
+
+    // Non-active bit set in padded lane slot_flags must be rejected (canonical 0 required).
+    scb.slots[3].slot_flags = 1 << 4;
+    assert!(arena.validate_step_control(&scb, 99).is_err());
     scb.slots[3].slot_flags = SLOT_ACTIVE;
     assert!(arena.validate_step_control(&scb, 99).is_err());
 
     scb.slots[3].slot_flags = 0;
     scb.slots[3].paged_write_block = 7;
     assert!(arena.validate_step_control(&scb, 99).is_err());
+}
+
+#[test]
+fn stage_step_control_updates_device_bytes_reuses_slots_and_quarantines_failures() {
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut arena = DecodeArena::new(small_arena_cfg(2, 64), Device::Gpu).unwrap();
+
+    let mut waits = Vec::new();
+    let mut records = Vec::new();
+    for step in 0..3u32 {
+        let mut scb = StepControlBlock::new(2, 63).unwrap();
+        scb.slots[0].token_id = 100 + step;
+        scb.slots[1].position = 200 + step;
+        let (slot_idx, wire) = arena
+            .stage_step_control_with_hooks(
+                &scb,
+                63,
+                |s| {
+                    waits.push((step, s));
+                    Ok(())
+                },
+                |s| {
+                    records.push((step, s));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(slot_idx, (step as usize) % 2);
+        // Verify actual device `d_scb` storage reflects the newly staged control bytes!
+        let dev_bytes = arena.d_scb.read_bytes(0, SCB_WIRE_BYTES).unwrap();
+        assert_eq!(dev_bytes.as_slice(), wire.as_slice());
+        let decoded = StepControlBlock::from_bytes(&dev_bytes.try_into().unwrap());
+        assert_eq!(decoded.slots[0].token_id, 100 + step);
+        assert_eq!(decoded.slots[1].position, 200 + step);
+    }
+    // 3rd tick (step=2) waited on slot 0 before reusing it!
+    assert_eq!(waits, [(2, 0)]);
+    assert_eq!(records, [(0, 0), (1, 1), (2, 0)]);
+
+    // Inject H2D copy failure on next slot (slot 1) -> quarantines slot 1; slot 0 stays usable!
+    let scb_ok = StepControlBlock::new(2, 63).unwrap();
+    let copy_err = arena.stage_step_control_with_full_hooks(
+        &scb_ok,
+        63,
+        &mut |_| Ok(()),
+        &mut |_| Err(Error::Internal("injected H2D copy failure".into())),
+        &mut |_| Ok(()),
+    );
+    assert!(copy_err.is_err());
+    assert!(arena.scb_two_slot_state().slot(1).quarantined);
+    assert!(!arena.scb_two_slot_state().slot(0).quarantined);
+
+    // Next step routes around quarantined slot 1 onto slot 0, then record failure quarantines slot 0!
+    let rec_err = arena.stage_step_control_with_full_hooks(
+        &scb_ok,
+        63,
+        &mut |_| Ok(()),
+        &mut |_| Ok(()),
+        &mut |_| Err(Error::Internal("injected event record failure".into())),
+    );
+    assert!(rec_err.is_err());
+    assert!(arena.scb_two_slot_state().slot(0).quarantined);
+    assert!(arena.stage_step_control(&scb_ok, 63).is_err());
+}
+
+#[test]
+fn lora_with_control_array_validates_shape_and_preserves_fixed_bucket_topology() {
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut arena = DecodeArena::new(small_arena_cfg(2, 0), Device::Cpu).unwrap();
+
+    // Build a 1-layer 1-head bank.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/nanbeige_tiny/model.gguf");
+    let model = crate::gguf::Gguf::open(&path, Device::Cpu).unwrap().load_model().unwrap();
+    let mut layers: Vec<[Option<LoraLayer>; Module::COUNT]> =
+        (0..model.layers.len()).map(|_| Default::default()).collect();
+    layers[0][Module::Q.index()] = Some(LoraLayer::new(
+        Array::from_slice(&[0.5, -0.25], &[1, 2], Device::Cpu).unwrap(),
+        Array::from_slice(&[0.25, 0.5], &[2, 1], Device::Cpu).unwrap(),
+        1.0,
+    ));
+    let head = LoraAdapter::from_lowrank_layers(&model, layers);
+    let bank = Arc::new(LoraMoeBank::pack_slots(&[Some(&head)], Dtype::F32, Device::Cpu).unwrap());
+    assert_ne!(bank.topology_hash(), 0);
+
+    // Wrong dtype or shape on control array is rejected.
+    let bad_dtype = Array::from_slice(&vec![0.0; SCB_WIRE_BYTES / 4], &[SCB_WIRE_BYTES / 4], Device::Cpu).unwrap();
+    let bad_shape = Array::from_indices(&[0u32; 8], &[8], Device::Cpu).unwrap();
+    let scb_zero = StepControlBlock::new(1, 0).unwrap(); // 1 active slot in bucket=1 (or test bucket=2 below)
+    assert!(LoraBankStep::with_control_array(Arc::clone(&bank), scb_zero, bad_dtype).is_err());
+    assert!(LoraBankStep::with_control_array(Arc::clone(&bank), scb_zero, bad_shape).is_err());
+
+    // Fixed bucket topology (`bucket_slots=2`, `active_slots=1`, zero route gain!) STILL keeps
+    // `has(0, Module::Q) == true` (no per-tick elision), while SCB masking preserves base bits.
+    let mut scb = StepControlBlock::new(2, 0).unwrap();
+    scb.active_slots = 1;
+    scb.slots[1].slot_flags = 0;
+    scb.head_modality_mask[0] = MODALITY_ALL;
+    scb.slots[0].set_lora_heads(&[(0, 0.0)]).unwrap();
+    arena.stage_step_control(&scb, 0).unwrap();
+    let step = LoraBankStep::with_control_array(
+        Arc::clone(&bank),
+        scb,
+        arena.d_scb_array.clone(),
+    )
+    .unwrap();
+    assert!(step.has(0, Module::Q), "captured fixed topology must not elide on zero route gain");
+    let x = Array::from_slice(&[1.0, 2.0, 3.0, 4.0], &[2, 2], Device::Cpu).unwrap();
+    let base = Array::from_slice(&[0.5, -0.5, 0.25, -0.25], &[2, 2], Device::Cpu).unwrap();
+    let out = step.adapt(0, Module::Q, &x, base.clone()).unwrap();
+    assert_eq!(out.to_bits().unwrap(), base.to_bits().unwrap());
+
+    // Production executor returns CaptureDisabled when Fast CUDA kernels are absent,
+    // and forced executor fails closed with Error::Unsupported.
+    {
+        let _guard = crate::eval::decode_arena::ArenaLoraScratchGuard::enter_opt(
+            arena.lora_scratch.clone(),
+        );
+        assert!(crate::eval::decode_arena::active_lora_scratch(128).is_some());
+    }
+    assert!(crate::eval::decode_arena::active_lora_scratch(128).is_none());
+
+    let mut prod_exec = DecodeGraphExecutor::new(7);
+    assert!(!cuda_graph_decode_enabled());
+    assert!(matches!(require_cuda_fast_graph_kernels(), Err(Error::Unsupported(_))));
+    let elig = DecodeEligibilityInput { active_slots: 2, tokens_per_slot: vec![1, 1], ..Default::default() };
+    assert_eq!(
+        prod_exec.plan_tick(&elig).unwrap(),
+        CaptureDecision::Uncaptured {
+            reason: GraphBoundaryReason::CaptureDisabled,
+            bump_kv_epoch: false,
+        }
+    );
+    let mut forced_exec = DecodeGraphExecutor::new_forced(7);
+    assert!(matches!(forced_exec.plan_tick(&elig), Err(Error::Unsupported(_))));
 }

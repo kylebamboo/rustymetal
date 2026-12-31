@@ -54,6 +54,8 @@ pub(in crate::serve) struct EngineState {
     pub(in crate::serve) vocab_trie: Option<VocabByteTrie>,
     /// `--cache-disk` persistent prompt cache.
     pub(in crate::serve) disk: Option<crate::serve::disk_cache::DiskPromptCache>,
+    /// Engine-owned `[B, 1]` CUDA graph capture & replay executor.
+    pub(in crate::serve) graph_exec: crate::eval::cuda_graph::DecodeGraphExecutor,
 }
 
 /// Jobs popped from the shared queue for one tick.
@@ -206,6 +208,7 @@ impl EngineState {
                 rerank_cache: None,
                 vocab_trie: None,
                 disk: None,
+                graph_exec: crate::eval::cuda_graph::DecodeGraphExecutor::new(ctx.sched.radix_owner_id()),
             });
         }
         let (model, kv_cfg) = (ctx.model, ctx.kv_cfg);
@@ -260,6 +263,7 @@ impl EngineState {
                 rerank_cache: None,
                 vocab_trie,
                 disk: None,
+                graph_exec: crate::eval::cuda_graph::DecodeGraphExecutor::new(ctx.sched.radix_owner_id()),
             });
         }
         let mtp_head = (ctx.allow_spec_lookup && ctx.mtp_draft_k > 0 && model.adapter.is_none())
@@ -323,7 +327,16 @@ impl EngineState {
         rerank_cache.set_radix_owner_id(ctx.sched.radix_owner_id());
         let rerank_cache = Some(rerank_cache);
         let vocab_trie = VocabByteTrie::build(ctx.tok, &ctx.stop_ids, model.config.vocab_size).ok();
-        Ok(EngineState { radix, paged: None, clock: 0, slots, rerank_cache, vocab_trie, disk })
+        Ok(EngineState {
+            radix,
+            paged: None,
+            clock: 0,
+            slots,
+            rerank_cache,
+            vocab_trie,
+            disk,
+            graph_exec: crate::eval::cuda_graph::DecodeGraphExecutor::new(ctx.sched.radix_owner_id()),
+        })
     }
 }
 
@@ -401,6 +414,7 @@ fn step_slots(ctx: &EngineCtx<'_>, st: &mut EngineState) {
             &mut st.radix,
             &mut st.clock,
             &mut st.slots,
+            &mut st.graph_exec,
         )
     };
     let chosen_prefill = if prefill_stepped {
@@ -633,6 +647,7 @@ pub(in crate::serve) fn step_decode_pass(
             &mut st.radix,
             &mut st.clock,
             &mut st.slots,
+            &mut st.graph_exec,
         )
     };
     // Step only decode-ready fallback slots here; prefilling slots wait for Phase 2.

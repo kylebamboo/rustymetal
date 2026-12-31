@@ -90,6 +90,7 @@ impl StagedPinnedRingTransport {
         file_offset: u64,
         byte_len: usize,
     ) -> Result<()> {
+        kernels::metal::check_capture_no_alloc()?;
         let file_len = validate_shard_range(shard, file_offset, byte_len)?;
         validate_dst_range(dst, dst_off, byte_len)?;
         if byte_len == 0 {
@@ -113,7 +114,7 @@ impl StagedPinnedRingTransport {
                 byte_len,
                 &self.gds,
                 true,
-            ) {
+            )? {
                 GdsAttemptOutcome::Completed { bytes } => {
                     self.counters.gds_bytes_read.fetch_add(bytes as u64, Ordering::Relaxed);
                     return Ok(());
@@ -147,7 +148,7 @@ impl StagedPinnedRingTransport {
                     win.direct_read_len, self.ring.slab_bytes
                 )));
             }
-            let mut lease = self.ring.acquire();
+            let mut lease = self.ring.acquire()?;
             lease.read_exact_window_into_slab(
                 shard,
                 win.aligned_offset,
@@ -173,21 +174,31 @@ impl StagedPinnedRingTransport {
     ) -> Result<()> {
         #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
         if let Ok(ctx) = crate::context() {
+            // Validate mutable destination BEFORE taking `SlabDmaLease` so read-only / invalid
+            // destinations never leak or quarantine a pinned slab prior to DMA submission.
+            let buf = dst.buffer_mut()?;
             let consumer = lease.take_consumer_lease()?;
             let dma = consumer.into_dma_lease();
-            let buf = dst.buffer_mut()?;
             match buf.copy_from_registered_slab_async(dst_off, dma, src_off, chunk, &ctx.queue) {
                 Ok(transfer) => match transfer.wait() {
                     Ok(()) => return lease.restore_after_dma_drain(),
                     Err(e) => {
-                        dst.mark_poisoned();
-                        lease.quarantine();
+                        if lease.is_handle_quarantined() {
+                            dst.mark_poisoned();
+                            lease.quarantine();
+                        } else {
+                            let _ = lease.restore_after_dma_drain();
+                        }
                         return Err(e);
                     }
                 },
                 Err(e) => {
-                    dst.mark_poisoned();
-                    lease.quarantine();
+                    if lease.is_handle_quarantined() {
+                        dst.mark_poisoned();
+                        lease.quarantine();
+                    } else {
+                        let _ = lease.restore_after_dma_drain();
+                    }
                     return Err(e);
                 }
             }
@@ -331,7 +342,7 @@ impl WeightTransport for StagedPinnedRingTransport {
                     DIRECT_IO_BLOCK_ALIGN,
                 )?;
                 let (qs, meta) = if win.direct_read_len <= self.ring.slab_bytes {
-                    let mut lease = self.ring.acquire();
+                    let mut lease = self.ring.acquire()?;
                     lease.read_exact_window_into_slab(
                         shard,
                         win.aligned_offset,

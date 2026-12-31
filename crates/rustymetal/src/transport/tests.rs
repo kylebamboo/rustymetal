@@ -79,7 +79,7 @@ fn small_ring_multi_chunk_streaming_and_backpressure_work_cleanly() {
 fn dropping_future_tensor_early_drains_synchronously_before_storage_release() {
     let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let tr = StagedPinnedRingTransport::new_for_test_small_ring(discrete_caps(4096), PAGE_SIZE).unwrap();
-    let lease = tr.ring.acquire();
+    let lease = tr.ring.acquire().unwrap();
     assert_eq!(tr.metrics().pinned_ring_inflight_bytes, PAGE_SIZE);
 
     let st = Arc::new(Storage::alloc(128).unwrap());

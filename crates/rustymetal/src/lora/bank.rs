@@ -104,6 +104,32 @@ impl LoraMoeBank {
     fn projection(&self, layer: usize, module: Module) -> Option<&PackedProjection> {
         self.layers.get(layer)?[module.index()].as_ref()
     }
+
+    /// Stable hash of this bank's fixed dispatch topology (layer count, per-layer/module
+    /// `present_head_mask`, `max_rank`, and weight dtypes) for `CaptureKey` invalidation.
+    pub(crate) fn topology_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        mix(self.layers.len() as u64);
+        mix(self.max_rank as u64);
+        for layer in &self.layers {
+            for proj in layer {
+                match proj {
+                    Some(p) => {
+                        mix(1);
+                        mix(u64::from(p.present_head_mask));
+                        mix(p.a.dtype() as u64);
+                        mix(p.a.shape()[1] as u64);
+                    }
+                    None => mix(0),
+                }
+            }
+        }
+        h
+    }
 }
 
 impl LoraAdapter {
@@ -231,6 +257,10 @@ pub(crate) struct LoraBankStep {
     control: Array,
     active_head_mask: u16,
     max_active_weights: [f32; MAX_LORA_BANK_HEADS],
+    /// When `true` (graph-capture mode), emit fixed bucket-width topology for every packed
+    /// projection without per-tick routing elision; the GPU kernel masks inactive lanes, zero
+    /// route scales, and modality mismatches dynamically from `d_scb`.
+    capture_fixed_topology: bool,
 }
 
 impl LoraBankStep {
@@ -240,19 +270,40 @@ impl LoraBankStep {
         let mut storage = crate::alloc::Storage::alloc(bytes.len())?;
         storage.write(0, &bytes)?;
         let control = Array::from_storage(Arc::new(storage), Dtype::U32, &[bytes.len() / 4], 0, device)?;
-        Ok(Self { bank, block, control, active_head_mask, max_active_weights })
+        Ok(Self {
+            bank,
+            block,
+            control,
+            active_head_mask,
+            max_active_weights,
+            capture_fixed_topology: false,
+        })
     }
 
     /// Construct a `LoraBankStep` bound to a pre-allocated persistent arena `d_scb` `Array`
-    /// (zero allocations during `CAPTURE_NO_ALLOC` graph capture/replay).
-    #[allow(dead_code)]
+    /// (zero allocations during `CAPTURE_NO_ALLOC` graph capture/replay, fixed bucket topology).
     pub(crate) fn with_control_array(
         bank: Arc<LoraMoeBank>,
         block: StepControlBlock,
         control: Array,
     ) -> Result<Self> {
+        let expected_words = size_of::<StepControlBlock>() / 4;
+        if control.dtype() != Dtype::U32 || control.shape() != [expected_words] {
+            return Err(Error::InvalidArgument(format!(
+                "LoRA bank: control array must be U32[{expected_words}], got {:?}{:?}",
+                control.dtype(),
+                control.shape()
+            )));
+        }
         let (active_head_mask, max_active_weights) = Self::validate_block(&bank, &block)?;
-        Ok(Self { bank, block, control, active_head_mask, max_active_weights })
+        Ok(Self {
+            bank,
+            block,
+            control,
+            active_head_mask,
+            max_active_weights,
+            capture_fixed_topology: true,
+        })
     }
 
     fn validate_block(
@@ -300,6 +351,9 @@ impl LoraBankStep {
 
     fn projection(&self, layer: usize, module: Module) -> Option<&PackedProjection> {
         let projection = self.bank.projection(layer, module)?;
+        if self.capture_fixed_topology {
+            return (projection.present_head_mask != 0).then_some(projection);
+        }
         let mut heads = projection.present_head_mask & self.active_head_mask;
         while heads != 0 {
             let head = heads.trailing_zeros() as usize;
@@ -322,8 +376,13 @@ impl LoraBankStep {
 
     pub(crate) fn adapt(&self, layer: usize, module: Module, x: &Array, base: Array) -> Result<Array> {
         let Some(p) = self.projection(layer, module) else { return Ok(base) };
-        if x.size() != self.block.active_slots as usize * p.a.shape()[2]
-            || base.size() != self.block.active_slots as usize * p.b.shape()[2]
+        let expected_rows = if self.capture_fixed_topology {
+            self.block.bucket_slots as usize
+        } else {
+            self.block.active_slots as usize
+        };
+        if x.size() != expected_rows * p.a.shape()[2]
+            || base.size() != expected_rows * p.b.shape()[2]
         {
             return Err(Error::Internal("LoRA bank: projection rows do not match the step".into()));
         }

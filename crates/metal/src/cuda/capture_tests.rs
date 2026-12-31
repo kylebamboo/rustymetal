@@ -12,10 +12,6 @@ use super::capture_state::{
     StreamGate, capture_no_alloc_active, check_capture_no_alloc, enter_capture_no_alloc,
 };
 use super::command::CaptureMode;
-use super::gds::{
-    CUfileDescr_t, CUfileError_t, GDS_ALIGN_BYTES, GdsAttemptOutcome, GdsController, GdsOps,
-    format_gds_disabled_warning, is_gds_request_eligible,
-};
 use super::slot::drain_or_leak;
 use crate::Error;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -440,222 +436,81 @@ fn scb_two_slot_copy_order_and_failed_event_quarantine() {
     assert!(scb.submit_step(|_| Ok(()), |_| Ok(()), |_| Ok(())).is_err());
 }
 
-struct MockGdsOps {
-    log: Vec<&'static str>,
-    driver_loads: usize,
-    fail_driver: Option<&'static str>,
-    fail_buf_reg: Option<&'static str>,
-    fail_read: Option<&'static str>,
-    short_read_bytes: Option<usize>,
-    fail_dereg_buf: bool,
-    fail_dereg_handle: bool,
-}
-
-impl MockGdsOps {
-    fn new() -> Self {
-        Self {
-            log: Vec::new(),
-            driver_loads: 0,
-            fail_driver: None,
-            fail_buf_reg: None,
-            fail_read: None,
-            short_read_bytes: None,
-            fail_dereg_buf: false,
-            fail_dereg_handle: false,
-        }
-    }
-}
-
-impl GdsOps<DropSentinel, DropSentinel, usize> for MockGdsOps {
-    fn ensure_driver(&mut self) -> core::result::Result<(), String> {
-        self.driver_loads += 1;
-        self.log.push("open_driver");
-        match self.fail_driver {
-            Some(e) => Err(e.to_string()),
-            None => Ok(()),
-        }
-    }
-    fn register_handle(&mut self, _file: &Arc<DropSentinel>) -> core::result::Result<usize, String> {
-        self.log.push("reg_handle");
-        Ok(7)
-    }
-    fn deregister_handle(&mut self, _handle: usize) -> bool {
-        self.log.push("dereg_handle");
-        !self.fail_dereg_handle
-    }
-    fn register_buf(
-        &mut self,
-        _buf: &Arc<DropSentinel>,
-        _dst_addr: u64,
-        _dst_capacity: usize,
-    ) -> core::result::Result<(), String> {
-        self.log.push("reg_buf");
-        match self.fail_buf_reg {
-            Some(e) => Err(e.to_string()),
-            None => Ok(()),
-        }
-    }
-    fn deregister_buf(&mut self, _buf: &Arc<DropSentinel>, _dst_addr: u64) -> bool {
-        self.log.push("dereg_buf");
-        !self.fail_dereg_buf
-    }
-    fn read(
-        &mut self,
-        _handle: &usize,
-        _dst_addr: u64,
-        byte_len: usize,
-        _file_offset: u64,
-        _dst_offset: usize,
-    ) -> core::result::Result<usize, String> {
-        self.log.push("read");
-        if let Some(e) = self.fail_read {
-            return Err(e.to_string());
-        }
-        Ok(self.short_read_bytes.unwrap_or(byte_len))
-    }
-}
-
 #[test]
-fn gds_ineligible_or_disabled_never_loads_library() {
-    assert_eq!(size_of::<CUfileError_t>(), 8);
-    assert_eq!(size_of::<CUfileDescr_t>(), 3 * size_of::<*mut core::ffi::c_void>());
-    assert!(is_gds_request_eligible(true, true, true, 4096, 4096, 0x10000, 0, 8192));
-    // Ineligible cases: !allow_gds, !verbatim, !single_plane, empty, unaligned offset/len/addr/dst_off, OOB.
-    assert!(!is_gds_request_eligible(false, true, true, 4096, 4096, 0x10000, 0, 8192));
-    assert!(!is_gds_request_eligible(true, false, true, 4096, 4096, 0x10000, 0, 8192));
-    assert!(!is_gds_request_eligible(true, true, false, 4096, 4096, 0x10000, 0, 8192));
-    assert!(!is_gds_request_eligible(true, true, true, 4096, 0, 0x10000, 0, 8192));
-    assert!(!is_gds_request_eligible(true, true, true, 128, 4096, 0x10000, 0, 8192));
-    assert!(!is_gds_request_eligible(true, true, true, 4096, 4097, 0x10000, 0, 8192));
-    assert!(!is_gds_request_eligible(true, true, true, 4096, 4096, 0x10004, 0, 8192));
-    assert!(!is_gds_request_eligible(true, true, true, 4096, 4096, 0x10000, 512, 8192));
-    assert!(!is_gds_request_eligible(true, true, true, 4096, 8192, 0x10000, 4096, 8192));
-
-    let ctrl = GdsController::new();
-    let mut ops = MockGdsOps::new();
+fn graph_exec_multi_stream_launch_rejected_and_drains_or_leaks_first_stream() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let out = ctrl.try_read_with_ops(
-        false,
-        true,
-        true,
-        DropSentinel::new(&drops),
-        DropSentinel::new(&drops),
-        0,
-        GDS_ALIGN_BYTES,
-        0x10000,
-        0,
-        GDS_ALIGN_BYTES,
-        &mut ops,
-    );
-    assert_eq!(out, GdsAttemptOutcome::IneligibleOrDisabled);
-    assert_eq!(ops.driver_loads, 0, "ineligible request must NEVER open libcufile.so.0");
+    // 1. Launch #1 on Stream A ok, Launch #2 on Stream B rejected without mutating A's state,
+    //    Drop drains Stream A (or its event) cleanly.
+    let mut lc = GraphExecLifecycle::new();
+    lc.check_and_prepare_launch(10).unwrap();
+    lc.record_launch_outcome(true, true);
+    assert!(lc.check_and_prepare_launch(20).is_err());
+    assert_eq!(lc.bound_stream_id, Some(10));
+    assert!(lc.last_launch_valid, "rejected Stream B launch must not clobber Stream A validity");
+    let mut synced_ev = false;
+    assert!(lc.drain_and_retire(
+        Some(DropSentinel::new(&drops)),
+        || {
+            synced_ev = true;
+            true
+        },
+        || false,
+        || false,
+        || {},
+    ));
+    assert!(synced_ev);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    // 2. Launch #1 on Stream A had stale event (record failed), Launch #2 on Stream B rejected,
+    //    Drop fails to drain Stream A + ctx -> owners MUST leak (zero UAF).
+    let leak_drops = Arc::new(AtomicUsize::new(0));
+    let mut lc2 = GraphExecLifecycle::new();
+    lc2.check_and_prepare_launch(10).unwrap();
+    lc2.record_launch_outcome(true, false);
+    assert!(lc2.check_and_prepare_launch(20).is_err());
+    assert_eq!(lc2.bound_stream_id, Some(10));
+    let mut synced_stream = false;
+    assert!(!lc2.drain_and_retire(
+        Some(DropSentinel::new(&leak_drops)),
+        || unreachable!("stale event must not be trusted"),
+        || {
+            synced_stream = true;
+            false
+        },
+        || false,
+        || {},
+    ));
+    assert!(synced_stream);
+    assert_eq!(leak_drops.load(Ordering::SeqCst), 0);
 }
 
 #[test]
-fn gds_error_deregisters_disables_and_replays_range_once() {
-    // 1. Short read deregisters buf before handle, emits exact pinned warning ONCE, disables GDS.
-    let ctrl = GdsController::new();
-    let f_drops = Arc::new(AtomicUsize::new(0));
-    let b_drops = Arc::new(AtomicUsize::new(0));
-    let mut ops = MockGdsOps::new();
-    ops.short_read_bytes = Some(2048);
+fn drop_ctx_sync_admission_and_fixed_capacity_retention_fail_closed() {
+    let admission = ContextAdmission::new();
+    let gate = StreamGate::new(Arc::clone(&admission));
+    {
+        let p = admission.try_acquire_drop_sync().expect("idle context allows drop sync");
+        assert!(admission.try_acquire_drop_sync().is_none(), "concurrent sync refused");
+        drop(p);
+    }
+    let res = gate.begin_capture_reservation(CaptureMode::ThreadLocal, || Ok(())).unwrap();
+    assert!(
+        admission.try_acquire_drop_sync().is_none(),
+        "active ThreadLocal capture must block fallback drop cuCtxSynchronize"
+    );
+    res.release_verified();
+    assert!(admission.try_acquire_drop_sync().is_some());
 
-    let out = ctrl.try_read_with_ops(
-        true,
-        true,
-        true,
-        DropSentinel::new(&f_drops),
-        DropSentinel::new(&b_drops),
-        4096,
-        4096,
-        0x20000,
-        0,
-        8192,
-        &mut ops,
-    );
+    // Fixed-capacity GraphRetainedCore refuses growth without reallocating under capture.
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut ret: GraphRetainedCore<DropSentinel, DropSentinel, DropSentinel, DropSentinel> =
+        GraphRetainedCore::with_fixed_capacity(1, 1, 1, 1);
+    let b1 = DropSentinel::new(&drops);
+    let b2 = DropSentinel::new(&drops);
+    assert!(ret.try_retain_buffer(Arc::clone(&b1)).unwrap());
+    assert!(!ret.try_retain_buffer(Arc::clone(&b1)).unwrap());
     assert_eq!(
-        out,
-        GdsAttemptOutcome::FailedFallback {
-            warning_emitted: Some(format_gds_disabled_warning(
-                "short cuFileRead: got 2048 of 4096 bytes"
-            ))
-        }
-    );
-    assert_eq!(
-        ops.log,
-        ["open_driver", "reg_handle", "reg_buf", "read", "dereg_buf", "dereg_handle"]
-    );
-    assert_eq!(f_drops.load(Ordering::SeqCst), 1);
-    assert_eq!(b_drops.load(Ordering::SeqCst), 1);
-    assert!(ctrl.is_disabled());
-
-    // Subsequent eligible request sees disabled latch without loading driver or re-warning.
-    let out2 = ctrl.try_read_with_ops(
-        true,
-        true,
-        true,
-        DropSentinel::new(&f_drops),
-        DropSentinel::new(&b_drops),
-        4096,
-        4096,
-        0x20000,
-        0,
-        8192,
-        &mut ops,
-    );
-    assert_eq!(out2, GdsAttemptOutcome::IneligibleOrDisabled);
-    assert_eq!(ops.driver_loads, 1);
-
-    // 2. Partial init (register_buf fails) deregisters handle cleanly.
-    let ctrl2 = GdsController::new();
-    let mut ops2 = MockGdsOps::new();
-    ops2.fail_buf_reg = Some("CU_FILE_CUDA_MEMORY_TYPE_INVALID");
-    let out3 = ctrl2.try_read_with_ops(
-        true,
-        true,
-        true,
-        DropSentinel::new(&f_drops),
-        DropSentinel::new(&b_drops),
-        0,
-        4096,
-        0x20000,
-        0,
-        4096,
-        &mut ops2,
-    );
-    assert_eq!(
-        out3,
-        GdsAttemptOutcome::FailedFallback {
-            warning_emitted: Some(
-                "weight_transport: warning: cuFile GDS disabled (CU_FILE_CUDA_MEMORY_TYPE_INVALID); falling back to StagedPinnedRing"
-                    .into()
-            )
-        }
-    );
-    assert_eq!(ops2.log, ["open_driver", "reg_handle", "reg_buf", "dereg_handle"]);
-
-    // 3. Failed buffer deregistration quarantines buffer owner (never freed while registered!).
-    let ctrl3 = GdsController::new();
-    let leak_drops = Arc::new(AtomicUsize::new(0));
-    let mut ops3 = MockGdsOps::new();
-    ops3.fail_read = Some("EIO");
-    ops3.fail_dereg_buf = true;
-    let _ = ctrl3.try_read_with_ops(
-        true,
-        true,
-        true,
-        DropSentinel::new(&f_drops),
-        DropSentinel::new(&leak_drops),
-        0,
-        4096,
-        0x20000,
-        0,
-        4096,
-        &mut ops3,
-    );
-    assert_eq!(
-        leak_drops.load(Ordering::SeqCst),
-        0,
-        "buffer owner must be quarantined when cuFileBufDeregister fails"
+        ret.try_retain_buffer(b2).unwrap_err(),
+        Error::Internal(ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC.into())
     );
 }

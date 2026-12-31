@@ -586,6 +586,22 @@ pub(crate) fn drive_iocp_reap_loop<C, E>(
     Ok(())
 }
 
+/// Returns `true` iff `err` represents a runtime `io_uring` availability/policy failure
+/// (`ENOSYS`, `EPERM`, `EACCES`, `EOPNOTSUPP`, `Unsupported`, `PermissionDenied`) eligible for
+/// clean `RegisteredSlabSet` downgrade + bounded `pread` retry — never matching data or EOF errors.
+pub fn is_io_uring_availability_error(err: &io::Error) -> bool {
+    if matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::PermissionDenied) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        use crate::posix_consts::{ERRNO_ENOSYS, ERRNO_ENOTSUP, ERRNO_EPERM};
+        const ERRNO_EACCES: i32 = 13;
+        return matches!(code, ERRNO_ENOSYS | ERRNO_EPERM | ERRNO_EACCES | ERRNO_ENOTSUP);
+    }
+    false
+}
+
 /// Live probe indicating whether Linux `io_uring_setup` is usable in the current environment.
 /// Returns `false` on macOS and Windows.
 pub fn io_uring_available() -> bool {

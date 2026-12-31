@@ -438,7 +438,17 @@ pub(in crate::serve) fn step_fallback_slot_paged(
     }
     let mut batch_in = vec![sampled];
     {
-        match act.forced_run(st.vocab_trie.as_ref(), rem_budget) {
+        let capture_active = crate::serve::graph_decode::loop_guard_capture_eligible(
+            ctx.model,
+            1,
+            false,
+            false,
+            !st.slots[slot_idx].lora.is_additive_or_none()
+                || st.slots[slot_idx].lora.key.lowrank().is_some(),
+            act.is_eager_close_latched(),
+            act.pending_forced_close_len(),
+        );
+        match act.forced_run_with_capture(st.vocab_trie.as_ref(), rem_budget, capture_active) {
             Ok(forced_run) => {
                 for ftok in forced_run {
                     act.record_forced_run_token();

@@ -40,6 +40,8 @@ mod nvrtc;
 #[cfg(test)]
 mod capture_tests;
 #[cfg(test)]
+mod gds_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]

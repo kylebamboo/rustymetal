@@ -63,9 +63,14 @@ pub(super) fn encode(
     };
     let offset = |i: usize| inputs[i].offset() * inputs[i].dtype().size();
 
-    let tag = inputs[2].dtype().name();
-    let shrink = ctx.pipeline(&format!("t1_lora_moe_shrink_{tag}"))?;
-    let expand = ctx.pipeline(&format!("t1_lora_moe_expand_add_{tag}"))?;
+    let (shrink_name, expand_name) = match inputs[2].dtype() {
+        Dtype::F32 => ("t1_lora_moe_shrink_f32", "t1_lora_moe_expand_add_f32"),
+        Dtype::F16 => ("t1_lora_moe_shrink_f16", "t1_lora_moe_expand_add_f16"),
+        Dtype::BF16 => ("t1_lora_moe_shrink_bf16", "t1_lora_moe_expand_add_bf16"),
+        other => return Err(Error::Internal(format!("LoRA bank: unsupported weight dtype {other:?}"))),
+    };
+    let shrink = ctx.pipeline(shrink_name)?;
+    let expand = ctx.pipeline(expand_name)?;
     enc.set_pipeline(&shrink);
     enc.set_buffer(0, ins[1].buffer(), offset(1));
     enc.set_buffer(1, ins[2].buffer(), offset(2));

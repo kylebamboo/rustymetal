@@ -405,7 +405,7 @@ fn reasoning_jobs_batch_decode_and_publish_clean_cache_before_done() -> Result<(
     })));
     for _ in 0..3 {
         let (fallback, _) = crate::serve::batch_step::step_ready_decode_batch(
-            &ctx, state.vocab_trie.as_ref(), 0, false, &mut state.radix, &mut state.clock, &mut state.slots,
+            &ctx, state.vocab_trie.as_ref(), 0, false, &mut state.radix, &mut state.clock, &mut state.slots, &mut state.graph_exec,
         );
         assert!(fallback.is_empty(), "reasoning jobs must stay in the batch");
     }

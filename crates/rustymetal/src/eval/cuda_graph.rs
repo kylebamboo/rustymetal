@@ -10,6 +10,18 @@ use std::collections::VecDeque;
 /// Maximum entries retained in [`DecodeGraphCache`] before LRU eviction.
 pub const DECODE_GRAPH_CACHE_CAP: usize = 8;
 
+/// Maximum `LoopGuard` forced-close sequence length drained 1 token per `[B, 1]` captured graph
+/// step. Shared single source of truth between graph classification and `serve::loop_guard`.
+pub const MAX_CAPTURE_FORCED_CLOSE_LEN: usize = 8;
+
+/// Required CUDA Fast/SCB kernel entry points for production `[B, 1]` CUDA graph capture.
+pub const REQUIRED_CUDA_GRAPH_PIPELINES: [&str; 2] = [
+    "t1_lora_moe_shrink_f32",
+    "t1_lora_moe_expand_add_f32",
+];
+
+pub use super::graph_exec::{CapturedDecodePlan, DecodeGraphExecutor};
+
 /// KV storage layout participating in [`CaptureKey`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum KvMode {
@@ -19,7 +31,8 @@ pub enum KvMode {
     DyadicTq4,
 }
 
-/// Exact graph cache identity key matching `approved-spec.md` §1.
+/// Exact graph cache identity key matching `approved-spec.md` §1 (including LoRA dispatch
+/// topology hash so fixed-bucket graphs never alias mismatched adapter topologies).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CaptureKey {
     pub model_id: u64,
@@ -27,6 +40,7 @@ pub struct CaptureKey {
     pub loop_depth: u32,
     pub kv_mode: KvMode,
     pub bank_gen: u64,
+    pub lora_topology_hash: u64,
     pub kv_epoch: u64,
     pub paged_cap: usize,
     pub dyadic_cap: usize,
@@ -135,7 +149,7 @@ pub fn classify_decode_step(input: &DecodeEligibilityInput) -> Result<CaptureDec
             bump_kv_epoch: input.kv_address_changed,
         });
     }
-    if input.loop_guard_eager_latched || input.loop_guard_close_len > 8 {
+    if input.loop_guard_eager_latched || input.loop_guard_close_len > MAX_CAPTURE_FORCED_CLOSE_LEN {
         return Ok(CaptureDecision::Uncaptured {
             reason: GraphBoundaryReason::LoopGuardLongClose,
             bump_kv_epoch: input.kv_address_changed,
@@ -321,9 +335,51 @@ impl<E> DecodeGraphCache<E> {
     }
 }
 
-/// Whether the active backend supports CUDA graph capture for `[B, 1]` decode.
+/// Probe whether the active CUDA context actually has the Fast/SCB CUDA kernels required for
+/// `[B, 1]` graph capture & replay (cached once per process; always `false` on non-CUDA builds).
+pub fn cuda_fast_graph_kernels_available() -> bool {
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    {
+        static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *PROBED.get_or_init(|| {
+            let Ok(ctx) = crate::context() else { return false };
+            REQUIRED_CUDA_GRAPH_PIPELINES.iter().all(|name| ctx.pipeline(name).is_ok())
+        })
+    }
+    #[cfg(not(all(not(target_os = "macos"), feature = "cuda")))]
+    {
+        false
+    }
+}
+
+/// Fail closed with an explicit `Error::Unsupported` when a caller forces CUDA graph capture
+/// without landed Fast/SCB CUDA kernel artifacts.
+pub fn require_cuda_fast_graph_kernels() -> Result<()> {
+    if !kernels::CUDA_BACKEND {
+        return Err(Error::Unsupported("cuda_graph: CUDA backend is not active".into()));
+    }
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    {
+        let ctx = crate::context()?;
+        for name in REQUIRED_CUDA_GRAPH_PIPELINES {
+            if let Err(e) = ctx.pipeline(name) {
+                return Err(Error::Unsupported(format!(
+                    "cuda_graph: required CUDA Fast/SCB kernel `{name}` unavailable: {e}"
+                )));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(all(not(target_os = "macos"), feature = "cuda")))]
+    {
+        Err(Error::Unsupported("cuda_graph: CUDA backend is not active".into()))
+    }
+}
+
+/// Whether the active backend supports live `[B, 1]` CUDA graph capture (requires both the CUDA
+/// backend AND landed Fast/SCB CUDA kernels — never returns `true` on missing kernels).
 pub fn cuda_graph_decode_enabled() -> bool {
-    kernels::CUDA_BACKEND
+    kernels::CUDA_BACKEND && cuda_fast_graph_kernels_available()
 }
 
 /// Fail closed with the pinned `CAPTURE_NO_ALLOC` diagnostic if called during capture.

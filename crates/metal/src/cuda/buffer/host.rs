@@ -11,7 +11,7 @@ use super::BufferBacking;
 use crate::cuda::capture_state::BufferFlags;
 use crate::cuda::command::CommandQueue;
 use crate::cuda::device::DeviceInner;
-use crate::cuda::ffi::{CUDA_SUCCESS, CUdeviceptr, check_cuda};
+use crate::cuda::ffi::{CUdeviceptr, check_cuda};
 use crate::cuda::graph::CudaEvent;
 use crate::cuda::{check_range, checked_elem_range};
 use crate::host_scatter::{DIRECT_ALIGN, RegisteredSlab, SlabDmaLease};
@@ -48,13 +48,10 @@ impl Drop for PinnedHostBufInner {
             return;
         }
         let needs_drain = self.dma_in_flight.load(Ordering::Acquire);
-        let can_free = if self.inner.make_current().is_err() {
-            false
-        } else if needs_drain {
-            // SAFETY: Context is current; must confirm all context DMA drained before freeing.
-            unsafe { (self.inner.api.cu_ctx_synchronize)() == CUDA_SUCCESS }
+        let can_free = if needs_drain {
+            self.inner.try_drop_ctx_synchronize()
         } else {
-            true
+            self.inner.make_current().is_ok()
         };
         if can_free {
             // SAFETY: `self.ptr` was allocated by `cuMemAllocHost_v2` and DMA drain is confirmed.
@@ -96,6 +93,7 @@ impl PinnedHostBuf {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn inner_arc(&self) -> Arc<PinnedHostBufInner> {
         Arc::clone(&self.inner)
     }
@@ -223,13 +221,10 @@ impl Drop for RegisteredHostMemInner {
     fn drop(&mut self) {
         let Some(mem) = self.mem.take() else { return };
         let needs_drain = self.dma_in_flight.load(Ordering::Acquire);
-        let drained = if self.inner.make_current().is_err() {
-            false
-        } else if needs_drain {
-            // SAFETY: Context is current; must confirm all DMA drained before unregistering.
-            unsafe { (self.inner.api.cu_ctx_synchronize)() == CUDA_SUCCESS }
+        let drained = if needs_drain {
+            self.inner.try_drop_ctx_synchronize()
         } else {
-            true
+            self.inner.make_current().is_ok()
         };
         if !drained {
             // Leak both `HostMem` and `DeviceInner` so live DMA never hits unmapped pages.
@@ -239,7 +234,7 @@ impl Drop for RegisteredHostMemInner {
         }
         // SAFETY: `self.ptr` was registered with `cuMemHostRegister_v2` and all DMA has drained.
         let unreg_rc = unsafe { (self.inner.api.cu_mem_host_unregister)(self.ptr.cast::<c_void>()) };
-        if unreg_rc != CUDA_SUCCESS {
+        if unreg_rc != crate::cuda::ffi::CUDA_SUCCESS {
             // Failed unregister must also preserve the mapping (and context).
             core::mem::forget(mem);
             core::mem::forget(Arc::clone(&self.inner));
@@ -383,8 +378,7 @@ impl RegisteredSlabTransfer {
         let dst_backing = self.dst_backing.take();
         let synced = self.event.synchronize().is_ok()
             || self.queue.synchronize().is_ok()
-            || (self.device.make_current().is_ok()
-                && unsafe { (self.device.api.cu_ctx_synchronize)() == CUDA_SUCCESS });
+            || self.device.try_drop_ctx_synchronize();
         if synced {
             slab.finish_drained();
             drop(dst_backing);
@@ -428,10 +422,21 @@ pub(crate) fn enqueue_registered_slab_h2d(
     queue: &CommandQueue,
     device: Arc<DeviceInner>,
 ) -> Result<RegisteredSlabTransfer> {
-    dst_flags.check_usable()?;
-    check_range(dst_byte_offset, bytes, dst_len)?;
-    check_range(src_byte_offset, bytes, slab.byte_len())?;
-    let event = queue.create_event_for_transfer()?;
+    if let Err(e) = dst_flags
+        .check_usable()
+        .and_then(|()| check_range(dst_byte_offset, bytes, dst_len))
+        .and_then(|()| check_range(src_byte_offset, bytes, slab.byte_len()))
+    {
+        slab.finish_drained();
+        return Err(e);
+    }
+    let event = match queue.create_event_for_transfer() {
+        Ok(ev) => ev,
+        Err(e) => {
+            slab.finish_drained();
+            return Err(e);
+        }
+    };
     if bytes == 0 {
         slab.finish_drained();
         return Ok(RegisteredSlabTransfer {
@@ -443,22 +448,33 @@ pub(crate) fn enqueue_registered_slab_h2d(
             device,
         });
     }
-    let _permit = queue.acquire_ordinary_permit()?;
-    device.make_current()?;
+    let permit = match queue.acquire_ordinary_permit() {
+        Ok(p) => p,
+        Err(e) => {
+            slab.finish_drained();
+            return Err(e);
+        }
+    };
+    if let Err(e) = device.make_current() {
+        drop(permit);
+        slab.finish_drained();
+        return Err(e);
+    }
     dst_backing.mark_dma_in_flight();
     // SAFETY: Ranges validated above; `slab` is in `ConsumerActive` with zero live slices;
-    // `_permit` holds the stream gate across submission.
+    // `permit` holds the stream gate across submission.
     let rc = unsafe {
         (device.api.cu_memcpy_htod_async)(
             dst_addr + dst_byte_offset as u64,
             slab.as_ptr().add(src_byte_offset).cast::<c_void>(),
             bytes,
-            queue.raw_stream_with_permit(&_permit),
+            queue.raw_stream_with_permit(&permit),
         )
     };
     if let Err(e) = check_cuda(rc, "cuMemcpyHtoDAsync_v2") {
+        drop(permit);
         // Uncertain driver state: quarantine slab and poison destination unless context sync succeeds.
-        let drained = unsafe { (device.api.cu_ctx_synchronize)() == CUDA_SUCCESS };
+        let drained = device.try_drop_ctx_synchronize();
         if drained {
             slab.finish_drained();
         } else {
@@ -468,13 +484,13 @@ pub(crate) fn enqueue_registered_slab_h2d(
         }
         return Err(e);
     }
-    // SAFETY: `event.event` and stream are live under `_permit`.
+    // SAFETY: `event.event` and stream are live under `permit`.
     let ev_rc = unsafe {
-        (device.api.cu_event_record)(event.event, queue.raw_stream_with_permit(&_permit))
+        (device.api.cu_event_record)(event.event, queue.raw_stream_with_permit(&permit))
     };
+    drop(permit);
     if let Err(e) = check_cuda(ev_rc, "cuEventRecord") {
-        let drained = queue.synchronize().is_ok()
-            || unsafe { (device.api.cu_ctx_synchronize)() == CUDA_SUCCESS };
+        let drained = queue.synchronize().is_ok() || device.try_drop_ctx_synchronize();
         if drained {
             slab.finish_drained();
         } else {

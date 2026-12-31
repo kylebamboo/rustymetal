@@ -32,12 +32,14 @@ thread_local! {
 }
 
 /// Returns `true` when the calling thread is inside a `CAPTURE_NO_ALLOC` / stream-capture scope.
+#[inline]
 pub fn capture_no_alloc_active() -> bool {
     CAPTURE_NO_ALLOC_DEPTH.with(|d| d.get() > 0)
 }
 
 /// Fail closed with [`ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC`] if the calling thread is inside a
 /// `CAPTURE_NO_ALLOC` scope.
+#[inline]
 pub fn check_capture_no_alloc() -> Result<()> {
     if capture_no_alloc_active() {
         Err(Error::Internal(ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC.into()))
@@ -97,6 +99,7 @@ impl BufferFlags {
         Self::default()
     }
 
+    #[inline]
     pub fn is_non_recyclable(&self) -> bool {
         self.non_recyclable.load(Ordering::Acquire)
     }
@@ -198,6 +201,23 @@ impl ContextAdmission {
         }
         st.sync_in_progress = true;
         Ok(ContextSyncPermit { admission: Arc::clone(self) })
+    }
+
+    /// Non-blocking context sync permit for `Drop`/drain fallbacks.
+    ///
+    /// Returns `None` immediately when `CAPTURE_NO_ALLOC` is active, any stream in this context
+    /// holds a capture reservation, or another sync is already in progress; callers MUST fall
+    /// straight into `drain_or_leak` when `None` is returned.
+    pub fn try_acquire_drop_sync(self: &Arc<Self>) -> Option<ContextSyncPermit> {
+        if capture_no_alloc_active() {
+            return None;
+        }
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.active_captures > 0 || st.sync_in_progress {
+            return None;
+        }
+        st.sync_in_progress = true;
+        Some(ContextSyncPermit { admission: Arc::clone(self) })
     }
 }
 
@@ -444,12 +464,16 @@ impl StreamGate {
 /// Deduplicated owner retention table for a captured `CudaGraph` and all instantiated execs.
 ///
 /// Deduplicates by `Arc::as_ptr` per owner category (`modules`, `buffers`, `pinned`, `registered`).
+/// When constructed with [`Self::with_fixed_capacity`], [`Self::try_retain_module`],
+/// [`Self::try_retain_buffer`], [`Self::try_retain_pinned`], and [`Self::try_retain_registered`]
+/// fail closed instead of growing heap storage under `CAPTURE_NO_ALLOC`.
 #[derive(Debug)]
 pub struct GraphRetainedCore<M, B, P, R> {
     modules: Vec<Arc<M>>,
     buffers: Vec<Arc<B>>,
     pinned: Vec<Arc<P>>,
     registered: Vec<Arc<R>>,
+    fixed_cap: bool,
 }
 
 impl<M, B, P, R> Default for GraphRetainedCore<M, B, P, R> {
@@ -467,6 +491,17 @@ fn push_dedup<T>(vec: &mut Vec<Arc<T>>, item: Arc<T>) -> bool {
     }
 }
 
+fn try_push_dedup<T>(vec: &mut Vec<Arc<T>>, item: Arc<T>, fixed_cap: bool) -> Result<bool> {
+    if vec.iter().any(|existing| Arc::ptr_eq(existing, &item)) {
+        return Ok(false);
+    }
+    if fixed_cap && vec.len() >= vec.capacity() {
+        return Err(Error::Internal(ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC.into()));
+    }
+    vec.push(item);
+    Ok(true)
+}
+
 impl<M, B, P, R> GraphRetainedCore<M, B, P, R> {
     pub fn new() -> Self {
         Self {
@@ -474,6 +509,7 @@ impl<M, B, P, R> GraphRetainedCore<M, B, P, R> {
             buffers: Vec::new(),
             pinned: Vec::new(),
             registered: Vec::new(),
+            fixed_cap: false,
         }
     }
 
@@ -483,6 +519,19 @@ impl<M, B, P, R> GraphRetainedCore<M, B, P, R> {
             buffers: Vec::with_capacity(bufs),
             pinned: Vec::with_capacity(pinned),
             registered: Vec::with_capacity(reg),
+            fixed_cap: false,
+        }
+    }
+
+    /// Pre-size retention vectors with fail-closed capacity enforcement (zero `Vec` growth under
+    /// `CAPTURE_NO_ALLOC`).
+    pub fn with_fixed_capacity(mods: usize, bufs: usize, pinned: usize, reg: usize) -> Self {
+        Self {
+            modules: Vec::with_capacity(mods),
+            buffers: Vec::with_capacity(bufs),
+            pinned: Vec::with_capacity(pinned),
+            registered: Vec::with_capacity(reg),
+            fixed_cap: true,
         }
     }
 
@@ -502,6 +551,22 @@ impl<M, B, P, R> GraphRetainedCore<M, B, P, R> {
         push_dedup(&mut self.registered, r)
     }
 
+    pub fn try_retain_module(&mut self, m: Arc<M>) -> Result<bool> {
+        try_push_dedup(&mut self.modules, m, self.fixed_cap)
+    }
+
+    pub fn try_retain_buffer(&mut self, b: Arc<B>) -> Result<bool> {
+        try_push_dedup(&mut self.buffers, b, self.fixed_cap)
+    }
+
+    pub fn try_retain_pinned(&mut self, p: Arc<P>) -> Result<bool> {
+        try_push_dedup(&mut self.pinned, p, self.fixed_cap)
+    }
+
+    pub fn try_retain_registered(&mut self, r: Arc<R>) -> Result<bool> {
+        try_push_dedup(&mut self.registered, r, self.fixed_cap)
+    }
+
     pub fn counts(&self) -> (usize, usize, usize, usize) {
         (self.modules.len(), self.buffers.len(), self.pinned.len(), self.registered.len())
     }
@@ -518,16 +583,37 @@ impl<M, B, P, R> GraphRetainedCore<M, B, P, R> {
     }
 }
 
-/// Pure launch-event freshness and drain-before-destroy state machine for `CudaGraphExec`.
+/// Pure launch-event freshness, single-stream affinity, and drain-before-destroy state machine
+/// for `CudaGraphExec`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GraphExecLifecycle {
     pub launched_ever: bool,
     pub last_launch_valid: bool,
+    pub bound_stream_id: Option<u64>,
 }
 
 impl GraphExecLifecycle {
     pub const fn new() -> Self {
-        Self { launched_ever: false, last_launch_valid: false }
+        Self { launched_ever: false, last_launch_valid: false, bound_stream_id: None }
+    }
+
+    /// Enforce single-stream affinity BEFORE mutating lifecycle state, then invalidate prior
+    /// launch-event evidence prior to calling `cuGraphLaunch` on the bound stream.
+    ///
+    /// Rejects any launch targeting a different stream without mutating `bound_stream_id`,
+    /// `launched_ever`, or `last_launch_valid`, guaranteeing `Drop` always drains the actual
+    /// previously-launched stream.
+    pub fn check_and_prepare_launch(&mut self, stream_id: u64) -> Result<()> {
+        if let Some(bound) = self.bound_stream_id
+            && bound != stream_id
+        {
+            return Err(Error::InvalidArgument(
+                "cuda_graph: CudaGraphExec is bound to a single stream; multi-stream launch is unsupported".into(),
+            ));
+        }
+        self.bound_stream_id = Some(stream_id);
+        self.last_launch_valid = false;
+        Ok(())
     }
 
     /// Invalidate prior launch event evidence BEFORE attempting a new `cuGraphLaunch`.

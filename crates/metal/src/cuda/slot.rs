@@ -278,6 +278,17 @@ impl CommandState {
         self.encoding_open.set(false);
     }
 
+    /// Reset a pre-allocated capture `CommandState` before reuse inside `CAPTURE_NO_ALLOC`.
+    #[allow(dead_code)]
+    pub(crate) fn reset_for_capture(&self) {
+        self.status.set(CommandBufferStatus::Enqueued);
+        self.encoding_open.set(true);
+        self.committed.set(false);
+        self.end_recorded.set(false);
+        self.synced.set(false);
+        self.error_latch.borrow_mut().take();
+    }
+
     pub(crate) fn try_open_encoder(&self) -> Result<()> {
         if !self.encoding_open.get() {
             return Err(Error::Internal("CUDA command buffer is closed for encoding".into()));

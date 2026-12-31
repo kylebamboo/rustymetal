@@ -313,6 +313,7 @@ pub struct Storage {
 impl Storage {
     pub(crate) fn alloc(bytes: usize) -> Result<Storage> {
         kernels::metal::check_capture_no_alloc()?;
+        diag::record_alloc_call();
         let size = bucket(bytes);
         check_buffer_bytes(size)?; // the size Metal is actually asked for
         fault::check()?;
@@ -332,6 +333,7 @@ impl Storage {
     /// return straight to Metal on `Drop`.
     pub(crate) fn alloc_unpooled(bytes: usize) -> Result<Storage> {
         kernels::metal::check_capture_no_alloc()?;
+        diag::record_alloc_call();
         let size = bucket(bytes);
         check_buffer_bytes(size)?;
         fault::check()?;
@@ -347,6 +349,7 @@ impl Storage {
     /// dropped before the new buffer is allocated so two multi-GiB scratches never overlap.
     pub(crate) fn alloc_prefill_scratch(bytes: usize) -> Result<Storage> {
         kernels::metal::check_capture_no_alloc()?;
+        diag::record_alloc_call();
         let size = bucket(bytes);
         check_buffer_bytes(size)?;
         fault::check()?;

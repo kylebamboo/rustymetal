@@ -39,6 +39,7 @@ pub use encoder::{
 pub mod engine;
 pub mod extent;
 pub mod fuse_adapter;
+mod graph_decode;
 pub mod http;
 pub mod ingress;
 mod loader;

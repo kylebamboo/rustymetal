@@ -44,6 +44,20 @@ impl DeviceInner {
         let rc = unsafe { (self.api.cu_ctx_set_current)(self.ctx) };
         check_cuda(rc, "cuCtxSetCurrent")
     }
+
+    /// Non-blocking fallback `cuCtxSynchronize` for `Drop`/drain paths gated on
+    /// [`ContextAdmission::try_acquire_drop_sync`]. Returns `false` immediately when any stream
+    /// capture or context sync is active so callers enter `drain_or_leak` cleanly.
+    pub fn try_drop_ctx_synchronize(&self) -> bool {
+        let Some(_permit) = self.admission.try_acquire_drop_sync() else {
+            return false;
+        };
+        if self.make_current().is_err() {
+            return false;
+        }
+        // SAFETY: Context is current and `_permit` confirms zero active captures on this context.
+        unsafe { (self.api.cu_ctx_synchronize)() == CUDA_SUCCESS }
+    }
 }
 
 impl Drop for DeviceInner {

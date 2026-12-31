@@ -36,6 +36,7 @@ mod attention;
 pub(crate) mod cuda_exact;
 pub mod cuda_graph;
 pub mod decode_arena;
+pub(crate) mod graph_exec;
 pub(crate) mod fast_attn_batch;
 pub(crate) mod fast_radix_trunk;
 mod cpu;
@@ -217,7 +218,7 @@ pub fn graph_stats(roots: &[&Array]) -> Vec<(String, usize)> {
     v
 }
 
-fn storage_of(a: &Array, resolved: &Resolved) -> Result<Arc<Storage>> {
+pub(super) fn storage_of(a: &Array, resolved: &Resolved) -> Result<Arc<Storage>> {
     a.storage()
         .or_else(|| resolved.get(&a.ptr_id()).cloned())
         .ok_or_else(|| Error::Internal("input used before it was evaluated".into()))

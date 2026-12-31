@@ -57,7 +57,9 @@ impl ComputeEncoder {
             CommandMode::Capture { .. } => {
                 // Permanently exclude captured buffer addresses from POOL / PREFILL_SCRATCH reuse.
                 buf.mark_non_recyclable();
-                self.stream.retain_capture_buffer(backing);
+                if let Err(e) = self.stream.retain_capture_buffer(backing) {
+                    self.state.latch_error(e.to_string());
+                }
             }
         }
     }
@@ -74,7 +76,10 @@ impl ComputeEncoder {
                 self.retained.borrow_mut().modules.push(Arc::clone(&module));
             }
             CommandMode::Capture { .. } => {
-                self.stream.retain_capture_module(Arc::clone(&module));
+                if let Err(e) = self.stream.retain_capture_module(Arc::clone(&module)) {
+                    self.state.latch_error(e.to_string());
+                    return;
+                }
             }
         }
         *self.pipeline.borrow_mut() = Some(BoundPipeline {

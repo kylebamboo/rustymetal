@@ -80,6 +80,39 @@ impl OpenBatch {
         Ok(())
     }
 
+    /// Declare an arena or indirect-KV backing resident on this capture command buffer so
+    /// `CudaGraph` / `CudaGraphExec` retains it inside `GraphRetained`.
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    pub(super) fn pin_capture_resource(&self, buf: &Buffer) -> Result<()> {
+        self.encoder()?.use_resource(buf, true);
+        Ok(())
+    }
+
+    /// Open a capture-mode `OpenBatch` (zero `Registration` / profiling overhead) on `ctx.queue`.
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    pub(super) fn new_for_capture(ctx: &kernels::Context) -> Result<OpenBatch> {
+        let cb = ctx.queue.command_buffer()?;
+        let enc = cb.compute_encoder_concurrent()?;
+        Ok(OpenBatch {
+            enc: Some(enc),
+            cb: Some(cb),
+            registration: None,
+            read: HashSet::default(),
+            written: HashSet::default(),
+        })
+    }
+
+    /// End encoding and commit a capture-mode `OpenBatch` without recording ordinary metrics.
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    pub(super) fn finish_capture(mut self) {
+        if let Some(enc) = self.enc.take() {
+            enc.end_encoding();
+        }
+        if let Some(cb) = self.cb.take() {
+            cb.commit();
+        }
+    }
+
     /// Order the next node (reading `reads`, writing `writes`) after the dispatches it
     /// depends on: a barrier on any read-after-write, write-after-read or write-after-write
     /// hazard with the dispatches since the last barrier. A node must declare every buffer

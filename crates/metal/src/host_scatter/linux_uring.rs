@@ -443,9 +443,37 @@ impl IoUringScatter {
     }
 
     /// Dynamically open and attach a shard path using `open_linux_shard` (`O_NOFOLLOW`, `O_DIRECT`
-    /// with retained buffered fd, upfront `tmpfs`/`ramfs` skip), returning its `file_idx`.
+    /// with retained buffered fd, upfront `tmpfs`/`ramfs` skip), verifying the reopened file's
+    /// `(dev, ino)` identity matches `expected_id` when supplied.
     pub fn attach_shard(&self, path: &Path) -> io::Result<u16> {
+        self.attach_shard_inner(path, None)
+    }
+
+    /// Like [`Self::attach_shard`], but rejects the reopened descriptor if its `FileId` differs
+    /// from `expected_id` (e.g., atomic file replacement after caller opened the shard).
+    pub fn attach_shard_verified(
+        &self,
+        path: &Path,
+        expected_id: crate::fs_ops::FileId,
+    ) -> io::Result<u16> {
+        self.attach_shard_inner(path, Some(expected_id))
+    }
+
+    fn attach_shard_inner(
+        &self,
+        path: &Path,
+        expected_id: Option<crate::fs_ops::FileId>,
+    ) -> io::Result<u16> {
         let shard = open_linux_shard(path)?;
+        if let Some(want) = expected_id {
+            let actual = crate::fs_ops::file_id(shard.buffered_file())?;
+            if actual != want {
+                return Err(io::Error::new(
+                    ErrorKind::NotFound,
+                    "shard file identity changed after open",
+                ));
+            }
+        }
         let _gate = self.wave_gate.acquire()?;
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.tracker.ensure_usable()?;
@@ -455,6 +483,13 @@ impl IoUringScatter {
         st.shard_lens.push(shard.len);
         st.shards.push(shard);
         Ok(idx)
+    }
+
+    /// Returns `true` iff the ring has `inflight == 0 && !poisoned` and can safely downgrade to
+    /// `RegisteredSlabSet` with zero registry gap.
+    pub fn can_cleanly_downgrade(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.tracker.inflight == 0 && !st.tracker.poisoned
     }
 
     /// Cleanly shut down the `io_uring` instance after confirming `inflight == 0 && !poisoned`

@@ -143,6 +143,7 @@ impl CaptureGuard {
     /// End stream capture and return a [`CudaGraph`] sealing all deduplicated retained owners.
     pub fn end_capture(mut self) -> Result<CudaGraph> {
         self.active = false;
+        super::command::clear_capture_prealloc_cb();
         let reservation = self.reservation.take().ok_or_else(|| {
             Error::Internal("CaptureGuard reservation already consumed".into())
         })?;
@@ -189,6 +190,7 @@ impl Drop for CaptureGuard {
             return;
         }
         self.active = false;
+        super::command::clear_capture_prealloc_cb();
         let retained = self.stream.take_capture_retained();
         // Zero allocations in unwind body: unconditionally call `cuStreamEndCapture` and destroy
         // any returned graph even if invalidated or returning an error.
@@ -335,8 +337,8 @@ impl Drop for CudaGraphExec {
                     })
             },
             || {
-                // SAFETY: Final fallback to context-wide synchronize.
-                ctx_ok && unsafe { (api.cu_ctx_synchronize)() == CUDA_SUCCESS }
+                // Final fallback to context-wide synchronize gated on ContextAdmission.
+                self.inner.try_drop_ctx_synchronize()
             },
             || {
                 if ctx_ok {
@@ -362,14 +364,32 @@ unsafe impl Send for CudaGraphExec {}
 
 impl CudaGraphExec {
     pub fn launch(&self, queue: &CommandQueue) -> Result<()> {
+        if !Arc::ptr_eq(&queue.device_arc(), &self.inner) {
+            return Err(Error::InvalidArgument(
+                "cuda_graph: CudaGraphExec launched on a stream from a different CUDA device/context".into(),
+            ));
+        }
         let permit = queue.acquire_ordinary_permit()?;
         self.inner.make_current()?;
+        // Lock single-stream affinity BEFORE mutating lifecycle or `last_launch_stream` so a
+        // rejected/failed launch on a second stream can never overwrite an in-flight first stream.
+        let target_stream = queue.stream_arc();
         {
+            let mut bound_stream =
+                self.last_launch_stream.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(prev) = bound_stream.as_ref()
+                && !Arc::ptr_eq(prev, &target_stream)
+            {
+                return Err(Error::InvalidArgument(
+                    "cuda_graph: CudaGraphExec is bound to a single stream; multi-stream launch is unsupported".into(),
+                ));
+            }
             let mut lc = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
-            lc.mark_before_launch();
+            lc.check_and_prepare_launch(queue.stream_id())?;
+            if bound_stream.is_none() {
+                *bound_stream = Some(target_stream);
+            }
         }
-        *self.last_launch_stream.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(queue.stream_arc());
         let raw_stream = queue.raw_stream_with_permit(&permit);
         // SAFETY: `self.exec` and `raw_stream` are live handles on `self.inner.ctx` under `permit`.
         let launch_rc = unsafe { (self.inner.api.cu_graph_launch)(self.exec, raw_stream) };

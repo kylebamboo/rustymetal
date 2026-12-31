@@ -80,7 +80,7 @@ impl WeightShard for CountingMockShard {
 fn pending_transfer_error_never_recycles_live_slab() {
     let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let tr = StagedPinnedRingTransport::new_for_test_small_ring(discrete_caps(), PAGE_SIZE).unwrap();
-    let lease = tr.ring.acquire();
+    let lease = tr.ring.acquire().unwrap();
     assert_eq!(tr.metrics().pinned_ring_inflight_bytes, PAGE_SIZE);
 
     let st = Arc::new(Storage::alloc(256).unwrap());
@@ -315,4 +315,169 @@ fn o_direct_einval_or_eopnotsupp_switches_shard_once() {
     ticket.wait().unwrap();
     assert_eq!(dst.read_bytes(0, 4127).unwrap(), &payload[4090..8217]);
     assert_eq!(tr.metrics().pinned_ring_inflight_bytes, 0);
+}
+
+#[test]
+fn repack_over_4mib_wave_splits_sqes_and_zero_byte_repack_succeeds() {
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let (offs, reads) = super::ring::plan_registered_slab_wave(3, 8192, (9 << 20) + 4096).unwrap();
+    assert_eq!(offs, [0, 4 << 20, 8 << 20]);
+    assert_eq!(reads.len(), 3);
+    assert_eq!(reads[0].aligned_offset, 8192);
+    assert_eq!(reads[0].aligned_len, (4 << 20) as u32);
+    assert_eq!(reads[0].flags_reserved, 0);
+    assert_eq!(reads[1].aligned_offset, 8192 + (4 << 20) as u64);
+    assert_eq!(reads[1].aligned_len, (4 << 20) as u32);
+    assert_eq!(reads[2].aligned_offset, 8192 + (8 << 20) as u64);
+    assert_eq!(reads[2].aligned_len, ((1 << 20) + 4096) as u32);
+    assert_eq!(reads[2].flags_reserved, 0);
+
+    // 0-byte Repack tensor must early-return Ok without submitting an aligned_len == 0 read.
+    let p = crate::tmp_path::TmpPath::new("rustymetal-zero-repack", "shard.bin");
+    std::fs::write(&p, vec![0x42u8; 4096]).unwrap();
+    let tr = StagedPinnedRingTransport::new_for_test_small_ring(discrete_caps(), PAGE_SIZE).unwrap();
+    let shard = tr.open_shard(&p, false).unwrap();
+    let repack = |raw: &[u8], _qs: &mut [u8], _meta: &mut [u8]| -> Result<()> {
+        assert!(raw.is_empty());
+        Ok(())
+    };
+    let ft = tr
+        .load_tensor_async(
+            shard.as_ref(),
+            TensorByteSpan { shard_id: 0, file_offset: 0, byte_len: 0, verbatim: false, align_bytes: 4 },
+            StagingTransform::Repack { dst_qs_bytes: 0, dst_meta_bytes: 0, repack_fn: &repack },
+            TargetDevice::Gpu,
+        )
+        .unwrap();
+    let _ = ft.wait().unwrap();
+    assert_eq!(tr.metrics().pinned_ring_inflight_bytes, 0);
+}
+
+#[test]
+fn atomic_file_replacement_equal_size_and_shorter_binds_opened_identity() {
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let p = crate::tmp_path::TmpPath::new("rustymetal-atomic-replace", "shard.bin");
+    let tmp = crate::tmp_path::TmpPath::new("rustymetal-atomic-replace-new", "shard.tmp");
+    let orig = vec![0x11u8; 8192];
+    let repl_same = vec![0x22u8; 8192];
+    let repl_short = vec![0x33u8; 2048];
+    std::fs::write(&p, &orig).unwrap();
+
+    let tr = StagedPinnedRingTransport::new_for_test_small_ring(discrete_caps(), PAGE_SIZE).unwrap();
+    let shard_orig = tr.open_shard(&p, false).unwrap();
+
+    // 1. Atomic replacement with equal-size new file -> old opened shard still reads 0x11,
+    //    new opened shard reads 0x22 (never stale inode cache by pathname).
+    std::fs::write(&tmp, &repl_same).unwrap();
+    std::fs::rename(&tmp, &p).unwrap();
+    let shard_same = tr.open_shard(&p, false).unwrap();
+
+    let mut dst_old = Storage::alloc(4096).unwrap();
+    tr.stream_into_storage_async(&mut dst_old, 0, shard_orig.as_ref(), 4096, 4096, StagingTransform::Verbatim)
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(dst_old.read_bytes(0, 4096).unwrap(), &orig[4096..8192]);
+
+    let mut dst_new = Storage::alloc(4096).unwrap();
+    tr.stream_into_storage_async(&mut dst_new, 0, shard_same.as_ref(), 4096, 4096, StagingTransform::Verbatim)
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(dst_new.read_bytes(0, 4096).unwrap(), &repl_same[4096..8192]);
+
+    // 2. Atomic replacement with shorter file -> old opened shards keep reading full 8192 B,
+    //    newly opened shorter shard rejects reading past its 2048 B EOF.
+    std::fs::write(&tmp, &repl_short).unwrap();
+    std::fs::rename(&tmp, &p).unwrap();
+    let shard_short = tr.open_shard(&p, false).unwrap();
+    let mut dst_short = Storage::alloc(2048).unwrap();
+    tr.stream_into_storage_async(&mut dst_short, 0, shard_short.as_ref(), 0, 2048, StagingTransform::Verbatim)
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(dst_short.read_bytes(0, 2048).unwrap(), repl_short);
+    assert!(
+        tr.stream_into_storage_async(&mut dst_new, 0, shard_short.as_ref(), 0, 4096, StagingTransform::Verbatim)
+            .is_err()
+    );
+}
+
+#[test]
+fn final_slab_quarantine_wakes_blocked_waiter_and_fails_subsequent_acquire() {
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let tr = StagedPinnedRingTransport::new_for_test_small_ring(discrete_caps(), PAGE_SIZE).unwrap();
+    let mut l0 = tr.ring.acquire().unwrap();
+    let mut l1 = tr.ring.acquire().unwrap();
+    let mut l2 = tr.ring.acquire().unwrap();
+    l0.quarantine();
+    drop(l0);
+    l1.quarantine();
+    drop(l1);
+
+    // Spawn a thread that blocks in `ring.acquire()` while the 3rd (last usable) slab is held.
+    let ring_c = Arc::clone(&tr.ring);
+    let waiter = std::thread::spawn(move || ring_c.acquire());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    // Quarantine and drop the final slab -> waiter MUST wake immediately with ResourceExhausted.
+    l2.quarantine();
+    drop(l2);
+    let waiter_err = waiter.join().unwrap().err().expect("blocked waiter must fail closed on final quarantine");
+    assert!(matches!(waiter_err, Error::ResourceExhausted(_)));
+
+    // Subsequent acquisition also returns immediately with ResourceExhausted (no deadlock).
+    let after_err = tr.ring.acquire().err().expect("subsequent acquire must fail closed");
+    assert!(matches!(after_err, Error::ResourceExhausted(_)));
+}
+
+#[test]
+fn runtime_io_uring_availability_fault_downgrades_and_retries_data_error_does_not() {
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let p = crate::tmp_path::TmpPath::new("rustymetal-uring-downgrade", "shard.bin");
+    let payload: Vec<u8> = (0..8192).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
+    std::fs::write(&p, &payload).unwrap();
+
+    // 1. Runtime availability error (EPERM / PermissionDenied) cleanly downgrades to PreadFallback
+    //    and succeeds on the same read via bounded pread with zero quarantined slabs.
+    let tr = StagedPinnedRingTransport::new_for_test_small_ring(discrete_caps(), PAGE_SIZE).unwrap();
+    let shard = tr.open_shard(&p, false).unwrap();
+    tr.ring.inject_test_uring_runtime_fault(
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "seccomp EPERM"),
+        false,
+    );
+    let mut dst = Storage::alloc(4096).unwrap();
+    tr.stream_into_storage_async(&mut dst, 0, shard.as_ref(), 0, 4096, StagingTransform::Verbatim)
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(dst.read_bytes(0, 4096).unwrap(), &payload[..4096]);
+    assert!(tr.ring.is_pread_fallback_active());
+    assert_eq!(tr.metrics().pinned_ring_inflight_bytes, 0);
+
+    // 2. Data / EIO error is NOT treated as an availability failure and NEVER retries or downgrades.
+    let tr2 = StagedPinnedRingTransport::new_for_test_small_ring(discrete_caps(), PAGE_SIZE).unwrap();
+    tr2.ring.inject_test_uring_runtime_fault(
+        std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read"),
+        false,
+    );
+    assert!(
+        tr2.stream_into_storage_async(&mut dst, 0, shard.as_ref(), 0, 4096, StagingTransform::Verbatim)
+            .is_err()
+    );
+    assert!(!tr2.ring.is_pread_fallback_active());
+    assert_eq!(tr2.metrics().pinned_ring_inflight_bytes, 0);
+
+    // 3. Poisoned ring fault preserves slab quarantine and never downgrades.
+    let tr3 = StagedPinnedRingTransport::new_for_test_small_ring(discrete_caps(), PAGE_SIZE).unwrap();
+    tr3.ring.inject_test_uring_runtime_fault(
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "poisoned mid-wave"),
+        true,
+    );
+    assert!(
+        tr3.stream_into_storage_async(&mut dst, 0, shard.as_ref(), 0, 4096, StagingTransform::Verbatim)
+            .is_err()
+    );
+    assert!(!tr3.ring.is_pread_fallback_active());
+    assert_eq!(tr3.metrics().pinned_ring_inflight_bytes, PAGE_SIZE);
 }

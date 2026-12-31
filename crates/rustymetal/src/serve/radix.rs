@@ -107,6 +107,14 @@ impl ActiveJob {
         self.loop_guard.as_ref().is_some_and(|g| g.has_pending_forced_close())
     }
 
+    pub(in crate::serve) fn is_eager_close_latched(&self) -> bool {
+        self.loop_guard.as_ref().is_some_and(|g| g.is_eager_close_latched())
+    }
+
+    pub(in crate::serve) fn pending_forced_close_len(&self) -> usize {
+        self.loop_guard.as_ref().map_or(0, |g| g.pending_forced_close_len())
+    }
+
     pub(super) fn ban_open_ids(&self) -> &[u32] {
         self.loop_guard.as_ref().map_or(&[], |g| g.ban_open_ids())
     }
@@ -580,7 +588,16 @@ pub(super) fn step_slot(
     } else {
         rem_budget
     };
-    let forced_run = act.forced_run(vocab_trie, max_run)?;
+    let capture_active = super::graph_decode::loop_guard_capture_eligible(
+        model,
+        1,
+        false,
+        allow_mtp || allow_spec_lookup,
+        !slot.lora.is_additive_or_none() || slot.lora.key.lowrank().is_some(),
+        act.is_eager_close_latched(),
+        act.pending_forced_close_len(),
+    );
+    let forced_run = act.forced_run_with_capture(vocab_trie, max_run, capture_active)?;
     if !forced_run.is_empty() {
         let mut batch_in = Vec::with_capacity(1 + forced_run.len());
         batch_in.push(sampled);

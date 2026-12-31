@@ -2,12 +2,9 @@
 //! via `drain_forced_close(1)` + latched `> 8` eager bypass + `max_swa_append_tokens` preservation).
 
 use super::{GuardPhase, LoopGuardState};
+pub use crate::eval::cuda_graph::MAX_CAPTURE_FORCED_CLOSE_LEN;
 #[cfg(test)]
 use std::cell::Cell;
-
-/// Maximum queued protocol close length drained 1 token per `[B, 1]` captured graph step.
-/// Queued runs longer than this latch eager bulk draining until the queue empties.
-pub const MAX_CAPTURE_FORCED_CLOSE_LEN: usize = 8;
 
 #[cfg(test)]
 thread_local! {

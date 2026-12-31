@@ -36,6 +36,7 @@ impl Buffer {
         self.len() == 0
     }
 
+    #[inline]
     pub fn is_non_recyclable(&self) -> bool {
         self.flags.is_non_recyclable()
     }
@@ -91,8 +92,32 @@ impl Buffer {
         Ok(v)
     }
 
+    /// Interior-safe byte write into a shared staging buffer (e.g. `DecodeArena::d_scb`)
+    /// serialized by the caller outside active GPU reads.
+    pub fn write_staged_bytes(&self, dst_byte_offset: usize, src: &[u8]) -> Result<()> {
+        crate::check_capture_no_alloc()?;
+        self.flags.check_usable()?;
+        if self.read_only {
+            return Err(Error::Unsupported("cannot write to shared read-only host buffer".into()));
+        }
+        self.check(dst_byte_offset, src.len())?;
+        if src.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `[dst_byte_offset, dst_byte_offset + src.len())` is within `self.len()`,
+        // `self.contents()` is `StorageModeShared` writable Metal memory (never exposed as a Rust
+        // slice), and `src` cannot overlap Metal's allocation.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                self.contents().add(dst_byte_offset),
+                src.len(),
+            );
+        }
+        Ok(())
+    }
+
     /// Copy `src` into the buffer at element `offset`. `&mut self` excludes concurrent Rust
-    /// access; GPU work still in flight on this buffer must be awaited by the caller first
     /// (see the crate-level thread-safety notes).
     pub fn write<T: Pod>(&mut self, offset: usize, src: &[T]) -> Result<()> {
         crate::check_capture_no_alloc()?;

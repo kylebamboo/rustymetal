@@ -73,6 +73,7 @@ fn run_decode_chunk(
     ctx: &EngineCtx<'_>, vocab_trie: Option<&VocabByteTrie>, mtp_head: Option<MtpHeadRef<'_>>,
     allow_spec_lookup: bool, mtp_draft_k: usize, active_slots: usize,
     radix: &mut RadixPrefixCache, clock: &mut u64, slots: &mut [EngineSlot],
+    graph_exec: &mut crate::eval::cuda_graph::DecodeGraphExecutor,
     chunk: &[ReadySlot], piggyback: Option<super::batch_prefill::PiggybackPrefill>,
     prof: &mut super::batch_profile::BatchStepClock,
 ) -> Result<()> {
@@ -249,9 +250,22 @@ fn run_decode_chunk(
         .iter()
         .map(|p| if p.draft_len > 0 { p.tokens.len() } else { 0 })
         .collect();
-    let all_logits = {
+    let has_prefill = plans.iter().any(|p| p.prefill.is_some());
+    let all_logits = if let Some(captured) = super::graph_decode::try_contiguous_graph_decode(
+        model,
+        sched,
+        graph_exec,
+        slots,
+        &plan_indices,
+        &token_slices,
+        any_spec,
+        &all_rows_per_slot,
+        has_prefill,
+    )? {
+        captured
+    } else {
         let step_slots: Vec<_> = plan_indices.iter().map(|&i| &slots[i]).collect();
-        let bank = if plans.iter().all(|plan| plan.prefill.is_none())
+        let bank = if !has_prefill
             && sched.lora.can_pack_decode(model, &step_slots, &token_slices)?
         {
             Some(sched.lora.packed_decode_guard(model, &step_slots, &token_slices, None)?)
@@ -519,6 +533,7 @@ fn run_decode_chunk(
 pub(super) fn step_ready_decode_batch(
     ctx: &EngineCtx<'_>, vocab_trie: Option<&VocabByteTrie>, pending_queue: usize,
     allow_piggyback: bool, radix: &mut RadixPrefixCache, clock: &mut u64, slots: &mut [EngineSlot],
+    graph_exec: &mut crate::eval::cuda_graph::DecodeGraphExecutor,
 ) -> (Vec<usize>, bool) {
     let (model, tok, stop_ids, sched, spec) = (ctx.model, ctx.tok, ctx.stop_ids.as_slice(), ctx.sched, &ctx.spec);
     let (kv_cfg, chunk_policy) = (ctx.kv_cfg, ctx.chunk_policy);
@@ -574,7 +589,15 @@ pub(super) fn step_ready_decode_batch(
         // `LoopGuard` close drains 1 token per `[B, 1]` tick instead of forming a ragged chunk.
         let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
         let max_run = slots[idx].cache.config_chunk().map_or(rem_budget, |c| rem_budget.min(c.saturating_sub(1)));
-        let capture_active = super::loop_guard::graph_capture_decode_active();
+        let capture_active = super::graph_decode::loop_guard_capture_eligible(
+            model,
+            1,
+            false,
+            false,
+            !slots[idx].lora.is_additive_or_none() || slots[idx].lora.key.lowrank().is_some(),
+            act.is_eager_close_latched(),
+            act.pending_forced_close_len(),
+        );
         let forced_run = match act.forced_run_with_capture(vocab_trie, max_run, capture_active) {
             Ok(run) => run,
             Err(e) => {
@@ -646,7 +669,7 @@ pub(super) fn step_ready_decode_batch(
         // piggyback ticks so `active_decode_rows` stays exact for Pillar 3 tile-slack sizing.
         let active_slots = mtp_depth::live_active_slots(slots).max(first.len());
         if let Err(e) = run_decode_chunk(
-            ctx, vocab_trie, mtp_head, false, 0, active_slots, radix, clock, slots, first, Some(pb), &mut prof,
+            ctx, vocab_trie, mtp_head, false, 0, active_slots, radix, clock, slots, graph_exec, first, Some(pb), &mut prof,
         ) {
             for idx in first.iter().map(|i| i.idx).chain(std::iter::once(pb_idx)) {
                 let slot = &mut slots[idx];
@@ -664,7 +687,7 @@ pub(super) fn step_ready_decode_batch(
         let active_slots = mtp_depth::live_active_slots(slots).max(chunk.len());
         prof.mark_sample();
         if let Err(e) = run_decode_chunk(
-            ctx, vocab_trie, mtp_head, allow_spec_lookup, mtp_draft_k, active_slots, radix, clock, slots, chunk, None, &mut prof,
+            ctx, vocab_trie, mtp_head, allow_spec_lookup, mtp_draft_k, active_slots, radix, clock, slots, graph_exec, chunk, None, &mut prof,
         ) {
             for item in chunk {
                 let slot = &mut slots[item.idx];

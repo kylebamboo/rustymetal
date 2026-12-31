@@ -190,12 +190,14 @@ fn pick_offending_slot(
     best
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_paged_decode_chunk(
     ctx: &EngineCtx<'_>,
     vocab_trie: Option<&VocabByteTrie>,
     paged: &mut PagedEngineState,
     clock: &mut u64,
     slots: &mut [EngineSlot],
+    graph_exec: &mut crate::eval::cuda_graph::DecodeGraphExecutor,
     chunk: &[PagedReadySlot],
     piggyback: Option<PiggybackPrefill>,
 ) {
@@ -401,26 +403,44 @@ fn run_paged_decode_chunk(
                 continue;
             }
         };
-        let fwd_res = (|| {
-            let step_slots: Vec<_> = indices.iter().map(|&idx| &slots[idx]).collect();
-            let bank = if group_uses_bank {
-                Some(ctx.sched.lora.packed_decode_guard(
-                    ctx.model, &step_slots, &tok_slices, Some(paged.pool.block_size()),
-                )?)
-            } else {
-                None
-            };
-            let _legacy = bank.is_none().then(|| step_slots[0].lora.override_guard());
-            let mut seqs = collect_mut_paged_seqs(slots, &indices)?;
-            ctx.model.forward_batch_tokens_paged_with_opts(
-                &mut paged.pool,
-                &mut seqs,
-                &tok_slices,
-                &all_rows,
-                Some(&bypass_sparse),
-                spill_routes.as_deref(),
-            )
-        })();
+        let group_has_prefill = g.iter().any(|&pi| plans[pi].prefill.is_some());
+        let fwd_res = match crate::serve::graph_decode::try_paged_graph_decode(
+            ctx.model,
+            ctx.sched,
+            graph_exec,
+            paged,
+            slots,
+            &indices,
+            &tok_slices,
+            &all_rows,
+            &bypass_sparse,
+            spill_routes.as_deref(),
+            group_uses_bank,
+            group_has_prefill,
+        ) {
+            Ok(Some(captured)) => Ok(captured),
+            Err(e) => Err(e),
+            Ok(None) => (|| {
+                let step_slots: Vec<_> = indices.iter().map(|&idx| &slots[idx]).collect();
+                let bank = if group_uses_bank {
+                    Some(ctx.sched.lora.packed_decode_guard(
+                        ctx.model, &step_slots, &tok_slices, Some(paged.pool.block_size()),
+                    )?)
+                } else {
+                    None
+                };
+                let _legacy = bank.is_none().then(|| step_slots[0].lora.override_guard());
+                let mut seqs = collect_mut_paged_seqs(slots, &indices)?;
+                ctx.model.forward_batch_tokens_paged_with_opts(
+                    &mut paged.pool,
+                    &mut seqs,
+                    &tok_slices,
+                    &all_rows,
+                    Some(&bypass_sparse),
+                    spill_routes.as_deref(),
+                )
+            })(),
+        };
         let per_slot_logits = match fwd_res {
             Ok(v) => v,
             Err(e) => {
@@ -580,7 +600,15 @@ pub(in crate::serve) fn step_ready_decode_batch_paged(
         if let Some(cap) = paged.pool.max_swa_append_tokens() {
             rem_budget = rem_budget.min(cap.saturating_sub(1));
         }
-        let capture_active = crate::serve::loop_guard::graph_capture_decode_active();
+        let capture_active = crate::serve::graph_decode::loop_guard_capture_eligible(
+            ctx.model,
+            1,
+            false,
+            false,
+            !st.slots[idx].lora.is_additive_or_none() || st.slots[idx].lora.key.lowrank().is_some(),
+            act.is_eager_close_latched(),
+            act.pending_forced_close_len(),
+        );
         let forced_run = match act.forced_run_with_capture(st.vocab_trie.as_ref(), rem_budget, capture_active) {
             Ok(run) => run,
             Err(e) => {
@@ -643,6 +671,7 @@ pub(in crate::serve) fn step_ready_decode_batch_paged(
             paged,
             &mut st.clock,
             &mut st.slots,
+            &mut st.graph_exec,
             first,
             Some(pb),
         );
@@ -658,6 +687,7 @@ pub(in crate::serve) fn step_ready_decode_batch_paged(
             paged,
             &mut st.clock,
             &mut st.slots,
+            &mut st.graph_exec,
             chunk,
             None,
         );

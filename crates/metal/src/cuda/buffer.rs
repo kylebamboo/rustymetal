@@ -8,7 +8,7 @@ pub(crate) use host::{PinnedHostBufInner, RegisteredHostMemInner};
 use super::capture_state::{BufferFlags, check_capture_no_alloc};
 use super::command::CommandQueue;
 use super::device::DeviceInner;
-use super::ffi::{CUDA_SUCCESS, CUdeviceptr, check_cuda};
+use super::ffi::{CUdeviceptr, check_cuda};
 use super::{check_range, checked_elem_range};
 use crate::host_scatter::SlabDmaLease;
 use crate::{Error, Pod, Result};
@@ -40,14 +40,10 @@ impl Drop for BufferBacking {
             && *ptr != 0
         {
             let needs_drain = dma_in_flight.load(Ordering::Acquire);
-            let can_free = if inner.make_current().is_err() {
-                false
-            } else if needs_drain {
-                // SAFETY: Context is current; drains any in-flight async DMA referencing `*ptr`
-                // across all streams before freeing device memory.
-                unsafe { (inner.api.cu_ctx_synchronize)() == CUDA_SUCCESS }
+            let can_free = if needs_drain {
+                inner.try_drop_ctx_synchronize()
             } else {
-                true
+                inner.make_current().is_ok()
             };
             if can_free {
                 // SAFETY: `*ptr` was allocated by `cuMemAlloc_v2` in `inner.ctx` and DMA drained.
@@ -159,6 +155,7 @@ impl Buffer {
         self.read_only = true;
     }
 
+    #[inline]
     pub fn is_non_recyclable(&self) -> bool {
         self.backing.flags().is_non_recyclable()
     }
@@ -303,6 +300,22 @@ impl Buffer {
     /// Enqueue an asynchronous H2D DMA copy from `src` (`PinnedHostBuf`) on `queue`.
     pub fn copy_from_pinned_async(
         &mut self,
+        dst_byte_offset: usize,
+        src: &PinnedHostBuf,
+        src_byte_offset: usize,
+        bytes: usize,
+        queue: &CommandQueue,
+    ) -> Result<()> {
+        self.copy_from_pinned_async_shared(dst_byte_offset, src, src_byte_offset, bytes, queue)
+    }
+
+    /// Interior-safe asynchronous H2D DMA copy from `src` (`PinnedHostBuf`) into a persistent
+    /// fixed-address device buffer (such as `DecodeArena::d_scb`) serialized on `queue`.
+    ///
+    /// Safe through `&self` because CUDA `Buffer` holds a `CUdeviceptr` (never a Rust slice) and
+    /// callers serialize H2D staging and graph launches on the same owning `CommandQueue`.
+    pub fn copy_from_pinned_async_shared(
+        &self,
         dst_byte_offset: usize,
         src: &PinnedHostBuf,
         src_byte_offset: usize,
@@ -504,12 +517,31 @@ impl Buffer {
         byte_len: usize,
         gds: &super::gds::GdsController,
         allow_gds: bool,
-    ) -> super::gds::GdsAttemptOutcome {
-        if self.read_only || self.backing.flags().check_usable().is_err() {
-            return super::gds::GdsAttemptOutcome::IneligibleOrDisabled;
+    ) -> Result<super::gds::GdsAttemptOutcome> {
+        check_capture_no_alloc()?;
+        if self.read_only
+            || self.backing.flags().check_usable().is_err()
+            || !matches!(self.backing.as_ref(), BufferBacking::Device { .. })
+        {
+            return Ok(super::gds::GdsAttemptOutcome::IneligibleOrDisabled);
         }
+        if gds.is_disabled()
+            || !super::gds::is_gds_request_eligible(
+                allow_gds,
+                true,
+                true,
+                file_off,
+                byte_len,
+                self.gpu_address(),
+                dst_off,
+                self.len,
+            )
+        {
+            return Ok(super::gds::GdsAttemptOutcome::IneligibleOrDisabled);
+        }
+        self.device_inner().make_current()?;
         let mut ops = super::gds::LinuxCuFileOps::new();
-        gds.try_read_with_ops(
+        Ok(gds.try_read_with_ops(
             allow_gds,
             true,
             true,
@@ -521,6 +553,6 @@ impl Buffer {
             dst_off,
             self.len,
             &mut ops,
-        )
+        ))
     }
 }

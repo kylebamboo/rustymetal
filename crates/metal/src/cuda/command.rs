@@ -98,21 +98,23 @@ pub(super) mod runtime {
             }
         }
 
-        pub(super) fn retain_capture_module(&self, module: Arc<ModuleInner>) {
+        pub(super) fn retain_capture_module(&self, module: Arc<ModuleInner>) -> Result<()> {
             let mut slot = self.capture_retained.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(retained) = slot.as_mut() {
-                retained.retain_module(module);
+                retained.try_retain_module(module)?;
             }
+            Ok(())
         }
 
-        pub(super) fn retain_capture_buffer(&self, backing: Arc<BufferBacking>) {
+        pub(super) fn retain_capture_buffer(&self, backing: Arc<BufferBacking>) -> Result<()> {
             let mut slot = self.capture_retained.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(retained) = slot.as_mut() {
                 if let Some(reg) = backing.registered_inner() {
-                    retained.retain_registered(reg);
+                    retained.try_retain_registered(reg)?;
                 }
-                retained.retain_buffer(backing);
+                retained.try_retain_buffer(backing)?;
             }
+            Ok(())
         }
 
         pub(crate) fn take_capture_retained(&self) -> GraphRetained {
@@ -208,23 +210,35 @@ pub(super) mod runtime {
             drain_or_leak(&mut self.modules, &mut self.buffers, || {
                 // If capture is active on this stream, never sync or reenter the gate on drop:
                 // leak owners conservatively rather than deadlocking or violating capture rules.
-                let Ok(_permit) = self.stream.gate.try_acquire_ordinary() else {
+                let Ok(permit) = self.stream.gate.try_acquire_ordinary() else {
                     return false;
                 };
                 if self.stream.device.make_current().is_err() {
                     return false;
                 }
-                // SAFETY: `self.stream.stream` is a live non-capturing `CUstream` under `_permit`.
+                // SAFETY: `self.stream.stream` is a live non-capturing `CUstream` under `permit`.
                 let stream_rc =
                     unsafe { (self.stream.device.api.cu_stream_synchronize)(self.stream.stream) };
+                drop(permit);
                 if stream_rc == CUDA_SUCCESS {
                     return true;
                 }
-                // SAFETY: Primary context is current; fall back to context-wide drain.
-                let ctx_rc = unsafe { (self.stream.device.api.cu_ctx_synchronize)() };
-                ctx_rc == CUDA_SUCCESS
+                // Release `StreamGate` permit strictly before acquiring `ContextAdmission`.
+                self.stream.device.try_drop_ctx_synchronize()
             });
         }
+    }
+
+    thread_local! {
+        static CAPTURE_PREALLOC_CB: RefCell<
+            Option<(u64, Rc<CommandState>, Rc<RefCell<RetainedResources>>)>,
+        > = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn clear_capture_prealloc_cb() {
+        CAPTURE_PREALLOC_CB.with(|slot| {
+            slot.borrow_mut().take();
+        });
     }
 
     pub(super) struct BoundPipeline {
@@ -264,6 +278,14 @@ pub(super) mod runtime {
             Arc::clone(&self.stream)
         }
 
+        pub(crate) fn stream_id(&self) -> u64 {
+            self.stream.gate.stream_id()
+        }
+
+        pub(crate) fn device_arc(&self) -> Arc<DeviceInner> {
+            Arc::clone(&self.stream.device)
+        }
+
         pub(crate) fn acquire_ordinary_permit(&self) -> Result<OrdinaryPermit> {
             self.stream.gate.try_acquire_ordinary()
         }
@@ -292,8 +314,12 @@ pub(super) mod runtime {
             if mode != CaptureMode::ThreadLocal {
                 return Err(Error::Unsupported(ERR_CAPTURE_MODE_THREAD_LOCAL.into()));
             }
-            // Preallocate fixed-capacity retention bookkeeping before entering capture/no-alloc.
-            let prealloc_retained = GraphRetained::with_capacity(64, 256, 8, 8);
+            // Preallocate fixed-capacity retention bookkeeping & capture CommandBuffer Rc state
+            // strictly before entering capture/CAPTURE_NO_ALLOC (zero heap growth during capture).
+            let prealloc_retained = GraphRetained::with_fixed_capacity(128, 1024, 16, 32);
+            let prealloc_state = Rc::new(CommandState::new());
+            let prealloc_cb_retained =
+                Rc::new(RefCell::new(RetainedResources::new(Arc::clone(&self.stream))));
             let reservation = self.stream.gate.begin_capture_reservation(mode, || {
                 self.stream.device.make_current()?;
                 // SAFETY: All ordinary permits have drained; synchronize prior stream work before capture.
@@ -322,25 +348,39 @@ pub(super) mod runtime {
                 reservation.release_verified();
                 return Err(e);
             }
+            CAPTURE_PREALLOC_CB.with(|slot| {
+                *slot.borrow_mut() =
+                    Some((self.stream.gate.stream_id(), prealloc_state, prealloc_cb_retained));
+            });
             let no_alloc = CaptureNoAllocGuard::enter();
             Ok(CaptureGuard::new(Arc::clone(&self.stream), reservation, no_alloc))
         }
 
         pub fn command_buffer(&self) -> Result<CommandBuffer> {
             // If this thread owns the active capture reservation on this stream, return a
-            // capture-mode CommandBuffer with zero external event creation or sync.
+            // capture-mode CommandBuffer reusing pre-allocated Rc state (zero heap allocations).
             if let Some(token) = self.stream.gate.active_capture_token_for_current_thread() {
+                let stream_id = self.stream.gate.stream_id();
+                let (state, retained) = CAPTURE_PREALLOC_CB.with(|slot| {
+                    let guard = slot.borrow();
+                    if let Some((sid, st, ret)) = guard.as_ref()
+                        && *sid == stream_id
+                        && Rc::strong_count(st) == 1
+                    {
+                        st.reset_for_capture();
+                        return Ok((Rc::clone(st), Rc::clone(ret)));
+                    }
+                    Err(Error::Internal(ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC.into()))
+                })?;
                 return Ok(CommandBuffer {
                     stream: Arc::clone(&self.stream),
                     mode: CommandMode::Capture { token },
                     start_ev: core::ptr::null_mut(),
                     end_ev: core::ptr::null_mut(),
-                    state: Rc::new(CommandState::new()),
+                    state,
                     host_start: 0.0,
                     host_end: Cell::new(0.0),
-                    retained: Rc::new(RefCell::new(RetainedResources::new(Arc::clone(
-                        &self.stream,
-                    )))),
+                    retained,
                     _not_send_sync: PhantomData,
                 });
             }
@@ -647,6 +687,6 @@ pub use encoder::ComputeEncoder;
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use super::graph::{CaptureGuard, CudaEvent, CudaGraph, CudaGraphExec};
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-pub(crate) use runtime::StreamInner;
+pub(crate) use runtime::{StreamInner, clear_capture_prealloc_cb};
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use runtime::{CommandBuffer, CommandQueue};

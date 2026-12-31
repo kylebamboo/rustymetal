@@ -252,6 +252,7 @@ impl Buffer {
         self.len() == 0
     }
 
+    #[inline]
     pub fn is_non_recyclable(&self) -> bool {
         self.flags.is_non_recyclable()
     }
