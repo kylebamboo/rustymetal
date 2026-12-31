@@ -2,6 +2,7 @@ use crate::{MISSING, TmpPath, run_code, write_tiny_model};
 use rustymetal::lora::checkpoint::{
     PreferenceObjective, PreferenceReferenceKind, peek_trainer_state_metadata,
 };
+use rustymetal::lora::{EMA_STATE_FILE, TRAINER_STATE_FILE};
 use std::{fs, path::Path, process::Command};
 
 const GOOD: &str = r#"{"prompt":"a","chosen":"bc","rejected":"d","chosen_weights":[1,0],"rejected_weights":[0.25]}"#;
@@ -454,8 +455,8 @@ pub(super) fn resume() {
         m,
     ]);
     let state = peek_trainer_state_metadata(&out).unwrap();
-    assert_eq!(state.ema.unwrap().updates, 2);
-    let saved = state.preference_objective.unwrap();
+    assert_eq!(state.ema.as_ref().unwrap().updates, 2);
+    let saved = state.preference_objective.clone().unwrap();
     assert!(
         matches!(saved, PreferenceObjective::TokenWeighted { beta_bits, gamma_bits, .. }
         if beta_bits == 2f32.to_bits() && gamma_bits == 0.5f32.to_bits())
@@ -523,6 +524,30 @@ pub(super) fn resume() {
             "lora-train: --resume does not support checkpoints with a preference_objective\n"
         )
     );
+
+    let state_path = out.join(TRAINER_STATE_FILE);
+    let sidecar = out.join(EMA_STATE_FILE);
+    let invalid_ema = format!("--resume: invalid EMA state in {o}");
+    let refuse_combined = |suffix| {
+        for mode in ["--preflight-only", "--skip-preflight"] {
+            refuse(&["dpo-train", "--resume", o, "--data", p, "--out", f, mode, "--cpu", MISSING], suffix);
+        }
+    };
+    let mut stripped = state.clone();
+    stripped.ema = None;
+    assert!(sidecar.is_file());
+    fs::write(&state_path, stripped.to_json()).unwrap();
+    refuse_combined(&invalid_ema);
+
+    let mut stripped = state.clone();
+    stripped.preference_objective = None;
+    fs::write(&state_path, stripped.to_json()).unwrap();
+    refuse_combined(MISMATCH);
+    let missing_sidecar = work.join("removed_ema_state.safetensors");
+    fs::rename(&sidecar, &missing_sidecar).unwrap();
+    refuse_combined(&invalid_ema);
+    fs::rename(&missing_sidecar, &sidecar).unwrap();
+    fs::write(&state_path, state.to_json()).unwrap();
 
     run(&[
         "dpo-train",

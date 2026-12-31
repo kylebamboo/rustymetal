@@ -1,9 +1,12 @@
 //! Checkpoint ID framing shared by staged saves and manifest verification.
 
 use super::SavedTrainPlan;
+use super::ema_io::verify_ema_state_file;
 use super::schema::{TrainerState, compute_checkpoint_id, short16};
+use crate::lora::{EMA_STATE_FILE, err_resume_invalid_ema};
 use crate::sha256::Sha256;
 use crate::{Error, Result};
+use std::path::Path;
 
 /// Hash the fixed v1 fields and the pre-EMA extensions.
 pub(super) fn checkpoint_id_prefix(state: &TrainerState) -> Sha256 {
@@ -107,4 +110,19 @@ pub(super) fn verify_checkpoint_id(state: &TrainerState) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+pub(super) fn verify_cli_checkpoint_id(cmd: &str, dir: &Path, state: &TrainerState) -> Result<()> {
+    let Err(err) = verify_checkpoint_id(state) else {
+        return Ok(());
+    };
+    // An orphaned or mismatched EMA sidecar takes precedence over the DPO objective error.
+    let invalid_ema = match &state.ema {
+        None => dir.join(EMA_STATE_FILE).symlink_metadata().is_ok(),
+        Some(_) => cmd != "dpo-train" || verify_ema_state_file(dir, state).is_err(),
+    };
+    if invalid_ema {
+        return Err(Error::InvalidArgument(format!("{cmd}: {}", err_resume_invalid_ema(dir))));
+    }
+    Err(err)
 }

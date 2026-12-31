@@ -4,12 +4,11 @@
 use crate::json::{self, Json};
 use crate::lora::checkpoint::{
     ERR_LORA_PREFERENCE_RESUME, ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, MAX_JSON_BYTES, SavedTrainPlan,
-    TrainerState, is_ema_schema_error, peek_trainer_state,
-    peek_trainer_state_metadata, verify_ema_state_file,
+    TrainerState, is_ema_schema_error, peek_trainer_state_for_resume, verify_ema_state_file,
 };
 use crate::lora::telemetry::TelemetryCliConfig;
 use crate::lora::{
-    CONFIG_FILE, EMA_STATE_FILE, LoraConfig, err_resume_invalid_ema,
+    CONFIG_FILE, LoraConfig, err_resume_invalid_ema,
     modules_to_save_includes_lm_head,
 };
 use crate::nn::{ERR_SELECTIVE_FROZEN_LM_HEAD, ERR_SELECTIVE_UNSUPPORTED_MODEL};
@@ -167,29 +166,15 @@ impl TrainPlanCliConfig {
         Ok(())
     }
 
-    /// Verify bounded resume metadata and its identity before reading model or sidecar tensors.
+    /// Verify bounded resume metadata and its identity before mapping model weights.
     pub fn peek_resume_state(cmd: &str, resume_dir: &Path, metadata_only: bool) -> Result<TrainerState> {
-        let state = (if metadata_only {
-            peek_trainer_state_metadata(resume_dir)
-        } else {
-            peek_trainer_state(resume_dir, false)
-        })
-        .map_err(|e| {
+        peek_trainer_state_for_resume(cmd, resume_dir, metadata_only).map_err(|e| {
             if is_ema_schema_error(&e) {
                 Error::InvalidArgument(format!("{cmd}: {}", err_resume_invalid_ema(resume_dir)))
             } else {
                 e
             }
-        })?;
-        if let Err(err) = state.verify_checkpoint_id() {
-            if state.ema.is_some() || resume_dir.join(EMA_STATE_FILE).symlink_metadata().is_ok() {
-                return Err(Error::InvalidArgument(format!(
-                    "{cmd}: {}", err_resume_invalid_ema(resume_dir)
-                )));
-            }
-            return Err(err);
-        }
-        Ok(state)
+        })
     }
 
     /// Stage 2: pre-mapping `--resume` peek & CLI-vs-saved `train_plan` validation (BEFORE opening

@@ -58,7 +58,7 @@ use fs::{
     read_capped_regular_file, rename_one_staged, sync_dir, verify_staged_files_ready,
 };
 pub(crate) use preference_objective::{APO_DOWN, TOKEN_WEIGHTED};
-use identity::verify_checkpoint_id;
+use identity::{verify_checkpoint_id, verify_cli_checkpoint_id};
 use schema::{compute_checkpoint_id, dtype_str, model_wsp_patch_digest, short16};
 use std::path::Path;
 
@@ -219,13 +219,25 @@ impl TrainerState {
 /// Only `trainer_state.json` is required.
 pub fn peek_trainer_state_metadata(dir: &Path) -> Result<TrainerState> {
     ensure_safe_existing_dir(dir)?;
-    read_trainer_state(dir, true).map(|(state, _)| state)
+    read_trainer_state(dir, true, None).map(|(state, _)| state)
+}
+
+pub(crate) fn peek_trainer_state_for_resume(
+    cmd: &str,
+    dir: &Path,
+    metadata_only: bool,
+) -> Result<TrainerState> {
+    ensure_safe_existing_dir(dir)?;
+    if !metadata_only {
+        check_required_files(dir)?;
+    }
+    read_trainer_state(dir, metadata_only, Some(cmd)).map(|(state, _)| state)
 }
 
 pub(super) fn peek_trainer_state_with_presence(dir: &Path, allow_completed: bool) -> Result<(TrainerState, bool)> {
     ensure_safe_existing_dir(dir)?;
     check_required_files(dir)?;
-    read_trainer_state(dir, allow_completed)
+    read_trainer_state(dir, allow_completed, None)
 }
 
 pub(super) fn check_trainer_state_not_completed(
@@ -245,12 +257,18 @@ pub(super) fn check_trainer_state_not_completed(
     Ok(())
 }
 
-fn read_trainer_state(dir: &Path, allow_completed: bool) -> Result<(TrainerState, bool)> {
+fn read_trainer_state(
+    dir: &Path,
+    allow_completed: bool,
+    cli_cmd: Option<&str>,
+) -> Result<(TrainerState, bool)> {
     let state_path = dir.join(TRAINER_STATE_FILE);
     let bytes = read_capped_regular_file(&state_path, MAX_JSON_BYTES)?;
     let parsed = json::parse_bytes(&bytes)?;
     let (state, wsp_patch_digest_present) = TrainerState::from_json_with_presence(&parsed)?;
-    if state.preference_objective.is_some() {
+    if let Some(cmd) = cli_cmd {
+        verify_cli_checkpoint_id(cmd, dir, &state)?;
+    } else if state.preference_objective.is_some() {
         verify_checkpoint_id(&state).map_err(|err| Error::Format(format!("trainer_state.json: preference_objective binding: {err}")))?;
     }
     let step_done = state.completed_steps as usize;
