@@ -22,8 +22,12 @@ impl DpoTrainer {
                 ERR_PREFERENCE_OBJECTIVE_MISMATCH.into(),
             ));
         }
-        spec.validate()?;
+        spec.validate().map_err(|err| match err {
+            Error::Format(_) => Error::InvalidArgument(format!("dpo-train: {UNSUPPORTED}")),
+            other => other,
+        })?;
         check_model(model, &spec)?;
+        spec.checked_fast_thresholds(model.device)?;
         self.vfdpo_spec = Some(spec);
         Ok(self)
     }

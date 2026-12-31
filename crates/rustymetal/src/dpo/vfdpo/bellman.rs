@@ -6,7 +6,7 @@ use crate::dpo::loss::DetachedRefGuard;
 use crate::grad::{vjp, without_tracing};
 use crate::lora::{Trainable, scalar_value, score_online_row, selected_logit};
 use crate::nn::LlamaModel;
-use crate::{Array, BinaryOp, Error, Result};
+use crate::{Array, BinaryOp, Device, Error, Result};
 use reference::{ops, reduce::sum_row_f32};
 
 struct LearnerRow {
@@ -30,9 +30,9 @@ fn finite(value: f32) -> Result<f32> {
 }
 
 fn learner(
-    model: &LlamaModel,
     trajectories: &[Trajectory],
     t: f32,
+    project: impl Fn(&[u32]) -> Result<Array>,
 ) -> Result<Vec<Vec<LearnerRow>>> {
     trajectories
         .iter()
@@ -40,7 +40,7 @@ fn learner(
             trajectory
                 .rows()
                 .map(|(prefix, token, _)| {
-                    let row = score_online_row(&exact_logits(model, prefix)?, token, t)?;
+                    let row = score_online_row(&project(prefix)?, token, t)?;
                     crate::eval(&[&row.selected, &row.lse, &row.logp, &row.max_abs])?;
                     finite(scalar_value(&row.max_abs)?)?;
                     Ok(LearnerRow {
@@ -134,17 +134,18 @@ fn bellman(
 }
 
 fn online_grads(
-    model: &LlamaModel,
-    trainable: &Trainable,
+    leaves: &[Array],
+    device: Device,
     trajectories: &[Trajectory],
     seeds: Vec<f32>,
+    project: impl Fn(&[u32]) -> Result<Array>,
 ) -> Result<Vec<Array>> {
     let mut total: Option<Vec<Array>> = None;
     for ((prefix, token, _), seed) in trajectories.iter().flat_map(Trajectory::rows).zip(seeds) {
-        let seed = Array::scalar(seed, model.device)?;
+        let seed = Array::scalar(seed, device)?;
         let (_, grads) = vjp(
-            |_| Ok(vec![selected_logit(&exact_logits(model, prefix)?, token)?]),
-            &trainable.leaves,
+            |_| Ok(vec![selected_logit(&project(prefix)?, token)?]),
+            leaves,
             &[seed],
         )?;
         let next = if let Some(prev) = total {
@@ -180,7 +181,7 @@ pub(in crate::dpo) fn online_update(
     }
     let n = trajectories.iter().map(Trajectory::len).sum::<usize>();
     let inv_n = ops::div(1.0, n as f32);
-    let learner = without_tracing(|| learner(model, &trajectories, spec.temperature()))?;
+    let learner = without_tracing(|| learner(&trajectories, spec.temperature(), |prefix| exact_logits(model, prefix)))?;
     let logps = trajectories
         .iter()
         .flat_map(Trajectory::rows)
@@ -189,7 +190,9 @@ pub(in crate::dpo) fn online_update(
     let metrics = drift(spec, logps, inv_n)?;
     let refs = without_tracing(|| reference_logps(model, &trajectories))?;
     let (loss, seeds) = bellman(beta, spec.alpha(), inv_n, &learner, &refs)?;
-    let grads = online_grads(model, trainable, &trajectories, seeds)?;
+    let grads = online_grads(
+        &trainable.leaves, model.device, &trajectories, seeds, |prefix| exact_logits(model, prefix),
+    )?;
     Ok(OnlineUpdate {
         loss,
         grads,
@@ -197,5 +200,4 @@ pub(in crate::dpo) fn online_update(
     })
 }
 
-#[cfg(test)]
-mod tests;
+pub mod test_support;

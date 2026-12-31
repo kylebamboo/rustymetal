@@ -1,8 +1,8 @@
 //! Slot-local rollout histories and Fast mode lifetime.
 
-use super::{RolloutSchedule, VfdpoRolloutSpec, check_model, exact_logits, invalid_rollout};
+use super::{VfdpoRolloutSpec, check_model, exact_logits, invalid_rollout};
 use crate::nn::LlamaModel;
-use crate::{Array, AttnImpl, Error, ExecMode, MatmulImpl, Result};
+use crate::{Array, AttnImpl, Error, ExecMode, MatmulImpl, Result, T1ThresholdsGuard};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Termination {
@@ -92,15 +92,22 @@ pub(super) fn emit(
             )));
         }
     }
+    let sample_temperature = if spec.schedule == super::RolloutSchedule::Exact {
+        super::test_support::sample_temperature(spec.temperature())
+    } else {
+        spec.temperature()
+    };
     let mut run_slot = |slot, mut project: &mut dyn FnMut(&[u32], u32) -> Result<Array>| {
         let prompt = prompts[slot as usize % prompts.len()];
-        emit_slot(spec, prompt, step, slot, &mut should_cancel, &mut project)
+        emit_slot(spec, sample_temperature, prompt, step, slot, &mut should_cancel, &mut project)
     };
-    crate::grad::without_tracing(|| match spec.schedule {
-        RolloutSchedule::Exact => (0..spec.per_step)
+    let fast_thresholds = spec.checked_fast_thresholds(model.device)?;
+    crate::grad::without_tracing(|| match fast_thresholds {
+        None => (0..spec.per_step)
             .map(|slot| run_slot(slot, &mut |prefix, _| exact_logits(model, prefix)))
             .collect(),
-        RolloutSchedule::Fast => {
+        Some(thresholds) => {
+            let _thresholds = T1ThresholdsGuard::new(thresholds)?;
             let fast = FastRolloutGuard::enter(model);
             (0..spec.per_step)
                 .map(|slot| {
@@ -115,8 +122,9 @@ pub(super) fn emit(
     })
 }
 
-fn emit_slot(
+pub(super) fn emit_slot(
     spec: &VfdpoRolloutSpec,
+    sample_temperature: f32,
     prompt: &[u32],
     step: u32,
     slot: u32,
@@ -135,7 +143,7 @@ fn emit_slot(
         }
         let logits = project(&trajectory.tokens, h)?;
         let (id, logp) =
-            crate::lora::sample_shifted_row(&logits, spec.temperature(), spec.seed, step, slot, h)?;
+            crate::lora::sample_shifted_row(&logits, sample_temperature, spec.seed, step, slot, h)?;
         if !logp.is_finite() {
             return Err(invalid_rollout());
         }

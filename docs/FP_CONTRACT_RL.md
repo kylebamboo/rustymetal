@@ -113,8 +113,10 @@ temperature, schedule, stop IDs, RNG version 1, rollout seed and the Fast
 backend/kernel schedule identity when applicable. Checkpoint identity binds
 these fields in typed order after Tail-EMA. Resume restores omitted settings
 and checks explicit parameters and effective anchor and schedule before mapping
-weights and again before install. Exact can resume across devices. Fast requires
-the saved Fast identity. Periodic, yield and final checkpoints all retain this
+weights and again before install. Exact can resume across devices. Fast checks
+the live GPU, build and T1 threshold tuple against the saved identity before
+adapter install and at rollout entry. All slots in that rollout use the
+verified threshold tuple. Periodic, yield and final checkpoints retain this
 binding.
 
 The Exact test compares token IDs, row scalars, residuals, gradients and

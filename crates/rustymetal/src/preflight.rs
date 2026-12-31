@@ -395,14 +395,26 @@ pub fn offload_memory(facts: &Facts) -> OffloadMemory {
     }
 }
 
-/// Probe the host and Metal defaults. Every probe fails open (`None`/empty/unavailable).
-pub fn probe() -> Facts {
+/// Device and wired-memory inputs used by the checkpoint profile identity.
+pub(crate) fn probe_gpu_identity_facts() -> Facts {
     let (gpu, recommended_working_set) = match kernels::metal::Device::system_default() {
         Ok(d) => (d.name(), d.recommended_max_working_set_size()),
         Err(_) => ("unavailable".to_string(), 0),
     };
     let wired_limit_mb = kernels::metal::sys::sysctl_u64(c"iogpu.wired_limit_mb");
     let wired_limit_bytes = wired_limit_mb.filter(|&mb| mb > 0).and_then(|mb| mb.checked_mul(1 << 20));
+    Facts {
+        gpu,
+        recommended_working_set,
+        wired_limit_mb,
+        wired_limit_bytes,
+        ..Facts::default()
+    }
+}
+
+/// Probe the host and Metal defaults. Every probe fails open (`None`/empty/unavailable).
+pub fn probe() -> Facts {
+    let gpu_facts = probe_gpu_identity_facts();
     let (gpu_processes, peer_scan_restricted) = match kernels::metal::sys::peer_memory_hogs(PEER_RSS_MIN) {
         kernels::metal::sys::PeerProbe::Ok(procs) => (
             procs
@@ -414,15 +426,11 @@ pub fn probe() -> Facts {
         kernels::metal::sys::PeerProbe::Restricted => (Vec::new(), true),
     };
     Facts {
-        gpu,
-        recommended_working_set,
         physical_memory: kernels::metal::sys::physical_memory(),
-        wired_limit_mb,
-        wired_limit_bytes,
         reclaimable_bytes: kernels::metal::sys::vm_statistics().map(|s| s.available_bytes()),
         gpu_processes,
         peer_scan_restricted,
-        cpu: false,
+        ..gpu_facts
     }
 }
 

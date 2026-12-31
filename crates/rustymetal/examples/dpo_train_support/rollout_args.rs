@@ -12,6 +12,8 @@ pub(in super::super) struct RolloutArgs {
     max_tokens: Option<u32>,
     temp: Option<u32>,
     exact: bool,
+    after_exact: bool,
+    model_after_exact: bool,
     seed: Option<u64>,
 }
 
@@ -57,7 +59,29 @@ impl RolloutArgs {
             return Err(cli_error("--exact-rollouts does not take a value"));
         }
         self.exact = true;
+        self.after_exact = true;
         Ok(())
+    }
+
+    pub(in super::super) fn next_argument(&mut self) -> bool {
+        std::mem::take(&mut self.after_exact)
+    }
+
+    pub(in super::super) fn try_model_arg(
+        &mut self,
+        model: &mut Option<String>,
+        value: &str,
+        follows_exact: bool,
+    ) -> Result<bool> {
+        if model.is_none() {
+            *model = Some(value.to_owned());
+            self.model_after_exact = follows_exact;
+            return Ok(true);
+        }
+        if follows_exact || self.model_after_exact {
+            return Err(cli_error("--exact-rollouts does not take a value"));
+        }
+        Ok(false)
     }
 
     pub(in super::super) fn resolve(

@@ -14,7 +14,7 @@ mod train_loop;
 use data::{PreferenceData, widths};
 use objective_args::{DpoObjectiveInput, objective_state_error};
 use probe_runner::run_dpo_autotune;
-use refs::{ReferenceSetup, cache_paths, missing_init_cache, saved_anchor};
+use refs::{RefCachePaths, ReferenceSetup, saved_anchor};
 use setup::{
     check_loaded_sac_topology, install_fresh_adapter, phase_b_need_with_ema,
     run_fresh_ema_preflight_dpo,
@@ -157,6 +157,22 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     let device = if cpu { Device::Cpu } else { Device::Gpu };
     let path = Path::new(&model_path);
 
+    let cache = RefCachePaths {
+        out: Path::new(&out),
+        resume: resume.as_deref().map(Path::new),
+        explicit: cache_ref_logprobs.as_deref().map(Path::new),
+        rewrite: rewrite_ref_logprobs,
+    };
+    let protected_paths: Vec<_> = [
+        Some(path),
+        data.as_deref().map(Path::new),
+        init_adapter.as_deref().map(Path::new),
+        save_merged.as_deref().map(Path::new),
+        yield_cfg.yield_on_file.as_deref(),
+        telemetry_cfg.telemetry_jsonl.as_deref(),
+        telemetry_cfg.trace_kernels.as_deref(),
+    ].into_iter().flatten().collect();
+
     // Stage 2: single verified --resume snapshot for train_plan, objective, and EMA validation.
     let (pre_resumed_state, dpo_cfg, saved_objective, no_ref_cache) = match (resume.as_deref(), objective_input) {
         (Some(resume_dir), DpoObjectiveInput::Deferred { objective, refs }) => {
@@ -207,16 +223,22 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     {
         validate_save_merged_ema_overlap("dpo-train", Path::new(&out), Path::new(merged_dir))?;
     }
-    let bound_init = saved_anchor(saved_objective.as_ref())
-        .filter(|(mode, _)| *mode == RefPolicyMode::AttachedInitAdapter)
-        .map(|(_, sha)| sha);
-    let explicit_cache = cache_ref_logprobs.as_deref().map(Path::new);
-    if bound_init.is_some() && let Some(cache) = explicit_cache && cache.symlink_metadata().is_err() {
-        return Err(missing_init_cache(cache));
+    if rollout.is_some()
+        && let (Some(steps), Some(state)) = (steps_opt, &pre_resumed_state)
+        && steps != state.lr_schedule.total_steps
+    {
+        return Err(Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into()));
     }
+    let attached_resume = saved_anchor(saved_objective.as_ref())
+        .is_some_and(|(mode, _)| mode == RefPolicyMode::AttachedInitAdapter);
+    cache.precheck_explicit_init_resume(attached_resume)?;
+    cache.validate_write(&protected_paths)?;
+    let check_cache = !no_ref_cache
+        && (attached_resume || matches!(dpo_cfg.kind, PreferenceLossKind::Cdpo | PreferenceLossKind::Vfdpo))
+        && cache.needs_header_check(ref_from_init_adapter)?;
     let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
     let rollout_header = if let Some(spec) = &mut rollout {
-        rollout_setup::resolve_fast_identity(spec, &facts, resume.is_some())?;
+        rollout_setup::resolve_fast_identity(spec, device, resume.is_some())?;
         if let Some(dir) = resume.as_deref().or(init_adapter.as_deref()) {
             rustymetal::lora::checkpoint::check_vfdpo_adapter_config(Path::new(dir))?;
         }
@@ -234,53 +256,46 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     )?;
 
     let effective_raw = raw_mode || pre_resumed_state.as_ref().is_some_and(|s| s.raw_mode);
-    let prepared = if data.is_some() || resume.is_some() || rollout.is_some() {
+    let prepared = if data.is_some() || resume.is_some() || rollout.is_some() || check_cache {
         Some(PreferenceData::read_with_rollout(path, data.as_deref(), dpo_cfg.kind, effective_raw, rollout_header.as_ref())?)
     } else {
         None
     };
     let rollout_prompt = if let (Some(spec), Some(header), Some(data)) = (&mut rollout, &rollout_header, &prepared) {
-        let prompt = rollout_setup::finish_rollout_admission(spec, header, data, resume.is_some())?;
-        if preflight_only {
-            let state = pre_resumed_state.as_ref();
-            let schedule = match state.and_then(|s| s.train_plan.as_ref()) {
-                Some(plan) => plan.to_schedule(),
-                None => resolve_detached_checkpoint_schedule(train_plan_cli.sac, train_plan_cli.checkpoint_layers, legacy_checkpoint_every, pre_topo.as_ref())?,
-            };
-            return rollout_setup::report_detached(
-                path, header, data, spec, prompt, state, init_adapter.as_deref().map(Path::new),
-                &cfg, layers_spec.as_deref(), targets_spec.as_deref(), &schedule,
-                state.map_or(batch_opt.unwrap_or(1), |s| s.batch), resolved_ema_cfg.is_some(), &facts, skip_preflight,
-            );
-        }
-        prompt
+        rollout_setup::finish_rollout_admission(spec, header, data, resume.is_some())?
     } else {
         0
     };
+    if check_cache && let Some(data) = &prepared {
+        let vocab = match (&rollout_header, &pre_topo) {
+            (Some(header), _) => header.vocab,
+            (_, Some(topo)) => topo.vocab_size,
+            _ => rustymetal::lora::train_probe::headers::inspect_train_header(path, false)?.vocab_size,
+        };
+        cache.precheck_header(
+            path, init_adapter.as_deref().map(Path::new), pre_resumed_state.as_ref(),
+            ref_from_init_adapter, data, effective_raw, vocab,
+        )?;
+    }
+    let planned_base = optimizer.planned_base_weight_bytes();
+    if preflight_only && let (Some(spec), Some(header), Some(data)) = (&rollout, &rollout_header, &prepared) {
+        let state = pre_resumed_state.as_ref();
+        let schedule = match state.and_then(|s| s.train_plan.as_ref()) {
+            Some(plan) => plan.to_schedule(),
+            None => resolve_detached_checkpoint_schedule(train_plan_cli.sac, train_plan_cli.checkpoint_layers, legacy_checkpoint_every, pre_topo.as_ref())?,
+        };
+        return rollout_setup::report_detached(
+            path, header, data, spec, rollout_prompt, state, init_adapter.as_deref().map(Path::new),
+            &cfg, layers_spec.as_deref(), targets_spec.as_deref(), &schedule,
+            state.map_or(batch_opt.unwrap_or(1), |s| s.batch), resolved_ema_cfg.is_some(), &facts, skip_preflight,
+        );
+    }
     let weight_digest = prepared.as_ref().and_then(PreferenceData::weights_digest);
     if let Some(PreferenceObjective::TokenWeighted { weights_sha256, .. }) = &saved_objective
         && weight_digest.as_ref() != Some(weights_sha256)
     {
         return Err(Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into()));
     }
-    if let (Some(init_sha), Some(st), Some(data)) = (bound_init, &pre_resumed_state, &prepared)
-        && explicit_cache.is_none()
-    {
-        let vocab_size = match &pre_topo {
-            Some(topo) => topo.vocab_size,
-            None => rustymetal::lora::train_probe::headers::inspect_train_header(path, false)?.vocab_size,
-        };
-        let key = RefCacheKey::from_parts(
-            &data.pairs, &data.delim, effective_raw, st.tokenizer_sha256.clone(),
-            st.base_model_sha256.clone(), init_sha.to_owned(), data.pad(vocab_size),
-        )?.with_ref_mode(RefPolicyMode::AttachedInitAdapter)?;
-        let (cache, _) = cache_paths(Path::new(&out), resume.as_deref().map(Path::new), None, false, &key);
-        if cache.symlink_metadata().is_err() {
-            return Err(missing_init_cache(&cache));
-        }
-    }
-
-    let planned_base = optimizer.planned_base_weight_bytes();
     let detached_online_ref = dpo_cfg.kind.uses_reference_nlls() && no_ref_cache;
     if preflight_only && let Some(ref st) = pre_resumed_state {
         let widths = widths(&prepared.as_ref().ok_or_else(|| Error::Internal("missing pre-checked preference data".into()))?.pairs);
@@ -582,8 +597,8 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     rustymetal::preflight::run_with_facts(&need_b, &facts, skip_preflight, false)?;
     let (ref_meta_to_save, mut step0_refs) = if use_ref_cache {
         let outcome = ReferenceSetup {
-            path, out: Path::new(&out), resume: resume.as_deref().map(Path::new), explicit_cache,
-            rewrite_ref_logprobs, ref_from_init_adapter, init_snapshot: init_snapshot.as_ref(),
+            path, cache, protected_paths: &protected_paths,
+            ref_from_init_adapter, init_snapshot: init_snapshot.as_ref(),
             resumed_ref_meta, saved_objective: saved_objective.as_ref(), digests: digests.as_ref(),
             pairs: &pairs, delim: &delim, effective_raw, pad, batch, accum, total_steps,
             start_step, next, save_trainer_state, dpo_cfg, dropout: active_cfg.dropout,

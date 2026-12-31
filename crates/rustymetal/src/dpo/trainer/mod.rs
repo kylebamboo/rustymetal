@@ -385,6 +385,11 @@ impl DpoTrainer {
         if self.ref_cache.is_none() && self.config.kind.requires_ref_cache() {
             return Err(Error::InvalidArgument(super::ref_eligibility::VFDPO_CACHE_REQUIRED.into()));
         }
+        if self.config.kind.requires_ref_cache() && self.vfdpo_spec.is_none() {
+            return Err(Error::InvalidArgument(format!(
+                "dpo-train: {}", crate::dpo::vfdpo::UNSUPPORTED
+            )));
+        }
         if self.ref_cache.is_none()
             && self.restored_ref_route.is_some_and(PreferenceReferenceKind::uses_cache)
         {

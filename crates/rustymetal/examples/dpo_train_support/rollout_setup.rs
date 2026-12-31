@@ -129,21 +129,14 @@ pub(super) fn inspect(path: &Path) -> Result<RolloutHeader> {
 
 pub(super) fn resolve_fast_identity(
     spec: &mut VfdpoRolloutSpec,
-    facts: &Facts,
+    device: Device,
     resume: bool,
 ) -> Result<()> {
     if spec.schedule == RolloutSchedule::Exact {
         return Ok(());
     }
-    if !cfg!(target_os = "macos") || facts.cpu || matches!(facts.gpu.as_str(), "" | "unavailable") {
-        return Err(if resume { mismatch() } else { unsupported() });
-    }
-    let identity = preflight::autotune::CheckpointProfileIdentity::current(facts);
-    let thresholds = rustymetal::active_t1_thresholds().pack();
-    let id = format!(
-        "metal|{}|{}|{thresholds:016x}|Fast/Flash/Fast/native-default",
-        identity.gpu_device_signature, identity.rustymetal_git_sha
-    );
+    let id = VfdpoRolloutSpec::current_fast_schedule_id(device)
+        .ok_or_else(|| if resume { mismatch() } else { unsupported() })?;
     if resume && spec.fast_schedule_id.as_deref() != Some(&id) {
         return Err(mismatch());
     }

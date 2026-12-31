@@ -9,6 +9,7 @@ fn vfdpo_resume_telemetry() {
 }
 
 mod vfdpo {
+    mod cache_admission;
     #[cfg(target_os = "macos")]
     mod fast_resume;
 
@@ -148,6 +149,10 @@ mod vfdpo {
         }
         run(
             &["--loss=vfdpo", "--exact-rollouts=1"],
+            "--exact-rollouts does not take a value",
+        );
+        run(
+            &["--loss=vfdpo", "--exact-rollouts", "1"],
             "--exact-rollouts does not take a value",
         );
         for (flag, val) in [
@@ -373,6 +378,7 @@ mod vfdpo {
         assert!(report.contains("online bytes (exact-cacheless-prefix-v1)"));
         assert!(!Path::new(out).exists());
 
+        cache_admission::check_writable_paths(&work, &detached, &gguf, Path::new(data), Path::new(out));
         let telemetry = work.join("ref.safetensors");
         refuses(
             &[
@@ -757,6 +763,7 @@ mod vfdpo {
             .concat(),
             "--no-ref-cache cannot be combined with --resume on a checkpoint anchored to pi_ref = init_adapter",
         );
+        cache_admission::check_resume_headers(&work, &base, &data, &first, &cdpo);
         let cdpo_resumed = work.join("cdpo_continued");
         success(
             &[

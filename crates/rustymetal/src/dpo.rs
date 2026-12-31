@@ -44,6 +44,8 @@ pub use trainer::{
     requires_sequential_backward_for_active,
 };
 
+#[doc(hidden)]
+pub use vfdpo::test_support as vfdpo_test_support;
 pub use vfdpo::{RolloutSchedule, VfdpoRolloutSpec, VfdpoStepMetrics, resolve_vfdpo_stop_ids};
 pub use weights::{WeightedPreferencePair, weights_sha256};
 

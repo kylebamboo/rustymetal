@@ -2,6 +2,7 @@
 
 mod bellman;
 mod rollout;
+pub use bellman::test_support;
 
 pub use crate::lora::checkpoint::{RolloutSchedule, VfdpoRolloutSpec};
 pub(super) use bellman::online_update;
@@ -30,6 +31,10 @@ pub(crate) fn check_base_model(model: &LlamaModel, spec: &VfdpoRolloutSpec) -> R
         && !model.arch_caps().ffn.has_moe
         && model.config.sliding_window.is_none()
         && matches!(model.config.rope_scaling, crate::rope::Scaling::None)
+        && model.config.layer_attn.is_none()
+        && model.config.attn_temp_scale.is_none()
+        && !model.f32_residual
+        && !model.embed.is_host_offloaded()
         && model.media.is_none()
         && model.steer.is_none()
         && model.exec_mode == ExecMode::Exact

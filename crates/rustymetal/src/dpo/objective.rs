@@ -210,6 +210,12 @@ pub fn check_attached_step0(
     refs: &(Array, Array),
 ) -> Result<()> {
     cfg.validate()?;
+    if !cfg.kind.supports_attached_init_ref() {
+        return Err(Error::InvalidArgument(format!(
+            "dpo-train: {} does not support an attached init reference",
+            cfg.kind.as_str()
+        )));
+    }
     let label = if cfg.kind == super::PreferenceLossKind::Cdpo { "cDPO" } else { "APO-Down" };
     let mut seen = HashSet::new();
     let beta = Array::scalar(cfg.beta, model.device)?;

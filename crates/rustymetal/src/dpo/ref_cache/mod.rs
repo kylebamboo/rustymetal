@@ -12,6 +12,7 @@ use crate::safetensors::{self, SafeTensors};
 use crate::{Array, Device, Dtype, Error, Result};
 use reference::rope::Scaling;
 use std::collections::HashMap;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 mod key;
@@ -284,13 +285,6 @@ fn prefix_err(pfx: &str, e: Error) -> Error {
 }
 
 fn read_f32_tensor(st: &SafeTensors, name: &str, n: usize, pfx: &str) -> Result<Vec<f32>> {
-    let info = st.info(name).ok_or_else(|| Error::Format(format!("{pfx}missing required tensor {name:?}")))?;
-    if info.dtype != "F32" {
-        return Err(Error::Format(format!("{pfx}tensor {name:?} has dtype {} (expected F32)", info.dtype)));
-    }
-    if info.shape != [n] {
-        return Err(Error::Format(format!("{pfx}tensor {name:?} has shape {:?} (expected [{n}])", info.shape)));
-    }
     let raw = st.raw_bytes(name).map_err(|e| prefix_err(pfx, e))?;
     if raw.len() != n * 4 {
         return Err(Error::Format(format!("{pfx}tensor {name:?} byte length {} != {}", raw.len(), n * 4)));
@@ -306,14 +300,26 @@ fn read_f32_tensor(st: &SafeTensors, name: &str, n: usize, pfx: &str) -> Result<
     Ok(vals)
 }
 
-/// Fail-closed load and full verification of a DPO reference NLL cache file.
-/// Returns owned `(ref_nll_w, ref_nll_l)` (`F32 [N]` on `device`). Never recomputes or falls back.
-pub fn load_ref_cache(path: &Path, key: &RefCacheKey, device: Device) -> Result<(Array, Array)> {
+/// Validate the bounded cache header and pair identities by streaming file I/O.
+/// A subsequent load revalidates the key and checks the NLL payloads.
+pub fn validate_ref_cache_header(path: &Path, key: &RefCacheKey) -> Result<()> {
     let pfx = format!("--cache-ref-logprobs {}: ", path.display());
+    check_expected_key(key, &pfx)?;
+    let io = |e: std::io::Error| Error::Io(format!("{pfx}{e}"));
+    let mut file = crate::filemap::open_file_nonblocking(path).map_err(io)?;
+    let (data_start, tensors, metadata) = safetensors::parse_header_from_fd(&mut file, path)
+        .map_err(|e| prefix_err(&pfx, e))?;
+    let pair = check_cache_header(&metadata, &tensors, key, &pfx)?;
+    // Safetensors bounds every tensor offset by the observed file length.
+    file.seek(SeekFrom::Start((data_start + pair.begin) as u64)).map_err(io)?;
+    check_pair_words(BufReader::new(file), key, &pfx)
+}
+
+fn check_expected_key(key: &RefCacheKey, pfx: &str) -> Result<()> {
     if key.num_pairs == 0 {
         return Err(Error::InvalidArgument(format!("{pfx}dataset has 0 preference pairs")));
     }
-    key.validate_ref_mode().map_err(|e| prefix_err(&pfx, e))?;
+    key.validate_ref_mode().map_err(|e| prefix_err(pfx, e))?;
     if key.pair_words.len() != key.num_pairs.saturating_mul(8) {
         return Err(Error::InvalidArgument(format!(
             "{pfx}pair_sha256 words length {} != {} * 8",
@@ -321,10 +327,17 @@ pub fn load_ref_cache(path: &Path, key: &RefCacheKey, device: Device) -> Result<
             key.num_pairs
         )));
     }
-    let st = SafeTensors::open(path, Device::Cpu).map_err(|e| prefix_err(&pfx, e))?;
+    Ok(())
+}
 
-    let mut meta: HashMap<&str, &str> = HashMap::with_capacity(st.metadata().len());
-    for (k, v) in st.metadata() {
+fn check_cache_header<'a>(
+    metadata: &[(String, String)],
+    tensors: &'a [safetensors::TensorInfo],
+    key: &RefCacheKey,
+    pfx: &str,
+) -> Result<&'a safetensors::TensorInfo> {
+    let mut meta: HashMap<&str, &str> = HashMap::with_capacity(metadata.len());
+    for (k, v) in metadata {
         if !REQUIRED_META_KEYS.contains(&k.as_str()) {
             return Err(Error::Format(format!("{pfx}unexpected metadata key {k:?}")));
         }
@@ -347,7 +360,7 @@ pub fn load_ref_cache(path: &Path, key: &RefCacheKey, device: Device) -> Result<
         return Err(Error::Unsupported(format!("{pfx}schema version {ver:?} is not supported (expected version {VERSION:?})")));
     }
     let pi_ref = req("pi_ref")?;
-    validate_pi_ref(pi_ref).map_err(|e| prefix_err(&pfx, e))?;
+    validate_pi_ref(pi_ref).map_err(|e| prefix_err(pfx, e))?;
     let compute_device = req("compute_device")?;
     if compute_device.is_empty() {
         return Err(Error::Format(format!("{pfx}empty metadata key \"compute_device\"")));
@@ -395,35 +408,44 @@ pub fn load_ref_cache(path: &Path, key: &RefCacheKey, device: Device) -> Result<
         }
     }
 
-    for info in st.tensors() {
+    for info in tensors {
         if !REQUIRED_TENSORS.contains(&info.name.as_str()) {
             return Err(Error::Format(format!("{pfx}unexpected extra tensor {:?}", info.name)));
         }
     }
-    for name in REQUIRED_TENSORS {
-        if st.info(name).is_none() {
-            return Err(Error::Format(format!("{pfx}missing required tensor {name:?}")));
-        }
-    }
-
     let n = key.num_pairs;
-    let p_info = st.info("pair_sha256").ok_or_else(|| Error::Format(format!("{pfx}missing required tensor \"pair_sha256\"")))?;
-    if p_info.dtype != "U32" {
-        return Err(Error::Format(format!("{pfx}tensor \"pair_sha256\" has dtype {} (expected U32)", p_info.dtype)));
+    let info = |name: &str| {
+        tensors.iter().find(|t| t.name == name)
+            .ok_or_else(|| Error::Format(format!("{pfx}missing required tensor {name:?}")))
+    };
+    let pair = info("pair_sha256")?;
+    check_tensor_info(pair, "U32", &[n, 8], pfx)?;
+    for name in ["ref_nll_w", "ref_nll_l"] {
+        check_tensor_info(info(name)?, "F32", &[n], pfx)?;
     }
-    if p_info.shape != [n, 8] {
-        return Err(Error::Format(format!("{pfx}tensor \"pair_sha256\" has shape {:?} (expected [{n}, 8])", p_info.shape)));
+    Ok(pair)
+}
+
+fn check_tensor_info(info: &safetensors::TensorInfo, dtype: &str, shape: &[usize], pfx: &str) -> Result<()> {
+    let name = &info.name;
+    if info.dtype != dtype {
+        return Err(Error::Format(format!("{pfx}tensor {name:?} has dtype {} (expected {dtype})", info.dtype)));
     }
-    let p_raw = st.raw_bytes("pair_sha256").map_err(|e| prefix_err(&pfx, e))?;
-    if p_raw.len() != n * 8 * 4 {
-        return Err(Error::Format(format!("{pfx}tensor \"pair_sha256\" byte length {} != {}", p_raw.len(), n * 8 * 4)));
+    if info.shape != shape {
+        return Err(Error::Format(format!("{pfx}tensor {name:?} has shape {:?} (expected {shape:?})", info.shape)));
     }
-    let got_words: Vec<u32> = p_raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-    for i in 0..n {
-        let got_row = &got_words[i * 8..(i + 1) * 8];
-        let want_row = &key.pair_words[i * 8..(i + 1) * 8];
-        if got_row != want_row {
-            let got_hex = words_to_hex(got_row);
+    Ok(())
+}
+
+fn check_pair_words(mut payload: impl Read, key: &RefCacheKey, pfx: &str) -> Result<()> {
+    let mut raw = [0_u8; 32];
+    for (i, want_row) in key.pair_words.as_chunks::<8>().0.iter().enumerate() {
+        payload.read_exact(&mut raw).map_err(|e| Error::Io(format!("{pfx}pair_sha256: {e}")))?;
+        let got_row: [u32; 8] = std::array::from_fn(|i| {
+            u32::from_le_bytes(raw.as_chunks::<4>().0[i])
+        });
+        if &got_row != want_row {
+            let got_hex = words_to_hex(&got_row);
             let want_hex = words_to_hex(want_row);
             return Err(Error::InvalidArgument(format!(
                 "{pfx}cache key mismatch on pair_sha256[{i}] (cached {}, current {}); delete the file or pass --rewrite-ref-logprobs to regenerate",
@@ -432,7 +454,19 @@ pub fn load_ref_cache(path: &Path, key: &RefCacheKey, device: Device) -> Result<
             )));
         }
     }
+    Ok(())
+}
 
+/// Fail-closed load and full verification of a DPO reference NLL cache file.
+/// Returns owned `(ref_nll_w, ref_nll_l)` (`F32 [N]` on `device`). Never recomputes or falls back.
+pub fn load_ref_cache(path: &Path, key: &RefCacheKey, device: Device) -> Result<(Array, Array)> {
+    let pfx = format!("--cache-ref-logprobs {}: ", path.display());
+    check_expected_key(key, &pfx)?;
+    let st = SafeTensors::open(path, Device::Cpu).map_err(|e| prefix_err(&pfx, e))?;
+    let pair = check_cache_header(st.metadata(), st.tensors(), key, &pfx)?;
+    check_pair_words(st.raw_slice(&pair.name).map_err(|e| prefix_err(&pfx, e))?, key, &pfx)?;
+
+    let n = key.num_pairs;
     let rw_vals = read_f32_tensor(&st, "ref_nll_w", n, &pfx)?;
     let rl_vals = read_f32_tensor(&st, "ref_nll_l", n, &pfx)?;
     Ok((Array::from_slice(&rw_vals, &[n], device)?, Array::from_slice(&rl_vals, &[n], device)?))

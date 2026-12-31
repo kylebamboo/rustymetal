@@ -2,10 +2,10 @@ use super::{D, build_pref_model};
 use reference::{ops, reduce};
 use rustymetal::dpo::{
     DpoConfig, DpoTrainer, PreferenceBatch, PreferencePair, RolloutSchedule, VfdpoRolloutSpec,
-    VfdpoStepMetrics, compute_ref_nlls,
+    VfdpoStepMetrics, compute_ref_nlls, vfdpo_test_support,
 };
 use rustymetal::lora::checkpoint::{
-    PreferenceObjective, ResumeExpectations, TrainerCheckpointMeta,
+    ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceObjective, ResumeExpectations, TrainerCheckpointMeta,
 };
 use rustymetal::lora::{LOSS_CHUNK_ROWS_FORCE, LoraAdapter, LoraConfig};
 use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
@@ -69,7 +69,8 @@ fn settings(schedule: RolloutSchedule) -> VfdpoRolloutSpec {
         schedule,
         stop_ids: Vec::new(),
         seed: 19,
-        fast_schedule_id: (schedule == RolloutSchedule::Fast).then(|| "metal-test".to_owned()),
+        fast_schedule_id: (schedule == RolloutSchedule::Fast)
+            .then(|| VfdpoRolloutSpec::current_fast_schedule_id(Device::Gpu).unwrap()),
     }
 }
 
@@ -336,6 +337,19 @@ fn compare_metrics(actual: VfdpoStepMetrics, expected: VfdpoStepMetrics) {
     );
 }
 
+fn changed_fast_thresholds() -> rustymetal::T1ThresholdsGuard {
+    let mut thresholds = rustymetal::active_t1_thresholds();
+    thresholds.t1_gemm_min_m = if thresholds.t1_gemm_min_m == 5 { 6 } else { 5 };
+    rustymetal::T1ThresholdsGuard::new(thresholds).unwrap()
+}
+
+fn assert_runtime_mismatch<T>(result: rustymetal::Result<T>) {
+    assert!(matches!(
+        result,
+        Err(Error::InvalidArgument(s)) if s == ERR_PREFERENCE_OBJECTIVE_MISMATCH
+    ));
+}
+
 fn check_schedule(dev: Device, spec: &VfdpoRolloutSpec, root: &std::path::Path) -> Vec<Vec<u32>> {
     let mut model = new_model(dev, true);
     let refs = compute_ref_nlls(&mut model, &rows(), 0).unwrap();
@@ -345,6 +359,15 @@ fn check_schedule(dev: Device, spec: &VfdpoRolloutSpec, root: &std::path::Path) 
     let original_schedule = model.training_checkpoint_schedule();
 
     if spec.schedule == RolloutSchedule::Fast {
+        {
+            let _changed = changed_fast_thresholds();
+            assert_runtime_mismatch(trainer.step_batch_indexed(&mut model, &batch, &[0, 1]));
+            assert_runtime_mismatch(
+                DpoTrainer::new(&model, trainer.config, LR, 0.0).unwrap()
+                    .with_vfdpo_spec(&model, spec.clone())
+            );
+        }
+        assert_eq!(before, snapshot(&model, &trainer));
         let live_before = rustymetal::alloc::live_bytes();
         let mut visited = Vec::new();
         let err = trainer
@@ -387,11 +410,10 @@ fn check_schedule(dev: Device, spec: &VfdpoRolloutSpec, root: &std::path::Path) 
     assert_eq!(snapshot(&model, &trainer).2, expected.2);
     compare_metrics(stats.vfdpo.unwrap(), expected.3);
     assert_eq!(model.training_checkpoint_schedule(), original_schedule);
-    if spec.schedule == RolloutSchedule::Fast {
-        return expected.2;
+    if spec.schedule == RolloutSchedule::Exact {
+        assert_eq!(expected.3.kl_t1_t2_est.to_bits(), 0);
+        assert_eq!(expected.3.p99_abs_logp_drift.to_bits(), 0);
     }
-    assert_eq!(expected.3.kl_t1_t2_est.to_bits(), 0);
-    assert_eq!(expected.3.p99_abs_logp_drift.to_bits(), 0);
 
     let cfg = trainer.config;
     let objective = PreferenceObjective::Vfdpo {
@@ -416,19 +438,28 @@ fn check_schedule(dev: Device, spec: &VfdpoRolloutSpec, root: &std::path::Path) 
         dataset_len: 2,
         schedule,
         train_plan: Some(rustymetal::lora::checkpoint::SavedTrainPlan::from_schedule(
-            original_schedule,
+            original_schedule.clone(),
         )),
     };
     trainer
         .save_checkpoint_with_objective(root, &model, &meta, None, Some(&objective))
         .unwrap();
-    let resumed_device = if dev == Device::Cpu {
-        Device::Gpu
-    } else {
-        Device::Cpu
+    let resumed_device = match (spec.schedule, dev) {
+        (RolloutSchedule::Fast, _) => dev,
+        (RolloutSchedule::Exact, Device::Cpu) => Device::Gpu,
+        (RolloutSchedule::Exact, _) => Device::Cpu,
     };
     let mut resumed_model = new_model(resumed_device, false);
     let expect = ResumeExpectations::new(digest.clone(), digest.clone(), digest, 2);
+    if spec.schedule == RolloutSchedule::Fast {
+        let _changed = changed_fast_thresholds();
+        assert_runtime_mismatch(DpoTrainer::from_checkpoint_with_objective(
+            root, &mut resumed_model, cfg, &expect, Some(&objective),
+        ));
+        assert!(resumed_model.adapter.is_none());
+        assert_eq!(resumed_model.exec_mode, ExecMode::Exact);
+        assert_eq!(resumed_model.training_checkpoint_schedule(), original_schedule);
+    }
     let state = DpoTrainer::from_checkpoint_with_objective(
         root,
         &mut resumed_model,
@@ -457,6 +488,19 @@ fn check_schedule(dev: Device, spec: &VfdpoRolloutSpec, root: &std::path::Path) 
             .collect::<Vec<_>>()
     };
     assert_eq!(tokens(&expected_draws), tokens(&resumed_draws));
+    if spec.schedule == RolloutSchedule::Exact {
+        assert!(!trainer.opt.state().is_empty());
+        let committed = snapshot(&model, &trainer);
+        let err = vfdpo_test_support::with_mismatched_sample_temperature(1.0, || {
+            trainer.step_batch_indexed(&mut model, &batch, &[0, 1])
+        }).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::InvalidArgument(s) if s == "dpo-train: Exact rollout log-probability parity failed"
+        ));
+        assert_eq!(snapshot(&model, &trainer), committed);
+        assert_eq!(model.training_checkpoint_schedule(), original_schedule);
+    }
     let uninterrupted = trainer
         .step_batch_indexed(&mut model, &batch, &[0, 1])
         .unwrap();
@@ -468,6 +512,9 @@ fn check_schedule(dev: Device, spec: &VfdpoRolloutSpec, root: &std::path::Path) 
         snapshot(&model, &trainer),
         snapshot(&resumed_model, &resumed)
     );
+    if spec.schedule == RolloutSchedule::Fast {
+        return expected.2;
+    }
     let mut accumulated_model = new_model(dev, true);
     let refs = compute_ref_nlls(&mut accumulated_model, &rows(), 0).unwrap();
     let mut accumulated = make_trainer(&accumulated_model, &refs, spec);
@@ -501,6 +548,9 @@ fn check_schedule(dev: Device, spec: &VfdpoRolloutSpec, root: &std::path::Path) 
 pub(super) fn run() {
     let _chunk = ForceChunk(LOSS_CHUNK_ROWS_FORCE.load(Ordering::Relaxed));
     LOSS_CHUNK_ROWS_FORCE.store(1, Ordering::Relaxed);
+    for device in [Device::Cpu, Device::Gpu] {
+        vfdpo_test_support::check_scripted_rows(device).unwrap();
+    }
     let mut model = new_model(Device::Cpu, true);
     let opts = choose_exact_settings(&mut model);
     let work = crate::tmp_path::TmpPath::dir("vfdpo_exact_killer", "checkpoint");

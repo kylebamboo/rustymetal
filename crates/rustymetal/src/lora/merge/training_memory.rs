@@ -711,7 +711,9 @@ pub fn estimate_vfdpo_online_bytes(
     total_trainable: u64,
     fast_kv_peak_bytes: u64,
 ) -> u64 {
-    let one_row_head = sat_u64(spec.vocab_size).saturating_mul(32);
+    // Allow eight F32 vocabulary rows for projection and partition scratch.
+    const ONE_ROW_HEAD_BYTES_PER_TOKEN: u64 = 8 * 4;
+    let one_row_head = sat_u64(spec.vocab_size).saturating_mul(ONE_ROW_HEAD_BYTES_PER_TOKEN);
     let replay = single_side_exact_activation_bytes(spec, schedule, 1, max_prefix)
         .saturating_add(one_row_head);
     let fast = fast_kv_peak_bytes.saturating_add(one_row_head);

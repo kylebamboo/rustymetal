@@ -164,6 +164,8 @@ pub(crate) fn score_online_row(
     })
 }
 
+const VFDPO_PHILOX_DOMAIN: u32 = 0x56464450;
+
 pub(crate) fn sample_shifted_row(
     logits: &Array,
     temperature: f32,
@@ -175,7 +177,7 @@ pub(crate) fn sample_shifted_row(
     let logits = logits.try_astype(Dtype::F32)?;
     let scaled = tempered(&logits, temperature)?;
     let (_, shifted, log_mass) = shifted_partition(&scaled)?;
-    let key = Key::new(seed).fold_in(0x56464450).fold_in(completed_steps).fold_in(slot).fold_in(emission);
+    let key = Key::new(seed).fold_in(VFDPO_PHILOX_DOMAIN).fold_in(completed_steps).fold_in(slot).fold_in(emission);
     let ids = categorical(&shifted, key)?;
     let logp = shifted.try_binary(&log_mass, BinaryOp::Sub)?.try_take_along_last(&ids)?;
     let magnitude = max_abs_logit(&logits, &scaled, temperature)?;

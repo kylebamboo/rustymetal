@@ -231,7 +231,7 @@ impl ObjectiveArgs {
         }
         if matches!(kind, PreferenceLossKind::Cdpo | PreferenceLossKind::Vfdpo)
             && let Some((dir, _)) = resume
-            && let Some((mode, sha)) = super::ckpt::load_dpo_ref_meta(dir)?
+            && let Some((mode, sha)) = super::ckpt::load_dpo_ref_meta(dir, false, false)?
         {
             if kind.requires_ref_cache() && mode == rustymetal::dpo::RefPolicyMode::AttachedInitAdapter {
                 return Err(cli_error("VfDPO requires a detached base reference"));

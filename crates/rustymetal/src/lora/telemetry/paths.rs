@@ -299,57 +299,7 @@ fn expand_reserved_inputs_into<F, I>(
         if cmd != "lora-train" {
             scan_dir_for_ref_caches(other, budget.max_dir_entries, read_dir, out);
         }
-        let ckpt_root = other.join(CHECKPOINTS_DIR);
-        if std::fs::metadata(&ckpt_root).is_ok_and(|m| m.is_dir()) {
-            let latest = ckpt_root.join(LATEST_CHECKPOINT_FILE);
-            if std::fs::symlink_metadata(&latest).is_ok() {
-                out.paths.push(latest);
-            }
-            match read_dir(&ckpt_root) {
-                Ok(rd) => {
-                    let mut seen = 0usize;
-                    for entry in rd {
-                        seen += 1;
-                        if seen > budget.max_ckpt_dirs {
-                            out.record_incomplete(format!(
-                                "checkpoints directory {} exceeds {}-entry pre-load discovery budget",
-                                ckpt_root.display(),
-                                budget.max_ckpt_dirs
-                            ));
-                            break;
-                        }
-                        let step_dir = match entry {
-                            Ok(p) => p,
-                            Err(e) => {
-                                out.record_incomplete(format!(
-                                    "cannot read checkpoints directory entry in {}: {e}",
-                                    ckpt_root.display()
-                                ));
-                                continue;
-                            }
-                        };
-                        let is_step = step_dir
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("step-"));
-                        if is_step && std::fs::metadata(&step_dir).is_ok_and(|m| m.is_dir()) {
-                            for name in RESERVED_ADAPTER_FILES {
-                                let p = step_dir.join(name);
-                                if std::fs::symlink_metadata(&p).is_ok() {
-                                    out.paths.push(p);
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    out.record_incomplete(format!(
-                        "cannot read checkpoints directory {}: {e}",
-                        ckpt_root.display()
-                    ));
-                }
-            }
-        }
+        collect_periodic_artifacts(other, budget, read_dir, out);
     } else if md.is_file() {
         let has_gguf_ext = |p: &Path| {
             p.extension()
@@ -386,6 +336,127 @@ fn expand_reserved_inputs_into<F, I>(
             }
         }
     }
+}
+
+fn collect_periodic_artifacts<F, I>(
+    other: &Path,
+    budget: DiscoveryBudget,
+    read_dir: &mut F,
+    out: &mut DiscoveryResult,
+)
+where
+    F: FnMut(&Path) -> std::io::Result<I>,
+    I: IntoIterator<Item = std::io::Result<PathBuf>>,
+{
+    let ckpt_root = other.join(CHECKPOINTS_DIR);
+    if std::fs::metadata(&ckpt_root).is_ok_and(|m| m.is_dir()) {
+        let latest = ckpt_root.join(LATEST_CHECKPOINT_FILE);
+        if std::fs::symlink_metadata(&latest).is_ok() {
+            out.paths.push(latest);
+        }
+        match read_dir(&ckpt_root) {
+            Ok(rd) => {
+                let mut seen = 0usize;
+                for entry in rd {
+                    seen += 1;
+                    if seen > budget.max_ckpt_dirs {
+                        out.record_incomplete(format!(
+                            "checkpoints directory {} exceeds {}-entry pre-load discovery budget",
+                            ckpt_root.display(),
+                            budget.max_ckpt_dirs
+                        ));
+                        break;
+                    }
+                    let step_dir = match entry {
+                        Ok(p) => p,
+                        Err(e) => {
+                            out.record_incomplete(format!(
+                                "cannot read checkpoints directory entry in {}: {e}",
+                                ckpt_root.display()
+                            ));
+                            continue;
+                        }
+                    };
+                    let is_step = step_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("step-"));
+                    if is_step && std::fs::metadata(&step_dir).is_ok_and(|m| m.is_dir()) {
+                        for name in RESERVED_ADAPTER_FILES {
+                            let p = step_dir.join(name);
+                            if std::fs::symlink_metadata(&p).is_ok() {
+                                out.paths.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                out.record_incomplete(format!(
+                    "cannot read checkpoints directory {}: {e}",
+                    ckpt_root.display()
+                ));
+            }
+        }
+    }
+}
+
+/// Validate an explicit DPO reference cache writer against training paths and the checkpoint
+/// namespace. Custom cache files beneath the output directory are permitted.
+pub fn validate_ref_cache_destination(
+    cache: &Path,
+    inputs: &[&Path],
+    out: &Path,
+    resume: Option<&Path>,
+) -> Result<()> {
+    let overlap = || Error::InvalidArgument(
+        "dpo-train: --cache-ref-logprobs path overlaps a training input or output".into()
+    );
+    let mut read_dir = |d: &Path| std::fs::read_dir(d).map(|rd| rd.map(|e| e.map(|de| de.path())));
+    let mut discovery = DiscoveryResult::default();
+    let budget = DiscoveryBudget::DEFAULT;
+    // An in-place resume reserves the checkpoint artifacts below, so it can still
+    // use or regenerate a reference cache in its output directory.
+    let resume = match resume {
+        Some(dir) if !out.as_os_str().is_empty() && same_file_identity(dir, out)? => None,
+        other => other,
+    };
+    for path in inputs.iter().copied().chain(resume) {
+        if paths_overlap(cache, path)? {
+            return Err(overlap());
+        }
+        expand_reserved_inputs_into("dpo-train", path, &[], budget, &mut read_dir, &mut discovery);
+    }
+    if !out.as_os_str().is_empty() {
+        let resolved_cache = normalize_resolved_path(cache)?;
+        let resolved_out = normalize_resolved_path(out)?;
+        if resolved_out.starts_with(&resolved_cache) || same_file_identity(cache, out)? {
+            return Err(overlap());
+        }
+        for name in RESERVED_ADAPTER_FILES.into_iter().chain([CHECKPOINTS_DIR, crate::lora::EMA_EXPORT_DIR]) {
+            let artifact = out.join(name);
+            if paths_overlap(cache, &artifact)? {
+                return Err(overlap());
+            }
+            if name == crate::lora::EMA_EXPORT_DIR {
+                discovery.paths.extend(RESERVED_ADAPTER_FILES.map(|name| artifact.join(name)));
+            }
+        }
+        collect_periodic_artifacts(out, budget, &mut read_dir, &mut discovery);
+    }
+    for path in discovery.paths {
+        if paths_overlap(cache, &path)? {
+            return Err(overlap());
+        }
+    }
+    if let Some(reason) = discovery.incomplete_reason
+        && std::fs::symlink_metadata(cache).is_ok()
+    {
+        return Err(Error::InvalidArgument(format!(
+            "dpo-train: --cache-ref-logprobs cannot verify disjointness from training inputs ({reason})"
+        )));
+    }
+    Ok(())
 }
 
 struct DiagTarget<'a> {

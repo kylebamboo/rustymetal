@@ -1,7 +1,7 @@
-use super::{exact_keys, invalid};
+use super::{ERR_PREFERENCE_OBJECTIVE_MISMATCH, exact_keys, invalid};
 use crate::json::Json;
 use crate::sha256::Sha256;
-use crate::{Error, Result};
+use crate::{Device, Error, Result, T1Thresholds, active_t1_thresholds};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RolloutSchedule {
@@ -91,6 +91,21 @@ impl VfdpoRolloutSpec {
             return Err(invalid());
         }
         Ok(())
+    }
+
+    /// Return the current macOS GPU build, hardware and threshold identity for a Fast rollout.
+    pub fn current_fast_schedule_id(device: Device) -> Option<String> {
+        live_fast_schedule(device).map(|(id, _)| id)
+    }
+
+    pub(crate) fn checked_fast_thresholds(&self, device: Device) -> Result<Option<T1Thresholds>> {
+        if self.schedule == RolloutSchedule::Exact {
+            return Ok(None);
+        }
+        live_fast_schedule(device)
+            .filter(|(id, _)| self.fast_schedule_id.as_ref() == Some(id))
+            .map(|(_, thresholds)| Some(thresholds))
+            .ok_or_else(|| Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into()))
     }
 
     pub(super) fn from_json(value: &Json, bits: impl Fn(&str) -> Result<u32>) -> Result<Self> {
@@ -196,4 +211,21 @@ impl VfdpoRolloutSpec {
             hash.update_len_prefixed(id.as_bytes());
         }
     }
+}
+
+fn live_fast_schedule(device: Device) -> Option<(String, T1Thresholds)> {
+    if !cfg!(target_os = "macos") || device != Device::Gpu {
+        return None;
+    }
+    let facts = crate::preflight::probe_gpu_identity_facts();
+    if matches!(facts.gpu.as_str(), "" | "unavailable") {
+        return None;
+    }
+    let identity = crate::preflight::autotune::CheckpointProfileIdentity::current(&facts);
+    let thresholds = active_t1_thresholds();
+    let id = format!(
+        "metal|{}|{}|{:016x}|Fast/Flash/Fast/native-default",
+        identity.gpu_device_signature, identity.rustymetal_git_sha, thresholds.pack()
+    );
+    Some((id, thresholds))
 }

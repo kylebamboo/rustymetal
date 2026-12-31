@@ -269,6 +269,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
 
     let mut args = raw_args.into_iter().peekable();
     while let Some(a) = args.next() {
+        let follows_exact = rollout.next_argument();
         let (flag_name, mut inline_val) = match a.split_once('=') {
             Some((k, v)) if k.starts_with("--") => (k, Some(v)),
             _ => (a.as_str(), None),
@@ -457,7 +458,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
                 }
                 inline_val = None;
             }
-            _ if model_path.is_none() => model_path = Some(a.clone()),
+            _ if rollout.try_model_arg(&mut model_path, &a, follows_exact)? => {}
             _ => usage(),
         }
         if inline_val.is_some() {
