@@ -379,7 +379,8 @@ fn preflight_check_header_safety_mla_mtp_doubling_glm4_lite_and_glm5_indexer() {
     );
 
     // 2c. Missing `blk.2.indexer_weights.weight` alone OR any inconsistent Q/K/head-weight shape -> `Unavailable`.
-    let bad_idx_cases: &[(&str, &[(&str, &[usize], usize)])] = &[
+    type IdxTensorShape<'a> = (&'a str, &'a [usize], usize);
+    let bad_idx_cases: &[(&str, &[IdxTensorShape<'_>])] = &[
         (
             "glm5-missing-weights.gguf",
             &[("blk.2.indexer_q.weight", &[128, 512], 128 * 512 * 2), ("blk.2.indexer_k.weight", &[128, 128], 128 * 128 * 2)],
