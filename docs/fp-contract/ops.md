@@ -2,6 +2,27 @@
 
 Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 
+## CUDA Exact core
+
+CUDA uses signed DAZ on arithmetic inputs and ordered comparisons. Test tininess
+before rounding at 2^-126 using an exact binary64 product for multiplication,
+a scaled magnitude comparison for division, and binary64 product plus TwoSum
+for FMA cancellation. The compiler disables implicit contraction. Only reference
+FMA steps use `__fmaf_rn`. Square root uses round-to-nearest binary32. Reciprocal
+square root uses binary64 square root and reciprocal, then rounds once to binary32.
+Both signed zeros produce signed infinities under reciprocal square root.
+
+F16 storage uses PTX RNE conversions and preserves F16 subnormals. BF16 narrowing
+uses integer RNE on binary32 bits. Computed NaNs store as `0x7fc00000`, `0x7e00`,
+or `0x7fc0` respectively. Raw copies and selects preserve source bits. Negation
+and absolute value use bitwise signs. Exp and log follow the owned reference math.
+
+Rows use 256 lanes with ascending strides of 256, the warp XOR tree 16, 8, 4, 2, 1,
+and eight partials padded with identities. Preserve empty rows, first NaN, +0 for
+a max tie with -0, and the first logical index for argmax. RoPE uses F32 tables
+and separate multiply and add/subtract. Dense kernels accumulate one ascending K
+chain from +0 with no arithmetic in padded K positions.
+
 ## Softmax and norms (`reference::norm` ↔ `norm.metal`)
 
 All of these work on the last axis, one threadgroup per row, with every product and sum written out as a

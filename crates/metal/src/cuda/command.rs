@@ -138,6 +138,8 @@ mod runtime {
         func: CUfunction,
         _module: Arc<ModuleInner>,
         param_sizes: Option<Arc<[usize]>>,
+        max_threads: usize,
+        static_smem: usize,
     }
 
     /// Safe RAII handle to a CUDA stream (`CUstream`), matching `metal::CommandQueue`.
@@ -489,6 +491,8 @@ mod runtime {
                 func: p.raw_func(),
                 _module: module,
                 param_sizes: p.param_sizes_arc(),
+                max_threads: p.max_total_threads_per_threadgroup(),
+                static_smem: p.static_threadgroup_memory_length(),
             });
         }
 
@@ -580,6 +584,20 @@ mod runtime {
             let by = to_u32(threads_per_group.height, "block.y")?;
             let bz = to_u32(threads_per_group.depth, "block.z")?;
             let smem = to_u32(self.dynamic_smem.get(), "shared_mem_bytes")?;
+            let props = &self.stream.device.props;
+            let limit = props.max_grid_dim;
+            if gx > limit.x || gy > limit.y || gz > limit.z {
+                return Err(format!("CUDA grid ({gx}, {gy}, {gz}) exceeds {limit:?}"));
+            }
+            let limit = props.max_block_dim;
+            let threads = (bx as usize).checked_mul(by as usize).and_then(|n| n.checked_mul(bz as usize));
+            if bx > limit.x || by > limit.y || bz > limit.z || threads.is_none_or(|n| n > bound.max_threads) {
+                return Err(format!("CUDA block ({bx}, {by}, {bz}) exceeds the pipeline/device limit"));
+            }
+            let shared_limit = props.max_shared_mem_per_block.max(0) as usize;
+            if bound.static_smem.checked_add(smem as usize).is_none_or(|n| n > shared_limit) {
+                return Err(format!("CUDA shared memory exceeds the device limit of {shared_limit} bytes"));
+            }
             self.stream.device.make_current().map_err(|e| e.to_string())?;
             self.ensure_not_capturing_current()?;
             let mut slots = self.slots.borrow_mut();

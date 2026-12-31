@@ -6,12 +6,15 @@
 //! byte-for-byte unchanged, avoiding workspace-wide PSO recompilation.
 
 pub const PRELUDE: &str = include_str!("msl/prelude.metal");
+#[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 pub(crate) const FAST_PRELUDE: &str = include_str!("msl/fast/prelude_t1.metal");
+#[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 pub(crate) const FAST_M5_PRELUDE: &str = include_str!("msl/fast/prelude_m5_tensor_t1.metal");
 pub(crate) const SEALED_TQ4_PREFIX: &str = "t1_tq4_sealed_";
 
 /// Isolated Tier T1 fast shader sources (`msl/fast/*.metal`). Never included in `SOURCES`,
 /// `full_source()`, or `generated_source()`.
+#[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("dense_matmul_t1.metal", include_str!("msl/fast/dense_matmul_t1.metal")),
     ("dense_mv_t1.metal", include_str!("msl/fast/dense_mv_t1.metal")),
@@ -176,10 +179,12 @@ impl Domain {
         )
     }
 
+    #[cfg(any(test, not(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))))]
     pub(crate) const fn is_metal4(self) -> bool {
         matches!(self, Domain::FastM5Tensor)
     }
 
+    #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
     pub(crate) const fn tag(self) -> &'static str {
         match self {
             Domain::Core => "core",
@@ -275,6 +280,7 @@ impl Domain {
         }
     }
 
+    #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
     pub(crate) fn files(self) -> (&'static [&'static str], &'static [&'static str]) {
         match self {
             Domain::Core => (
@@ -412,6 +418,7 @@ impl Domain {
     /// with `RX_INSTANTIATE` re-enabled. T1 fast domains use `FAST_PRELUDE` (or `FAST_M5_PRELUDE`
     /// for Metal 4.0 tensor-ops domains) and `FAST_SOURCES` exclusively so T1 and T2 shader sets
     /// never mix.
+    #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
     pub(crate) fn source(self, simdgroup_bf16: bool) -> String {
         if self == Self::LoraMoe {
             return concat!(

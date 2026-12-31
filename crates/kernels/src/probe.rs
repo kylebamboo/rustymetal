@@ -3,6 +3,11 @@
 //! reports mismatch counts; nothing in here asserts.
 
 use crate::Context;
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+mod cuda;
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+pub use cuda::{CudaEnvironment, cuda_context, cuda_fast, cuda_provenance};
 use metal::{MTLSize, Result};
 use reference::fp::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, flush};
 use reference::math::{exp_f32, log_f32};
@@ -45,6 +50,9 @@ impl Check {
 /// Hardware-probe comparison: any NaN matches any NaN (payloads are hardware-defined).
 /// Owned kernels must instead be compared on exact bits (they store the canonical NaN).
 fn same(g: u32, w: f32) -> bool {
+    if crate::CUDA_BACKEND {
+        return g == reference::fp::canon(w).to_bits();
+    }
     g == w.to_bits() || (f32::from_bits(g).is_nan() && w.is_nan())
 }
 
@@ -257,10 +265,17 @@ pub fn conversions(ctx: &Context) -> Result<Vec<Check>> {
         *xi = if i % 2 == 0 { base } else { f32::from_bits(base.to_bits() + 0x1000) };
     }
     let bf16_hw = |v: f32| f32_to_bf16(flush(v));
-    let cases: [ConvRef; 2] = [
-        ("probe_f32_to_f16_hw", "half() == RNE", &f32_to_f16),
-        ("probe_f32_to_bf16_hw", "bfloat() == RNE(DAZ)", &bf16_hw),
-    ];
+    let cases: [ConvRef; 2] = if crate::CUDA_BACKEND {
+        [
+            ("probe_f32_to_f16_hw", "CUDA f16 RNE", &f32_to_f16),
+            ("cuda_probe_f32_to_bf16", "CUDA bf16 bit RNE", &f32_to_bf16),
+        ]
+    } else {
+        [
+            ("probe_f32_to_f16_hw", "half() == RNE", &f32_to_f16),
+            ("probe_f32_to_bf16_hw", "bfloat() == RNE(DAZ)", &bf16_hw),
+        ]
+    };
     cases
         .iter()
         .map(|(kernel, name, f)| {
@@ -321,7 +336,8 @@ pub fn compare_daz(ctx: &Context) -> Result<Check> {
     let b = vec![0.0f32; a.len()];
     let g = ctx.map_f32("probe_cmp_eq_raw", &[&a, &b])?;
     let want = |x: f32, z: f32| if reference::fp::flush(x) == reference::fp::flush(z) { 1.0 } else { 0.0 };
-    Ok(compare_f32("compare flushes subnormal operands", &a, &b, &g, want))
+    let name = if crate::CUDA_BACKEND { "CUDA ordered compare DAZ" } else { "compare flushes subnormal operands" };
+    Ok(compare_f32(name, &a, &b, &g, want))
 }
 
 /// Mixture-of-experts routing selection (`moe_topk`) against `reference::moe::top_k_row` on

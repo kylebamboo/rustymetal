@@ -18,3 +18,6 @@ mod quant_layout;
 mod robustness;
 mod seg_matmul;
 mod selection;
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+mod cuda;

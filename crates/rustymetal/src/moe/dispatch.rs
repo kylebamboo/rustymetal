@@ -40,6 +40,18 @@ pub(super) fn gguf_expert_rows(w: &Array) -> Result<i64> {
     Ok((st / qrow) as i64)
 }
 
+pub(super) fn cuda_gguf_dummy_slots(tiled: bool) -> &'static [usize] {
+    if tiled { &[3, 6] } else { &[3] }
+}
+
+fn bind_cuda_gguf_dummy_slots(enc: &crate::eval::NodeEncoder, storage: &Storage, tiled: bool) {
+    if kernels::CUDA_BACKEND {
+        for &slot in cuda_gguf_dummy_slots(tiled) {
+            enc.set_buffer(slot, storage.buffer(), 0);
+        }
+    }
+}
+
 /// GPU stream of the MoE prims. Returns the number of dispatches.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_gpu(
@@ -53,6 +65,15 @@ pub(crate) fn encode_gpu(
     t1: crate::T1Thresholds,
 ) -> Result<usize> {
     let dt = node.dtype();
+    if kernels::CUDA_BACKEND {
+        match prim {
+            Prim::GatherGgufMatmul(fmt) | Prim::GatherGgufMatmulT(fmt)
+            | Prim::GatherGgufSwiGlu(fmt) | Prim::GatherGgufGeglu(fmt) => {
+                crate::eval::quant::require_cuda_exact_format(fmt)?;
+            }
+            _ => {}
+        }
+    }
     match prim {
         Prim::MoeCombine => {
             let (w, y) = (&inputs[0], &inputs[1]);
@@ -355,6 +376,7 @@ pub(crate) fn encode_gpu(
                 enc.set_pipeline(&*ctx.pipeline(&kname)?);
                 enc.set_buffer(0, ins[0].buffer(), 0);
                 planes(enc);
+                bind_cuda_gguf_dummy_slots(enc, &ins[0], false);
                 enc.set_buffer(4, out.buffer(), 0);
                 enc.set_bytes(5, &p.to_bytes());
                 enc.set_buffer(6, ins[1].buffer(), 0);
@@ -451,11 +473,13 @@ pub(crate) fn encode_gpu(
                     let kind = if small { "gather_gguf_qmatmul_small" } else { "gather_gguf_qmatmul" };
                     enc.set_pipeline(&*ctx.pipeline(&format!("{kind}_{}_{}", fmt.name(), dt.name()))?);
                     planes(enc);
+                    bind_cuda_gguf_dummy_slots(enc, &ins[0], true);
                 }
                 Prim::GatherGgufMatmulT(fmt) | Prim::FastGatherGgufMatmulT(fmt) => {
                     let kind = if small { "gather_gguf_qmatmul_t_small" } else { "gather_gguf_qmatmul_t" };
                     enc.set_pipeline(&*ctx.pipeline(&format!("{kind}_{}_{}", fmt.name(), dt.name()))?);
                     planes(enc);
+                    bind_cuda_gguf_dummy_slots(enc, &ins[0], true);
                 }
                 Prim::GatherSegMatmul => {
                     let w = &inputs[2];

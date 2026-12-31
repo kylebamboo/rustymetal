@@ -28,8 +28,18 @@ Fast sources in `crates/kernels/src/cuda/fast/*.cu` compile in separate `nvcc` i
 Both tiers clear `NVCC_PREPEND_FLAGS` and `NVCC_APPEND_FLAGS` before invoking `nvcc`, emit a
 `compute_80` PTX floor (`-gencode arch=compute_80,code=compute_80`) plus CUBIN targets from
 `RUSTYMETAL_CUDA_ARCHS` (default `sm_80,sm_86,sm_89,sm_90,sm_120`), and forbid
-`RUSTYMETAL_CUDA_ALLOW_NVRTC_ONLY=1` in release builds. (`crates/kernels/src/cuda/` holds `.gitkeep`
-only until `.cu` kernel sources land.)
+`RUSTYMETAL_CUDA_ALLOW_NVRTC_ONLY=1` in release builds.
+
+### CUDA Exact scope and certification
+
+CUDA T2 requires SM80 or newer. Each admitted kernel must match the same revision of
+`crates/reference` at 0 ULP, including zero signs and the canonical NaN bits in
+computed output. The CUDA contracts for [core ops](fp-contract/ops.md#cuda-exact-core),
+[attention](fp-contract/attention.md#cuda-exact-attention), and
+[quantization](fp-contract/quant.md#cuda-exact-quantization) specify operation order
+and layout admission. CUDA device and artifact certification is pending a passing
+full native probe on each claimed route. Record only observed full passes in
+`docs/fp-baselines/CUDA-sm<SM>-<artifact>-<driver>.txt`.
 
 ## Dual-Mode Execution Policy (`ExecMode::Fast` vs `ExecMode::Exact`)
 

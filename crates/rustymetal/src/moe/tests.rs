@@ -738,3 +738,16 @@ fn crossover_m_cross_static_rules_apple10_vs_apple7_9_and_t1_override() -> Resul
     assert!(bucket_spec_with_caps(ep, &exact_y, &eins, apple10, T1Thresholds::DEFAULT)?.is_none());
     Ok(())
 }
+
+#[test]
+fn cuda_gguf_dummy_slots_are_contiguous() {
+    for (tiled, existing, expected) in [
+        (false, &[0, 1, 2, 4, 5, 6][..], 7),
+        (true, &[0, 1, 2, 4, 5, 7][..], 8),
+    ] {
+        let mut complete = existing.to_vec();
+        complete.extend_from_slice(super::dispatch::cuda_gguf_dummy_slots(tiled));
+        complete.sort_unstable();
+        assert_eq!(complete, (0..expected).collect::<Vec<_>>());
+    }
+}

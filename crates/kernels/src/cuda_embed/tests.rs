@@ -67,6 +67,21 @@ fn release_forbids_nvrtc_only() -> io::Result<()> {
 }
 
 #[test]
+fn cuda_source_catalog_tracks_headers() -> io::Result<()> {
+    let out = TmpPath::dir("rmx-cuda-sources", "catalog");
+    let root = out.join("source");
+    fs::create_dir(&root)?;
+    fs::write(root.join("z.cu"), "")?;
+    fs::write(root.join("a.cuh"), "")?;
+    fs::write(root.join("readme.txt"), "")?;
+    build_support::write_sources(&out, &root)?;
+    let catalog = fs::read_to_string(out.join("cuda_sources.rs"))?;
+    assert!(catalog.find("a.cuh").unwrap() < catalog.find("z.cu").unwrap());
+    assert!(!catalog.contains("readme.txt"));
+    Ok(())
+}
+
+#[test]
 fn target_and_pre_c4_stubs_are_empty() -> io::Result<()> {
     let out = TmpPath::dir("rmx-cuda-embed", "empty");
     let missing_root = out.join("missing");
@@ -107,7 +122,12 @@ fn target_and_pre_c4_stubs_are_empty() -> io::Result<()> {
             },
             no_compile,
         )?;
-        assert_eq!(fs::read_to_string(&manifest)?, stub);
+        let expected = if target == "windows" {
+            stub.replace("CUDA_NVRTC_ONLY: bool = false", "CUDA_NVRTC_ONLY: bool = true")
+        } else {
+            stub.clone()
+        };
+        assert_eq!(fs::read_to_string(&manifest)?, expected);
     }
     Ok(())
 }

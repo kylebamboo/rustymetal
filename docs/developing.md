@@ -84,7 +84,7 @@ Windows, `crates/kernels/build.rs` (`cuda_embed`) locates `nvcc` (`NVCC` > `CUDA
 and compiles `crates/kernels/src/cuda/*.cu` (Exact T2) and `crates/kernels/src/cuda/fast/*.cu` (Fast
 T1) for `compute_80` PTX plus `RUSTYMETAL_CUDA_ARCHS` (comma-separated `sm_<digits>`, default
 `sm_80,sm_86,sm_89,sm_90,sm_120`) into content-addressed embedded fatbins
-(`cuda_embed::EMBEDDED_CUDA_DOMAINS`, currently empty until `.cu` sources land). Missing `nvcc`
+(`cuda_embed::EMBEDDED_CUDA_DOMAINS`). Missing `nvcc`
 fails the `--features cuda` build unless `RUSTYMETAL_CUDA_ALLOW_NVRTC_ONLY=1` is set on a
 non-release profile (`PROFILE=release` forbids it).
 
@@ -97,8 +97,10 @@ MSL kernel fusion is disabled in `rustymetal::eval` (`eval.rs`). Pure-Rust ABI l
 validation, `NvrtcCompileOptions`, `cuda::nvrtc` resolution, module-image validation, Win32 ABI
 layout assertions, `PtxCache` tests (and non-CUDA `crates/kernels` `cuda_embed` unit tests) compile
 and run with no CUDA SDK installed. Stream graph capture entry (`begin_capture` / `end_capture`) is
-disabled in Slice C2 (`Error::Unsupported`), and CUDA compute kernels plus NVIDIA hardware 0-ULP
-verification are not yet wired.
+disabled in Slice C2 (`Error::Unsupported`). CUDA T2 routes admitted kernels through those
+embedded modules on SM80 and newer. Use `fpcheck --cuda-image embedded|ptx-jit|nvrtc --full`
+to certify a route on native hardware. GPU certification is tracked in the
+[FP contract](FP_CONTRACT.md#cuda-exact-scope-and-certification).
 
 ## Engineering rules
 

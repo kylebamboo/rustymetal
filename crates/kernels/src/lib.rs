@@ -1,4 +1,4 @@
-//! Metal kernels + dispatch. Every kernel here has a bit-exact twin in the `reference` crate.
+//! GPU kernels and dispatch. Exact kernels mirror the operation order in `reference`.
 
 #![deny(unsafe_code)]
 
@@ -8,7 +8,14 @@ use std::sync::{Arc, Mutex};
 
 pub use metal;
 
+/// This build selects the CUDA HAL for GPU streams.
+pub const CUDA_BACKEND: bool = cfg!(all(feature = "cuda", any(target_os = "linux", target_os = "windows")));
+
+#[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 mod archive;
+mod context_init;
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+mod cuda_runtime;
 pub mod cuda_embed;
 mod domains;
 mod generated;
@@ -17,7 +24,8 @@ mod params_paged;
 pub use params_paged::{FlashPagedParams, T1PagedAttnParams};
 pub mod probe;
 pub mod step_control;
-use archive::{ArchiveMode, open_pipeline_archive, schedule_background_archive_flush};
+#[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+use archive::schedule_background_archive_flush;
 pub use domains::{PRELUDE, SOURCES};
 pub use generated::{CacheEntry, ENV_RETRY_EVALS, Environment, GeneratedStats, GeneratedStatus};
 pub use params::{AttnParams, FlashParams, GatherParams, GdpParams, GdrParams, KvPagedParams, KvParams, KvTq4Params, Mamba2Params, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, MlaAttnParams, QsaAttnParams, QsaSelectParams, RelSinkAttnParams, T1Tq4DecodeParams};
@@ -178,7 +186,10 @@ pub struct Context {
     binary_archive: Option<Arc<PipelineArchive>>,
     /// Lazily compiled per-domain `MTLLibrary` + sharded `PipelineArchive` slices (`fold_mutant == 0`).
     domain_libs: Option<DomainCache>,
+    #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
     use_pipeline_cache: bool,
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    cuda: cuda_runtime::Modules,
     /// Generated (fused) kernels, compiled and failed (`generated`). Context-global.
     generated: Mutex<generated::Generated>,
     generated_hits: std::sync::atomic::AtomicUsize,
@@ -198,6 +209,7 @@ pub const FOLD_MUTANTS: u32 = 6;
 /// The sources of a fold-mutant library: the quantised matmul family's kernels (affine, GGUF,
 /// MoE) and what they build on, plus the elementwise casts and copies of their inputs. Less
 /// than the whole library, so the six mutant libraries compile faster.
+#[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 const FOLD_MUTANT_SOURCES: &[&str] = &[
     "dtype.metal",
     "math.metal",
@@ -217,10 +229,9 @@ const FOLD_MUTANT_SOURCES: &[&str] = &[
 impl Context {
     pub fn new() -> Result<Self> {
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        if cuda_embed::EMBEDDED_FATBINS_PRESENT {
-            // Keep the manifest and its fatbins live in the stripped CLI binary.
-            std::hint::black_box(cuda_embed::EMBEDDED_CUDA_DOMAINS);
-        }
+        return Self::new_cuda(cuda_runtime::Route::Default, 0, "");
+
+        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
         Self::with_library_source(&domains::Domain::Core.source(false), 0)
     }
 
@@ -236,84 +247,21 @@ impl Context {
         if !(1..=FOLD_MUTANTS).contains(&mutant) {
             return Err(Error::InvalidArgument(format!("fold mutant {mutant} not in 1..={FOLD_MUTANTS}")));
         }
-        let src = source_of(|name| FOLD_MUTANT_SOURCES.contains(&name));
-        Self::with_library_source(&format!("#define RX_MUTANT {mutant}\n{src}"), mutant)
+        let prefix = format!("#define RX_MUTANT {mutant}\n");
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        return Self::new_cuda(cuda_runtime::Route::Nvrtc, mutant, &prefix);
+
+        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+        {
+            let src = source_of(|name| FOLD_MUTANT_SOURCES.contains(&name));
+            Self::with_library_source(&format!("{prefix}{src}"), mutant)
+        }
     }
 
     /// The fold mutant of this context's library (0: the definition).
     #[doc(hidden)]
     pub fn fold_mutant(&self) -> u32 {
         self.fold_mutant
-    }
-
-    fn with_library_source(source: &str, fold_mutant: u32) -> Result<Self> {
-        let device = Device::system_default()?;
-        let caps = GpuCaps::probe(&device);
-        let queue = device.new_command_queue()?;
-        let library = device.new_library_with_source(source, &CompileOptions::bit_exact()?)?;
-        let max_buffer_length = device.max_buffer_length();
-        let use_pipeline_cache = fold_mutant == 0 && std::env::var_os("RUSTYMETAL_NO_PIPELINE_CACHE").is_none();
-        let binary_archive = if use_pipeline_cache {
-            open_pipeline_archive(&device, domains::Domain::Core.tag(), source, ArchiveMode::BitExact)
-        } else {
-            None
-        };
-        let domain_libs = if fold_mutant == 0 {
-            Some(Box::new(std::array::from_fn(|_| std::sync::OnceLock::new())))
-        } else {
-            None
-        };
-        Ok(Context {
-            device,
-            queue,
-            library,
-            max_buffer_length,
-            caps,
-            pipelines: Mutex::new(HashMap::new()),
-            unarchived_compile: Mutex::new(()),
-            binary_archive,
-            domain_libs,
-            use_pipeline_cache,
-            generated: Mutex::new(generated::Generated::default()),
-            generated_hits: std::sync::atomic::AtomicUsize::new(0),
-            generated_misses: std::sync::atomic::AtomicUsize::new(0),
-            fold_mutant,
-            id: {
-                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                live_contexts().insert(id);
-                id
-            },
-        })
-    }
-
-    fn library_and_archive_for(&self, name: &str) -> Result<(&Library, Option<&PipelineArchive>)> {
-        let Some(slots) = &self.domain_libs else {
-            return Ok((&self.library, self.binary_archive.as_deref()));
-        };
-        let dom = domains::Domain::for_kernel(name);
-        if dom == domains::Domain::Core {
-            return Ok((&self.library, self.binary_archive.as_deref()));
-        }
-        let res = slots[dom as usize].get_or_init(|| {
-            let src = dom.source(self.caps.simdgroup_bf16);
-            let (opts, mode) = if dom.is_metal4() {
-                (CompileOptions::metal4_t1()?, ArchiveMode::Metal4T1)
-            } else if dom.is_fast() {
-                (CompileOptions::fast_t1()?, ArchiveMode::FastT1)
-            } else {
-                (CompileOptions::bit_exact()?, ArchiveMode::BitExact)
-            };
-            let lib = self.device.new_library_with_source(&src, &opts)?;
-            let arch = if self.use_pipeline_cache {
-                open_pipeline_archive(&self.device, dom.tag(), &src, mode)
-            } else {
-                None
-            };
-            Ok((lib, arch))
-        });
-        let (lib, arch) = res.as_ref().map_err(Clone::clone)?;
-        Ok((lib, arch.as_deref()))
     }
 
     /// Compile an ad-hoc source with explicit options (used by probes).
@@ -324,6 +272,15 @@ impl Context {
     /// Compile a fresh library for the domain that owns `name` (no binary archive, no
     /// cache; T1 fast options for fast domains, bit-exact otherwise). Used by tools.
     pub fn compile_domain_for(&self, name: &str) -> Result<Library> {
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        return self.cuda.fresh_library(&self.device, name);
+
+        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+        self.compile_metal_domain(name)
+    }
+
+    #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+    fn compile_metal_domain(&self, name: &str) -> Result<Library> {
         let dom = domains::Domain::for_kernel(name);
         let src = dom.source(self.caps.simdgroup_bf16);
         let opts = if dom.is_metal4() {
@@ -358,7 +315,11 @@ impl Context {
         } else {
             None
         };
-        let p = Arc::new(self.device.new_compute_pipeline_with_archive(&lib.function(name)?, archive)?);
+        let function = lib.function(name);
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        let function = function.map_err(|error| cuda_runtime::map_function_error(name, error));
+        let p = Arc::new(self.device.new_compute_pipeline_with_archive(&function?, archive)?);
+        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
         if archive.is_some_and(|a| a.dirty_count() > 0) {
             schedule_background_archive_flush();
         }

@@ -26,3 +26,6 @@ fn on_both(build: impl Fn(Device) -> Array) -> Vec<u32> {
     assert_eq!(g, c, "GPU and CPU streams differ");
     g
 }
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+mod cuda;

@@ -10,7 +10,11 @@
 
 #![deny(unsafe_code)]
 
-use kernels::{Context, probe};
+#[path = "fpcheck/cuda.rs"]
+mod cuda;
+
+use kernels::{Context, metal::{Error, Result}, probe};
+use std::path::PathBuf;
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
@@ -24,28 +28,64 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> kernels::metal::Result<ExitCode> {
-    let mut full = false;
-    let mut out_dir: Option<std::path::PathBuf> = None;
-    let mut it = std::env::args().skip(1);
-    while let Some(a) = it.next() {
-        if a == "-h" || a == "--help" {
-            println!("usage: fpcheck [--full] [--out-dir <DIR>]");
-            return Ok(ExitCode::SUCCESS);
-        } else if a == "--full" {
-            full = true;
-        } else if a == "--out-dir" {
-            let Some(d) = it.next() else {
-                eprintln!("fpcheck: --out-dir needs a directory path");
-                return Ok(ExitCode::from(2));
-            };
-            out_dir = Some(std::path::PathBuf::from(d));
-        } else if let Some(d) = a.strip_prefix("--out-dir=") {
-            out_dir = Some(std::path::PathBuf::from(d));
-        } else {
-            eprintln!("fpcheck: unknown option {a:?} (usage: fpcheck [--full] [--out-dir <DIR>])");
-            return Ok(ExitCode::from(2));
+const USAGE: &str = "usage: fpcheck [--full] [--out-dir <DIR>] [--cuda-image embedded|ptx-jit|nvrtc]";
+
+#[derive(Debug, Default, Eq, PartialEq)]
+struct Options {
+    full: bool,
+    help: bool,
+    out_dir: Option<PathBuf>,
+    image: Option<cuda::Image>,
+}
+
+fn parse(args: impl IntoIterator<Item = String>) -> Result<Options> {
+    let mut opts = Options::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => { opts.help = true; break; }
+            "--full" => opts.full = true,
+            "--out-dir" => {
+                let dir = args.next().filter(|dir| !dir.is_empty() && !dir.starts_with("--")).ok_or_else(|| Error::InvalidArgument("--out-dir needs a directory path".into()))?;
+                opts.out_dir = Some(dir.into());
+            }
+            "--cuda-image" => {
+                let value = args.next().ok_or_else(|| Error::InvalidArgument("--cuda-image needs embedded, ptx-jit, or nvrtc".into()))?;
+                opts.image = Some(cuda::Image::parse(&value)?);
+            }
+            _ if arg.starts_with("--out-dir=") => {
+                let dir = &arg["--out-dir=".len()..];
+                if dir.is_empty() {
+                    return Err(Error::InvalidArgument("--out-dir needs a directory path".into()));
+                }
+                opts.out_dir = Some(dir.into());
+            }
+            _ if arg.starts_with("--cuda-image=") => opts.image = Some(cuda::Image::parse(&arg["--cuda-image=".len()..])?),
+            _ => return Err(Error::InvalidArgument(format!("unknown option {arg:?} ({USAGE})"))),
         }
+    }
+    Ok(opts)
+}
+
+fn default_out_dir() -> PathBuf {
+    match std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from).filter(|p| p.is_dir()) {
+        Some(m) => m.join("../../docs/fp-baselines"),
+        None if std::path::Path::new("docs/fp-baselines").is_dir() => PathBuf::from("docs/fp-baselines"),
+        None => PathBuf::from("."),
+    }
+}
+
+fn run() -> Result<ExitCode> {
+    let Options { full, help, out_dir, image } = parse(std::env::args().skip(1))?;
+    if help {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(image) = image {
+        return cuda::run(image, full, out_dir);
+    }
+    if kernels::CUDA_BACKEND {
+        return Err(Error::InvalidArgument("--cuda-image is required on CUDA builds".into()));
     }
     let ctx = Context::new()?;
     let env = probe::environment(&ctx);
@@ -78,14 +118,7 @@ fn run() -> kernels::metal::Result<ExitCode> {
     print!("{report}");
 
     let slug = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect::<String>();
-    let dir = match out_dir {
-        Some(d) => d,
-        None => match std::env::var_os("CARGO_MANIFEST_DIR").map(std::path::PathBuf::from).filter(|p| p.is_dir()) {
-            Some(m) => m.join("../../docs/fp-baselines"),
-            None if std::path::Path::new("docs/fp-baselines").is_dir() => std::path::PathBuf::from("docs/fp-baselines"),
-            None => std::path::PathBuf::from("."),
-        },
-    };
+    let dir = out_dir.unwrap_or_else(default_out_dir);
     let path = dir.join(format!("{}__macos-{}-{}{}.txt", slug(&env.gpu), env.macos, env.os_build, if full { "" } else { ".fast" }));
     let wrote = match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &report)) {
         Ok(()) => {
@@ -99,4 +132,33 @@ fn run() -> kernels::metal::Result<ExitCode> {
     };
     // A --full run exists to produce the committed record, so failing to write it is a failure.
     Ok(if failed == 0 && (wrote || !full) { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Options, cuda, parse};
+    use std::path::PathBuf;
+
+    #[test]
+    fn cuda_image_options_and_refusals() {
+        let p = |args: &[&str]| parse(args.iter().map(|s| (*s).into()));
+        assert!(p(&["--help"]).unwrap().help);
+        assert!(p(&["--cuda-image"]).is_err());
+        assert!(p(&["--cuda-image=missing"]).is_err());
+        assert!(p(&["--out-dir"]).is_err());
+        for (arg, image) in [
+            ("embedded", cuda::Image::Embedded),
+            ("ptx-jit", cuda::Image::PtxJit),
+            ("nvrtc", cuda::Image::Nvrtc),
+        ] {
+            assert_eq!(p(&["--full", "--cuda-image", arg, "--out-dir", "results"]).unwrap(), Options {
+                full: true, help: false, out_dir: Some(PathBuf::from("results")), image: Some(image),
+            });
+            assert_eq!(p(&["--out-dir=results"]).unwrap().out_dir, Some(PathBuf::from("results")));
+            if !kernels::CUDA_BACKEND {
+                let err = cuda::run(image, false, None).unwrap_err();
+                assert!(matches!(err, kernels::metal::Error::Unsupported(message) if message == "--cuda-image requires a CUDA build"));
+            }
+        }
+    }
 }

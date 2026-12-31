@@ -41,9 +41,11 @@ fn tq4_params_sizes_match_msl() {
     assert_eq!(y.to_vec::<u32>(0, 1).unwrap(), vec![KvTq4Params::MSL_SIZE as u32]);
     assert_eq!(KvTq4Params::default().to_bytes().len(), KvTq4Params::MSL_SIZE);
 
-    ctx.run_elementwise("t1_tq4_params_size", &[&y], 1).unwrap();
-    assert_eq!(y.to_vec::<u32>(0, 1).unwrap(), vec![T1Tq4DecodeParams::MSL_SIZE as u32]);
-    assert_eq!(T1Tq4DecodeParams::default().to_bytes().len(), T1Tq4DecodeParams::MSL_SIZE);
+    if !kernels::CUDA_BACKEND {
+        ctx.run_elementwise("t1_tq4_params_size", &[&y], 1).unwrap();
+        assert_eq!(y.to_vec::<u32>(0, 1).unwrap(), vec![T1Tq4DecodeParams::MSL_SIZE as u32]);
+        assert_eq!(T1Tq4DecodeParams::default().to_bytes().len(), T1Tq4DecodeParams::MSL_SIZE);
+    }
 }
 
 #[test]
@@ -80,48 +82,50 @@ fn tq4_pipeline_limits() {
         }
     }
 
-    // T1 Fast (`Domain::FastTq4`): simd == 32, max_tg >= 128, sram == 0 reduce / <= 8224 decode, 0 spills.
-    let t1_lib = ctx.compile_domain_for("t1_tq4_flash_decode_d64_f32").unwrap();
-    let mut t1_spills = Vec::new();
-    for dt in dtypes {
-        let red_name = format!("t1_tq4_flash_decode_reduce_{dt}");
-        let pso = ctx.pipeline(&red_name).unwrap();
-        let simd = pso.thread_execution_width();
-        let max_tg = pso.max_total_threads_per_threadgroup();
-        let sram = pso.static_threadgroup_memory_length();
-        let flags = ctx.device.compute_pipeline_spill_flags(&t1_lib.function(&red_name).unwrap()).unwrap();
-        println!("T1 {red_name:<42} simd={simd} max_tg={max_tg} sram={sram}B spill={}/{}", u8::from(flags.register_spill), u8::from(flags.thread_invariant_register_spill));
-        assert_eq!(simd, 32, "{red_name}: simd width");
-        assert!(max_tg >= 128, "{red_name}: max_tg={max_tg} < 128");
-        assert_eq!(sram, 0, "{red_name}: sram must be 0");
-        if flags.register_spill {
-            t1_spills.push(format!("{red_name} (register_spill=1)"));
-        }
+    if !kernels::CUDA_BACKEND {
+        // T1 Fast (`Domain::FastTq4`): simd == 32, max_tg >= 128, sram == 0 reduce / <= 8224 decode, 0 spills.
+        let t1_lib = ctx.compile_domain_for("t1_tq4_flash_decode_d64_f32").unwrap();
+        let mut t1_spills = Vec::new();
+        for dt in dtypes {
+            let red_name = format!("t1_tq4_flash_decode_reduce_{dt}");
+            let pso = ctx.pipeline(&red_name).unwrap();
+            let simd = pso.thread_execution_width();
+            let max_tg = pso.max_total_threads_per_threadgroup();
+            let sram = pso.static_threadgroup_memory_length();
+            let flags = ctx.device.compute_pipeline_spill_flags(&t1_lib.function(&red_name).unwrap()).unwrap();
+            println!("T1 {red_name:<42} simd={simd} max_tg={max_tg} sram={sram}B spill={}/{}", u8::from(flags.register_spill), u8::from(flags.thread_invariant_register_spill));
+            assert_eq!(simd, 32, "{red_name}: simd width");
+            assert!(max_tg >= 128, "{red_name}: max_tg={max_tg} < 128");
+            assert_eq!(sram, 0, "{red_name}: sram must be 0");
+            if flags.register_spill {
+                t1_spills.push(format!("{red_name} (register_spill=1)"));
+            }
 
-        for prefix in [
-            "t1_tq4_flash_decode",
-            "t1_tq4_flash_decode_paged",
-            "t1_tq4_flash_decode_k8v4",
-            "t1_tq4_flash_decode_k8v4_paged",
-        ] {
-            for d in dims {
-                let name = format!("{prefix}_d{d}_{dt}");
-                let pso = ctx.pipeline(&name).unwrap();
-                let simd = pso.thread_execution_width();
-                let max_tg = pso.max_total_threads_per_threadgroup();
-                let sram = pso.static_threadgroup_memory_length();
-                let flags = ctx.device.compute_pipeline_spill_flags(&t1_lib.function(&name).unwrap()).unwrap();
-                println!("T1 {name:<42} simd={simd} max_tg={max_tg} sram={sram}B spill={}/{}", u8::from(flags.register_spill), u8::from(flags.thread_invariant_register_spill));
-                assert_eq!(simd, 32, "{name}: simd width");
-                assert!(max_tg >= 128, "{name}: max_tg={max_tg} < 128");
-                assert!(sram <= 8224, "{name}: sram={sram} > 8224");
-                if flags.register_spill {
-                    t1_spills.push(format!("{name} (register_spill=1)"));
+            for prefix in [
+                "t1_tq4_flash_decode",
+                "t1_tq4_flash_decode_paged",
+                "t1_tq4_flash_decode_k8v4",
+                "t1_tq4_flash_decode_k8v4_paged",
+            ] {
+                for d in dims {
+                    let name = format!("{prefix}_d{d}_{dt}");
+                    let pso = ctx.pipeline(&name).unwrap();
+                    let simd = pso.thread_execution_width();
+                    let max_tg = pso.max_total_threads_per_threadgroup();
+                    let sram = pso.static_threadgroup_memory_length();
+                    let flags = ctx.device.compute_pipeline_spill_flags(&t1_lib.function(&name).unwrap()).unwrap();
+                    println!("T1 {name:<42} simd={simd} max_tg={max_tg} sram={sram}B spill={}/{}", u8::from(flags.register_spill), u8::from(flags.thread_invariant_register_spill));
+                    assert_eq!(simd, 32, "{name}: simd width");
+                    assert!(max_tg >= 128, "{name}: max_tg={max_tg} < 128");
+                    assert!(sram <= 8224, "{name}: sram={sram} > 8224");
+                    if flags.register_spill {
+                        t1_spills.push(format!("{name} (register_spill=1)"));
+                    }
                 }
             }
         }
+        assert!(t1_spills.is_empty(), "T1 TQ4 register spills: {t1_spills:?}");
     }
-    assert!(t1_spills.is_empty(), "T1 TQ4 register spills: {t1_spills:?}");
 }
 
 #[test]

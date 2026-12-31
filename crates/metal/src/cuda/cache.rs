@@ -155,7 +155,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     h.finalize()
 }
 
-fn hex_encode(bytes: &[u8; 32]) -> String {
+pub(super) fn hex_encode(bytes: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
     for &b in bytes {

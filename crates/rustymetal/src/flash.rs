@@ -7,6 +7,8 @@
 //! ([`Array::try_flash_attention`]) or per model ([`AttnImpl`], `LlamaModel::attn_impl`).
 //! Autodiff through it is refused (`Error::Unsupported`): training uses default attention.
 
+mod cuda_exact;
+
 use crate::alloc::Storage;
 use crate::array::{Array, AttnMask, Prim, invalid};
 use crate::eval::cpu_attention;
@@ -377,6 +379,9 @@ pub(crate) fn encode_gpu(
     out: &Storage,
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
+    if kernels::CUDA_BACKEND {
+        return cuda_exact::encode(ce, p, node, inputs, ins, out);
+    }
     if p.masked > 1 {
         return Err(Error::Internal("flash kernels got a non-causal mask (refused at op construction)".into()));
     }

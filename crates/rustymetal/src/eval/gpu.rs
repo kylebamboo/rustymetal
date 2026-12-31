@@ -31,6 +31,9 @@ pub(super) fn encode_gpu(
     if n == 0 {
         return Ok(0);
     }
+    if kernels::CUDA_BACKEND {
+        super::cuda_exact::check_views(prim, node, inputs, ins, out)?;
+    }
     let mut dispatches = 1;
     match prim {
         Prim::LoraMoeBankAdd => return super::lora_moe::encode(ctx, enc, node, inputs, ins, out, scratch),
@@ -342,7 +345,7 @@ pub(super) fn encode_gpu(
             enc.set_value(11, u(sn.offset())?);
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
-        Prim::Attention { scale_bits, mask } if inputs[0].shape()[2] <= ATTN_DECODE_MAX_TQ => {
+        Prim::Attention { scale_bits, mask } if kernels::CUDA_BACKEND || inputs[0].shape()[2] <= ATTN_DECODE_MAX_TQ => {
             dispatches = attention::encode_decode((ctx, enc), node, inputs, ins, out, scratch, scale_bits, mask)?;
         }
         Prim::Attention { scale_bits, mask } if inputs[1].shape()[2] >= ATTN_PREFILL_MIN_TK => {

@@ -148,9 +148,13 @@ pub(super) fn encode_decode(
     let rows = [p.b, p.h, p.tq].iter().try_fold(1u32, |a, &x| a.checked_mul(x)).ok_or_else(|| Error::Unsupported("attention rows beyond 2^32-1".into()))? as usize;
     let (tk, es) = (p.tk as usize, node.dtype().size());
     let row_bytes = tk.checked_mul(es).ok_or_else(|| Error::Unsupported("attention scratch size".into()))?;
+    if kernels::CUDA_BACKEND && tk == 0 {
+        return encode_fused((ctx, enc), &p, node, inputs, ins, out);
+    }
     let Some(n) = decode_pass_rows(rows, row_bytes, decode_cap(ctx.max_buffer_length)) else {
         return encode_fused((ctx, enc), &p, node, inputs, ins, out);
     };
+    let n = if kernels::CUDA_BACKEND { n.min(u16::MAX as usize) } else { n };
     let sc = Arc::new(Storage::alloc(row_bytes * n)?); // n * row_bytes <= the cap
     let [qb, kb, vb] = [0, 1, 2].map(|k| inputs[k].offset() * inputs[k].dtype().size());
     let pbytes = p.to_bytes();

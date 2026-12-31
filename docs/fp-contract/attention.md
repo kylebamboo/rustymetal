@@ -2,6 +2,20 @@
 
 Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 
+## CUDA Exact attention
+
+Default SDPA follows the reference dot, rounded scale multiply, rounded mask add,
+fixed softmax tree, probability storage roundtrip, and ascending probability-value
+chain. GQA maps a query head to `h / (H / Hkv)`. Retain full key chains, including
+masked nonfinite operands, and validate widened position arithmetic before dispatch.
+Zero keys produce +0 in the default path. Fully masked, nonempty rows produce NaN.
+
+Opt-in Flash keeps absolute key positions in its 32-lane reductions, 128-key
+segments and ascending partial merges. The running maximum, denominator, and
+output numerator stay F32 through the final divide. Masked keys skip dot and PV.
+Empty and negative-infinity blocks follow the reference skip rules. A fully
+invisible row divides zero by zero. Flash retains the BidirectionalWindow refusal.
+
 ## Attention (`reference::attention` ↔ `attention.metal`)
 
 Fused attention is *defined* as the unfused graph `softmax((q @ kᵀ) * scale + mask) @ v`, op for op,

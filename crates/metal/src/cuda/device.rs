@@ -358,18 +358,29 @@ impl Device {
 
     /// Compile CUDA C++ `source` via NVRTC (consulting [`PtxCache`]) and load the resulting module.
     pub fn new_library_with_source(&self, source: &str, opts: &CompileOptions) -> Result<Library> {
-        let compiler = NvrtcCompiler::load()?;
-        let ver = compiler.version()?;
         let (sm_major, sm_minor) = self.compute_capability();
         let nvrtc_opts = opts.to_nvrtc_options(sm_major.max(0) as u32, sm_minor.max(0) as u32);
-        let args = nvrtc_opts.to_args();
-        let kind = nvrtc_opts.artifact_kind();
-        let key = PtxCacheKey::compute(source, &args, &nvrtc_opts.arch_target(), ver, kind);
+        self.load_nvrtc_module("kernel.cu", source, &nvrtc_opts).map(|(library, _, _)| library)
+    }
+
+    /// Compile a self-contained CUDA domain through the content-addressed NVRTC cache.
+    /// Returns the loaded library, actual NVRTC version and digest of the loaded image.
+    pub fn load_nvrtc_module(
+        &self,
+        name: &str,
+        source: &str,
+        options: &crate::cuda::NvrtcCompileOptions,
+    ) -> Result<(Library, (i32, i32), String)> {
+        let compiler = NvrtcCompiler::load()?;
+        let version = compiler.version()?;
+        let key = PtxCacheKey::compute(source, &options.to_args(), &options.arch_target(), version, options.artifact_kind());
+        let compile = || compiler.compile(name, source, options);
         let artifact = match PtxCache::open_default() {
-            Some(cache) => cache.load_or_compile(&key, || compiler.compile("kernel.cu", source, &nvrtc_opts))?,
-            None => compiler.compile("kernel.cu", source, &nvrtc_opts)?,
+            Some(cache) => cache.load_or_compile(&key, compile)?,
+            None => compile()?,
         };
-        self.load_module_bytes(&artifact.bytes)
+        let digest = super::cache::hex_encode(&super::cache::sha256(&artifact.bytes));
+        Ok((self.load_module_bytes(&artifact.bytes)?, version, digest))
     }
 
     /// Load a compiled PTX (NUL-terminated) or CUBIN/fatbin image via `cuModuleLoadDataEx`.

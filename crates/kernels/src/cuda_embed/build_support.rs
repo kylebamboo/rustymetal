@@ -96,7 +96,7 @@ pub(super) fn build_with(
             Some("linux" | "windows")
         )
     {
-        return publish_manifest(out, &[]);
+        return publish_manifest(out, &[], false, "", &[]);
     }
     let allow_nvrtc = env("RUSTYMETAL_CUDA_ALLOW_NVRTC_ONLY").as_deref() == Some(OsStr::new("1"));
     if allow_nvrtc && env("PROFILE").as_deref() == Some(OsStr::new("release")) {
@@ -107,7 +107,7 @@ pub(super) fn build_with(
     let windows_host = cfg!(windows);
     let Some(nvcc) = find_nvcc(env, windows_host, probe) else {
         return if allow_nvrtc {
-            publish_manifest(out, &[])
+            publish_manifest(out, &[], true, "", &[])
         } else {
             Err(io::Error::new(io::ErrorKind::NotFound, MISSING_NVCC))
         };
@@ -115,7 +115,7 @@ pub(super) fn build_with(
 
     let sources = sources(root)?;
     if sources.is_empty() {
-        return publish_manifest(out, &[]);
+        return publish_manifest(out, &[], false, "", &[]);
     }
     // The previous manifest still points to the previous fatbins if compilation fails.
     let staging = out.join("cuda-fatbins.tmp");
@@ -159,7 +159,13 @@ pub(super) fn build_with(
         }
     }
     fs::remove_dir(staging)?;
-    publish_manifest(out, &entries)
+    let compiler = nvcc_command(&nvcc)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map_or_else(String::new, |output| String::from_utf8_lossy(&output.stdout).trim().into());
+    publish_manifest(out, &entries, false, &compiler, &archs)
 }
 
 pub(super) fn find_nvcc(
@@ -318,10 +324,15 @@ fn sources(root: &Path) -> io::Result<Vec<Source>> {
     Ok(found)
 }
 
-fn publish_manifest(out: &Path, entries: &[(Source, String)]) -> io::Result<()> {
+fn publish_manifest(out: &Path, entries: &[(Source, String)], nvrtc_only: bool, compiler: &str, archs: &[&str]) -> io::Result<()> {
     let temporary = out.join("cuda_embedded.rs.tmp");
     {
         let mut file = fs::File::create(&temporary)?;
+        writeln!(file, "pub const CUDA_NVRTC_ONLY: bool = {nvrtc_only};")?;
+        writeln!(file, "pub const EMBEDDED_CUDA_COMPILER: &str = {compiler:?};")?;
+        let flags = nvcc_args(Tier::ExactT2, archs, Path::new("source"), Path::new("image"));
+        let flags = flags[..flags.len() - 3].iter().map(|flag| flag.to_string_lossy()).collect::<Vec<_>>().join(" ");
+        writeln!(file, "pub const EMBEDDED_CUDA_EXACT_FLAGS: &str = {flags:?};")?;
         write_manifest(&mut file, entries)?;
         file.flush()?;
     }
@@ -390,4 +401,24 @@ pub struct EmbeddedCudaDomain {{\n    pub name: &'static str,\n    pub tier: Emb
         writeln!(out)?;
     }
     writeln!(out, "];")
+}
+
+/// The same tracked files are available to explicit NVRTC probes and dev-only stub builds.
+pub(super) fn write_sources(out: &Path, root: &Path) -> io::Result<()> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file() && matches!(path.extension().and_then(OsStr::to_str), Some("cu" | "cuh")) {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    let mut file = fs::File::create(out.join("cuda_sources.rs"))?;
+    writeln!(file, "const FILES: &[(&str, &str)] = &[")?;
+    for path in paths {
+        let absolute = std::path::absolute(&path)?;
+        writeln!(file, "    ({:?}, include_str!({:?})),", path.file_name().and_then(OsStr::to_str).unwrap_or_default(), absolute)?;
+    }
+    writeln!(file, "];")
 }

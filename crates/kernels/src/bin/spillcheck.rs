@@ -114,6 +114,7 @@ fn run() -> kernels::metal::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use inventory::{contiguous_dyadic_kernel_names, paged_sealed_kernel_names};
 
     #[test]

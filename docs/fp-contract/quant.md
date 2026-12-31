@@ -2,6 +2,19 @@
 
 Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 
+## CUDA Exact quantization
+
+CUDA T2 admits Q4_0, Q4_K, Q6_K, Q8_0, MXFP4, NVFP4, and KV TQ4 across F32,
+F16, and BF16 activation storage. Q4_0, Q8_0, and Q6_K use 16-bit loads at their
+native block strides. NVFP4 reads its metadata in 32-bit words. TQ4 code pairs
+occupy individual 32-bit words and use shifted word loads during PV.
+
+Forward GGUF uses F32 dequantization and ascending FMA from +0 within each
+256-element segment. Add partials in segment order from -0 and store once.
+Transpose rounds the dequantized value through activation storage before its
+ascending chain. KV TQ4 uses independent half-warp masks for H_64 and its
+16-lane subgroup reductions. Flush the quantizer input before the sign comparison.
+
 ## Quantised matmul family: f32 weights in the chain, pinned K segments
 
 **A documented definition change (v2).** It applies to every T2 matmul over quantised weights:

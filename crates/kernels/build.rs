@@ -22,6 +22,7 @@ fn build() -> io::Result<()> {
     let out = env::var_os("OUT_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| io::Error::other("OUT_DIR is missing"))?;
+    build_support::write_sources(&out, std::path::Path::new("src/cuda"))?;
     build_support::build(
         &out,
         std::path::Path::new("src/cuda"),
@@ -32,7 +33,25 @@ fn build() -> io::Result<()> {
     )
 }
 
+fn git_metadata() {
+    let query = |args: &[&str]| {
+        let output = std::process::Command::new("git").args(args).output().ok()?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    if let Some(head) = query(&["rev-parse", "--git-path", "HEAD"]) {
+        println!("cargo:rerun-if-changed={head}");
+    }
+    if let Some(reference) = query(&["symbolic-ref", "--quiet", "HEAD"])
+        && let Some(path) = query(&["rev-parse", "--git-path", &reference])
+    {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    let sha = query(&["rev-parse", "--verify", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    println!("cargo:rustc-env=RUSTYMETAL_FPCHECK_SHA={sha}");
+}
+
 fn main() -> ExitCode {
+    git_metadata();
     match build() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

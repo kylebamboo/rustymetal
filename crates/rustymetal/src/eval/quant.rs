@@ -143,6 +143,19 @@ pub(crate) const fn gguf_prefill_dequant_min_m(fmt: reference::gguf::GgufFormat)
 /// persistent dequant cache).
 pub(crate) const GGUF_PREFILL_DEQUANT_CAP: usize = 128 << 20;
 
+pub(crate) const fn cuda_exact_format(fmt: reference::gguf::GgufFormat) -> bool {
+    use reference::gguf::GgufFormat::{MXFP4, NVFP4, Q4_0, Q4K, Q6K, Q8_0};
+    matches!(fmt, Q4_0 | Q4K | Q6K | Q8_0 | MXFP4 | NVFP4)
+}
+
+pub(crate) fn require_cuda_exact_format(fmt: reference::gguf::GgufFormat) -> Result<()> {
+    if cuda_exact_format(fmt) {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(format!("CUDA T2 quant kernel unavailable for format {}", fmt.name())))
+    }
+}
+
 /// Scratch bytes `[N, K]` (`f32`) when `prim` qualifies for transient prefill dequant + `seg_matmul_f32`.
 pub(crate) fn gguf_prefill_dequant_bytes(prim: Prim, node: &Array, inputs: &[Array]) -> Option<usize> {
     let fmt = match prim {
@@ -152,6 +165,9 @@ pub(crate) fn gguf_prefill_dequant_bytes(prim: Prim, node: &Array, inputs: &[Arr
         Prim::FastGgufMatmul(fmt) if !super::fast_quant::supports_t1_fused_gguf(fmt) => fmt,
         _ => return None,
     };
+    if kernels::CUDA_BACKEND && !cuda_exact_format(fmt) {
+        return None;
+    }
     if node.dtype() != Dtype::F32 || inputs.first()?.dtype() != Dtype::F32 {
         return None;
     }
@@ -281,6 +297,11 @@ fn qmatmul_t_params(g: &Array, n_rows: usize, k_cols: usize) -> Result<MatmulPar
     })
 }
 
+fn staged_kernel(p: &MatmulParams, cuda: bool) -> String {
+    let prefix = if cuda { "cuda_gguf_" } else { "" };
+    format!("{prefix}{}_f32", super::matmul::seg_kernel(p, true))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_gpu(
     (ctx, enc): (&kernels::Context, &NodeEncoder),
@@ -348,6 +369,9 @@ pub(super) fn encode_gpu(
             dispatch_qmm_t(enc, &p, small);
         }
         Prim::GgufDequantize(fmt) => {
+            if kernels::CUDA_BACKEND {
+                require_cuda_exact_format(fmt)?;
+            }
             let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("gguf dequantize size beyond 2^32-1".into()));
             u(n)?; // the kernel's bounds guard computes rows * K in uint
             let (rows, k) = (u(shape[0])?, u(shape[1])?);
@@ -361,6 +385,9 @@ pub(super) fn encode_gpu(
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
         Prim::GgufMatmul(fmt) | Prim::FastGgufMatmul(fmt) => {
+            if kernels::CUDA_BACKEND {
+                require_cuda_exact_format(fmt)?;
+            }
             let mut p = qmatmul_params(&inputs[0], &inputs[1])?;
             collapse_contiguous_batch(&mut p);
             if matches!(prim, Prim::FastGgufMatmul(_)) {
@@ -385,7 +412,7 @@ pub(super) fn encode_gpu(
                 p.b_cs = p.k as i64;
                 p.b_bs = 0;
                 p.b_off = 0;
-                let pso = ctx.pipeline(&format!("{}_f32", super::matmul::seg_kernel(&p, true)))?;
+                let pso = ctx.pipeline(&staged_kernel(&p, kernels::CUDA_BACKEND))?;
                 enc.set_pipeline(&pso);
                 enc.set_buffer(0, ins[0].buffer(), 0);
                 enc.set_buffer(1, deq.buffer(), 0);
@@ -414,6 +441,9 @@ pub(super) fn encode_gpu(
             dispatch_qmm(enc, &p, rows, sched);
         }
         Prim::GgufMatmulT(fmt) | Prim::FastGgufMatmulT(fmt) => {
+            if kernels::CUDA_BACKEND {
+                require_cuda_exact_format(fmt)?;
+            }
             let k_cols = fmt.k_of_qs_row(inputs[1].shape()[1]).ok_or_else(|| Error::Internal(format!("{fmt:?}: qs row width {}", inputs[1].shape()[1])))?;
             let mut p = qmatmul_t_params(&inputs[0], inputs[1].shape()[0], k_cols)?;
             collapse_contiguous_batch(&mut p);
@@ -514,5 +544,39 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             }
         }
         p => Err(Error::Internal(format!("{p:?} is not a quant prim"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reference::gguf::GgufFormat::{self, MXFP4, NVFP4, Q4_0, Q4K, Q6K, Q8_0};
+
+    #[test]
+    fn cuda_exact_format_and_schedule_admission() -> Result<()> {
+        for fmt in GgufFormat::ALL {
+            let admitted = [Q4_0, Q4K, Q6K, Q8_0, MXFP4, NVFP4].contains(&fmt);
+            let result = require_cuda_exact_format(fmt);
+            assert_eq!(result.is_ok(), admitted, "{fmt:?}");
+            if let Err(err) = result {
+                assert!(matches!(err, Error::Unsupported(message) if message == format!("CUDA T2 quant kernel unavailable for format {}", fmt.name())));
+            }
+        }
+        for (m, n, expected) in [
+            (1, 33, QmmSchedule::Mr1N8), (1, 1025, QmmSchedule::Mr1),
+            (3, 64, QmmSchedule::Mr2), (16, 4608, QmmSchedule::Mr4),
+            (17, 33, QmmSchedule::TiledSmall), (193, 33, QmmSchedule::TiledBig),
+        ] {
+            assert_eq!(gguf_qmm_schedule(m, m, n), expected);
+        }
+        for (m, name) in [(1, "seg_matvec1"), (4, "seg_matvec4"), (17, "seg_matmul_small"), (193, "seg_matmul")] {
+            let p = MatmulParams { m, ..MatmulParams::default() };
+            assert_eq!(staged_kernel(&p, true), format!("cuda_gguf_{name}_f32"));
+            assert_eq!(staged_kernel(&p, false), format!("{name}_f32"));
+        }
+        let fmt = Q4K;
+        assert!(matches!(crate::eval::cuda_exact::exact_prim(Prim::FastGgufMatmul(fmt))?, Prim::GgufMatmul(Q4K)));
+        assert!(matches!(crate::eval::cuda_exact::exact_prim(Prim::FastGatherGgufMatmulT(fmt))?, Prim::GatherGgufMatmulT(Q4K)));
+        Ok(())
     }
 }

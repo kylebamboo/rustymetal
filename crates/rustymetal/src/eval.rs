@@ -33,6 +33,7 @@ use std::sync::Arc;
 mod argmax;
 mod argsort;
 mod attention;
+pub(crate) mod cuda_exact;
 pub(crate) mod fast_attn_batch;
 pub(crate) mod fast_radix_trunk;
 mod cpu;
@@ -360,8 +361,7 @@ fn run_submit(
     batch.pinned_mapped = collect_pinned_mapped(ctx, &order, pos);
 
     // Fusion plan (`plan::regions`): regions run as one generated dispatch at their first member
-    let (region_of, mut regions) = if opts.fuse
-        && !cfg!(all(any(target_os = "linux", target_os = "windows"), feature = "cuda"))
+    let (region_of, mut regions) = if opts.fuse && !kernels::CUDA_BACKEND
     {
         plan::regions(ctx, &order, pos, roots)?
     } else {
@@ -377,6 +377,11 @@ fn run_submit(
         let (prim, inputs) = match &*node.0.state() {
             State::Pending { prim, inputs } => (*prim, inputs.clone()),
             State::Ready(_) => continue,
+        };
+        let prim = if kernels::CUDA_BACKEND && node.device() == Device::Gpu {
+            cuda_exact::exact_prim(prim)?
+        } else {
+            prim
         };
         if let Some(r) = region_of[idx] {
             if let Some(region) = regions[r].take() {
@@ -451,7 +456,7 @@ fn run_submit(
                     Prim::MlaDyadicSeal { first, .. } if first != 0 && inputs[0].shape() == node.shape() => {
                         inputs[0].donatable(2, 2) && !batch.binds(&ins[0])
                     }
-                    Prim::WriteSlice { .. } => inputs[0].donatable(2, 2) && !batch.binds(&ins[0]),
+                    Prim::WriteSlice { .. } => !kernels::CUDA_BACKEND && inputs[0].donatable(2, 2) && !batch.binds(&ins[0]),
                     _ => false,
                 };
                 let out = if donate {
@@ -466,7 +471,7 @@ fn run_submit(
                 // reallocates/evicts from the buffer pool.
                 let resident = match prim {
                     Prim::Attention { scale_bits, mask }
-                        if node.size() > 0 && inputs[0].shape()[2] > ATTN_DECODE_MAX_TQ && inputs[1].shape()[2] >= ATTN_PREFILL_MIN_TK =>
+                        if !kernels::CUDA_BACKEND && node.size() > 0 && inputs[0].shape()[2] > ATTN_DECODE_MAX_TQ && inputs[1].shape()[2] >= ATTN_PREFILL_MIN_TK =>
                     {
                         let (want_sc, want_bd) = attention::prefill_scratch_bytes(ctx, &node, &inputs, scale_bits, mask)?;
                         let (need_sc, need_bd) = (crate::alloc::bucket(want_sc), crate::alloc::bucket(want_bd));
