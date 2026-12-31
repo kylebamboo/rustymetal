@@ -8,7 +8,7 @@ looped Nanbeige, and gpt-oss). Depending on the model, the frozen base can use d
 at construction and refuse DeepSeek2 / Kimi K2 / GLM-4.7, DeepSeek-V4.1, GLM-5, Nemotron-H, LFM2, and NemoChonk.
 Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 [FP_CONTRACT.md](FP_CONTRACT.md) "LoRA", [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md),
-[FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md)).
+[FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md), [FP_CONTRACT_RIEMANNION.md](FP_CONTRACT_RIEMANNION.md)).
 
 ## Post-training offerings & execution commands
 
@@ -79,7 +79,12 @@ in `lora-train` and `lora-merge`; PLE > `8 GiB` requires streaming; `--cpu` conf
 `--ia3` (IA³ vectors; with `--feedforward-modules LIST`; the rank, alpha,
 rsLoRA, dropout, seed, pattern and LoRA+ flags are refused with it, and `--feedforward-modules`
 without it),
-`--lr X`, `--lr-schedule constant|cosine|linear`, `--warmup-steps W`, `--min-lr M`,
+`--lr X`, `--optimizer adamw|riemannion` (AdamW default; resume inherits saved optimizer; Exact
+Riemannion trains dense 2D F32 LoRA adapters via `--init-adapter` or Riemannion `--resume` on
+resident non-looped bases with a single transported tangent state, refusing IA³, DoRA, packed
+experts, `modules_to_save`, `--null-basis`, non-unit LoRA+, and `--max-lora-frob`;
+[FP_CONTRACT_RIEMANNION.md](FP_CONTRACT_RIEMANNION.md)),
+`--lr-schedule constant|cosine|linear`, `--warmup-steps W`, `--min-lr M`,
 `--loraplus-lr-ratio R` (LoRA+: `lora_B` learns `R` times faster; on Inkling 2 Loop with
 `num_passes > 1`, core-layer rates are also scaled by `1/num_passes`,
 [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md) §1),
@@ -99,10 +104,10 @@ See [WSP CLI](CLI_WSP.md) and the [resume contract](FP_CONTRACT_LORA_RESUME.md))
 safetensors checkpoint after training on a dense base, [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md)),
 `--raw` (no chat template; verbatim prompt/response), `--no-append-eos` (omit the trailing
 `turn_close`; a per-row `"append_eos"` boolean overrides it), `--batch B`, `--accum N`,
-`--rslora`, `--seed S`, `--resume DIR` (0-ULP exact resume restoring AdamW `m`/`v`/`t`,
-`dropout_step`, `seed`, dataset cursor, and global `LrSchedule` from `optimizer_state.safetensors`
-+ `trainer_state.json`; [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md)),
-`--init-adapter DIR` (warm-start from PEFT weights with fresh AdamW, ignoring sidecars),
+`--rslora`, `--seed S`, `--resume DIR` (0-ULP exact resume restoring optimizer state — AdamW `m`/`v`/`t` or
+Riemannion tangent `m`/`t` — `dropout_step`, `seed`, dataset cursor, and global `LrSchedule` from
+`optimizer_state.safetensors` + `trainer_state.json`; [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md)),
+`--init-adapter DIR` (warm-start from PEFT weights with a fresh optimizer, ignoring sidecars),
 `--max-steps-this-run K` (cap one slice at `K >= 1` steps while keeping `--steps N` as the global
 schedule horizon; auto-implies `--save-trainer-state`), `--save-trainer-state` (persist trainer
 sidecars on single-shot runs), `--ema-decay D` / `--ema-start-step N` (enable detached In-RAM FP32
@@ -402,15 +407,18 @@ save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtyp
   `4 KiB`, `16 KiB`, or `64 KiB`; else `2`)
   + `alloc::max_cached_bytes()`. With `--preflight-only` on a fresh non-EMA run, the report prints
   and the run exits without loading the model (`--out` may be omitted); with `--preflight-only` and
-  `--ema-decay`, `--sac`, `--null-basis`, or `--resume DIR`, the trainers compute detached Phase B
-  memory need strictly from bounded headers (and `trainer_state.json` plus verified sidecars on
-  `--resume`, `MAX_TRAIN_HEADER_LAYERS = 4096`; NB-LoRA checks host, steady-state, and install peaks
-  without deriving a complement) without mapping weights or opening `optimizer_state.safetensors` /
-  `dpo_ref_meta.json`.
-- **Phase B** (after the model loads, `lora::estimate_memory_for_schedule_with_ema` /
+  `--ema-decay`, `--sac`, `--null-basis`, `--optimizer riemannion`, or `--resume DIR`, the trainers
+  compute detached mask-aware Phase B memory need strictly from bounded headers (and
+  `trainer_state.json` plus verified sidecars on `--resume`, `MAX_TRAIN_HEADER_LAYERS = 4096`;
+  NB-LoRA checks host, steady-state, and install peaks without deriving a complement) without
+  mapping weights or opening `optimizer_state.safetensors` / `dpo_ref_meta.json`.
+- **Phase B** (after the model loads, `lora::estimate_memory_for_schedule_with_optimizer` /
+  `lora::estimate_memory_for_schedule_with_ema` /
   `lora::estimate_memory_for_schedule` / `lora::estimate_memory_for`):
   resident base weights × multiplier, trainable state (`master_and_optim_bytes` 12 B/elem +
-  `grad_and_accum_bytes` 8 B/elem, i.e. `20 × trainable_params`, plus `+4 B/elem` persistent
+  `grad_and_accum_bytes` 8 B/elem, i.e. `20 × trainable_params` for AdamW, or `8 B/elem` logical
+  persistent + `8 B/elem` grad/accum + staged QR/NS workspace and allocator page tails for
+  `--optimizer riemannion`, plus `+4 B/elem` persistent
   detached shadows and disjoint update/save scratch `EmaMemoryFootprint` when `--ema-decay` is
   enabled), backward-aware activations,
   chunked logits (`LOSS_CHUNK_ROWS 128 × vocab × 20` bytes), and the pool cap.
@@ -427,13 +435,16 @@ save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtyp
   `lora::estimate_memory(&model, &cfg, checkpoint_every)` is the same estimate with
   `TrainShape::default()` (`seq_len 4096`, `batch 1`, `is_dpo false`).
 - **Mode-A startup auto-probe (`--autotune`, `--recalibrate`, `--mem-budget BYTES`, `--no-autotune` / `--no-tune-profile`):**
-  on admitted Metal GPU stacks, calibrates `(batch, ckpt_mask)` after materializing lazy AdamW state
+  on admitted Metal GPU stacks, calibrates `(batch, ckpt_mask)` after materializing active optimizer
+  state (AdamW `m`/`v` or Riemannion tangent `m`)
   via Phase B monotone floor anchors (`B = 1`, width `min(1024, max_data_width)`, pre-checked
   against Phase B `!= Refuse` and `<= 94%` projected peak) followed by up to 3 full-width Phase C
   finalists (`1` warmup + `2` timed read-only synthetic fwd+bwd steps under `94%` projected / `95%`
-  live / `256 MiB` swap-growth ceilings; zero optimizer updates or ref-cache writes), caches
+  live / `256 MiB` swap-growth ceilings; zero optimizer updates or ref-cache writes; Riemannion adds
+  its non-resident gradient, accumulation, staged workspace, enabled EMA update scratch, and
+  allocator page-tail reserve on both fresh calibration and cache hits), caches
   validated plans atomically in `$XDG_CACHE_HOME/rustymetal/profiles/train-<sha256>.json` (keyed
-  with `ema_footprint` when Tail-EMA is enabled), and
+  with `ema_footprint` and `riemannion` when active), and
   revalidates cached hits against live headroom ([CLI_REFERENCE.md §2.2](CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags)).
 - **Verdicts** (`preflight::assess`): **Refuse** (exit 1, `Error::Unsupported`) when the peak
   exceeds the effective Metal wired limit (`iogpu.wired_limit_mb << 20` when set > 0, else

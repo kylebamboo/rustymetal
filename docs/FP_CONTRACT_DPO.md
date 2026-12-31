@@ -22,11 +22,16 @@ optimizer state, or `dropout_step`, aborting on a non-finite Frobenius maximum
 or uncertified clamp; see
 [low-rank delta norm and symmetric clamp](FP_CONTRACT_DORA.md#4-low-rank-delta-norm-and-symmetric-clamp)
 and [trainer commit checks](FP_CONTRACT_GRAD_CHECKPOINT.md#trainer-commit-checks).
-With activation checkpointing enabled (`sac_enabled`, `checkpoint_every > 0`, or any `true` bit in
-`checkpoint_mask`), on Nanbeige with `loops > 1`, or on looped Inkling 2
-with `loop_cfg.num_passes > 1` (`requires_sequential_backward` / `requires_sequential_backward_for_active`),
-`DpoTrainer::eval_batch_grad` runs the chosen and rejected backwards separately and adds the
-rejected cotangent to the chosen cotangent in that order (`rejected + chosen`). See the
+When `model.checkpoint_schedule_active()` holds
+(`crates/rustymetal/src/nn/training_checkpoint.rs:180-188`: `sac_enabled` activates it directly;
+otherwise a present `checkpoint_mask` supplies `any(mask)`, and `checkpoint_every > 0` is
+consulted only when `checkpoint_mask` is absent), or independently on Nanbeige with `loops > 1`
+or looped Inkling 2 with `loop_cfg.num_passes > 1`
+(`requires_sequential_backward` / `requires_sequential_backward_for_active`,
+`crates/rustymetal/src/dpo/trainer/mod.rs:75-88`), `DpoTrainer::eval_batch_grad_with_refs`
+(`crates/rustymetal/src/dpo/trainer/mod.rs:419-439`) dispatches to `eval_sequential`
+(`crates/rustymetal/src/dpo/trainer/sequential.rs:59-97`), which runs the chosen and rejected
+backwards separately and combines per-leaf cotangents as `rejected + chosen`. See the
 [sequential reduction schedule](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward).
 Selective per-layer activation checkpointing with a positive mask or `--autotune` (including
 restored `train_plan` masks on `--resume`) requires a frozen `lm_head` (`dpo-train: selective
@@ -246,7 +251,7 @@ Given a batch of $B \ge 1$ preference pairs $(x_b, y_{w,b}, y_{l,b})$ (`b = 0..B
      emit `DpoAccumulationEvent::MicroBatchStart` before evaluation,
      `DpoAccumulationEvent::MicroBatchEnd` (`DpoMicroBatchMetrics`) strictly after each successful
      micro-batch evaluation, and `OptimizerStart` / `OptimizerEnd` bracketing `apply`
-     (`dpo/trainer/mod.rs:670-696,710-735`), adding zero extra `eval` calls (`0-ULP` identical to
+     (`dpo/trainer/mod.rs:651-677,691-716`), adding zero extra `eval` calls (`0-ULP` identical to
      `step_accum` / `step_accum_indexed`, discarding partial accumulation on error).
 
 ---
@@ -374,13 +379,13 @@ init adapter and its saved modules. Both modes include any edits already applied
 
    Step-zero anchor verification is gated on `start_step == 0`, `total_steps > 0`, and attached
    reference mode (`RefPolicyMode::AttachedInitAdapter`,
-   `crates/rustymetal/examples/dpo_train_support/mod.rs:600-613`), so fresh default base-cache
+   `crates/rustymetal/examples/dpo_train_support/mod.rs:595-607`), so fresh default base-cache
    (`RefPolicyMode::BaseDetached`, `crates/rustymetal/src/dpo/loss.rs:214-218`,
-   `examples/dpo_train_support/mod.rs:554-565`) runs and resumed (`start_step > 0`) runs are not
+   `examples/dpo_train_support/mod.rs:548-561`) runs and resumed (`start_step > 0`) runs are not
    subject to the step-zero anchor check. Within that gate:
 
    - On `--loss dpo`, the CLI additionally requires `--ref-from-init-adapter` with both dropout and
-     label smoothing set to zero (`mod.rs:610-612`), then evaluates the policy loss before the first
+     label smoothing set to zero (`mod.rs:604-606`), then evaluates the policy loss before the first
      optimizer update (and outside `KernelTraceGuard` so `--trace-kernels` is never polluted) on the
      first micro-batch with the corresponding cached reference rows. The loss must be finite and
      satisfy `abs(loss0 - f32::consts::LN_2) <= 5e-3`; a mismatch returns `Error::Internal` before
@@ -410,9 +415,10 @@ Tests (`crates/rustymetal/tests/train_suite/dpo.rs`, `crates/rustymetal/tests/tr
 `crates/rustymetal/src/dpo/trainer/prefixflow/tests.rs`,
 `crates/rustymetal/tests/train_suite/dpo_ref_cache_and_export_boundaries.rs`,
 `crates/rustymetal/tests/train_suite/dpo_telemetry_trace.rs`,
-`crates/rustymetal/tests/lora_resume/{yield_and_loop_guards,periodic,periodic_forks,train_plan,ema,ema_security,ema_toctou,ema_yield_cli}.rs`,
-`crates/rustymetal/tests/alloc_counters/{train_s3_selective_and_probe,dpo_prefixflow}.rs`, and
-`crates/rustymetal/tests/cli_suite/{refusals.rs,cli_matrix/{train_s2,train_s3,train_p2,train_p2_4a_ema,train_p2_4a_ema_mem}.rs}`) cover the 0-ULP round trip and CPU/GPU load,
+`crates/rustymetal/tests/lora_resume/{yield_and_loop_guards,periodic,periodic_forks,train_plan,ema,ema_security,ema_toctou,ema_yield_cli,riemannion,riemannion_probe}.rs`,
+`crates/rustymetal/tests/alloc_counters/{train_s3_selective_and_probe,dpo_prefixflow}.rs`,
+`crates/rustymetal/tests/train_suite/riemannion_exact_killer.rs`, and
+`crates/rustymetal/tests/cli_suite/{refusals.rs,cli_matrix/{train_s2,train_s3,train_p2,train_p2_4a_ema,train_p2_4a_ema_mem,train_p2_4b_optimizer}.rs}`) cover the 0-ULP round trip and CPU/GPU load,
 training parity, Exact APO-Down and token-weighted objectives, shifted-partition head scores, opt-in forward-only shared-prefix policy scoring (`DpoTrainer::step_batch_prefixflow_probe`; see
 [sequential DPO backward](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward)), auto ref-cache, SFT->DPO anchor guards, atomic DPO resume/yield/Tail-EMA/`preference_objective` binding, telemetry/kernel-trace
 0-ULP invariance, cache validation, and CLI create/hit/rewrite/corrupt cases.

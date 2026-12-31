@@ -10,7 +10,7 @@ detection for `rustymetal::lora::checkpoint`, `DpoTrainer::{save_checkpoint, fro
 `--init-adapter` / `--max-steps-this-run` / `--save-trainer-state` / `--ema-decay` /
 `--ema-start-step` / `--save-every` / `--keep-last-checkpoints` / `--yield-on-file`
 (`crates/rustymetal/src/lora/checkpoint/`, `src/lora/{ema,ema_cli}.rs`, `src/dpo/checkpoint.rs`,
-`src/lora/yield_ctl.rs`, `src/lora/telemetry/`, `src/optim.rs`, `examples/lora_train.rs`,
+`src/lora/yield_ctl.rs`, `src/lora/telemetry/`, `src/optim/`, `examples/lora_train.rs`,
 `examples/dpo_train.rs`).
 
 ## 1. Exact Continuation Invariant (0 ULP, No Tolerance Band)
@@ -73,10 +73,12 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
      `--save-merged` and `detach_from`. DoRA `norm = ||W + s B A||_2` is recomputed deterministically
      from bit-equal `a`, `b`.
 2. **`optimizer_state.safetensors` (sidecar, ignored by PEFT / C11 `rx_model_lora_load`):**
-   - `F32` tensors `m.<canon_name>` and `v.<canon_name>` in exact `LoraAdapter::params()` /
-     `LoraAdapter::param_names()` order, always using canonical 3-D `mlp.switch_mlp.*` keys even
-     when `--peft-experts` unstacked `adapter_model.safetensors`.
-   - Strict `__metadata__` (exact 5 keys; extras refused): `format = "rustymetal.lora-optim"`,
+   - `F32` tensors `m.<canon_name>` and `v.<canon_name>` (AdamW) or `m.<canon_name>` only
+     (Riemannion; see [Riemannion optimizer state](#riemannion-optimizer-state)) in exact
+     `LoraAdapter::params()` / `LoraAdapter::param_names()` order, always using canonical 3-D
+     `mlp.switch_mlp.*` keys even when `--peft-experts` unstacked `adapter_model.safetensors`.
+   - Strict `__metadata__` (exact 5 keys for AdamW; 6 keys including
+     `optimizer_kind = "riemannion"` for Riemannion; extras refused): `format = "rustymetal.lora-optim"`,
      `version = "1"`, `checkpoint_id` (deterministic SHA-256), `completed_steps`, `param_count`.
    - Loaded as owned `F32` `Array`s via `Array::from_slice` directly from an `O_NOFOLLOW`-opened
      descriptor (preserving `-0.0`, zero mmap views, zero 2x GPU allocation), refusing any
@@ -100,18 +102,23 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
      `checkpoint_id` verification.
    - `peft_type`, `peft_experts`, `seed` (explicitly restoring `adapter.config.seed`, which PEFT
      `adapter_config.json` omits), and `dropout_bits` (`f64::to_bits()`).
-   - Save checks `completed_steps == dropout_step == AdamW::steps()`. Save and load both
-     require `completed_steps <= lr_schedule.total_steps`. CLI `--resume` rejects equality.
+   - Save checks `completed_steps == dropout_step == opt.steps()` for the selected optimizer
+     (`AdamW` or `Riemannion`, `checkpoint/mod.rs:417-420`). Save and load both require
+     `completed_steps <= lr_schedule.total_steps`. Full-training CLI `--resume` rejects equality
+     (`completed_steps == lr_schedule.total_steps`, `checkpoint/mod.rs:266-279`), whereas
+     metadata-only `--preflight-only --resume` permits a completed schedule
+     (`train_probe/cli.rs:236-238`).
    - Dataset cursor & digest: `dataset_sha256` (over `(tokens, mask)`, `raw_mode`, `no_append_eos`,
      `pad_id`, and `ChatDelimiters`), `uses_external_data`, `dataset_len`, `batch`, `accum`,
      `next_example_idx == completed_steps * batch * accum`, `epoch == next_example_idx / dataset_len`,
      and `shuffle_state: null` (non-null refused fail-closed).
    - `lr_schedule`: `kind`, `max_lr_bits`, `min_lr_bits`, `warmup_steps`, `total_steps`. Resumed
      slices always evaluate `sched.lr_at(start_step + local)` against the fixed global `total_steps`.
-   - `optimizer_kind`: always emitted as `"adamw"` for AdamW trainer checkpoints. Legacy `version: 1`
-     manifests that omit `optimizer_kind` default to `"adamw"`; any unknown or non-string value
-     fails closed with `Error::Format`. Does not alter the legacy v1 `checkpoint_id` preimage for
-     `"adamw"`.
+   - `optimizer_kind`: emitted as `"adamw"` for AdamW checkpoints or `"riemannion"` for Riemannion
+     checkpoints (with `adamw: null` and a `"riemannion"` object; see
+     [Riemannion optimizer state](#riemannion-optimizer-state)). Legacy `version: 1` manifests that
+     omit `optimizer_kind` default to `"adamw"`; any unknown or non-string value fails closed with
+     `Error::Format`. Does not alter the legacy v1 `checkpoint_id` preimage for `"adamw"`.
    - `save_reason` (optional): `"periodic_step" | "cooperative_yield" | "completed" | "signal_exit"`.
      Validated fail-closed (`Error::Format`) when present as non-null, and explicitly excluded from
      `checkpoint_id` so identical mathematical states share the exact same `checkpoint_id` regardless
@@ -237,7 +244,8 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
   files must satisfy `!is_symlink() && is_file()` before and after `O_NOFOLLOW` open (FIFOs and
   symlinks fail immediately without blocking). JSON reads are hard-capped at `16,777,216` bytes
   (16 MiB); `optimizer_state.safetensors` headers are capped at `100 MiB` with exact file-length
-  verification `file_len == data_start + 2 * sum_k(numel(param_k) * 4)`.
+  verification `file_len == data_start + 2 * sum_k(numel(param_k) * 4)` for AdamW or
+  `file_len == data_start + sum_k(numel(param_k) * 4)` for Riemannion (`optim_io.rs:92-113`).
 - **Streaming staging:** Both safetensors files stream one tensor at a time through a `<= 8 MiB`
   `BufWriter` + incremental `Sha256` into `.rmx-ckpt-<tag8>-<rand16>-<pid>-<seq>.partial`
   (`create_new | O_NOFOLLOW`), guarded by RAII `StagedGuard` (`(dev, ino)` `still_ours()`).
@@ -277,64 +285,98 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     If an apply can have written weights and fails outside a snapshot, the session loses edit
     lineage. With a snapshot, the session records the earliest failed frame depth to recover
     when a weight or op rollback crosses that depth.
-- **Pre-load creation flags, `train_plan`, `preference_objective` & resume preflight (`lora_train.rs`, `dpo_train.rs`, `checkpoint/mod.rs`, `checkpoint/identity.rs`, `checkpoint/fs.rs`):**
+- **Pre-load creation flags, `train_plan`, `preference_objective` & resume preflight (`lora_train.rs`, `dpo_train.rs`, `checkpoint/mod.rs`, `checkpoint/riemannion_schema.rs`, `checkpoint/identity.rs`, `checkpoint/fs.rs`, `train_probe/optimizer_cli.rs`):**
   `CREATION_FLAGS` (20 flags, including `--experts` and `--expert-mask`) are refused pre-load
-  with `--resume` or `--init-adapter`. Pre-mapping CLI `--resume` peeks via
-  `TrainPlanCliConfig::peek_resume_state` -> `peek_trainer_state_for_resume` (`checkpoint/mod.rs:225-235`,
-  checking all 4 required files for full resume or `trainer_state.json` only for
-  `--preflight-only --resume`) **before** `Gguf::open*` / `LlamaModel::load` (zero training-cache
-  syscalls), validating CLI-vs-saved `train_plan` / `batch` / `accum` consistency and running
-  `verify_cli_checkpoint_id` (`checkpoint/identity.rs:115-128`) with both `ema` and
-  `preference_objective` in view: on a `checkpoint_id` mismatch, an orphaned `ema_state.safetensors`
-  sidecar (when `state.ema.is_none()`) or an invalid/mismatched EMA sidecar (or any
-  `state.ema.is_some()` on non-`dpo-train` commands) is reported as
-  `<cmd>: --resume: invalid EMA state in <dir>` before surfacing a `preference_objective` mismatch.
+  with `--resume` or `--init-adapter`. Adapter-source and telemetry path/step-window checks run
+  before optimizer selection so telemetry refusals precede checkpoint binding errors. Pre-mapping
+  CLI `--resume` uses two distinct bounded manifest peeks **before** `Gguf::open*` /
+  `LlamaModel::load` (zero training-cache syscalls):
+  - *Optimizer-selection peek* (`optimizer_cli::select`, `train_probe/optimizer_cli.rs:46-51`):
+    always calls `peek_trainer_state_for_cli(cmd, dir, allow_completed = true, metadata_only = true)`
+    (`checkpoint/riemannion_schema.rs:218-253`, re-exported at `checkpoint/mod.rs:251`),
+    including on full resume. When the selected optimizer is `Riemannion` (`optimizer_cli.rs:66-83`),
+    it then calls `inspect_riemannion_init` (`lora/riemannion_elig.rs:154-168`), which reads
+    bounded `adapter_config.json` and the `adapter_model.safetensors` header (`open_bounded_checkpoint_file`
+    + `parse_header_from_fd` on resume) before any weight mapping.
+  - *Train-plan peek* (`TrainPlanCliConfig::precheck_resume_state` -> `peek_resume_state`,
+    `train_probe/cli.rs:236-238,259`): calls
+    `peek_trainer_state_for_cli(cmd, dir, allow_completed = preflight_only, metadata_only = preflight_only)`:
+    full resume (`metadata_only = false`) enforces `completed_steps < total_steps` and all 4
+    required checkpoint files, whereas `--preflight-only` (`metadata_only = true`) allows
+    completed schedules and skips `check_required_files`. After the peek succeeds,
+    `precheck_resume_state` also runs `verify_ema_state_file` whenever `state.ema.is_some()`
+    (`train_probe/cli.rs:282-286`), then validates CLI-vs-saved `train_plan` / `batch` / `accum`
+    consistency.
+  - *Peek order:* Usually, the CLI runs the optimizer-selection peek first
+    (`examples/lora_train.rs:505-510`, `examples/dpo_train.rs:545-550`) and trainer support runs
+    the Stage-2 train-plan peek second (`examples/lora_train_support/mod.rs:132-146`,
+    `examples/dpo_train_support/mod.rs:157-174`). However, whenever a `--resume` run requests
+    auto-probing (`train_plan_cli.probe_enabled()`) or combines `--preflight-only` with explicit
+    `--checkpoint-layers`, both CLIs run an early `precheck_resume_state` **before** optimizer
+    selection (`examples/lora_train.rs:495-504`, `examples/dpo_train.rs:535-544`), which can
+    reject a checkpoint or classify a schedule conflict before `optimizer_cli::select` inspects
+    the adapter or compares an explicit `--optimizer`; if that early precheck succeeds, trainer
+    support runs the Stage-2 train-plan peek again afterward.
+  Both peeks validate bound optimizer-tag mismatches and call `verify_cli_checkpoint_id`
+  (`checkpoint/identity.rs:136-155`): on a general `checkpoint_id` mismatch, even a
+  `metadata_only = true` peek may inspect the EMA sidecar (checking for an orphaned
+  `ema_state.safetensors` when `state.ema.is_none()`, or running `verify_ema_state_file` when
+  `state.ema.is_some()`) to report `<cmd>: --resume: invalid EMA state in <dir>` first, and on
+  `dpo-train` may read the bounded `optimizer_state.safetensors` header via
+  `optim_io::header_matches_generation(dir, state)` (`checkpoint/optim_io.rs:25-34`), returning
+  `ERR_PREFERENCE_OBJECTIVE_MISMATCH` if it corroborates the saved `checkpoint_id` and
+  `optimizer_kind`, or surfacing the bare `checkpoint_id mismatch` error otherwise.
   `lora-train --resume` and `load_trainer_checkpoint` refuse any checkpoint containing
-  `preference_objective` (`ERR_LORA_PREFERENCE_RESUME`, `train_probe/cli.rs:196-198`,
-  `checkpoint/load.rs:136-138`). On `dpo-train --resume` (`DpoTrainer::from_checkpoint_with_objective`,
-  `src/dpo/checkpoint.rs:94-126` -> `load_with_objective`, `checkpoint/load.rs:45-138`), restore
-  follows a 4-stage precedence: (1) `check_objective(config, objective)`
-  (`src/dpo/checkpoint.rs:101,130-141`) returns `ERR_PREFERENCE_OBJECTIVE_MISMATCH` if the caller's
+  `preference_objective` (`ERR_LORA_PREFERENCE_RESUME`, `train_probe/optimizer_cli.rs:49-51`
+  before SFT model inspection, `train_probe/cli.rs:308-310`, and `checkpoint/load.rs:163-165`).
+  On `dpo-train --resume` (`DpoTrainer::from_checkpoint_with_objective`,
+  `src/dpo/checkpoint.rs:94-127` -> `load_with_objective` -> `load_trainer_checkpoint_inner`,
+  `checkpoint/load.rs:49-165`), restore follows a 4-stage precedence: (1) `check_objective(config, objective)`
+  (`src/dpo/checkpoint.rs:102,131-144`) returns `ERR_PREFERENCE_OBJECTIVE_MISMATCH` if the caller's
   `DpoConfig` disagrees with the expected `PreferenceObjective`; (2) manifest read, schema, and
-  `preference_objective` binding validation (`checkpoint/load.rs:54-61` ->
-  `peek_trainer_state_with_presence` -> `read_trainer_state`, `checkpoint/mod.rs:265-273`) runs
-  **before** the pinned generation checks — EMA schema errors map to
-  `<cmd>: --resume: invalid EMA state in <dir>` (`load.rs:55-61`), whereas a replacement manifest
-  carrying a changed objective with a **stale** `checkpoint_id` fails manifest binding
-  (`trainer_state.json: preference_objective binding: ...`), and `dpo-train` remaps those early
-  `invalid preference_objective` / `preference_objective binding` `Error::Format` errors via
-  `objective_state_error` (`examples/dpo_train_support/mod.rs:369-371`, `objective_args.rs:53-63`)
-  to `ERR_PREFERENCE_OBJECTIVE_MISMATCH` even when EMA is pinned (the bare
-  `trainer_state.json: checkpoint_id mismatch` prefix also matched by `objective_state_error` is
-  emitted by the CLI preflight identity path at `checkpoint/mod.rs:269-272` and
-  `checkpoint/identity.rs:103-127`, while the restore peek wraps its identity failure as
-  `preference_objective binding`); (3) pinned pre-mapping generation checks
-  (`checkpoint/load.rs:63-93`, pinned by `dpo-train` via `expected_checkpoint_id` and
-  `expected_ema` at `examples/dpo_train_support/mod.rs:367-371`) run before completion
-  (`load.rs:94`), explicit EMA flag checks (`load.rs:96-130`), and manifest objective equality
-  (`load.rs:132-135`), so a valid replacement manifest with a changed objective and a **recomputed**
-  `checkpoint_id` hits stage (3) first — reporting `<cmd>: --resume: invalid EMA state in <dir>`
-  when EMA is involved or `Error::Format` `checkpoint_id changed between precheck and restore`
-  otherwise (outside `objective_state_error`); (4) manifest objective equality (`load.rs:132-135`)
-  when reached (e.g., direct unpinned callers or same-generation drift) fails closed with
-  `ERR_PREFERENCE_OBJECTIVE_MISMATCH`.
+  bound optimizer-tag validation (`checkpoint/load.rs:68-75` -> `read_trainer_state_for_load` ->
+  `read_trainer_state`, `checkpoint/mod.rs:259-264,283-287`) runs **before** the pinned generation
+  checks — EMA schema errors map to `<cmd>: --resume: invalid EMA state in <dir>` (`load.rs:70-71`),
+  and `dpo-train` remaps `invalid preference_objective` / `checkpoint_id mismatch` `Error::Format`
+  errors via `objective_state_error` (`examples/dpo_train_support/mod.rs:384-386`,
+  `objective_args.rs:63-74`) to `ERR_PREFERENCE_OBJECTIVE_MISMATCH`; (3) NB-LoRA checks
+  (`load.rs:77-85`) and pinned pre-mapping generation checks (`checkpoint/load.rs:87-117`, pinned
+  by `dpo-train` via `expected_checkpoint_id` and `expected_ema` at
+  `examples/dpo_train_support/mod.rs:382-383`) run before `preference_objective` `checkpoint_id`
+  verification (`load.rs:118-120`), completion (`load.rs:121`), explicit EMA flag checks
+  (`load.rs:124-157`), and manifest objective equality (`load.rs:159-165`), so a valid replacement
+  manifest with a changed objective and a **recomputed** `checkpoint_id` hits stage (3) first —
+  reporting `<cmd>: --resume: invalid EMA state in <dir>` when EMA is involved or `Error::Format`
+  `checkpoint_id changed between precheck and restore` otherwise (outside `objective_state_error`);
+  (4) `preference_objective` `checkpoint_id` verification (`load.rs:118-120`) and manifest
+  objective equality (`load.rs:159-165`) when reached fail closed (`objective_state_error` /
+  `ERR_PREFERENCE_OBJECTIVE_MISMATCH`).
   Save validates that `meta.train_plan` (when `Some`) matches
   `model.(checkpoint_every, checkpoint_mask)` and `L == num_layers` before touching `--out`.
   Resume validates `L == num_layers`, architecture eligibility, deterministic mask ordering for
   explicit `--checkpoint-layers N`, DPO frozen `lm_head`, and `routed::check_training_mode`
   before mutating `model`, then installs `(checkpoint_every, checkpoint_mask)` atomically
-  alongside `adapter.install_into(model)`. For `--preflight-only --resume` in both trainers,
-  `peek_trainer_state_for_resume(..., metadata_only = true)` reads bounded `trainer_state.json` (allowing completed schedules)
-  without mapping weights, opening `dpo_ref_meta.json`, or requiring `optimizer_state.safetensors`
-  and feeds the saved schedule plus bounded model headers (`MAX_TRAIN_HEADER_LAYERS = 4096`) into
-  mask-aware Phase B memory accounting (failing closed with `Error::Unsupported` if activation
-  geometry is unavailable rather than billing zero bytes). `save_dpo_ref_meta_atomic` uses checked
-  atomic staging (`create_new | O_NOFOLLOW`, `(dev, ino)` verification, file + parent-dir
-  `sync_all()`), and `load_dpo_ref_meta` reads `dpo_ref_meta.json` under the `MAX_JSON_BYTES`
-  (`16 MiB`) cap.
+  alongside `adapter.install_into(model)`. For `--preflight-only --resume` in both trainers, the
+  metadata-only manifest peek (`peek_trainer_state_for_cli(..., allow_completed = true, metadata_only = true)`)
+  reads bounded `trainer_state.json` (allowing completed schedules) without mapping weights,
+  opening `dpo_ref_meta.json`, or requiring `optimizer_state.safetensors` on a valid manifest
+  (while still allowing the conditional EMA/optimizer-header classification reads in
+  `verify_cli_checkpoint_id` on a `checkpoint_id` mismatch); end-to-end preflight admission additionally verifies
+  `ema_state.safetensors` when `state.ema.is_some()` (`train_probe/cli.rs:282-286`) and, for
+  Riemannion, requires bounded `adapter_config.json` and the `adapter_model.safetensors` header
+  (`train_probe/optimizer_cli.rs:66-83`, `lora/riemannion_elig.rs:154-168`), before feeding the
+  saved schedule plus bounded model headers (`MAX_TRAIN_HEADER_LAYERS = 4096`) into mask-aware
+  Phase B memory accounting (failing closed with `Error::Unsupported` if activation geometry is
+  unavailable rather than billing zero bytes). `save_dpo_ref_meta_atomic` uses checked atomic
+  staging (`create_new | O_NOFOLLOW`, `(dev, ino)` verification, file + parent-dir `sync_all()`),
+  and `load_dpo_ref_meta` reads `dpo_ref_meta.json` under the `MAX_JSON_BYTES` (`16 MiB`) cap.
 - **`--init-adapter DIR` & PEFT-only output reuse:** `--init-adapter DIR` loads adapter weights
-  only via `LoraAdapter::load_into` with fresh `AdamW` (`t = 0`, `m = v = 0`, `dropout_step = 0`,
-  `next = 0`) and ignores trainer sidecars. When trainer-state saving is disabled on either
+  only via `LoraAdapter::load_into`, initializes the selected optimizer fresh
+  (`examples/lora_train_support/mod.rs:478-482`, `examples/dpo_train_support/mod.rs:429-432` —
+  fresh `AdamW` with `t = 0`, `m = v = 0` for `--optimizer adamw`, or fresh `Riemannion` with
+  `steps = 0` and zero tangent momentum `m = 0` at `optim/riemannion.rs:107-116` for
+  `--optimizer riemannion`, plus `dropout_step = 0`, `next = 0`), and ignores trainer sidecars.
+  When trainer-state saving is disabled on either
   `lora-train` or `dpo-train` (fresh or `--init-adapter`), PEFT-only output reuse unlinks stale
   trainer/EMA sidecars and ownership-verified `<out>/ema/` exports from `--out`, refusing symlinks
   and non-regular files while preserving unowned `<out>/ema/` directories verbatim.
@@ -475,8 +517,9 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     `run_end`) strictly after the yield checkpoint save and strictly before `exit 75`.
   - Pre-load `exit 2` validation rejects `--preflight-only` combinations, non-macOS/`--cpu`
     `--trace-kernels`, space-form values starting with `-`, trailing directory separators (`/` or
-    `/.`), out-of-window `--trace-kernels-steps` (via bounded `peek_trainer_state_metadata`
-    `<= 16 MiB` on `--resume`), identical/aliased diagnostic paths, and overlaps with reserved
+    `/.`), out-of-window `--trace-kernels-steps` (via bounded `peek_trainer_step_window`
+    `<= 16 MiB` on `--resume`, `checkpoint/mod.rs:253-257`, validated before optimizer selection so
+    telemetry refusals precede checkpoint binding errors), identical/aliased diagnostic paths, and overlaps with reserved
     training inputs/outputs/yield sentinels using bounded loader-compatible discovery (`64 MiB` HF
     index / GGUF header, `4096` dir entries, `256` periodic checkpoint dirs, `1024` split GGUF
     shards, plus canonical-step `periodic_parent_root` fallbacks), failing closed whenever any
@@ -485,7 +528,7 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
 
 ## 4. Test Obligations
 
-- `crates/rustymetal/tests/lora_resume/` (T1–T13):
+- `crates/rustymetal/tests/lora_resume/` (T1–T14):
   - T1: `1x6 == 3x2` (`DIR == --out`, GPU & CPU, `checkpoint_every in {0, 1}`) across LoRA, DoRA
     (`loraplus = 8`), IA³, `modules_to_save`, `rslora`, `--peft-experts`, and non-restarting cursor
     wrap (`len = 7, 3x3 = 9` across epoch boundary).
@@ -545,11 +588,12 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     preservation & collision refusal, pre-commit child/retirement pre-validation, two-generation
     resume pinning, PEFT-only output reuse cleanup, tamper/security refusal matrix, byte-identical
     EMA-off legacy round-trip, and atomic failed-step rollback.
-  - T12 (`sac.rs`, `sac_profile.rs`, `cli_matrix::train_p2_4c_sac_contract`): `0-ULP` Exact parity
+  - T12 (`sac.rs`, `sac_profile.rs`, `sac_split_gguf.rs`, `cli_matrix::train_p2_4c_sac_contract`): `0-ULP` Exact parity
     with `dropout > 0` across dense BF16/F32, biased, MLX-quantized, GGUF, LoRA/DoRA/IA³, `1×` base
     forward GEMM per traced side via `alloc::kernel_profile()` + trace reconciliation, post-step
     `live_bytes == m_static`, `SavedTrainPlan::Sac` fork-resume & tamper refusal before optimizer
-    load, DPO sequential & `AttachedRefGuard`/`DetachedRefGuard` ref isolation, and pre-mapping
+    load, split-GGUF detached-vs-loaded `TrainingMemorySpec` parity and wired-budget boundary checks,
+    DPO sequential & `AttachedRefGuard`/`DetachedRefGuard` ref isolation, and pre-mapping
     `exit 2` CLI contract.
   - T13 (`nb_lora/{mod,admission,oracle,parity,persistence}.rs`, `cli_matrix/nb_lora.rs`,
     `cli_matrix/nb_lora/projection_headers.rs`): NB-LoRA `0-ULP` parity pairs — live adapter vs
@@ -561,6 +605,16 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     Householder complement oracle & leakage bound, `nb_lora_state.safetensors` tamper/refusal
     matrix, pre-mapping header & in-place `--save-merged` / bank-output alias checks, and DPO
     NB-LoRA resume refusal.
+  - T14 (`riemannion.rs`, `riemannion_probe.rs`, `tests/train_suite/riemannion_exact_killer.rs`,
+    `cli_matrix/train_p2_4b_optimizer.rs`): under a fixed schedule, CPU and Metal optimizer
+    primitives (tangent projections, clipped gradients, momentum, Newton–Schulz cores, orthogonal
+    direction, factor updates, and transported momentum) against the same scalar oracle at `0 ULP`
+    (`tests/train_suite/riemannion_exact_killer.rs:217-297`), and same-device
+    uninterrupted-vs-resumed SFT/DPO at `0 ULP` on each backend
+    (`tests/lora_resume/riemannion.rs:116-118,158-190,231-248`), plus v1 `riemannion` manifest &
+    `optimizer_kind` tag-binding/codec checks, pre-mapping eligibility (incl. MiniCPM5 folded
+    query gates, telemetry and preference-resume precedence), Phase B / Mode-A auto-probe reserve
+    & cache-hit revalidation, and failed-step rollback.
 - `crates/rustymetal/tests/train_suite/checkpoint_and_optim_boundaries/preference_objective.rs` &
   `crates/rustymetal/tests/cli_suite/cli_matrix/train_p2.rs`: `preference_objective` v1 schema,
   `checkpoint_id` binding (including combined Tail-EMA + `preference_objective` single-record
@@ -651,9 +705,12 @@ then EMA, `preference_objective`, `nb_lora_basis_sha256`, and Riemannion.
 Absent optional records contribute zero bytes.
 
 Legacy manifests with no optimizer tag still resolve to AdamW. Both
-AdamW encodings retain their existing checkpoint ID framing. A known
-tag that disagrees with a payload bound by the saved ID reports a
-checkpoint ID mismatch. Unknown tags, a dual payload, a missing payload,
-and malformed optimizer objects report schema errors. Checkpoint binding
-precedes CLI optimizer mismatch, optimizer sidecar loading, and adapter
-installation.
+AdamW encodings retain their existing checkpoint ID framing. Direct
+`TrainerState::from_json` (`checkpoint/schema/codec.rs:158-162`) rejects any
+`optimizer_kind` / payload mismatch as a schema error, whereas checkpoint
+readers (`peek_trainer_state_for_cli` and `read_trainer_state`) classify a
+known tag that disagrees with a payload bound by the saved ID as a
+`checkpoint_id` mismatch before opening sidecars. Unknown tags, a dual payload,
+a missing payload, and malformed optimizer objects report schema errors.
+Checkpoint binding precedes CLI optimizer mismatch, optimizer sidecar loading,
+and adapter installation.

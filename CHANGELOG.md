@@ -7,6 +7,39 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Exact Riemannion optimizer (`--optimizer adamw|riemannion`) for dense 2D F32 LoRA across
+  `rustymetal lora-train` and `rustymetal dpo-train`
+  (`crates/rustymetal/src/optim/{mod,adamw,riemannion,riemannion_ops,trainer}.rs`,
+  `crates/rustymetal/src/lora/{riemannion_elig,train,io,config/module,telemetry/mod}.rs`,
+  `crates/rustymetal/src/lora/checkpoint/{riemannion_schema,schema/codec,identity,load,mod,fs,optim_io,nb_state}.rs`,
+  `crates/rustymetal/src/lora/merge/{memory_estimate,riemannion_memory,inspect}.rs`,
+  `crates/rustymetal/src/lora/train_probe/{optimizer_cli,cli,detached,mod,profile,profile_key,selection}.rs`,
+  `crates/rustymetal/src/dpo/{checkpoint,trainer/{mod,update,ema}}.rs`,
+  `crates/rustymetal/src/gguf/{open_plan,minicpm5}.rs`,
+  `crates/rustymetal/examples/{lora_train,dpo_train}.rs`,
+  `crates/rustymetal/examples/{lora_train_support,dpo_train_support}/*`):
+  - Splits `src/optim.rs` into `src/optim/` (`OptimizerKind`, `TrainerOptimizer`, `Riemannion`,
+    `RiemannionConfig`, math version 1) implementing Exact F32 two-pass unpivoted MGS QR,
+    ordered triangular solves, optional global tangent clipping, single transported tangent state
+    (`beta = 0x3f666666`), 5-step Newton–Schulz orthogonalization, single-decay retraction with
+    raw-bit carry on zero step/direction, and atomic candidate validation/rollback (`0-ULP` CPU ==
+    GPU and fork-resume across SFT and DPO).
+  - Adds pre-mapping eligibility & PEFT geometry checks (`riemannion_elig.rs`, `optimizer_cli.rs`,
+    `GgufHeaderPlan::read_resident_training`, MiniCPM5 folded query-gate parity, telemetry and
+    SFT preference-resume refusal precedence), refusing IA³, DoRA, packed experts, `modules_to_save`,
+    `--null-basis`, non-unit `--loraplus-lr-ratio`, `--max-lora-frob`, and non-resident/looped bases.
+  - Binds `optimizer_kind = "riemannion"` + `adamw: null` + `"riemannion"` object into the v1
+    `checkpoint_id` (preserving legacy AdamW framing, strict `TrainerState::from_json` tag checks,
+    and single-buffer `m.<canon_name>` `optimizer_state.safetensors` with 6th metadata key), and
+    adds `RiemannionMemory` (`8*n` logical persistent + staged QR/NS workspace + allocator page
+    tails) to Phase B (`estimate_memory_for_schedule_with_optimizer`), detached `--preflight-only`
+    (`run_detached_riemannion_preflight`), and Mode-A auto-probe (`nonresident_update_reserve` on
+    fresh calibration and cache hits, keyed via `TrainProfileKeyInputs::riemannion`).
+    [Riemannion contract](docs/FP_CONTRACT_RIEMANNION.md) ·
+    [LoRA resume contract](docs/FP_CONTRACT_LORA_RESUME.md#riemannion-optimizer-state) ·
+    [Mutation testing](docs/MUTATION.md#exact-riemannion) ·
+    [CLI reference](docs/CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags) ·
+    [Training guide](docs/lora.md)
 - NB-LoRA residual-input null-basis reparameterization, exact `nb_lora_state.safetensors` resume,
   pre-mapping admission & export guards, and op-level SAC integration
   (`crates/reference/src/procrustes{,/householder}.rs`,
@@ -695,6 +728,13 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Fixed
 
+- Detached GGUF SAC `--preflight-only` root-width parity (`crates/rustymetal/src/lora/train_probe/{headers,sac_roots}.rs`,
+  `crates/rustymetal/tests/lora_resume/sac_split_gguf.rs`): `parse_gguf_train_topology` now reads
+  the merged split GGUF tensor directory (`read_split_tensor_header`) for SAC disqualification
+  checks and embedding activation dtype (`gguf_activation_dtype_bytes`), and
+  `resolve_gguf_sac_root_widths` bills uniform `act_dt` across layers to match default GGUF loading
+  (`gguf/model.rs:297,432`) instead of overbilling on-disk F32 projection dtypes across split shards.
+  [Grad checkpoint contract](docs/FP_CONTRACT_GRAD_CHECKPOINT.md#16-op-level-selective-activation-checkpointing---sac--llamamodelsac_enabled)
 - `rustymetal serve --paged-kv` now returns HTTP `503` (instead of `500`) when paged KV pool
   exhaustion surfaces from `BlockAllocator::alloc`, `PagedKvPool::begin_append`, or
   `PagedKvPool::begin_batch_append` (`crates/rustymetal/src/kvcache/{pool,pool/batch,pool_alloc}.rs`,
