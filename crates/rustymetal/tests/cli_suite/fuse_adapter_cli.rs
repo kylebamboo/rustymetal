@@ -421,7 +421,7 @@ fn preload_hygiene_encoder_and_quant() {
         precheck_fuse_base_path(&enc_dir).unwrap_err(),
         Error::InvalidArgument("--fuse-adapter does not apply to a bidirectional encoder model".into())
     );
-    let (c, o, e) = run_code(&["serve", "--fuse-adapter", valid_ad.to_str().unwrap(), enc_dir.to_str().unwrap()]);
+    let (c, o, e) = run_code(&["serve", "--port", "0", "--fuse-adapter", valid_ad.to_str().unwrap(), enc_dir.to_str().unwrap()]);
     assert_eq!(c, Some(2), "encoder must exit 2: {e}");
     assert!(o.is_empty());
     assert!(e.contains("--fuse-adapter does not apply to a bidirectional encoder model"), "{e}");
@@ -438,7 +438,7 @@ fn preload_hygiene_encoder_and_quant() {
         precheck_fuse_base_path(&qhf),
         Err(Error::Unsupported(m)) if m.starts_with("LoRA merge_into requires a non-quantised dense (bf16/f16/f32) base model (")
     ));
-    let (c, o, e) = run_code(&["serve", "--fuse-adapter", valid_ad.to_str().unwrap(), qhf.to_str().unwrap()]);
+    let (c, o, e) = run_code(&["serve", "--port", "0", "--fuse-adapter", valid_ad.to_str().unwrap(), qhf.to_str().unwrap()]);
     assert_eq!(c, Some(2), "quant HF must exit 2: {e}");
     assert!(o.is_empty());
     assert!(e.contains("LoRA merge_into requires a non-quantised dense (bf16/f16/f32) base model ("), "{e}");
@@ -451,7 +451,7 @@ fn preload_hygiene_encoder_and_quant() {
     // 8. Quantized GGUF refused header-only; dense F16 GGUF allowed.
     let qgguf = tmp.join("quant.gguf");
     write_quant_gguf(&qgguf);
-    let (c, o, e) = run_code(&["serve", "--fuse-adapter", valid_ad.to_str().unwrap(), qgguf.to_str().unwrap()]);
+    let (c, o, e) = run_code(&["serve", "--port", "0", "--fuse-adapter", valid_ad.to_str().unwrap(), qgguf.to_str().unwrap()]);
     assert_eq!(c, Some(2), "quant GGUF must exit 2: {e}");
     assert!(o.is_empty());
     assert!(e.contains("LoRA merge_into requires a non-quantised dense (bf16/f16/f32) base model ("), "{e}");

@@ -733,7 +733,7 @@ fn audio_mmproj_image_tokens_paged_kv_and_daemon_matrix() {
     )).unwrap();
     let need_vis = "--image-min-tokens / --image-max-tokens need a vision --mmproj";
     for args in [
-        &["serve", "--cpu", "--mmproj", a_s, "--image-max-tokens", "64", m_s][..],
+        &["serve", "--port", "0", "--cpu", "--mmproj", a_s, "--image-max-tokens", "64", m_s][..],
         &["serve", "--models-config", mc.to_str().unwrap()][..],
         &["generate", "--cpu", "--mmproj", a_s, "--image-min-tokens", "8", m_s, "hi"][..],
         &["embed", "--cpu", "--mmproj", a_s, "--image-max-tokens", "64", m_s, "--text", "hi"][..],

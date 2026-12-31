@@ -16,8 +16,8 @@ fn cli_matrix_serve_paged_kv_interactions() {
         &["--paged-kv", "--attn", "flash", "/tmp/nonexistent.gguf"][..],
         &["--paged-kv", "--exact", "--attn", "flash", "/tmp/nonexistent.gguf"][..],
         &["--paged-kv", "--cpu", "--attn", "flash", "/tmp/nonexistent.gguf"][..],
-        &["--paged-kv", "-m", "a=/tmp/a.gguf", "-m", "b=/tmp/b.gguf"][..],
-        &["--paged-kv", "--attn", "flash", "-m", "a=/tmp/a.gguf", "-m", "b=/tmp/b.gguf"][..],
+        &["--port", "0", "--paged-kv", "-m", "a=/tmp/a.gguf", "-m", "b=/tmp/b.gguf"][..],
+        &["--port", "0", "--paged-kv", "--attn", "flash", "-m", "a=/tmp/a.gguf", "-m", "b=/tmp/b.gguf"][..],
         &["--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-sparse-top-k", "32", "/tmp/nonexistent.gguf"][..],
         &["--paged-kv", "--fast", "--kv-quant", "tq-k4v2", "/tmp/nonexistent.gguf"][..],
         &["--paged-kv", "--fast", "--kv-quant", "tq-k3v2", "/tmp/nonexistent.gguf"][..],
@@ -596,7 +596,7 @@ fn cli_serve_muse_paged_kv_refusals_auto_and_budget() {
     }
 
     // `--kv-quant auto` resolves to dense on Muse-Glimmer (passes pre-load CLI validation -> exit 1 at load).
-    let (code, _, stderr) = run_code(&["serve", "--paged-kv", "--kv-quant", "auto", p_ok.as_str()]);
+    let (code, _, stderr) = run_code(&["serve", "--port", "0", "--paged-kv", "--kv-quant", "auto", p_ok.as_str()]);
     assert_eq!(code, Some(1), "--kv-quant auto should pass CLI validation and fail at weight load: {stderr}");
     assert!(!stderr.contains("supports dense unquantised global KV only"), "{stderr}");
 

@@ -518,8 +518,8 @@ fn muse_paged_startup_refuses_before_weights_cli_and_router_config() {
     // Auto attention on `head_dim = 576` stays eligible for Exact fallback (passes CLI validation -> exit 1 at load),
     // and `--f32-residual` makes `--kv-dtype f32` valid on BF16 embedding.
     for args in [
-        vec!["serve", "--paged-kv", "--attn", "auto", wide_hdr.as_str()],
-        vec!["serve", "--paged-kv", "--kv-dtype", "f32", "--f32-residual", ok_hdr.as_str()],
+        vec!["serve", "--port", "0", "--paged-kv", "--attn", "auto", wide_hdr.as_str()],
+        vec!["serve", "--port", "0", "--paged-kv", "--kv-dtype", "f32", "--f32-residual", ok_hdr.as_str()],
     ] {
         let (code, stderr) = run(&args);
         assert_eq!(code, Some(1), "{args:?}: should pass pre-load CLI validation and fail at weight load, stderr={stderr}");
