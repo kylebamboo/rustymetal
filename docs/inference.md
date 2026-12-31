@@ -62,7 +62,8 @@ it in the generate arguments. See the [generate CLI reference](CLI_REFERENCE.md#
 | `--wsp-patch PATH` | apply a WSP `edits.json` v2/v3, `session.json` v1 or `edit.safetensors` overlay in memory at load, before LoRA, on a supported safetensors base. |
 | `--allow-routed-experts` | opt in to routed-expert operations in JSON replay. Requires `--wsp-patch`. See [WSP replay](CLI_WSP.md#routed-expert-edits-and-replay). |
 | `--adapter DIR`, `--lora DIR` | apply a LoRA adapter saved in PEFT's layout (see [lora.md](lora.md)) |
-| `--fuse-adapter DIR` | load a LoRA adapter and merge it into the dense float weights at load (`load_into` then `merge_attached`, each weight keeps its dtype; refuses quantised bases; not with `--adapter` or `--mtp K > 0`) |
+| `--fuse-adapter DIR` | load a LoRA adapter and merge it into the dense float weights at load (`load_into` then `merge_attached`, each weight keeps its dtype; refuses quantised bases; not with `--adapter`, `--offload-embed`, or `--mtp K > 0`) |
+| `--offload-embed` | gather untied GGUF `token_embd.weight` rows on the host (requires a GGUF decoder with separate `output.weight`; refuses `--cpu`, `--no-mmap`, `--offload none`, and `--fuse-adapter`) |
 | `--mtp-model PATH` | attach an external NemoChonk MTP sidecar GGUF (REAP-safe; defaults `K = 3`; mutually exclusive with inline MTP, `--no-mtp`/`--mtp 0`, `--adapter`/`--fuse-adapter`, `--draft-model`, `--draft-head`, and encoders) |
 | `--mtp-min-accept P` | acceptance threshold in `[0, 1]` (default `0.12`) for sidecar (`--draft-head`), inline MTP (`--mtp K > 0`), or external `--mtp-model` generation |
 | `--attn flash` | select flash attention explicitly. Fast generation can also select it from a [matching checkpoint or tune profile](SERVE_TUNING.md#tier-t1-tune-profile). |
@@ -117,12 +118,10 @@ DeepSeek-family heads:
   suffix of that module's first top-k rows when it has at least as many rows as the new query
   span. A shorter saved result triggers fresh selection. Verified state population runs the
   module's own indexer.
-- `generate` loads inline MTP blocks only with `--mtp K > 0`, which conflicts with
+- `generate` loads inline MTP blocks only with `--mtp K > 0` (or a cached profile `spec_k > 0` when unspecified), which conflicts with
   `--adapter`, `--fuse-adapter`, `--draft-model`, and `--draft-head`. Serving skips inline
-  heads with `--mtp 0`, `--draft-model`, `--draft-head`, or
-  [`--fuse-adapter`](SERVE_REFERENCE.md#overview--flags). The loader uses
-  `GgufLoadOptions::skip_mtp` for Qwen4's `blk.<n>.nextn.*` head and the DeepSeek-family
-  `nextn` modules. Loaded blocks count towards `LlamaModel::weight_bytes`.
+  heads with `--no-mtp`, `--mtp 0`, `--draft-model`, `--draft-head`,
+  [`--fuse-adapter`](SERVE_REFERENCE.md#overview--flags), cached `spec_k: 0`, or Rung 2–3 auto-offload. When bundled MTP is disabled before open (`GgufLoadOptions::skip_mtp`), `GgufHeaderPlan::open` fences its tensor ranges (`mtp.*`, `nextn.*`, `blk.{physical_layers..block_count}.*`) out of Metal weight windows (`OpenBarrier::skip`) and `--prefetch`. Loaded blocks count towards `LlamaModel::weight_bytes`.
 - `generate` decodes without MTP when the cache already holds context, with `--kv-window`, or with
   dynamic-NTK RoPE (the MTP state could not follow the cache).
 
@@ -138,7 +137,7 @@ caps. Serving also accepts `--pruned-draft-head` to narrow eligible greedy draft
 See the [serving reference](SERVE_REFERENCE.md#speculative-decoding) for the flags and the
 [MTP serving contract](FP_CONTRACT_SAMPLING_EXT.md#4-mtp-depth-and-draft-head-in-serve) for the policy.
 
-`serve --mtp-p-min P` (default `0.0`, off; per-model `mtp_draft_p_min`) stops an MTP draft
+`serve --mtp-p-min P` (default `0.0`, off; per-model `mtp_draft_p_min`; refused with `--no-mtp` / `--mtp 0` / `mtp_draft_k: 0`) stops an MTP draft
 before appending a logit-backed draft token whose top-1 probability is below `P`. The probability
 is read from the raw pre-mask draft logit row (the subset row if pruning is active),
 `exp(max(x) - logsumexp(x))` (`mtp::draft_top_prob`, the

@@ -37,9 +37,10 @@ runs.
     `… are not supported on looped Nanbeige models (one weight set serves several logical layers)`.
   - Then `--f32-residual`: `full fine-tuning is not supported on --f32-residual models (inference-only)`.
   - Then `check_dense_model`: `full fine-tuning does not support Qwen4, Llama 4, Inkling 2, Muse-Glimmer, or Gemma 4 GGUF models`
-    (the check is `qwen4` / `llama4` / `inkling2` / `muse` / `gemma4` present), plus quantised, GGUF,
-    non-float, and MoE weights as above. `check_adapters_supported` does not refuse Kimi-Linear, GLM-5,
-    DeepSeek2, or gpt-oss.
+    (the check is `qwen4` / `llama4` / `inkling2` / `muse` / `gemma4` present), host-offloaded
+    `embed_tokens` (`full fine-tuning requires a resident dense float embed_tokens weight (disable --offload-embed)`),
+    plus quantised, GGUF, non-float, and MoE weights as above. `check_adapters_supported` does not
+    refuse Kimi-Linear, GLM-5, DeepSeek2, or gpt-oss.
   - Flash attention (`model.attn_impl != AttnImpl::Exact`) or a non-exact `ExecMode` / `MatmulImpl`
     (`Error::Unsupported`).
   - Training runs whose upfront estimated peak memory exceeds the budget (`Error::Unsupported`).

@@ -1,9 +1,9 @@
 # Floating-Point Contract — SSD Offloading (`ple_store`, `offload`, `moe_store`)
 
 This area file pins the numerical and determinism guarantees for Apple Silicon NVMe SSD weight and
-lookup-table offloading (`--offload`, `--mem-budget` / `--mem-budget-mib`, `--moe-cache-mib`, `--pin-moe-layers`,
+lookup-table offloading (`--offload`, `--offload-embed`, `--mem-budget` / `--mem-budget-mib`, `--moe-cache-mib`, `--pin-moe-layers`,
 `--ple`/`--shard`/`--engram`, `crates/rustymetal/src/ple_store/`, `crates/rustymetal/src/offload/`,
-and `crates/rustymetal/src/moe_store/`). It is linked from [FP_CONTRACT.md](FP_CONTRACT.md).
+`crates/rustymetal/src/moe_store/`, and `crates/rustymetal/src/gguf/{host_embed,open_plan,embedding}.rs`). It is linked from [FP_CONTRACT.md](FP_CONTRACT.md).
 
 ## 1. Scope & Execution Tier
 
@@ -28,20 +28,40 @@ cache, which detects apply-and-restore cycles between the samples (§12.1).
 
 ### Host token embedding and bundled MTP
 
-An untied GGUF can place `token_embd.weight` in host memory while keeping its separate output
-projection resident. In Exact mode this gather matches the resident embedding bit for bit on CPU
-and Metal. Raw F32, F16 and BF16 copies preserve the stored bits, including NaN payloads, signed
-zero, infinity and signed subnormals. With F32 residuals, F16/BF16 rows widen exactly, preserving
-zero and subnormal signs and producing the canonical F32 NaN as specified by the
-[dtype contract](FP_CONTRACT.md). Quantized rows use the [GGUF decoder](fp-contract/quant.md).
-For NVFP4 the decoder rounds the product of the UE4M3 block scale and the selected source row's
+An untied GGUF can place `token_embd.weight` in host memory (`HostEmbedTable`, `gguf/host_embed.rs`,
+carved out of Metal weight windows via `OpenBarrier::host_table`) while keeping its separate
+`output.weight` projection resident (same 2-D shape, distinct `(shard, offset)`, non-empty
+`output.weight`, supported decoder architecture, and `Dense(F32|F16|BF16)` or any of the 26
+`GgufFormat` variants). Under GPU `OffloadMode::Auto`, the GGUF placement path checks
+`should_auto_offload_embed` (`resident + reserve > cap`, `moe_store/gguf_load.rs:408-425`), sets
+`GgufPlacement::offload_embed = true`, and subtracts `embed_bytes` from `fixed` before MoE planning
+(passing `untied_embed_bytes = 0` to the generic footprint planner at `moe_store/gguf_load.rs:131-135`),
+keeping `OffloadRung::AllResident` and `0` offloaded MoE layers when the reduced working set fits
+before streaming MoE experts; the separate generic footprint planner (`offload/plan.rs:250-254`)
+represents this as `OffloadPlan::HostEmbedTable`. In Exact mode this gather matches the resident
+embedding bit for bit on CPU and Metal. Raw F32, F16 and BF16 copies preserve the stored bits,
+including NaN payloads, signed zero, infinity and signed subnormals. With F32 residuals, F16/BF16
+rows widen exactly, preserving zero and subnormal signs and producing the canonical F32 NaN as
+specified by the [dtype contract](FP_CONTRACT.md). Quantized rows use the
+[GGUF decoder](fp-contract/quant.md). For NVFP4, `.scale` must contain positive, finite `F32`
+values (`gguf/embedding.rs:43-45`, `gguf/scale.rs:29-46`) with length `1` (scalar) or `rows`
+(per-row), and the decoder rounds the product of the UE4M3 block scale and the selected source row's
 F32 scale before multiplying by the decoded E2M1 value. Token order, repeated ids and output dtype
-are independent of gather size and worker count. An empty gather has shape `[0, cols]`. An
-out-of-vocabulary id is an invalid argument.
+are independent of gather size and
+worker count (`tokens.len() < 16` single-threaded; `>= 16` up to `min(available_parallelism, 16)`
+workers). An empty gather has shape `[0, cols]`. An out-of-vocabulary id (`token >= rows`) or an
+output element count exceeding `u32::MAX` returns `Error::InvalidArgument`.
 
-When bundled MTP is disabled before open, its tensor ranges are excluded from device weight
-windows and prefetch. The decoder trunk uses the same weights and arithmetic as a resident load
-with the bundled head disabled.
+When bundled MTP is disabled before open (`GgufLoadOptions::skip_mtp = true`), its tensor ranges
+(`mtp.*`, `nextn.*`, and `blk.{physical_layers..block_count}.*`) are excluded from device weight
+windows (`OpenBarrier::skip`) and `--prefetch`. Each shard's cross-platform `FileStamp` is verified
+before and after header validation (`GgufHeaderPlan::read`) and again when opening weight windows
+(`GgufHeaderPlan::open`). The decoder trunk uses the same weights and arithmetic as a resident load
+with the bundled head disabled. Host-offloaded token embeddings are refused fail-closed by full
+fine-tuning ([FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md)), LoRA dense merge
+([FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md)), LoRA in-memory base-model identity
+([FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md)), and WSP editing
+([FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §8).
 
 ## 2. Parity Lemmas
 
@@ -133,8 +153,14 @@ integer MiB directly.
   - `--ple: expected a path, got ""` (same for `--shard`, `--engram`)
   - `--no-mmap cannot be combined with --offload {mode}` (`engram|moe|layer`)
   - `--cpu cannot be combined with --offload {mode}` (`engram|moe|layer`)
+  - `--offload-embed cannot be combined with --cpu` / `--no-mmap` / `--offload none` / `--fuse-adapter`
   - `--mem-budget / --mem-budget-mib cannot be combined with --memory-budget; --memory-budget is the multi-model router budget (bytes)`
+- Pre-load / header-time `--offload-embed` refusals (exit 2; `gguf/open_plan.rs:180-182,243-264`, `examples/serve/args.rs:292-304`, `examples/generate/startup.rs:77-94`):
+  - `--offload-embed requires a GGUF decoder model`
+  - `--offload-embed requires untied GGUF embeddings (separate output.weight)`
+  - `--offload-embed is unavailable for this model or embedding type`
 - Runtime errors (exit 1):
+  - `{path}: GGUF changed during header validation` / `{path}: GGUF changed after header validation`
   - `offload: external shard {path}: truncated read at offset {off} (expected {n} bytes)`
   - `offload: ple prefetch worker panicked`
   - `offload: prefetch batch already in flight (batch_id={id})`
@@ -253,20 +279,42 @@ whole-layer tuple fragmentation. Fused `ffn_gate_up_exps` uses 2-arena `FusedGat
     exclusivity and `ShortPread` detection), awaits `mixer_ticket.wait()?`, and consumes the
     `PreparedDecodeSpan` through `NemoChonkMoe::finish_routed` -> `dispatch_arch::eval_prepared_span`
     at `0-ULP` Exact parity with resident NemoChonk ([FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md) §8).
-- **Shared metadata-only MoE offload planner (`moe_store/{layout,partition,gguf_scan,gguf_load}.rs`, `gguf/model.rs`, `serve/{admission,loader/admission}.rs`):**
+- **Shared metadata-only MoE offload planner (`gguf/open_plan.rs`, `moe_store/{layout,partition,gguf_scan,gguf_load}.rs`, `gguf/model.rs`, `serve/{admission,loader/admission}.rs`):**
   `plan_gguf_moe_offload_meta` operates on pure `MoeLayerMetaDesc` descriptors via `partition_meta_layers[_forced]`,
-  and `Gguf::load_model_with_offload_and_kv_reserve` accepts explicit `kv_reserve_bytes` and `budget_override_bytes`.
+  and `GgufHeaderPlan::placement_with_mtp_for_facts` / `Gguf::open_planned` / `Gguf::load_planned_model`
+  bind the planned placement (`offload_embed`, `skip_mtp`, `kv_reserve_bytes`, `budget_override_bytes`,
+  and `PlannedMoeOffload`) directly from pre-open header admission into weight mapping and loading.
   When `budget_override_bytes` is `Some(cap)`, `cap` drives both `PreflightMemoryLimits`
   (`metal_working_set_budget_bytes = cap`, `safety_margin_bytes = 0`) and the post-backbone `remaining` budget
-  (`moe_store/gguf_load.rs:85-169`). On the planned load path (`precheck_llama4_paged`, and router
-  `estimate_model_bytes_for_router_budget` without `estimated_bytes_override`), admission and GGUF offload
-  allocation share the same KV reservation and cap override, selecting the identical rung, resident layer set,
-  pool sizes, and OptA/OptB prefill staging mode whenever their remaining planner inputs — including
-  `fixed_backbone_bytes` — match (header admission subtracts the MTP region at `serve/admission.rs:274-282`,
-  whereas load-time paged Llama 4 can retain a trailing `blk.<num_layers>.*` backbone contribution when MTP
-  metadata is present and `skip_mtp` is `false`, `serve/loader.rs:296-312`).
-- **Auto-MTP gating:** When `offloaded_moe_layers > 0` (Rung 2/3), default auto-MTP `draft_num_predict = 0`
-  (respecting explicit `--mtp K` CLI override); Rungs 0–1 retain model default MTP depth.
+  (`moe_store/gguf_load.rs:90-256`). Callers that pass an admitted `GgufPlacement` directly into
+  `Gguf::open_planned` and `Gguf::load_planned_model` (standalone `serve` at `examples/serve/args.rs:340,361-368`,
+  and router `prepare_model_admission_with_header` / `for_budget` without `estimated_bytes_override` at
+  `serve/loader.rs:443-454`, `gguf/open_plan.rs:499-510`) reuse that exact admitted rung, resident layer
+  set, pool sizes, and OptA/OptB prefill staging mode at load. In the router, the optional admission
+  cap is the minimum over available limits of `mem_budget` and `shared_limit.saturating_sub(used)`
+  (where `shared_limit` is the minimum of available `router_budget` and `host_usable`), and GGUF
+  placement receives the lower override `cap.saturating_sub(ancillary_weight_bytes)` after deducting
+  external draft, sidecar, external MTP model, and vision projector weights, alongside the admitted
+  KV reservation (including NemoChonk's `kv_bytes_skip_mtp` runtime reserve when retrying with
+  bundled MTP disabled; `serve/loader/admission.rs:189-199,219-226,251-259,312-323,358-369`). For
+  standalone paged Llama 4, `precheck_llama4_paged` plans separately with the full embedding in the
+  inventory spine (`serve/admission.rs:299-339`) and forwards `PagedLoadReserve { kv_bytes, budget_bytes }`
+  to `prepare_single_gguf` (`serve/admission.rs:437-460`, `examples/serve/args.rs:335-340`), where later
+  GGUF placement can subtract the embedding for explicit or automatic host offload
+  (`moe_store/gguf_load.rs:408-425`); its precheck and load-time placement match only when all planner
+  inputs match, including the effective backbone.
+- **Auto-MTP gating:** When MTP depth is unspecified (`default_mtp == true`) and an available,
+  still-enabled bundled MTP head is present (`!load.skip_mtp && has_bundled_mtp()`, `gguf/open_plan.rs:589-606`),
+  forced `OffloadMode::Moe | Layer` latches `skip_mtp = true` before opening weight windows, and
+  `OffloadMode::Auto` retries placement with `skip_mtp = true` (and `kv_bytes_skip_mtp` when present)
+  whenever initial placement lands on Rung 2/3 (`HybridMoePool` / `SequentialLayerDoubleBuffer`) or hits
+  a partition/double-buffer budget failure. On any successful retry, `OffloadMode::Auto` returns that
+  disabled placement and the `skip_mtp = true` fence persists (excluding bundled MTP tensor ranges from
+  Metal weight windows and prefetch) even if the reduced footprint then fits Rung 0 or Rung 1
+  (`gguf/open_plan.rs:589-606`, `offload/plan.rs:220-248`, `examples/serve/args.rs:335-345`). Model
+  default MTP depth is retained only when initial placement admits Rung 0 or Rung 1 with bundled MTP
+  otherwise enabled. Explicit `--mtp K` overrides bypass the SSD latch (`default_mtp == false`), subject
+  to pre-open workflow checks that disable inline MTP (`serve/profile.rs:93-107`).
 - **Training & WSP guards:** Reverse-mode autodiff (`vjp`/`value_and_grad`) refuses Rung 2–3 MoE offload
   fail-closed. For the same checkpoint, tokens, and probe selection, supported WSP probes use
   the Exact schedule and match Rung 0 bit-for-bit (0 ULP) on each supported rung through Rung 3.

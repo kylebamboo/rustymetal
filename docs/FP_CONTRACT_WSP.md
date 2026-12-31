@@ -425,7 +425,7 @@ Locked by `crates/rustymetal/tests/wsp_session_and_probes/probes/` and `crates/r
 fire. After the architecture checks it requires a float WSP target, offloaded MoE,
 or a Gemma 4 PLE table. Individual operations also validate their target storage.
 
-- `Error::Unsupported` if `model.adapter` is set (LoRA/IA³), `model.steer` is set (`ResidualSteer`),
+- `Error::Unsupported` if `model.embed.is_host_offloaded()` (`"WSP weight editing is not supported with host-offloaded token embeddings"`), `model.adapter` is set (LoRA/IA³), `model.steer` is set (`ResidualSteer`),
   or `model.is_f32_residual()` (`--f32-residual`).
 - `Error::Unsupported` naming the architecture for GLM-5 with `config.loop_cfg.is_some()`
   (`GLM-5 looped`), `nanbeige` (Nanbeige),

@@ -101,7 +101,7 @@ invalidates the matching entry, including its T1 thresholds.
 
 | Field | Accepted values | Startup rules |
 |---|---|---|
-| `spec_k` | `0..=4` | Sets configured MTP depth on an auto-MTP-capable base without an attached adapter. Explicit `--mtp` / `--no-mtp` and an external draft take precedence. Positive depth is skipped if TQ4-family KV is already selected. |
+| `spec_k` | `0..=4` | Sets configured MTP depth on an auto-MTP-capable base without an attached adapter. Explicit `--mtp` / `--no-mtp` and an external draft take precedence. Positive depth is skipped if TQ4-family KV is already selected; cached `0` also fences bundled GGUF MTP tensor ranges out of device weight windows and prefetch before open when depth is otherwise unspecified. |
 | `kv_quant` | `none`, `tq4` | Explicit `--kv-quant`, `--kv-dtype`, or `--low-mem` take precedence. TQ4 resolves via `tq4_mode_for_model` (sealed `SealedTq4` on eligible architectures, else legacy `Tq4`), requires a compatible cache, and is skipped with MLA (DeepSeek2 / GLM-5), context shift, a KV window, active MTP, or an external draft. |
 | `slots` | `1..=4` | Explicit `--slots` (including `auto`) and `--low-mem` take precedence. Gemma 4 with PLE or KV sharing accepts a cached value of `1` only. |
 | `prefill_chunk` | `64`, `128`, `256`, `512`, `1024`, `2048` | Explicit `--prefill-chunk` and `--low-mem` take precedence. |
@@ -126,12 +126,13 @@ memory and passes that same result into the load. Explicit settings from
 own thresholds during setup and coordinator work. See [router admission](SERVE_ROUTER.md).
 
 Fast `generate` uses the matched thresholds and can apply cached
-`prefill_chunk`, `kv_quant`, `attn`, and positive `spec_k`. Explicit chunk, KV,
+`prefill_chunk`, `kv_quant`, `attn`, and `spec_k` (including pre-open `spec_k = 0`
+fencing for bundled GGUF MTP). Explicit chunk, KV,
 attention, and MTP settings take precedence. `--low-mem` skips cached chunk, KV,
 and attention settings. Cached Flash requires a supported model and the resolved
 KV configuration after applying tuned KV settings.
 Tuned MTP requires a loaded inline head and is skipped with an adapter, fused
-adapter, external draft, or selected TQ4-family KV. Tuned TQ4 requires a valid
+adapter, external draft, or (for positive `spec_k`) selected TQ4-family KV. Tuned TQ4 requires a valid
 model cache and is skipped with positive MTP, an external draft, or latent KV bypass.
 
 ### Generating a tune profile

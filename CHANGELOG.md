@@ -7,6 +7,31 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- GGUF host-offloaded untied token embeddings (`--offload-embed` / router `offload_embed`, `mem_budget`)
+  and pre-open bundled MTP fencing (`crates/rustymetal/src/gguf/{host_embed,open_plan,embedding,prefetch}.rs`,
+  `crates/rustymetal/src/nn/layers/embedding.rs`, `crates/rustymetal/src/filemap{,/windows}.rs`,
+  `crates/rustymetal/src/offload/{cli,plan}.rs`, `crates/rustymetal/src/moe_store/gguf_load.rs`,
+  `crates/rustymetal/src/serve/{admission,config,loader/admission,profile/unified,router_serve}.rs`,
+  `crates/rustymetal/examples/{generate,serve}/*`, `crates/rustymetal/src/bin/cli/{daemon,models}/*`):
+  - Adds `GgufHeaderPlan` / `GgufPlacement` pre-open planning with cross-platform `FileStamp` shard
+    revalidation before and after header parsing and before mapping weight windows, `OpenBarrier::host_table`
+    (`BarrierKind::HostTable`) carving untied GGUF `token_embd.weight` out of Metal weight windows, and
+    `OpenBarrier::skip` fencing disabled bundled MTP tensors (`mtp.*`, `nextn.*`, `blk.{L..B}.*`) out of
+    Metal windows and `Gguf::prefetch_weights` (skipping padding-only carved ranges).
+  - Adds bit-exact `HostEmbedTable` host gather (`Dense(F32|F16|BF16)` raw bit preservation, exact F16/BF16
+    widening under `--f32-residual`, all 26 `GgufFormat` decoders including NVFP4 per-row/scalar `.scale`
+    rounding, deterministic parallel workers for `>= 16` tokens) and `OffloadPlan::HostEmbedTable`
+    auto-placement on GPU `OffloadMode::Auto` before MoE streaming.
+  - Wires `--offload-embed` on `generate`, standalone `serve`, and `daemon` passthrough precheck; adds
+    per-model/`defaults` `offload_embed` and `mem_budget` in `--models-config` with pre-bind router
+    eligibility checks (`precheck_router_embed`), shared header-only GGUF placement and Auto KV /
+    NemoChonk MTP-off retry binding in router admission, `--mtp-p-min` refusal with `--no-mtp`/`--mtp 0`,
+    and fail-closed `Error::Unsupported` guards for host-offloaded embeddings in full fine-tuning, LoRA
+    `merge_into`, `in_memory_model_sha256`, and `check_wsp_supported`.
+    [SSD offload contract](docs/FP_CONTRACT_SSD_OFFLOAD.md#host-token-embedding-and-bundled-mtp) ·
+    [Serve reference](docs/SERVE_REFERENCE.md#host-token-embeddings-and-bundled-mtp) ·
+    [Router config](docs/SERVE_ROUTER.md#--models-config-json) ·
+    [Mapped weights](docs/MAPPED_WEIGHTS.md)
 - Checked Unicode 15.1.0 Engram token-map normalizer & `tokenizer.json` builder
   (`crates/reference/src/{engram_vocab,unicode_nfkc_tables}.rs`,
   `crates/rustymetal/src/tokenizer/engram_map{,/decoder}.rs`,

@@ -69,7 +69,9 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
    - `format = "rustymetal.lora-trainer-state"`, `version = 1`, `checkpoint_id`, and the three
      sibling SHA-256 digests (`adapter_model_sha256`, `adapter_config_sha256`,
      `optimizer_state_sha256`).
-   - `base_model_sha256` & `tokenizer_sha256` (streaming `dpo::ref_cache::model_and_tokenizer_sha256`)
+   - `base_model_sha256` & `tokenizer_sha256` (streaming `dpo::ref_cache::model_and_tokenizer_sha256`;
+     in-memory `in_memory_model_sha256` refuses host-offloaded token embeddings with
+     `Error::Unsupported("LoRA base-model identity does not support host-offloaded token embeddings")`)
      plus `model_arch_fingerprint` (capturing geometry, weight kind, MoE/hybrid/family, and
      `inkling2_loop` pass schedule).
    - `wsp_patch_digest`: always serialized (`null` for an unpatched base `W0`, or a 64-lowercase-hex

@@ -112,7 +112,11 @@ Within a GGUF file, the directory parser checks for duplicate metadata keys and 
 limits metadata array nesting to 8 levels and tensor rank to 1–4, and requires each tensor
 offset to be a multiple of `general.alignment` (32 bytes by default). It rejects payload
 spans outside the data section or overlapping other nonempty spans. An empty tensor has a
-zero-length span and can share an offset with the next tensor.
+zero-length span and can share an offset with the next tensor. On the pre-open planning path
+(`GgufHeaderPlan::read` / `Gguf::open_planned`), each shard's cross-platform `FileStamp`
+(`kernels::metal::sys::fs::file_stamp`, comparing file identity, length, and timestamps) is
+verified before and after header parsing (`GGUF changed during header validation`) and again
+before mapping weight windows (`GGUF changed after header validation`).
 
 ## Loading flags
 
@@ -122,9 +126,13 @@ zero-length span and can share an offset with the next tensor.
 | `--prefetch` | after opening a GGUF, `madvise(MADV_WILLNEED)` over all of its tensor data: the kernel reads the file into the page cache in the background, sequentially. Advisory, never waits; it evicts other cached files if the weights do not fit |
 | `--no-mmap` | read each weight file into page-aligned anonymous memory instead of mapping it (`rustymetal::set_map_weight_files(false)`); the image is the loaders' only source (the file is not mapped at all), every tensor is copied or repacked out of it as the load did before tensors were used in place, and the image is freed when loading ends: nothing reads the file afterwards, the steady memory is the weights, the load peaks near twice the file (Qwen3-8B Q4_K_M: 4.7 GiB owned afterwards, footprint peak 10.5 GB). The Qwen4 `per_layer_token_embd.weight` (the ~20 GiB `Q8_0` PLE table) is slice-read the same way — only the table's own `[offset, offset + table_bytes)` bytes are read, never the whole shard, into an owned buffer with stored offset 0, so it costs one table in anonymous memory, not the shard |
 
-`--prefetch` does not pin the PLE shard's table: `Gguf::prefetch_weights` skips every `per_layer_token_embd.*` range
-(e.g. `per_layer_token_embd.weight`, `per_layer_token_embd.scale`; the PLE warmup gate below is the sole authority for
-their residency) and advises only the parts of that shard around the table — every other shard is prefetched whole.
+`--prefetch` does not pin excluded ranges: `Gguf::prefetch_weights` skips every
+`per_layer_token_embd.*` range (the PLE warmup gate below is the sole authority for their
+residency), `token_embd.weight` when a host-only embedding barrier is active
+(`embed_barrier_active`), and bundled MTP tensor ranges (`mtp.*`, `nextn.*`, and
+`blk.{physical_layers..block_count}.*`) when MTP is skipped before open (`mtp_skipped`), advising
+only carved spans that overlap at least one remaining non-empty tensor — every other shard is
+prefetched whole.
 
 GGUF weight estimates (`preflight::estimate_weight_split` / `estimate_weight_bytes_with`, used by the router's memory estimates) and external `--mmproj` attachment read single and split-shard tensor headers without mapping (`gguf::read_split_tensor_header`), falling back to `Gguf::open_header_only` only when a model header exceeds the bounded reader's limits. Other metadata-only opens (`Gguf::open_header_only`, such as encoder/sidecar/draft header sniffs) map the file and touch only the header whatever these flags say, so a router config of many GGUFs reads and prefetches only the models it loads. Both flags are on `rustymetal generate`, `rustymetal serve` (single model, router and `--models-config`) and `rustymetal eval-ppl`;
 `rustymetal::set_prefetch_weight_files` / `set_map_weight_files` are the library switches.
@@ -140,11 +148,15 @@ When loading a model directory, `Weights::open_dir` (`nn/weights.rs`) skips inde
 shards whose tensors all match `is_skipped_multimodal_safetensor` (`audio_tower.`, `embed_audio.`,
 `vision_tower.`, `embed_vision.`, `multi_modal_projector.`, with or without a `model.` prefix) and
 opens remaining shards via `SafeTensors::open_excluding`, placing skipped multimodal spans in
-`OpenBarrier::skip` barriers (`filemap::BarrierKind::Skip`). Interior pages of `Skip` barriers are
-excluded from Metal weight windows and left as unread holes under `--no-mmap`; accessing a skipped
-range fails closed (`FileImage::locate` returns `None`, and `FileImage::slice` / `ple_bytes` return
-`Error::Unsupported`). Public `SafeTensors::open` and `Weights::open_dir_all` (used by
-`finetune::export` checkpoint passthrough) keep every shard and tensor readable.
+`OpenBarrier::skip` barriers (`filemap::BarrierKind::Skip`). `GgufHeaderPlan::open` uses the same
+barrier mechanism (`FileImage::open_prepared`): `OpenBarrier::skip` excludes disabled bundled MTP
+tensor ranges (`mtp.*`, `nextn.*`, `blk.{physical_layers..block_count}.*`), and
+`OpenBarrier::host_table` (`BarrierKind::HostTable`) excludes both PLE tables and host-offloaded
+untied GGUF `token_embd.weight` ranges from Metal weight windows. Interior pages of `Skip` barriers
+are excluded from Metal weight windows and left as unread holes under `--no-mmap`; accessing a
+skipped range fails closed (`FileImage::locate` returns `None`, and `FileImage::slice` /
+`ple_bytes` return `Error::Unsupported`). Public `SafeTensors::open` and `Weights::open_dir_all`
+(used by `finetune::export` checkpoint passthrough) keep every shard and tensor readable.
 
 ## The PLE table (`per_layer_token_embd.weight`)
 
