@@ -1,14 +1,15 @@
 //! Crash-safe periodic checkpoint staging, atomic step-directory commit, `latest.json` pointer,
 //! and `--keep-last-checkpoints` pruning (`docs/FP_CONTRACT_LORA_RESUME.md`).
 
+use super::ema_export::verify_ema_export_dir_present;
 use super::fs::{
-    MAX_JSON_BYTES, ensure_safe_existing_dir, ensure_safe_output_dir, io_err,
-    normalize_lexical_path, read_capped_regular_file, sync_dir, unsafe_dir, unsafe_file,
+    MAX_JSON_BYTES, MAX_STAGING_NAME_RETRIES, ensure_safe_existing_dir, ensure_safe_output_dir,
+    io_err, normalize_lexical_path, read_capped_regular_file, sync_dir, unsafe_dir, unsafe_file,
     validate_single_filename, write_atomic_file_checked,
 };
 use super::schema::SaveReason;
 use crate::json::{self, Json};
-use crate::lora::{CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
+use crate::lora::{CONFIG_FILE, EMA_EXPORT_DIR, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
 use crate::{Error, Result};
 use kernels::metal::sys::fs::{
     file_id, is_nofollow_err, open_dir_nofollow, path_file_id_nofollow, sync_dir_file,
@@ -290,7 +291,7 @@ struct StagedDirGuard {
 impl StagedDirGuard {
     fn create(checkpoints_dir: &Path, completed_steps: u64) -> Result<Self> {
         let pid = std::process::id();
-        for _ in 0..64 {
+        for _ in 0..MAX_STAGING_NAME_RETRIES {
             let seq = PERIODIC_SEQ.fetch_add(1, Ordering::Relaxed);
             let path = checkpoints_dir.join(format!(".tmp-step-{completed_steps:06}-{pid}-{seq}"));
             match std::fs::create_dir(&path) {
@@ -469,6 +470,9 @@ where
             }
             Err(e) => return Err(io_err(&p, e)),
         }
+    }
+    if staged.path().join(EMA_EXPORT_DIR).symlink_metadata().is_ok() {
+        verify_ema_export_dir_present(staged.path())?;
     }
     sync_dir_file(&staged.dir_fd).map_err(|e| io_err(staged.path(), e))?;
 

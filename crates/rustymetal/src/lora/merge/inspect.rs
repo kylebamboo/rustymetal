@@ -1,7 +1,7 @@
 //! LoRA / QLoRA memory estimation and dense-float base model inspection for `merge_into`.
 
 use super::training_memory::{
-    DpoMemoryMode, ScheduleTrainShape, TrainingMemorySpec, chunked_logit_bytes,
+    DpoMemoryMode, EmaMemoryFootprint, ScheduleTrainShape, TrainingMemorySpec, chunked_logit_bytes,
     estimate_exact_activations_and_logits,
 };
 use crate::lora::saved;
@@ -41,22 +41,48 @@ pub struct LoraMemoryEstimate {
     pub weight_multiplier: u64,
     /// Resident base-model weight bytes including [`Self::weight_multiplier`].
     pub resident_base_weight_bytes: u64,
+    /// Optional enabled Tail-EMA persistent + transient footprint (`None` when EMA is off).
+    pub ema_footprint: Option<EmaMemoryFootprint>,
 }
 
 impl LoraMemoryEstimate {
-    /// Saturating peak footprint: resident weights + optimizer/master + gradients/accum +
-    /// activations + chunked logits + Metal pool cap.
+    /// Saturating peak footprint across disjoint training, EMA-update, and EMA-save phases:
+    /// resident weights + master/optimizer/(optional EMA shadows) + peak disjoint transient +
+    /// Metal pool cap.
     pub fn total_peak_bytes(&self) -> u64 {
+        let act_and_logits = self.activation_bytes.saturating_add(self.logit_bytes);
+        let peak_transient = match self.ema_footprint {
+            Some(ema) => ema.effective_peak_transient(self.grad_and_accum_bytes, act_and_logits),
+            None => self.grad_and_accum_bytes.saturating_add(act_and_logits),
+        };
         [
             self.resident_base_weight_bytes,
             self.master_and_optim_bytes,
-            self.grad_and_accum_bytes,
-            self.activation_bytes,
-            self.logit_bytes,
+            peak_transient,
             self.pool_bytes,
         ]
         .into_iter()
         .fold(0u64, u64::saturating_add)
+    }
+
+    /// Convert into a Phase B [`crate::preflight::Need`] whose `total()` equals
+    /// [`Self::total_peak_bytes`] without double-counting persistent EMA shadows or disjoint
+    /// scratch phases.
+    pub fn to_preflight_need(&self) -> crate::preflight::Need {
+        let act_and_logits = self.activation_bytes.saturating_add(self.logit_bytes);
+        let peak_transient = match self.ema_footprint {
+            Some(ema) => ema.effective_peak_transient(self.grad_and_accum_bytes, act_and_logits),
+            None => self.grad_and_accum_bytes.saturating_add(act_and_logits),
+        };
+        let extra_transient = peak_transient.saturating_sub(self.grad_and_accum_bytes);
+        crate::preflight::Need {
+            base_weight_bytes: self.resident_base_weight_bytes,
+            trainable_state_bytes: self
+                .master_and_optim_bytes
+                .saturating_add(self.grad_and_accum_bytes),
+            activation_bytes: extra_transient,
+            pool_bytes: self.pool_bytes,
+        }
     }
 }
 
@@ -129,6 +155,19 @@ pub fn estimate_memory_for_schedule(
     schedule: &TrainingCheckpointSchedule,
     shape: ScheduleTrainShape,
 ) -> Result<LoraMemoryEstimate> {
+    estimate_memory_for_schedule_with_ema(model, config, schedule, shape, None)
+}
+
+/// Schedule-aware and mask-aware Phase B memory estimator with optional enabled Tail-EMA
+/// [`EmaMemoryFootprint`] accounting (`+4*n` persistent shadows in `master_and_optim_bytes` plus
+/// disjoint update/save scratch peak, included in Qwen4 84 GiB ceiling adjudication).
+pub fn estimate_memory_for_schedule_with_ema(
+    model: &LlamaModel,
+    config: &LoraConfig,
+    schedule: &TrainingCheckpointSchedule,
+    shape: ScheduleTrainShape,
+    ema_footprint: Option<EmaMemoryFootprint>,
+) -> Result<LoraMemoryEstimate> {
     if let TrainingCheckpointSchedule::Mask(mask) = schedule {
         model.check_selective_checkpoint_supported(None)?;
         if mask.is_empty() || mask.len() != model.config.num_layers {
@@ -188,6 +227,15 @@ pub fn estimate_memory_for_schedule(
         .saturating_sub(host_ple)
         .saturating_sub(model.host_only_embed_owned_bytes() as u64)
         .saturating_add(qwen4_ple);
+    let (lora_elems, saved_elems, total) = if let Some(ad) = &model.adapter {
+        let n_lora = ad.lora_param_count();
+        let ps = ad.params();
+        let l: usize = ps[..n_lora].iter().map(|p| p.size()).sum();
+        let sv: usize = ps[n_lora..].iter().map(|p| p.size()).sum();
+        (l, sv, l.saturating_add(sv))
+    } else {
+        (lora_elems, saved_elems, total)
+    };
     let n = total as u64;
     let s = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
     let is_dpo = !matches!(shape.dpo, DpoMemoryMode::None);
@@ -320,6 +368,7 @@ pub fn estimate_memory_for_schedule(
         (act, chunked_logit_bytes(c.vocab_size))
     };
     let weight_multiplier = crate::preflight::weight_multiplier();
+    let ema_persistent = ema_footprint.map_or(0, |fp| fp.persistent_shadow_bytes);
     let estimate = LoraMemoryEstimate {
         is_qlora: !model.is_dense_float(),
         base_summary: model.weight_kind_summary(),
@@ -327,13 +376,14 @@ pub fn estimate_memory_for_schedule(
         lora_param_elements: lora_elems,
         saved_param_elements: saved_elems,
         total_trainable_elements: total,
-        master_and_optim_bytes: n.saturating_mul(12),
+        master_and_optim_bytes: n.saturating_mul(12).saturating_add(ema_persistent),
         grad_and_accum_bytes: n.saturating_mul(8),
         activation_bytes,
         logit_bytes,
         pool_bytes: s(crate::alloc::max_cached_bytes()),
         weight_multiplier,
         resident_base_weight_bytes: base_weight_bytes.saturating_mul(weight_multiplier),
+        ema_footprint,
     };
     if model.qwen4.is_some() && estimate.total_peak_bytes() > (84u64 << 30) {
         return Err(Error::Unsupported(format!(

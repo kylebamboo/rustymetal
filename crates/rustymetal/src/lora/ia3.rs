@@ -476,7 +476,13 @@ impl LoraAdapter {
     }
 }
 
-pub(super) fn ia3_tensors_and_config(adapter: &LoraAdapter, ia3_cfg: &Ia3Config, unstack_peft_experts: bool) -> Result<(Vec<(String, Array)>, String)> {
+pub(super) fn ia3_tensors_and_config_for_params(
+    adapter: &LoraAdapter,
+    ia3_cfg: &Ia3Config,
+    override_params: Option<&[Array]>,
+    unstack_peft_experts: bool,
+) -> Result<(Vec<(String, Array)>, String)> {
+    let mut p_idx = 0usize;
     let mut owned: Vec<(String, Array)> = Vec::new();
     let mut num_experts_seen = None;
     for (i, l) in adapter.layers.iter().enumerate() {
@@ -484,15 +490,15 @@ pub(super) fn ia3_tensors_and_config(adapter: &LoraAdapter, ia3_cfg: &Ia3Config,
             if let Some(x) = &l[m.index()]
                 && let Some(ia3) = &x.ia3
             {
+                let xl = super::io::select_export_param(override_params, &mut p_idx, &ia3.l)?;
                 if let Some(ne) = x.num_experts()
                     && unstack_peft_experts
                 {
                     num_experts_seen = Some(ne);
-                    let d1 = ia3.l.shape()[1];
-                    let d2 = ia3.l.shape()[2];
+                    let (d1, d2) = (xl.shape()[1], xl.shape()[2]);
                     for e in 0..ne {
                         let path = format!("{}layers.{i}.mlp.experts.{e}.{}", adapter.prefix, m.name());
-                        let le = ia3.l.try_slice(0, e, e + 1)?.try_reshape(&[d1, d2])?.try_contiguous()?;
+                        let le = xl.try_slice(0, e, e + 1)?.try_reshape(&[d1, d2])?.try_contiguous()?;
                         owned.push((format!("{PEFT_PREFIX}{path}.ia3_l"), le));
                     }
                 } else {
@@ -501,13 +507,13 @@ pub(super) fn ia3_tensors_and_config(adapter: &LoraAdapter, ia3_cfg: &Ia3Config,
                     } else {
                         m.path_in(&adapter.prefix, i)
                     };
-                    owned.push((format!("{PEFT_PREFIX}{path}.ia3_l"), ia3.l.clone()));
+                    owned.push((format!("{PEFT_PREFIX}{path}.ia3_l"), xl));
                 }
             }
         }
     }
     for s in &adapter.saved {
-        owned.push((s.kind.peft_name(&adapter.prefix), s.master.clone()));
+        owned.push((s.kind.peft_name(&adapter.prefix), super::io::select_export_param(override_params, &mut p_idx, &s.master)?));
     }
     let mut cfg_out = ia3_cfg.clone();
     if let Some(ne) = num_experts_seen {
@@ -550,7 +556,7 @@ pub(super) fn ia3_tensors_and_config(adapter: &LoraAdapter, ia3_cfg: &Ia3Config,
 
 pub(super) fn save_ia3(adapter: &LoraAdapter, ia3_cfg: &Ia3Config, dir: &Path, unstack_peft_experts: bool) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
-    let (owned, cfg_text) = ia3_tensors_and_config(adapter, ia3_cfg, unstack_peft_experts)?;
+    let (owned, cfg_text) = ia3_tensors_and_config_for_params(adapter, ia3_cfg, None, unstack_peft_experts)?;
     let refs: Vec<(&str, &Array)> = owned.iter().map(|(n, a)| (n.as_str(), a)).collect();
     crate::safetensors::save(dir.join(WEIGHTS_FILE), &refs, &[("format", "pt")])?;
     super::io::write_atomic_text(&dir.join(CONFIG_FILE), &cfg_text)

@@ -1,0 +1,371 @@
+//! Detached pre-mapping Phase B memory estimation for `--preflight-only --resume` and
+//! fresh/warm-start EMA `--preflight-only` (ZERO `ReadOnlyMap::map_file`, honoring GGUF offload
+//! placement and Qwen4 schedule/`84.00 GiB` ceiling checks).
+
+use super::headers::{TrainHeaderTopology, inspect_train_header};
+use crate::gguf::GgufHeaderPlan;
+use crate::lora::checkpoint::TrainerState;
+use crate::lora::{
+    DpoMemoryMode, EmaMemoryFootprint, ScheduleTrainShape, chunked_logit_bytes,
+    estimate_exact_activations_and_logits,
+};
+use crate::nn::{
+    ERR_SELECTIVE_UNSUPPORTED_MODEL, TrainingCheckpointSchedule,
+    deterministic_mask_from_geometries,
+};
+use crate::preflight::{
+    Facts, Need, estimate_weight_bytes, planned_gguf_training_weight_bytes, probe_cpu,
+    run_with_facts, weight_multiplier,
+};
+use crate::{Device, Error, Result};
+use std::path::Path;
+
+fn detached_base_weight_bytes(
+    model_path: &Path,
+    device: Device,
+    base_weight_override: Option<u64>,
+    facts: Option<&Facts>,
+) -> Result<u64> {
+    if let Some(bytes) = base_weight_override {
+        return Ok(bytes);
+    }
+    if model_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        let cpu_facts;
+        let effective_facts = match facts {
+            Some(f) => f,
+            None => {
+                cpu_facts = probe_cpu();
+                &cpu_facts
+            }
+        };
+        let (plan, placement) =
+            GgufHeaderPlan::inspect_default_placement(model_path, device, effective_facts)?;
+        return Ok(planned_gguf_training_weight_bytes(&plan, &placement));
+    }
+    Ok(estimate_weight_bytes(model_path)?.saturating_mul(weight_multiplier()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detached_phase_b_need(
+    model_path: &Path,
+    device: Device,
+    base_weight_override: Option<u64>,
+    offload_active: bool,
+    total_trainable: u64,
+    ema_fp: Option<EmaMemoryFootprint>,
+    schedule: &TrainingCheckpointSchedule,
+    batch: usize,
+    is_dpo: bool,
+    needs_online_ref: bool,
+    widths: (usize, usize),
+    facts: Option<&Facts>,
+) -> Result<Need> {
+    let base_weight_bytes =
+        detached_base_weight_bytes(model_path, device, base_weight_override, facts)?;
+    let master_and_optim = total_trainable
+        .saturating_mul(12)
+        .saturating_add(ema_fp.map_or(0, |fp| fp.persistent_shadow_bytes));
+    let grad_and_accum = total_trainable.saturating_mul(8);
+    let trainable_state_bytes = master_and_optim.saturating_add(grad_and_accum);
+    let retained_grad_bytes = total_trainable.saturating_mul(4);
+
+    let topo = inspect_train_header(model_path, offload_active)?;
+    let (cw, rw) = (widths.0.max(1), widths.1.max(1));
+    let activation_bytes = if let Some(spec) = topo.memory_spec.as_ref() {
+        let shape = if is_dpo {
+            let dpo = if schedule.is_active() {
+                DpoMemoryMode::Sequential {
+                    chosen_seq_len: cw,
+                    rejected_seq_len: rw,
+                    retained_grad_bytes,
+                    needs_online_ref,
+                }
+            } else {
+                DpoMemoryMode::Joint {
+                    chosen_seq_len: cw,
+                    rejected_seq_len: rw,
+                }
+            };
+            ScheduleTrainShape {
+                seq_len: cw.max(rw),
+                batch,
+                dpo,
+            }
+        } else {
+            ScheduleTrainShape {
+                seq_len: cw,
+                batch,
+                dpo: DpoMemoryMode::None,
+            }
+        };
+        let (act, logits) = estimate_exact_activations_and_logits(spec, schedule, shape);
+        act.saturating_add(logits)
+    } else {
+        let ck = match *schedule {
+            TrainingCheckpointSchedule::Interval(n) => n,
+            TrainingCheckpointSchedule::Mask(_) => {
+                return Err(Error::Unsupported(ERR_SELECTIVE_UNSUPPORTED_MODEL.into()));
+            }
+        };
+        if topo.model_arch == "qwen4exp" && ck == 0 {
+            return Err(Error::InvalidArgument(
+                "lora-train: Qwen4 requires a positive checkpoint interval (--grad-checkpoint or --checkpoint-every N)".into(),
+            ));
+        }
+        if topo.num_layers == 0
+            || topo.hidden_size == 0
+            || topo.vocab_size == 0
+            || topo.max_intermediate_size == 0
+        {
+            return Err(Error::Unsupported(format!(
+                "detached --preflight-only: unavailable activation geometry for model architecture {:?}",
+                topo.model_arch
+            )));
+        }
+        let seq_len = cw.max(rw);
+        let s = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
+        let layers_live = if ck == 0 {
+            topo.num_layers
+        } else {
+            ck.min(topo.num_layers)
+        };
+        let tokens = s(batch).saturating_mul(s(seq_len));
+        let per_layer = tokens.saturating_mul(4).saturating_mul(
+            s(topo.hidden_size)
+                .saturating_mul(32)
+                .saturating_add(s(topo.max_intermediate_size).saturating_mul(12)),
+        );
+        let boundary = s(topo.num_layers)
+            .saturating_mul(tokens)
+            .saturating_mul(s(topo.hidden_size))
+            .saturating_mul(s(topo.hc_count.max(1)))
+            .saturating_mul(4);
+        let attn_mask = s(topo.num_layers)
+            .saturating_mul(s(batch))
+            .saturating_mul(s(seq_len))
+            .saturating_mul(s(seq_len))
+            .saturating_mul(4);
+        let dpo_mult = if is_dpo { 2u64 } else { 1u64 };
+        let act = s(layers_live)
+            .saturating_mul(per_layer)
+            .saturating_add(boundary)
+            .saturating_add(attn_mask)
+            .saturating_mul(dpo_mult);
+        act.saturating_add(chunked_logit_bytes(topo.vocab_size))
+    };
+
+    let effective_activation_bytes = match ema_fp {
+        Some(fp) => fp
+            .effective_peak_transient(grad_and_accum, activation_bytes)
+            .saturating_sub(grad_and_accum),
+        None => activation_bytes,
+    };
+    let need = Need {
+        base_weight_bytes,
+        trainable_state_bytes,
+        activation_bytes: effective_activation_bytes,
+        pool_bytes: crate::alloc::max_cached_bytes() as u64,
+    };
+    if topo.model_arch == "qwen4exp" && need.total() > (84u64 << 30) {
+        return Err(Error::Unsupported(format!(
+            "lora-train: Qwen4 estimated training peak {:.2} GiB exceeds 84.00 GiB",
+            need.total() as f64 / (1u64 << 30) as f64,
+        )));
+    }
+    Ok(need)
+}
+
+fn resume_state_parts(
+    state: &TrainerState,
+    legacy_checkpoint_every: usize,
+) -> (u64, Option<EmaMemoryFootprint>, TrainingCheckpointSchedule) {
+    let total_trainable: u64 = state
+        .params
+        .iter()
+        .map(|p| p.shape.iter().fold(1u64, |acc, &d| acc.saturating_mul(d as u64)))
+        .fold(0u64, u64::saturating_add);
+    let ema_fp = state
+        .ema
+        .as_ref()
+        .map(|_| EmaMemoryFootprint::from_manifest(&state.params, state.peft_experts));
+    let schedule = match &state.train_plan {
+        Some(plan) => plan.to_schedule(),
+        None => TrainingCheckpointSchedule::Interval(legacy_checkpoint_every),
+    };
+    (total_trainable, ema_fp, schedule)
+}
+
+/// Compute the detached pre-mapping Phase B [`Need`] strictly from bounded `trainer_state.json`
+/// and bounded model headers (ZERO weight mapping, ZERO optimizer/adapter tensor loads, ZERO DPO
+/// ref I/O, ZERO training-cache syscalls).
+#[allow(clippy::too_many_arguments)]
+pub fn detached_resume_need(
+    model_path: &Path,
+    offload_active: bool,
+    state: &TrainerState,
+    legacy_checkpoint_every: usize,
+    is_dpo: bool,
+    needs_online_ref: bool,
+    widths: (usize, usize),
+) -> Result<Need> {
+    let (total_trainable, ema_fp, schedule) = resume_state_parts(state, legacy_checkpoint_every);
+    detached_phase_b_need(
+        model_path,
+        Device::Cpu,
+        None,
+        offload_active,
+        total_trainable,
+        ema_fp,
+        &schedule,
+        state.batch,
+        is_dpo,
+        needs_online_ref,
+        widths,
+        None,
+    )
+}
+
+/// Detached pre-mapping `--preflight-only --resume` estimation with optional pre-planned GGUF
+/// resident weight bytes (zero mmap).
+#[allow(clippy::too_many_arguments)]
+pub fn run_detached_resume_preflight_with_base_weights(
+    model_path: &Path,
+    device: Device,
+    base_weight_override: Option<u64>,
+    offload_active: bool,
+    state: &TrainerState,
+    legacy_checkpoint_every: usize,
+    is_dpo: bool,
+    needs_online_ref: bool,
+    widths: (usize, usize),
+    facts: &Facts,
+    skip_preflight: bool,
+) -> Result<()> {
+    let (total_trainable, ema_fp, schedule) = resume_state_parts(state, legacy_checkpoint_every);
+    let need = detached_phase_b_need(
+        model_path,
+        device,
+        base_weight_override,
+        offload_active,
+        total_trainable,
+        ema_fp,
+        &schedule,
+        state.batch,
+        is_dpo,
+        needs_online_ref,
+        widths,
+        Some(facts),
+    )?;
+    run_with_facts(&need, facts, skip_preflight, true)
+}
+
+/// Detached pre-mapping `--preflight-only --resume` estimation (default offload options).
+#[allow(clippy::too_many_arguments)]
+pub fn run_detached_resume_preflight(
+    model_path: &Path,
+    offload_active: bool,
+    state: &TrainerState,
+    legacy_checkpoint_every: usize,
+    is_dpo: bool,
+    needs_online_ref: bool,
+    widths: (usize, usize),
+    facts: &Facts,
+    skip_preflight: bool,
+) -> Result<()> {
+    let need = detached_resume_need(
+        model_path,
+        offload_active,
+        state,
+        legacy_checkpoint_every,
+        is_dpo,
+        needs_online_ref,
+        widths,
+    )?;
+    run_with_facts(&need, facts, skip_preflight, true)
+}
+
+/// Build the exact [`TrainingCheckpointSchedule`] for detached pre-mapping preflight from
+/// `--checkpoint-layers` (via [`deterministic_mask_from_geometries`]) or the legacy interval.
+pub fn resolve_detached_checkpoint_schedule(
+    checkpoint_layers: Option<usize>,
+    legacy_checkpoint_every: usize,
+    pre_topo: Option<&TrainHeaderTopology>,
+) -> Result<TrainingCheckpointSchedule> {
+    if let Some(n) = checkpoint_layers {
+        let spec = pre_topo
+            .and_then(|t| t.memory_spec.as_ref())
+            .ok_or_else(|| Error::Unsupported(ERR_SELECTIVE_UNSUPPORTED_MODEL.into()))?;
+        let mask = deterministic_mask_from_geometries(&spec.layers, n)?;
+        Ok(TrainingCheckpointSchedule::Mask(mask))
+    } else {
+        Ok(TrainingCheckpointSchedule::Interval(legacy_checkpoint_every))
+    }
+}
+
+/// Detached pre-mapping Phase B [`Need`] for fresh or `--init-adapter` EMA `--preflight-only`
+/// runs (ZERO `ReadOnlyMap::map_file`, full Phase B trainable/activation + EMA persistent/scratch
+/// billing, effective GGUF offload placement, and Qwen4 schedule/`84.00 GiB` ceiling enforcement).
+#[allow(clippy::too_many_arguments)]
+pub fn detached_fresh_ema_need(
+    model_path: &Path,
+    device: Device,
+    base_weight_override: Option<u64>,
+    offload_active: bool,
+    ema_fp: EmaMemoryFootprint,
+    schedule: &TrainingCheckpointSchedule,
+    batch: usize,
+    is_dpo: bool,
+    needs_online_ref: bool,
+    widths: (usize, usize),
+    facts: Option<&Facts>,
+) -> Result<Need> {
+    detached_phase_b_need(
+        model_path,
+        device,
+        base_weight_override,
+        offload_active,
+        ema_fp.total_elements,
+        Some(ema_fp),
+        schedule,
+        batch,
+        is_dpo,
+        needs_online_ref,
+        widths,
+        facts,
+    )
+}
+
+/// Run detached pre-mapping Phase B preflight for fresh or `--init-adapter` EMA `--preflight-only`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_detached_fresh_ema_preflight(
+    model_path: &Path,
+    device: Device,
+    base_weight_override: Option<u64>,
+    offload_active: bool,
+    ema_fp: EmaMemoryFootprint,
+    schedule: &TrainingCheckpointSchedule,
+    batch: usize,
+    is_dpo: bool,
+    needs_online_ref: bool,
+    widths: (usize, usize),
+    facts: &Facts,
+    skip_preflight: bool,
+) -> Result<()> {
+    let need = detached_fresh_ema_need(
+        model_path,
+        device,
+        base_weight_override,
+        offload_active,
+        ema_fp,
+        schedule,
+        batch,
+        is_dpo,
+        needs_online_ref,
+        widths,
+        Some(facts),
+    )?;
+    run_with_facts(&need, facts, skip_preflight, true)
+}

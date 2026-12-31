@@ -1,6 +1,6 @@
 //! AdamW updates and gradient accumulation for adapter training.
 
-use super::{DeltaNormClamp, DeltaNormSummary};
+use super::{DeltaNormClamp, DeltaNormSummary, EmaConfig, EmaState, UpdateFaultForTest};
 pub(super) use super::batch::LOSS_CHUNK_ROWS;
 use super::batch::{
     Batch, batch_loss, batch_loss_with_aux, batch_nll_sum, batch_nll_sum_with_aux, loss,
@@ -65,6 +65,10 @@ pub struct LoraTrainer {
     accum: Option<Accum>,
     /// Completed optimizer steps (key component for deterministic LoRA dropout).
     dropout_step: u32,
+    /// Optional detached in-RAM FP32 Tail-EMA shadow parameters.
+    ema: Option<EmaState>,
+    /// One-shot fault injection hook for atomic failed-step tests (`#[doc(hidden)]`).
+    fault_for_test: Option<UpdateFaultForTest>,
 }
 
 pub(crate) struct Trainable {
@@ -143,7 +147,7 @@ impl LoraTrainer {
         if lr_mults.iter().any(|&c| c != 1.0) {
             opt.set_lr_mults(lr_mults)?;
         }
-        Ok(LoraTrainer { opt, loraplus_lr_ratio: 1.0, delta_norm_clamp: None, loop_aux_exit_weight: 0.0, accum: None, dropout_step: 0 })
+        Ok(LoraTrainer { opt, loraplus_lr_ratio: 1.0, delta_norm_clamp: None, loop_aux_exit_weight: 0.0, accum: None, dropout_step: 0, ema: None, fault_for_test: None })
     }
 
     /// Configure stochastic early-pass auxiliary loss weight (`0.0..=0.5`; `0.0` = disabled, 0 extra ops).
@@ -226,16 +230,52 @@ impl LoraTrainer {
         &self.opt
     }
 
+    /// Enable detached in-RAM FP32 Tail-EMA shadow parameters on a freshly constructed trainer
+    /// (`completed_steps == 0`), eagerly allocating and evaluating `+0.0_f32` shadows.
+    pub fn enable_ema(&mut self, model: &LlamaModel, config: EmaConfig) -> Result<()> {
+        self.no_pending()?;
+        if self.dropout_step != 0 || self.opt.steps() != 0 {
+            return Err(Error::InvalidArgument("ema: cannot enable EMA after optimizer steps have completed".into()));
+        }
+        if self.ema.is_some() {
+            return Err(Error::InvalidArgument("ema: already enabled on this trainer".into()));
+        }
+        let t = trainable(model)?;
+        self.ema = Some(EmaState::new_for_optimizer_params(config, &t.masters, self.opt.moments().0)?);
+        Ok(())
+    }
+
+    /// Builder form of [`LoraTrainer::enable_ema`].
+    pub fn with_ema(mut self, model: &LlamaModel, config: EmaConfig) -> Result<Self> {
+        self.enable_ema(model, config)?;
+        Ok(self)
+    }
+
+    /// Read-only reference to the detached EMA shadow state, if enabled.
+    pub fn ema(&self) -> Option<&EmaState> {
+        self.ema.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn set_ema_for_test(&mut self, ema: EmaState) {
+        self.ema = Some(ema);
+    }
+
+    #[doc(hidden)]
+    pub fn inject_update_fault_for_test(&mut self, fault: UpdateFaultForTest) {
+        self.fault_for_test = Some(fault);
+    }
+
     pub(super) fn ensure_no_pending(&self) -> Result<()> {
         self.no_pending()
     }
 
-    pub(crate) fn from_restored(opt: AdamW, loraplus_lr_ratio: f32, dropout_step: u32) -> Self {
-        LoraTrainer { opt, loraplus_lr_ratio, delta_norm_clamp: None, loop_aux_exit_weight: 0.0, accum: None, dropout_step }
+    pub(crate) fn from_restored(opt: AdamW, loraplus_lr_ratio: f32, dropout_step: u32, ema: Option<EmaState>) -> Self {
+        LoraTrainer { opt, loraplus_lr_ratio, delta_norm_clamp: None, loop_aux_exit_weight: 0.0, accum: None, dropout_step, ema, fault_for_test: None }
     }
 
-    pub(crate) fn into_parts(self) -> (AdamW, f32, u32) {
-        (self.opt, self.loraplus_lr_ratio, self.dropout_step)
+    pub(crate) fn into_parts(self) -> (AdamW, f32, u32, Option<EmaState>) {
+        (self.opt, self.loraplus_lr_ratio, self.dropout_step, self.ema)
     }
 
     fn no_pending(&self) -> Result<()> {
@@ -313,6 +353,18 @@ impl LoraTrainer {
             )));
         }
         let (max_lora_frob, max_lora_rms_frob, clamped_lora_modules) = delta.resolve(&mut new_lora)?;
+        let fault = self.fault_for_test.take();
+        if fault == Some(UpdateFaultForTest::FailEmaCandidate) {
+            return Err(Error::Internal("ema: injected candidate preparation failure".into()));
+        }
+        let prepared_ema = self
+            .ema
+            .as_ref()
+            .map(|ema| ema.prepare_update(u64::from(next_step), &new_lora, &new_saved_masters))
+            .transpose()?;
+        if fault == Some(UpdateFaultForTest::FailBeforeLiveInstall) {
+            return Err(Error::Internal("ema: injected live-install rejection".into()));
+        }
         let stats = StepStats {
             loss,
             loss_main,
@@ -329,6 +381,9 @@ impl LoraTrainer {
         res?;
         self.opt = opt;
         self.dropout_step = next_step;
+        if let (Some(ema), Some(prepared)) = (&mut self.ema, prepared_ema) {
+            ema.commit(prepared);
+        }
         Ok(stats)
     }
 

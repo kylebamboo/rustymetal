@@ -36,28 +36,65 @@ impl LoraAdapter {
     }
 
     pub(super) fn peft_tensors_and_config(&self, unstack_peft_experts: bool) -> Result<(Vec<(String, Array)>, String)> {
-        if let Some(ia3_cfg) = &self.ia3_cfg {
-            return super::ia3::ia3_tensors_and_config(self, ia3_cfg, unstack_peft_experts);
+        self.peft_tensors_and_config_for_params(None, unstack_peft_experts)
+    }
+
+    pub(super) fn peft_tensors_and_config_from_params(
+        &self,
+        override_params: &[Array],
+        unstack_peft_experts: bool,
+    ) -> Result<(Vec<(String, Array)>, String)> {
+        self.peft_tensors_and_config_for_params(Some(override_params), unstack_peft_experts)
+    }
+
+    fn peft_tensors_and_config_for_params(
+        &self,
+        override_params: Option<&[Array]>,
+        unstack_peft_experts: bool,
+    ) -> Result<(Vec<(String, Array)>, String)> {
+        if let Some(params) = override_params {
+            let want = self.lora_param_count() + self.saved.len();
+            if params.len() != want {
+                return Err(Error::InvalidArgument(format!(
+                    "PEFT export param count {} != adapter param count {want}",
+                    params.len()
+                )));
+            }
         }
+        if let Some(ia3_cfg) = &self.ia3_cfg {
+            return super::ia3::ia3_tensors_and_config_for_params(
+                self,
+                ia3_cfg,
+                override_params,
+                unstack_peft_experts,
+            );
+        }
+        let mut p_idx = 0usize;
+        let mut next_param = |live: &Array| -> Result<Array> {
+            select_export_param(override_params, &mut p_idx, live)
+        };
         let mut owned: Vec<(String, Array)> = vec![];
         let mut num_experts_seen = None;
         for (i, l) in self.layers.iter().enumerate() {
             for m in Module::ALL {
                 if let Some(x) = &l[m.index()] {
+                    let xa = next_param(&x.a)?;
+                    let xb = next_param(&x.b)?;
+                    let xm = x.dora.as_ref().map(|d| next_param(&d.m)).transpose()?;
                     if let Some(ne) = x.num_experts()
                         && unstack_peft_experts
                     {
                         num_experts_seen = Some(ne);
-                        let (r, fin) = (x.a.shape()[1], x.a.shape()[2]);
-                        let fout = x.b.shape()[1];
+                        let (r, fin) = (xa.shape()[1], xa.shape()[2]);
+                        let fout = xb.shape()[1];
                         for e in 0..ne {
                             let path = format!("{}layers.{i}.mlp.experts.{e}.{}", self.prefix, m.name());
-                            let ae = x.a.try_slice(0, e, e + 1)?.try_reshape(&[r, fin])?.try_contiguous()?;
-                            let be = x.b.try_slice(0, e, e + 1)?.try_reshape(&[fout, r])?.try_contiguous()?;
+                            let ae = xa.try_slice(0, e, e + 1)?.try_reshape(&[r, fin])?.try_contiguous()?;
+                            let be = xb.try_slice(0, e, e + 1)?.try_reshape(&[fout, r])?.try_contiguous()?;
                             owned.push((format!("{PEFT_PREFIX}{path}.lora_A.weight"), ae));
                             owned.push((format!("{PEFT_PREFIX}{path}.lora_B.weight"), be));
-                            if let Some(d) = &x.dora {
-                                let me = d.m.try_slice(0, e, e + 1)?.try_reshape(&[fout])?.try_contiguous()?;
+                            if let Some(ref dm) = xm {
+                                let me = dm.try_slice(0, e, e + 1)?.try_reshape(&[fout])?.try_contiguous()?;
                                 owned.push((format!("{PEFT_PREFIX}{path}.lora_magnitude_vector"), me));
                             }
                         }
@@ -67,17 +104,17 @@ impl LoraAdapter {
                         } else {
                             m.path_in(&self.prefix, i)
                         };
-                        owned.push((format!("{PEFT_PREFIX}{path}.lora_A.weight"), x.a.clone()));
-                        owned.push((format!("{PEFT_PREFIX}{path}.lora_B.weight"), x.b.clone()));
-                        if let Some(d) = &x.dora {
-                            owned.push((format!("{PEFT_PREFIX}{path}.lora_magnitude_vector"), d.m.clone()));
+                        owned.push((format!("{PEFT_PREFIX}{path}.lora_A.weight"), xa));
+                        owned.push((format!("{PEFT_PREFIX}{path}.lora_B.weight"), xb));
+                        if let Some(dm) = xm {
+                            owned.push((format!("{PEFT_PREFIX}{path}.lora_magnitude_vector"), dm));
                         }
                     }
                 }
             }
         }
         for s in &self.saved {
-            owned.push((s.kind.peft_name(&self.prefix), s.master.clone()));
+            owned.push((s.kind.peft_name(&self.prefix), next_param(&s.master)?));
         }
         let cfg_text = if unstack_peft_experts {
             self.peft_json_for_adapter(num_experts_seen)?
@@ -433,6 +470,23 @@ impl LoraAdapter {
         super::routed::validate_and_mask(model, &config)?;
         super::routed::check_slots(c, &config, &layers, saved.is_empty())?;
         Ok(LoraAdapter { config, ia3_cfg: None, layers, saved, prefix, id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers) })
+    }
+}
+
+pub(super) fn select_export_param(override_params: Option<&[Array]>, p_idx: &mut usize, live: &Array) -> Result<Array> {
+    match override_params {
+        None => Ok(live.clone()),
+        Some(params) => {
+            let p = params.get(*p_idx).ok_or_else(|| Error::InvalidArgument("PEFT export param slice ended early".into()))?;
+            *p_idx += 1;
+            if p.dtype() != Dtype::F32 || p.shape() != live.shape() || p.device() != live.device() {
+                return Err(Error::InvalidArgument(format!(
+                    "PEFT export param mismatch at {}: got ({:?}, {:?}, {:?}), expected (F32, {:?}, {:?})",
+                    *p_idx - 1, p.dtype(), p.shape(), p.device(), live.shape(), live.device()
+                )));
+            }
+            Ok(p.clone())
+        }
     }
 }
 

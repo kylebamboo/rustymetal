@@ -5,14 +5,16 @@ use super::loop_guard::{LOOP_DEPTH_REF_FILE, LoopDepthGuard};
 use super::memory_trace::TrainingMemoryTrace;
 use rustymetal::lora::checkpoint::{
     CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, LatestCheckpoint, PeriodicCheckpointConfig,
-    PeriodicSaveResult, SaveReason, SavedTrainPlan, TrainerCheckpointMeta, save_peft_atomic,
-    save_periodic_checkpoint, unlink_stale_sidecars, write_latest_checkpoint,
+    PeriodicSaveResult, SaveReason, SavedTrainPlan, TrainerCheckpointMeta,
+    save_peft_atomic_and_unlink_stale, save_periodic_checkpoint, verify_ema_export_dir_present,
+    write_latest_checkpoint,
 };
 use rustymetal::lora::telemetry::{
     CheckpointWriteEvent, TrainingTelemetrySession, checkpoint_written_bytes,
 };
 use rustymetal::lora::{
-    CONFIG_FILE, LoraTrainer, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE,
+    CONFIG_FILE, EMA_EXPORT_DIR, EMA_STATE_FILE, LoraTrainer, OPTIMIZER_STATE_FILE,
+    TRAINER_STATE_FILE, WEIGHTS_FILE,
 };
 use rustymetal::nn::LlamaModel;
 use rustymetal::optim::LrSchedule;
@@ -23,7 +25,6 @@ use std::time::Instant;
 pub(super) struct LoraCheckpointCtx<'a> {
     pub(super) out: &'a Path,
     pub(super) save_trainer_state: bool,
-    pub(super) init_adapter: bool,
     pub(super) periodic_cfg: PeriodicCheckpointConfig,
     pub(super) digests: Option<&'a (String, String, String)>,
     pub(super) uses_external_data: bool,
@@ -88,10 +89,7 @@ impl LoraCheckpointCtx<'_> {
             }
             true
         } else if let Some(a) = &model.adapter {
-            save_peft_atomic(self.out, a, self.peft_experts)?;
-            if self.init_adapter {
-                unlink_stale_sidecars(self.out)?;
-            }
+            save_peft_atomic_and_unlink_stale(self.out, a, self.peft_experts)?;
             true
         } else {
             false
@@ -99,14 +97,24 @@ impl LoraCheckpointCtx<'_> {
         let write_ms = t_save.elapsed().as_secs_f64() * 1e3;
         memory.training("checkpoint_saved", completed, None);
         if wrote {
-            let files: &[&str] = if self.save_trainer_state {
-                &[WEIGHTS_FILE, CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE]
+            let mut files: Vec<&str> = if self.save_trainer_state {
+                vec![WEIGHTS_FILE, CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE]
             } else {
-                &[WEIGHTS_FILE, CONFIG_FILE]
+                vec![WEIGHTS_FILE, CONFIG_FILE]
             };
+            if self.save_trainer_state && trainer.ema().is_some() {
+                files.push(EMA_STATE_FILE);
+            }
             let latest = (self.save_trainer_state && self.periodic_cfg.is_enabled())
                 .then(|| self.out.join(CHECKPOINTS_DIR).join(LATEST_CHECKPOINT_FILE));
-            let bytes_written = checkpoint_written_bytes(self.out, files, latest.as_deref());
+            let mut bytes_written = checkpoint_written_bytes(self.out, &files, latest.as_deref());
+            if self.save_trainer_state && trainer.ema().is_some_and(|e| e.updates() > 0) {
+                bytes_written = bytes_written.saturating_add(checkpoint_written_bytes(
+                    &self.out.join(EMA_EXPORT_DIR),
+                    &[WEIGHTS_FILE, CONFIG_FILE],
+                    None,
+                ));
+            }
             telemetry.record_checkpoint_write(&CheckpointWriteEvent {
                 opt_step: completed as u64,
                 reason,
@@ -132,15 +140,25 @@ impl LoraCheckpointCtx<'_> {
         memory.training("checkpoint_save", completed, None);
         let t_save = Instant::now();
         let meta = self.build_meta(cur_next)?;
-        let extra: &[&str] = if depth_guard.is_some() { &[LOOP_DEPTH_REF_FILE] } else { &[] };
+        let mut extra: Vec<&str> = Vec::new();
+        if depth_guard.is_some() {
+            extra.push(LOOP_DEPTH_REF_FILE);
+        }
+        if trainer.ema().is_some() {
+            extra.push(EMA_STATE_FILE);
+        }
+        let ema_exported = trainer.ema().is_some_and(|e| e.updates() > 0);
         let res = save_periodic_checkpoint(
             self.out,
             completed as u64,
             self.schedule.total_steps as u64,
             self.periodic_cfg.keep_last_checkpoints,
-            extra,
+            &extra,
             |staged_dir| {
                 trainer.save_checkpoint_with_reason(staged_dir, model, &meta, Some(SaveReason::PeriodicStep))?;
+                if ema_exported {
+                    verify_ema_export_dir_present(staged_dir)?;
+                }
                 if let Some(guard) = depth_guard {
                     guard.persist_baseline_to(staged_dir)?;
                 }
@@ -150,9 +168,16 @@ impl LoraCheckpointCtx<'_> {
         let write_ms = t_save.elapsed().as_secs_f64() * 1e3;
         memory.training("checkpoint_saved", completed, None);
         let mut files = vec![WEIGHTS_FILE, CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE];
-        files.extend_from_slice(extra);
+        files.extend_from_slice(&extra);
         let latest = self.out.join(CHECKPOINTS_DIR).join(LATEST_CHECKPOINT_FILE);
-        let bytes_written = checkpoint_written_bytes(&res.step_dir, &files, Some(&latest));
+        let mut bytes_written = checkpoint_written_bytes(&res.step_dir, &files, Some(&latest));
+        if ema_exported {
+            bytes_written = bytes_written.saturating_add(checkpoint_written_bytes(
+                &res.step_dir.join(EMA_EXPORT_DIR),
+                &[WEIGHTS_FILE, CONFIG_FILE],
+                None,
+            ));
+        }
         telemetry.record_checkpoint_write(&CheckpointWriteEvent {
             opt_step: completed as u64,
             reason: SaveReason::PeriodicStep,

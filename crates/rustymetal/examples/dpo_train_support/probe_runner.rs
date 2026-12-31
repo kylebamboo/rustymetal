@@ -8,7 +8,8 @@ use rustymetal::dpo::{
 use rustymetal::lora::checkpoint::model_arch_fingerprint;
 use rustymetal::lora::telemetry::AutoProbeEvent;
 use rustymetal::lora::{
-    DpoMemoryMode, LoraConfig, LoraMemoryEstimate, ScheduleTrainShape, estimate_memory_for_schedule,
+    DpoMemoryMode, EmaMemoryFootprint, LoraConfig, LoraMemoryEstimate, ScheduleTrainShape,
+    estimate_memory_for_schedule_with_ema,
 };
 use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
 use rustymetal::lora::train_probe::headers::hash_model_header_and_samples_sha256;
@@ -24,15 +25,8 @@ use rustymetal::{Error, Result};
 use std::path::Path;
 
 fn need_from_est(est: &LoraMemoryEstimate) -> (Need, u64) {
-    let transient = est.activation_bytes.saturating_add(est.logit_bytes);
-    let need = Need {
-        base_weight_bytes: est.resident_base_weight_bytes,
-        trainable_state_bytes: est
-            .master_and_optim_bytes
-            .saturating_add(est.grad_and_accum_bytes),
-        activation_bytes: transient,
-        pool_bytes: est.pool_bytes,
-    };
+    let need = est.to_preflight_need();
+    let transient = need.activation_bytes;
     (need, transient)
 }
 
@@ -88,6 +82,7 @@ pub(super) fn run_dpo_autotune(
     active_cfg: &LoraConfig,
     dpo_cfg: DpoConfig,
     is_ia3: bool,
+    ema_footprint: Option<EmaMemoryFootprint>,
     use_ref_cache: bool,
     pairs: &[PreferencePair],
     model_path: &Path,
@@ -139,6 +134,7 @@ pub(super) fn run_dpo_autotune(
         budget_bytes: 0,
         pinned_batch,
         accum,
+        ema_footprint,
     };
 
     let mut allowed_batches = [true; 5];
@@ -183,7 +179,7 @@ pub(super) fn run_dpo_autotune(
                     rejected_seq_len: rw,
                 }
             };
-            let est = estimate_memory_for_schedule(
+            let est = estimate_memory_for_schedule_with_ema(
                 m,
                 active_cfg,
                 &sched,
@@ -192,6 +188,7 @@ pub(super) fn run_dpo_autotune(
                     batch: b,
                     dpo: dpo_mode,
                 },
+                ema_footprint,
             )?;
             Ok(need_from_est(&est))
         },
@@ -211,7 +208,7 @@ pub(super) fn run_dpo_autotune(
                     rejected_seq_len: rejected_width,
                 }
             };
-            let est = estimate_memory_for_schedule(
+            let est = estimate_memory_for_schedule_with_ema(
                 m,
                 active_cfg,
                 &sched,
@@ -220,6 +217,7 @@ pub(super) fn run_dpo_autotune(
                     batch: b,
                     dpo: dpo_mode,
                 },
+                ema_footprint,
             )?;
             let (need, _) = need_from_est(&est);
             Ok(assess(&need, facts).level)

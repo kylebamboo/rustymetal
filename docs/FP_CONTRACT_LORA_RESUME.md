@@ -124,7 +124,74 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
    - `adamw`: `b1_bits`, `b2_bits`, `eps_bits`, `weight_decay_bits`, `loraplus_lr_ratio_bits`,
      `lr_mults_bits`, `wd_mults_bits` (re-derived from `param_lr_mults_for_model` / `param_wd_mults`
      and bit-asserted on resume).
+   - `ema` (optional, in `OPT_TOP_KEYS`, sorts before `epoch`): persisted only when In-RAM FP32
+     Tail-EMA (`--ema-decay`, `--ema-start-step`) is enabled. Exact 4 sorted keys:
+     `{"decay_bits": u32, "ema_payload_sha256": "<64-hex>", "start_step": u64, "updates": u64}`
+     where `decay = f32::from_bits(decay_bits)` is a normal finite `F32` in `(0, 1)` (rejecting
+     subnormals under Exact DAZ), `1 <= start_step <= lr_schedule.total_steps`, and
+     `updates == 0` when `completed_steps < start_step` or
+     `completed_steps - start_step + 1` when `completed_steps >= start_step` (checked arithmetic).
+     When `None` (legacy or EMA-off), `0` extra bytes are appended to `checkpoint_id`, preserving
+     byte-identical legacy v1 checkpoints. When `Some`, `checkpoint_id` appends domain-separated
+     `update_len_prefixed(b"ema")`, `update_u32_le(decay_bits)`, `update_u64_le(start_step)`,
+     `update_u64_le(updates)`, `update_len_prefixed(ema_payload_sha256.as_bytes())`.
    - `params`: 1:1 manifest (`name`, `shape`, `dtype`, `saved_storage_dtype`) matching `LoraAdapter`.
+4. **`ema_state.safetensors` (optional 5th streaming sidecar, present iff `trainer_state.json["ema"]` is present) and `<dir>/ema/` PEFT export:**
+   - Tensors `e.<canon_name>` (`F32`) in exact canonical `LoraAdapter::params()` /
+     `LoraAdapter::param_names()` order with contiguous byte offsets, exact file length
+     `data_start + 4 * sum_k(numel(param_k))`, every element finite (`!NaN && !Inf`), `-0.0` bits
+     preserved, zero mmap views, `O_NOFOLLOW | O_NONBLOCK`.
+   - Strict 6-key `__metadata__` (extras/duplicates/missing refused): `format = "rustymetal.lora-ema"`,
+     `version = "1"`, `checkpoint_id`, `completed_steps`, `ema_updates`, `param_count`.
+   - Non-circular `ema_payload_sha256` framing (excludes `__metadata__` so it is computed before
+     `checkpoint_id`): `update_len_prefixed(b"rustymetal.lora-ema-payload.v1")`,
+     `update_u64_le(param_count)`, then for each parameter in manifest order:
+     `update_len_prefixed(canon_name.as_bytes())` (without `e.`), `update_u64_le(rank)`,
+     `update_u64_le(dim_j)` for each dim, `update_u64_le(numel * 4)`, followed by stored `F32`
+     little-endian payload bytes.
+   - **Detached shadow allocation & Exact Tail-EMA recurrence:**
+     - Eagerly pre-allocate and evaluate detached owned row-major `+0.0_f32` shadow arrays
+       (`EmaState::shadows`, `4 * n` logical payload bytes; physical allocator `live_bytes` delta
+       equals the sum of per-tensor page-rounded buckets, literal `4 * n` on page-multiple shapes,
+       with zero mmap bytes) at trainer setup covering all post-clamp trainable masters
+       (`LoraAdapter::params()`: LoRA A/B, DoRA `m`, IA³ `ia3_l`, `modules_to_save` F32 masters).
+       Shadows never enter `model.adapter` or `Trainable::{masters, leaves}`; live losses,
+       gradients, weights, and AdamW moments remain `0-ULP` identical to an EMA-off run.
+     - At each optimizer commit (global 1-based `completed_steps`, on post-clamp `masters`, after
+       `DeltaNormSummary::resolve` and before `apply_updated_params`):
+       - `completed_steps < start_step`: retain `+0.0` shadows, `updates = 0`, write no `<dir>/ema/` export.
+       - `completed_steps == start_step`: candidate `next_shadows` is an exact detached `F32`
+         bit-copy of post-clamp `masters` (preserving `-0.0` bits), `updates = 1`.
+       - `completed_steps > start_step`: candidate `next_shadows` is computed elementwise in Exact
+         `F32` separately rounded RNE via `reference::ops` (zero implicit FMA, Exact DAZ/FTZ):
+         `one_minus = reference::ops::sub(1.0, decay)`, `lhs = reference::ops::mul(decay, shadow)`,
+         `rhs = reference::ops::mul(one_minus, master)`, `next = reference::ops::add(lhs, rhs)`,
+         `updates += 1`.
+     - Evaluate all candidate shadows and verify every element `is_finite()` BEFORE committing live
+       weights, AdamW moments, dropout step, or shadow swap; any preparation or live-install error
+       leaves live parameters, optimizer moments, dropout step, EMA shadows, EMA updates, and
+       pending gradient accumulation bit-identical and retryable.
+   - **`<dir>/ema/` PEFT export & `--save-merged` live-only rule:**
+     - Never overwrites live `<dir>/adapter_model.safetensors`.
+     - When `updates > 0`, exports EMA shadows strictly to `<dir>/ema/` (`adapter_model.safetensors`
+       + `adapter_config.json`, staged before the parent `trainer_state.json` rename barrier; first
+       publication stages in an owned sibling temp directory retaining child `(dev, ino)`
+       descriptors before atomic rename so readers never observe a partial pair; T1 periodic saves
+       stage both `ema_state.safetensors` and `ema/` inside `.tmp-step-NNNNNN-{pid}-{seq}/` before
+       outer rename).
+     - In-place replacement or stale retirement of an existing `<dir>/ema/` requires verified prior
+       seeded export provenance tied to this checkpoint (valid prior `trainer_state.json` with
+       `ema.updates > 0` and valid `checkpoint_id`, exact 2-file regular pair matching
+       `adapter_config_sha256` and streaming `ema_payload_sha256`). Unowned `<dir>/ema/`
+       directories are preserved verbatim on unseeded/non-EMA saves and PEFT-only reuse; a seeded
+       save colliding with an unowned `<dir>/ema/` refuses fail-closed before touching live files.
+       All staged export child identities and stale retirement targets are pre-validated strictly
+       before the first live rename, and managed retirement executes strictly before promoting the
+       `trainer_state.json` commit barrier.
+     - When `updates == 0`, persists `ema_state.safetensors` + `"ema"` JSON and omits `<dir>/ema/`.
+     - `--save-merged` always exports live weights only and refuses any bidirectional component-ancestry
+       overlap with `<out>/ema`, `<out>/step-NNNNNN/ema`, or `<out>/checkpoints/step-NNNNNN/ema`
+       independently of `--save-every`, retained step counts, and `should_save`.
 
 ## 3. Streaming Writes, Per-File Atomic Replacement & Fail-Closed Guards
 
@@ -193,10 +260,12 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
   atomic staging (`create_new | O_NOFOLLOW`, `(dev, ino)` verification, file + parent-dir
   `sync_all()`), and `load_dpo_ref_meta` reads `dpo_ref_meta.json` under the `MAX_JSON_BYTES`
   (`16 MiB`) cap.
-- **`--init-adapter DIR`:** Loads adapter weights only via `LoraAdapter::load_into` with fresh
-  `AdamW` (`t = 0`, `m = v = 0`, `dropout_step = 0`, `next = 0`), ignores trainer sidecars, and
-  unlinks stale sidecars from `--out` after committing the new PEFT files when trainer-state
-  saving is disabled. Sidecar cleanup refuses symlinks and non-regular files.
+- **`--init-adapter DIR` & PEFT-only output reuse:** `--init-adapter DIR` loads adapter weights
+  only via `LoraAdapter::load_into` with fresh `AdamW` (`t = 0`, `m = v = 0`, `dropout_step = 0`,
+  `next = 0`) and ignores trainer sidecars. When trainer-state saving is disabled on either
+  `lora-train` or `dpo-train` (fresh or `--init-adapter`), PEFT-only output reuse unlinks stale
+  trainer/EMA sidecars and ownership-verified `<out>/ema/` exports from `--out`, refusing symlinks
+  and non-regular files while preserving unowned `<out>/ema/` directories verbatim.
 - **Cooperative step-boundary yield (`--yield-on-file PATH`, `--min-hold-secs N`, `exit 75`):**
   - `YieldConfig::validate_cli` fails closed pre-load (`exit 2`) if `--min-hold-secs` is passed
     without `--yield-on-file`.
@@ -344,7 +413,7 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
 
 ## 4. Test Obligations
 
-- `crates/rustymetal/tests/lora_resume/` (T1–T10):
+- `crates/rustymetal/tests/lora_resume/` (T1–T11):
   - T1: `1x6 == 3x2` (`DIR == --out`, GPU & CPU, `checkpoint_every in {0, 1}`) across LoRA, DoRA
     (`loraplus = 8`), IA³, `modules_to_save`, `rslora`, `--peft-experts`, and non-restarting cursor
     wrap (`len = 7, 3x3 = 9` across epoch boundary).
@@ -393,8 +462,21 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     `checkpoint_id mismatch` before opening `optimizer_state.safetensors`), byte-identical legacy
     `None` `save -> load -> save`, `0-ULP` `--autotune` vs static plan parity, and T1 periodic /
     yield `exit 75` fork-resume with persisted selective masks across both trainers.
-- `crates/rustymetal/tests/cli_suite/` (`lora_resume.rs`): pre-load CLI flag refusals +
-  end-to-end `lora-train` `2x2` vs `1x4` CLI parity, `--wsp-patch` split/resume/refusal/warm-start
-  lifecycle, and sidecar lifecycle.
+  - T11 (`ema.rs`, `ema_security.rs`, `ema_yield_cli.rs`): In-RAM FP32 Tail-EMA `0-ULP` live
+    invariance (EMA-ON vs EMA-OFF), production `EmaState::prepare_update` bit-exact edge oracle on
+    CPU + GPU (FMA-distinguishing values, `-0.0` and finite subnormal seed/DAZ/FTZ preservation +
+    `ema_state.safetensors` round-trip, pre-start `updates == 0` / no `<dir>/ema/`), `0-ULP`
+    fork-resume of `<dir>/ema/` across T1 periodic, real CLI `exit 75` cooperative yield, and final
+    saves for both `lora-train` and `dpo-train`, `--init-adapter <ckpt>/ema` loading, live-only
+    `--save-merged`, logical `4 * n` payload and page-rounded physical allocator `live_bytes` delta
+    (literal `4 * n` on page-multiple shapes, zero mmap shadow bytes), unowned `<out>/ema/`
+    preservation & collision refusal, pre-commit child/retirement pre-validation, two-generation
+    resume pinning, PEFT-only output reuse cleanup, tamper/security refusal matrix, byte-identical
+    EMA-off legacy round-trip, and atomic failed-step rollback.
+- `crates/rustymetal/tests/cli_suite/` (`lora_resume.rs`, `cli_matrix/train_p2_4a_ema.rs`): pre-load
+  CLI flag refusals (including all 7 pinned `exit 2` EMA diagnostics, bidirectional `--save-merged`
+  overlap over retained periodic EMA layouts, Phase B `+4*n` + disjoint scratch billing, and T3
+  EMA profile-key separation) + end-to-end `lora-train` `2x2` vs `1x4` CLI parity, `--wsp-patch`
+  split/resume/refusal/warm-start lifecycle, and sidecar lifecycle.
 - `crates/capi/tests/abi/sampling_lora.rs` (T8): C11 `rx_model_lora_load == RX_OK` on an
   adapter directory containing `optimizer_state.safetensors` and `trainer_state.json`.

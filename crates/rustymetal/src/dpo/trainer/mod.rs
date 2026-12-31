@@ -13,7 +13,10 @@ pub use probe::{DpoProbeStepMetrics, build_synthetic_dpo_batch};
 use super::loss::{preference_loss_terms, ref_pair_nll_sums};
 use super::{DpoConfig, DpoStepStats, PreferenceBatch, PreferenceLossKind, PreferencePair};
 use crate::grad::value_and_grad;
-use crate::lora::{DeltaNormClamp, DeltaNormSummary, Trainable, leaf_ids, scalar_value, trainable, widen_saved_grads};
+use crate::lora::{
+    DeltaNormClamp, DeltaNormSummary, EmaConfig, EmaState, Trainable, UpdateFaultForTest, leaf_ids,
+    scalar_value, trainable, widen_saved_grads,
+};
 use crate::nn::LlamaModel;
 use crate::optim::AdamW;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
@@ -89,6 +92,8 @@ pub struct DpoTrainer {
     accum: Option<DpoAccum>,
     dropout_step: u32,
     ref_cache: Option<(Array, Array)>,
+    ema: Option<EmaState>,
+    fault_for_test: Option<UpdateFaultForTest>,
 }
 
 impl DpoTrainer {
@@ -105,7 +110,7 @@ impl DpoTrainer {
         if lr_mults.iter().any(|&c| c != 1.0) {
             opt.set_lr_mults(lr_mults)?;
         }
-        Ok(DpoTrainer { opt, config, loraplus_lr_ratio: 1.0, delta_norm_clamp: None, accum: None, dropout_step: 0, ref_cache: None })
+        Ok(DpoTrainer { opt, config, loraplus_lr_ratio: 1.0, delta_norm_clamp: None, accum: None, dropout_step: 0, ref_cache: None, ema: None, fault_for_test: None })
     }
 
     /// Attach precomputed base-model reference NLL sums `(ref_w, ref_l)` (`F32 [N]` each) for DPO.
@@ -231,9 +236,28 @@ impl DpoTrainer {
     }
 
     pub fn dropout_step(&self) -> u32 { self.dropout_step }
+    pub fn ema(&self) -> Option<&EmaState> { self.ema.as_ref() }
+    pub fn enable_ema(&mut self, model: &LlamaModel, config: EmaConfig) -> Result<()> {
+        self.no_pending()?;
+        if self.dropout_step != 0 || self.opt.steps() != 0 {
+            return Err(Error::InvalidArgument("ema: cannot enable EMA after optimizer steps have completed".into()));
+        }
+        if self.ema.is_some() {
+            return Err(Error::InvalidArgument("ema: already enabled on this trainer".into()));
+        }
+        let t = trainable(model)?;
+        self.ema = Some(EmaState::new_for_optimizer_params(config, &t.masters, self.opt.moments().0)?);
+        Ok(())
+    }
+    pub fn with_ema(mut self, model: &LlamaModel, config: EmaConfig) -> Result<Self> {
+        self.enable_ema(model, config)?;
+        Ok(self)
+    }
+    #[doc(hidden)]
+    pub fn inject_update_fault_for_test(&mut self, fault: UpdateFaultForTest) { self.fault_for_test = Some(fault); }
     pub(super) fn ensure_no_pending(&self) -> Result<()> { self.no_pending() }
-    pub(super) fn from_restored(opt: AdamW, config: DpoConfig, loraplus_lr_ratio: f32, dropout_step: u32) -> Self {
-        DpoTrainer { opt, config, loraplus_lr_ratio, delta_norm_clamp: None, accum: None, dropout_step, ref_cache: None }
+    pub(super) fn from_restored(opt: AdamW, config: DpoConfig, loraplus_lr_ratio: f32, dropout_step: u32, ema: Option<EmaState>) -> Self {
+        DpoTrainer { opt, config, loraplus_lr_ratio, delta_norm_clamp: None, accum: None, dropout_step, ref_cache: None, ema, fault_for_test: None }
     }
 
     pub fn discard(&mut self) {
@@ -284,6 +308,18 @@ impl DpoTrainer {
             )));
         }
         let (max_lora_frob, max_lora_rms_frob, clamped_lora_modules) = delta.resolve(&mut new_lora)?;
+        let fault = self.fault_for_test.take();
+        if fault == Some(UpdateFaultForTest::FailEmaCandidate) {
+            return Err(Error::Internal("ema: injected candidate preparation failure".into()));
+        }
+        let prepared_ema = self
+            .ema
+            .as_ref()
+            .map(|ema| ema.prepare_update(u64::from(next_step), &new_lora, &new_saved_masters))
+            .transpose()?;
+        if fault == Some(UpdateFaultForTest::FailBeforeLiveInstall) {
+            return Err(Error::Internal("ema: injected live-install rejection".into()));
+        }
         let stats = DpoStepStats {
             loss,
             grad_norm,
@@ -302,6 +338,9 @@ impl DpoTrainer {
         res?;
         self.opt = opt;
         self.dropout_step = next_step;
+        if let (Some(ema), Some(prepared)) = (&mut self.ema, prepared_ema) {
+            ema.commit(prepared);
+        }
         Ok(stats)
     }
 

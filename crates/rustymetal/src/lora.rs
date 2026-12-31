@@ -34,6 +34,10 @@ pub const WEIGHTS_FILE: &str = "adapter_model.safetensors";
 pub const CONFIG_FILE: &str = "adapter_config.json";
 /// Trainer sidecar holding AdamW `F32` first/second moments in canonical parameter order.
 pub const OPTIMIZER_STATE_FILE: &str = "optimizer_state.safetensors";
+/// Optional 5th trainer sidecar holding detached `F32` Tail-EMA shadow tensors (`e.<canon>`).
+pub const EMA_STATE_FILE: &str = "ema_state.safetensors";
+/// Child directory holding EMA PEFT exports (`<dir>/ema/{adapter_model.safetensors, adapter_config.json}`).
+pub const EMA_EXPORT_DIR: &str = "ema";
 /// Trainer sidecar holding strict RFC 8259 resume metadata & sibling SHA-256 digests.
 pub const TRAINER_STATE_FILE: &str = "trainer_state.json";
 /// Prefix of every tensor name: `PeftModel.base_model` (a `LoraModel`) `.model` (the
@@ -48,6 +52,8 @@ pub mod checkpoint;
 mod config;
 mod delta_norm;
 mod dora;
+mod ema;
+pub mod ema_cli;
 mod ffn;
 mod gguf;
 mod ia3;
@@ -81,6 +87,17 @@ pub(crate) use delta_norm::DeltaNormSummary;
 pub use dora::{
     DORA_NORM_CHUNK_ROWS, DORA_NORM_CHUNK_ROWS_FORCE, dora_normed_warning,
     dora_rmsnorm_followed_targets, is_rmsnorm_followed,
+};
+pub use ema::{
+    ERR_EMA_DECAY_RANGE, ERR_EMA_MERGE_OVERLAP, ERR_EMA_RESUME_MISMATCH,
+    ERR_EMA_RESUME_WITHOUT_EMA, ERR_EMA_START_STEP_RANGE, ERR_EMA_START_STEP_REQUIRES_DECAY,
+    EmaConfig, EmaState, UpdateFaultForTest, ema_recurrence_exact_f32, err_resume_invalid_ema,
+    expected_ema_updates, is_valid_ema_decay, parse_ema_decay_str,
+};
+pub use ema_cli::{
+    DEFAULT_TRAIN_STEPS, EmaCliConfig, estimate_ema_footprint_from_headers,
+    estimate_ema_footprint_from_headers_with_plan, parse_layers_spec,
+    validate_save_merged_ema_overlap,
 };
 pub(crate) use ffn::{
     adapt_batch_projections, has_batch_adapter, linear_adapted_batch, pullback_block_output,

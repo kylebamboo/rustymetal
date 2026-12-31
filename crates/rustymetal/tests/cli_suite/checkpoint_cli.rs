@@ -6,7 +6,7 @@
 #[path = "../../examples/dpo_train.rs"]
 mod dpo_train;
 #[path = "../../examples/lora_train.rs"]
-mod lora_train;
+pub(crate) mod lora_train;
 
 use rustymetal::lora::{
     DpoMemoryMode, LOSS_CHUNK_ROWS, LoraConfig, ScheduleTrainShape, TrainingMemorySpec,

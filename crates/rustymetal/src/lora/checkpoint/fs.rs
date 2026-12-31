@@ -16,6 +16,8 @@ pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 
 /// Streaming `BufWriter` buffer size (`<= 8 MiB`, eliminating 2x host-RAM spikes).
 const STREAM_BUF_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum collision retries when generating unique staged temp filenames or directories.
+pub(super) const MAX_STAGING_NAME_RETRIES: usize = 64;
 
 use kernels::metal::sys::fs::{
     OpenNofollowOptions, file_id, is_nofollow_err, open_dir_nofollow, open_nofollow,
@@ -183,23 +185,33 @@ pub(super) fn hash_safe_regular_file(path: &Path) -> Result<String> {
     hash_file_from_start(&mut f, path)
 }
 
-/// Safely unlink stale trainer sidecars when `--init-adapter DIR --out DIR` writes PEFT-only.
+/// Safely unlink stale trainer sidecars (and ownership-verified managed `<dir>/ema/` exports)
+/// when writing PEFT-only output into an existing checkpoint directory. Pre-validates all targets
+/// before removing any file and preserves unowned `<dir>/ema/` directories untouched.
 pub fn unlink_stale_sidecars(dir: &Path) -> Result<()> {
-    ensure_safe_existing_dir(dir)?;
+    let dir = normalize_lexical_path(dir);
+    ensure_safe_existing_dir(&dir)?;
+    let prior_status = super::ema_provenance::probe_prior_ema_export_status(&dir)?;
+    let retirement = super::ema_export::PlannedEmaRetirement::plan(&prior_status, true, true);
+    retirement.verify_ready(&dir)?;
+    let sidecars = [
+        crate::lora::TRAINER_STATE_FILE,
+        crate::lora::OPTIMIZER_STATE_FILE,
+        crate::lora::EMA_STATE_FILE,
+    ];
+    for name in sidecars {
+        ensure_safe_target_file(&dir.join(name))?;
+    }
+    retirement.execute(&dir)?;
     for name in [crate::lora::TRAINER_STATE_FILE, crate::lora::OPTIMIZER_STATE_FILE] {
         let p = dir.join(name);
         match std::fs::symlink_metadata(&p) {
-            Ok(md) => {
-                if md.file_type().is_symlink() || !md.is_file() {
-                    return Err(unsafe_file(&p));
-                }
-                std::fs::remove_file(&p).map_err(|e| io_err(&p, e))?;
-            }
+            Ok(_) => std::fs::remove_file(&p).map_err(|e| io_err(&p, e))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_err(&p, e)),
         }
     }
-    sync_dir(dir)
+    sync_dir(&dir)
 }
 
 fn tag8(name: &str) -> String {
@@ -231,7 +243,7 @@ impl StagedGuard {
         let tag = tag8(target_name);
         let rand = rand16();
         let pid = std::process::id();
-        for _ in 0..64 {
+        for _ in 0..MAX_STAGING_NAME_RETRIES {
             let seq = STAGED_SEQ.fetch_add(1, Ordering::Relaxed);
             let partial = dir.join(format!(".rmx-ckpt-{tag}-{rand}-{pid}-{seq}.partial"));
             match OpenNofollowOptions::new().write(true).create_new(true).open(&partial) {
@@ -245,6 +257,10 @@ impl StagedGuard {
 
     pub(super) fn partial_path(&self) -> &Path {
         &self.partial
+    }
+
+    pub(super) fn try_clone_file(&self) -> Result<File> {
+        self.file.try_clone().map_err(|e| io_err(&self.partial, e))
     }
 
     pub(super) fn still_ours(&self) -> bool {
@@ -341,11 +357,10 @@ impl Drop for StagedGuard {
     }
 }
 
-/// Verify all staged files are still owned by this process and targets are safe, then atomically
-/// rename them in the caller-supplied order and `sync_all()` the directory.
-pub(super) fn commit_staged_files(dir: &Path, mut staged: Vec<StagedGuard>) -> Result<()> {
+/// Verify all staged files are still owned by this process and targets are safe, without renaming.
+pub(super) fn verify_staged_files_ready(dir: &Path, staged: &mut [StagedGuard]) -> Result<()> {
     ensure_safe_existing_dir(dir)?;
-    for s in &mut staged {
+    for s in staged {
         if !s.still_ours() {
             s.committed = true; // do not remove someone else's replacement
             return Err(Error::Io(format!(
@@ -355,16 +370,29 @@ pub(super) fn commit_staged_files(dir: &Path, mut staged: Vec<StagedGuard>) -> R
         }
         ensure_safe_target_file(&s.target)?;
     }
-    for s in &mut staged {
-        if !s.still_ours() {
-            s.committed = true;
-            return Err(Error::Io(format!(
-                "lora checkpoint: staged '{}' replaced pre-commit; unchanged",
-                s.partial.display()
-            )));
-        }
-        rename_replacing(&s.partial, &s.target)?;
+    Ok(())
+}
+
+/// Rename a single verified staged file atomically (re-verifying ownership first).
+pub(super) fn rename_one_staged(s: &mut StagedGuard) -> Result<()> {
+    if !s.still_ours() {
         s.committed = true;
+        return Err(Error::Io(format!(
+            "lora checkpoint: staged '{}' replaced pre-commit; unchanged",
+            s.partial.display()
+        )));
+    }
+    rename_replacing(&s.partial, &s.target)?;
+    s.committed = true;
+    Ok(())
+}
+
+/// Verify all staged files are still owned by this process and targets are safe, then atomically
+/// rename them in the caller-supplied order and `sync_all()` the directory.
+pub(super) fn commit_staged_files(dir: &Path, mut staged: Vec<StagedGuard>) -> Result<()> {
+    verify_staged_files_ready(dir, &mut staged)?;
+    for s in &mut staged {
+        rename_one_staged(s)?;
     }
     sync_dir(dir)
 }
@@ -403,6 +431,57 @@ pub fn save_peft_atomic(dir: &Path, adapter: &LoraAdapter, peft_experts: bool) -
     let mut staged_cfg = StagedGuard::create(&dir, CONFIG_FILE)?;
     let _ = staged_cfg.write_bytes_and_sync(cfg_text.as_bytes())?;
     commit_staged_files(&dir, vec![staged_model, staged_cfg])
+}
+
+/// Atomic 2-file PEFT save combined with fail-closed stale trainer/EMA sidecar and managed
+/// `<dir>/ema/` retirement. Pre-validates ALL stale cleanup targets (including pinned live
+/// `<dir>/ema/` provenance) strictly BEFORE staging or touching live PEFT files, and re-validates
+/// strictly BEFORE the first live rename so unsafe sidecars leave prior live files untouched.
+pub fn save_peft_atomic_and_unlink_stale(
+    dir: &Path,
+    adapter: &LoraAdapter,
+    peft_experts: bool,
+) -> Result<()> {
+    let dir = normalize_lexical_path(dir);
+    ensure_safe_output_dir(&dir)?;
+    let prior_status = super::ema_provenance::probe_prior_ema_export_status(&dir)?;
+    let retirement = super::ema_export::PlannedEmaRetirement::plan(&prior_status, true, true);
+    let check_stale_targets = || -> Result<()> {
+        retirement.verify_ready(&dir)?;
+        for name in [TRAINER_STATE_FILE, OPTIMIZER_STATE_FILE, crate::lora::EMA_STATE_FILE] {
+            ensure_safe_target_file(&dir.join(name))?;
+        }
+        Ok(())
+    };
+    check_stale_targets()?;
+
+    let (peft_tensors, cfg_text) = adapter.peft_tensors_and_config(peft_experts)?;
+    let mut staged_model = StagedGuard::create(&dir, WEIGHTS_FILE)?;
+    let peft_refs: Vec<(&str, &Array)> = peft_tensors.iter().map(|(n, a)| (n.as_str(), a)).collect();
+    let _ = staged_model.write_safetensors_and_sync(&peft_refs, &[("format", "pt")])?;
+    let mut staged_cfg = StagedGuard::create(&dir, CONFIG_FILE)?;
+    let _ = staged_cfg.write_bytes_and_sync(cfg_text.as_bytes())?;
+    drop(peft_refs);
+    drop(peft_tensors);
+
+    let mut staged = [staged_model, staged_cfg];
+    verify_staged_files_ready(&dir, &mut staged)?;
+    check_stale_targets()?;
+
+    for s in &mut staged {
+        rename_one_staged(s)?;
+    }
+    retirement.execute(&dir)?;
+    for name in [TRAINER_STATE_FILE, OPTIMIZER_STATE_FILE] {
+        let p = dir.join(name);
+        ensure_safe_target_file(&p)?;
+        match std::fs::symlink_metadata(&p) {
+            Ok(_) => std::fs::remove_file(&p).map_err(|e| io_err(&p, e))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(&p, e)),
+        }
+    }
+    sync_dir(&dir)
 }
 
 struct HashingBufWriter {

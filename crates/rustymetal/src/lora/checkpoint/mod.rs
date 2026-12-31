@@ -2,6 +2,10 @@
 //! `adapter_config.json`, `optimizer_state.safetensors`, `trainer_state.json`) for 0-ULP
 //! exact `--resume` (`docs/FP_CONTRACT_LORA_RESUME.md`).
 
+mod ema_export;
+mod ema_io;
+mod ema_provenance;
+mod ema_schema;
 mod fs;
 mod load;
 mod optim_io;
@@ -9,7 +13,14 @@ mod periodic;
 mod schema;
 mod train_plan;
 
-pub use fs::{MAX_JSON_BYTES, save_peft_atomic, unlink_stale_sidecars, write_atomic_file_checked};
+pub use ema_export::verify_ema_export_dir_present;
+pub use ema_schema::{EMA_PAYLOAD_DOMAIN, EMA_STATE_FORMAT, EMA_STATE_VERSION, EmaCheckpointState};
+pub(crate) use ema_io::verify_ema_state_file;
+pub(crate) use ema_schema::{compute_checkpoint_id_for_state, is_ema_schema_error};
+pub use fs::{
+    MAX_JSON_BYTES, save_peft_atomic, save_peft_atomic_and_unlink_stale, unlink_stale_sidecars,
+    write_atomic_file_checked,
+};
 pub use load::load_trainer_checkpoint;
 pub use periodic::{
     CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, LATEST_CHECKPOINT_FORMAT, LATEST_CHECKPOINT_VERSION,
@@ -24,14 +35,23 @@ pub use schema::{
 };
 pub use train_plan::{ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, SavedTrainPlan};
 
-use super::{CONFIG_FILE, LoraTrainer, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
+use super::{
+    CONFIG_FILE, EMA_STATE_FILE, EmaState, LoraTrainer, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE,
+    WEIGHTS_FILE, expected_ema_updates,
+};
 use crate::json;
 use crate::nn::LlamaModel;
 use crate::optim::{AdamW, LrSchedule, LrScheduleKind};
 use crate::{Array, Dtype, Error, Result};
+use ema_export::{PlannedEmaRetirement, StagedEmaExport};
+use ema_provenance::probe_prior_ema_export_status;
+use ema_schema::{
+    EMA_META_KEY_CHECKPOINT_ID, EMA_META_KEY_COMPLETED_STEPS, EMA_META_KEY_FORMAT,
+    EMA_META_KEY_PARAM_COUNT, EMA_META_KEY_UPDATES, EMA_META_KEY_VERSION,
+};
 use fs::{
-    StagedGuard, check_required_files, commit_staged_files, ensure_safe_existing_dir,
-    ensure_safe_output_dir, read_capped_regular_file,
+    StagedGuard, check_required_files, ensure_safe_existing_dir, ensure_safe_output_dir,
+    read_capped_regular_file, rename_one_staged, sync_dir, verify_staged_files_ready,
 };
 use schema::{compute_checkpoint_id, dtype_str, model_wsp_patch_digest, short16};
 use std::path::Path;
@@ -92,6 +112,16 @@ pub struct ResumeExpectations {
     pub reject_routed_experts: bool,
     /// Refuse positive selective checkpoint masks when the adapter trains `lm_head` (DPO).
     pub require_frozen_lm_head_for_selective: bool,
+    /// Explicit CLI `--ema-decay` bits assertion on resume (`None` = inherit).
+    pub ema_decay_bits: Option<u32>,
+    /// Explicit CLI `--ema-start-step` assertion on resume (`None` = inherit).
+    pub ema_start_step: Option<u64>,
+    /// Optional pre-mapping peeked `checkpoint_id` pinned across peek -> restore to refuse
+    /// concurrent generation replacement before mutating `model`.
+    pub expected_checkpoint_id: Option<String>,
+    /// Optional pre-mapping resolved EMA selection (`Some(None)` = EMA absent,
+    /// `Some(Some((decay_bits, start_step)))` = EMA active) pinned across peek -> restore.
+    pub expected_ema: Option<Option<(u32, u64)>>,
 }
 
 impl ResumeExpectations {
@@ -123,6 +153,10 @@ impl ResumeExpectations {
             expected_checkpoint_layers: None,
             reject_routed_experts: false,
             require_frozen_lm_head_for_selective: false,
+            ema_decay_bits: None,
+            ema_start_step: None,
+            expected_checkpoint_id: None,
+            expected_ema: None,
         }
     }
 }
@@ -181,6 +215,23 @@ pub(super) fn peek_trainer_state_with_presence(dir: &Path, allow_completed: bool
     read_trainer_state(dir, allow_completed)
 }
 
+pub(super) fn check_trainer_state_not_completed(
+    dir: &Path,
+    state: &TrainerState,
+    allow_completed: bool,
+) -> Result<()> {
+    let step_done = state.completed_steps as usize;
+    let total_steps = state.lr_schedule.total_steps;
+    if !allow_completed && step_done == total_steps {
+        return Err(Error::InvalidArgument(format!(
+            "--resume: {} already completed {step_done}/{total_steps} steps (use --init-adapter {})",
+            dir.display(),
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 fn read_trainer_state(dir: &Path, allow_completed: bool) -> Result<(TrainerState, bool)> {
     let state_path = dir.join(TRAINER_STATE_FILE);
     let bytes = read_capped_regular_file(&state_path, MAX_JSON_BYTES)?;
@@ -194,28 +245,32 @@ fn read_trainer_state(dir: &Path, allow_completed: bool) -> Result<(TrainerState
             dir.display()
         )));
     }
-    if !allow_completed && step_done == total_steps {
-        return Err(Error::InvalidArgument(format!(
-            "--resume: {} already completed {step_done}/{total_steps} steps (use --init-adapter {})",
-            dir.display(),
-            dir.display()
-        )));
-    }
+    check_trainer_state_not_completed(dir, &state, allow_completed)?;
     Ok((state, wsp_patch_digest_present))
 }
 
-/// Save a PEFT-compatible 4-file atomic trainer checkpoint (`adapter_model.safetensors`,
-/// `adapter_config.json`, `optimizer_state.safetensors`, `trainer_state.json`).
+/// Save a PEFT-compatible 4-file (or 5-file with EMA) atomic trainer checkpoint.
 pub fn save_trainer_checkpoint(
     dir: &Path,
     model: &LlamaModel,
     trainer: &LoraTrainer,
     meta: &TrainerCheckpointMeta,
 ) -> Result<()> {
-    save_trainer_checkpoint_inner(dir, model, trainer, meta, None, None::<fn(&[&Path]) -> Result<()>>)
+    trainer.ensure_no_pending()?;
+    save_trainer_checkpoint_parts(
+        dir,
+        model,
+        trainer.opt(),
+        trainer.loraplus_lr_ratio(),
+        trainer.dropout_step(),
+        trainer.ema(),
+        meta,
+        None,
+        None::<fn(&[&Path]) -> Result<()>>,
+    )
 }
 
-/// Save a 4-file atomic trainer checkpoint recording an optional [`SaveReason`] in `trainer_state.json`.
+/// Save an atomic trainer checkpoint recording an optional [`SaveReason`] in `trainer_state.json`.
 pub fn save_trainer_checkpoint_with_reason(
     dir: &Path,
     model: &LlamaModel,
@@ -223,7 +278,18 @@ pub fn save_trainer_checkpoint_with_reason(
     meta: &TrainerCheckpointMeta,
     save_reason: Option<SaveReason>,
 ) -> Result<()> {
-    save_trainer_checkpoint_inner(dir, model, trainer, meta, save_reason, None::<fn(&[&Path]) -> Result<()>>)
+    trainer.ensure_no_pending()?;
+    save_trainer_checkpoint_parts(
+        dir,
+        model,
+        trainer.opt(),
+        trainer.loraplus_lr_ratio(),
+        trainer.dropout_step(),
+        trainer.ema(),
+        meta,
+        save_reason,
+        None::<fn(&[&Path]) -> Result<()>>,
+    )
 }
 
 /// Test hook exposing staged partial paths right before the atomic rename phase so tests can
@@ -239,13 +305,29 @@ pub fn save_trainer_checkpoint_with_precommit_hook<F>(
 where
     F: FnOnce(&[&Path]) -> Result<()>,
 {
-    save_trainer_checkpoint_inner(dir, model, trainer, meta, None, Some(hook))
+    trainer.ensure_no_pending()?;
+    save_trainer_checkpoint_parts(
+        dir,
+        model,
+        trainer.opt(),
+        trainer.loraplus_lr_ratio(),
+        trainer.dropout_step(),
+        trainer.ema(),
+        meta,
+        None,
+        Some(hook),
+    )
 }
 
-fn save_trainer_checkpoint_inner<F>(
+/// Shared zero-clone save entry point used by both [`LoraTrainer`] and [`crate::dpo::DpoTrainer`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_trainer_checkpoint_parts<F>(
     dir: &Path,
     model: &LlamaModel,
-    trainer: &LoraTrainer,
+    opt: &AdamW,
+    loraplus_lr_ratio: f32,
+    dropout_step: u32,
+    ema_opt: Option<&EmaState>,
     meta: &TrainerCheckpointMeta,
     save_reason: Option<SaveReason>,
     precommit_hook: Option<F>,
@@ -253,7 +335,6 @@ fn save_trainer_checkpoint_inner<F>(
 where
     F: FnOnce(&[&Path]) -> Result<()>,
 {
-    trainer.ensure_no_pending()?;
     let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to checkpoint".into()))?;
     ad.check_model(model)?;
     if let Some(plan) = &meta.train_plan {
@@ -266,9 +347,7 @@ where
     if meta.batch == 0 || meta.accum == 0 || meta.dataset_len == 0 {
         return Err(Error::InvalidArgument("lora checkpoint: batch, accum, and dataset_len must be >= 1".into()));
     }
-    let opt = trainer.opt();
     let completed_steps = opt.steps();
-    let dropout_step = trainer.dropout_step();
     if completed_steps != dropout_step {
         return Err(Error::InvalidArgument(format!("lora checkpoint: AdamW steps ({completed_steps}) != dropout_step ({dropout_step})")));
     }
@@ -309,6 +388,43 @@ where
         }
     }
 
+    // Prevalidate EMA state and stream non-circular ema_payload_sha256 before touching `dir`.
+    let ema_ckpt_state = if let Some(ema) = ema_opt {
+        let cfg = ema.config();
+        if cfg.start_step() == 0 || cfg.start_step() > total_steps as u64 {
+            return Err(Error::InvalidArgument(format!(
+                "lora checkpoint: ema start_step ({}) out of range 1..={total_steps}",
+                cfg.start_step()
+            )));
+        }
+        let expected_updates = expected_ema_updates(u64::from(completed_steps), cfg.start_step())
+            .ok_or_else(|| Error::InvalidArgument("lora checkpoint: ema update count overflows".into()))?;
+        if ema.updates() != expected_updates {
+            return Err(Error::InvalidArgument(format!(
+                "lora checkpoint: ema updates ({}) != expected {expected_updates}",
+                ema.updates()
+            )));
+        }
+        let shadows = ema.shadows();
+        if shadows.len() != params.len() {
+            return Err(Error::InvalidArgument("lora checkpoint: EMA shadow count does not match adapter params".into()));
+        }
+        for (k, (s, p)) in shadows.iter().zip(&params).enumerate() {
+            if s.dtype() != Dtype::F32 || s.shape() != p.shape() || s.device() != p.device() {
+                return Err(Error::InvalidArgument(format!("lora checkpoint: EMA shadow {k} does not match parameter")));
+            }
+        }
+        let ema_payload_sha256 = ema_io::compute_ema_payload_sha256(&param_names, shadows)?;
+        Some(EmaCheckpointState {
+            decay_bits: cfg.decay_bits(),
+            ema_payload_sha256,
+            start_step: cfg.start_step(),
+            updates: ema.updates(),
+        })
+    } else {
+        None
+    };
+
     let manifest: Vec<ParamManifestEntry> = param_names
         .iter()
         .zip(&params)
@@ -321,14 +437,14 @@ where
         })
         .collect();
 
-    let lr_mults_vec = ad.param_lr_mults_for_model(model, trainer.loraplus_lr_ratio())?;
+    let lr_mults_vec = ad.param_lr_mults_for_model(model, loraplus_lr_ratio)?;
     let wd_mults_vec = ad.param_wd_mults();
     let adamw_state = AdamWState {
         b1_bits: opt.b1.to_bits(),
         b2_bits: opt.b2.to_bits(),
         eps_bits: opt.eps.to_bits(),
         weight_decay_bits: opt.weight_decay.to_bits(),
-        loraplus_lr_ratio_bits: trainer.loraplus_lr_ratio().to_bits(),
+        loraplus_lr_ratio_bits: loraplus_lr_ratio.to_bits(),
         lr_mults_bits: lr_mults_vec.iter().map(|&c| c.to_bits()).collect(),
         wd_mults_bits: wd_mults_vec.iter().map(|&c| c.to_bits()).collect(),
     };
@@ -336,19 +452,29 @@ where
     let peft_type = if ad.is_ia3() { "IA3".to_string() } else { "LORA".to_string() };
     let dropout_bits = ad.config.dropout.to_bits();
     let arch_fp = model_arch_fingerprint(model);
-    let (peft_tensors, cfg_text) = ad.peft_tensors_and_config(meta.peft_experts)?;
-    ensure_safe_output_dir(dir)?;
 
-    // Stage 1: adapter_model.safetensors
-    let mut staged_model = StagedGuard::create(dir, WEIGHTS_FILE)?;
-    let peft_refs: Vec<(&str, &Array)> = peft_tensors.iter().map(|(n, a)| (n.as_str(), a)).collect();
-    let adapter_model_sha256 = staged_model.write_safetensors_and_sync(&peft_refs, &[("format", "pt")])?;
+    // Scope 1: Validate & materialize live PEFT tensors/config BEFORE creating `dir`, then ensure
+    // `dir`, probe/pre-validate EMA retirement, stage live PEFT files, and drop projected PEFT
+    // tensors before staging optimizer/EMA.
+    let (prior_ema, planned_retirement, staged_model, adapter_model_sha256, staged_cfg, adapter_config_sha256) = {
+        let (peft_tensors, cfg_text) = ad.peft_tensors_and_config(meta.peft_experts)?;
+        ensure_safe_output_dir(dir)?;
+        let prior_ema = probe_prior_ema_export_status(dir)?;
+        let planned_retirement = match ema_opt {
+            None => PlannedEmaRetirement::plan(&prior_ema, true, true),
+            Some(ema) if ema.updates() == 0 => PlannedEmaRetirement::plan(&prior_ema, false, true),
+            Some(_) => PlannedEmaRetirement::plan(&prior_ema, false, false),
+        };
+        planned_retirement.verify_ready(dir)?;
+        let mut sm = StagedGuard::create(dir, WEIGHTS_FILE)?;
+        let peft_refs: Vec<(&str, &Array)> = peft_tensors.iter().map(|(n, a)| (n.as_str(), a)).collect();
+        let m_sha = sm.write_safetensors_and_sync(&peft_refs, &[("format", "pt")])?;
+        let mut sc = StagedGuard::create(dir, CONFIG_FILE)?;
+        let c_sha = sc.write_bytes_and_sync(cfg_text.as_bytes())?;
+        (prior_ema, planned_retirement, sm, m_sha, sc, c_sha)
+    };
 
-    // Stage 2: adapter_config.json
-    let mut staged_cfg = StagedGuard::create(dir, CONFIG_FILE)?;
-    let adapter_config_sha256 = staged_cfg.write_bytes_and_sync(cfg_text.as_bytes())?;
-
-    // Deterministic checkpoint_id (ensures save->load->save yields identical optimizer_state.safetensors bytes).
+    // Deterministic checkpoint_id (includes optional EMA binding; 0 extra bytes when EMA absent).
     let checkpoint_id = compute_checkpoint_id(
         &adapter_model_sha256,
         &adapter_config_sha256,
@@ -374,32 +500,69 @@ where
         &manifest,
         wsp_patch_digest.as_deref(),
         meta.train_plan.as_ref(),
+        ema_ckpt_state.as_ref(),
     );
 
-    // Stage 3: optimizer_state.safetensors
-    let mut opt_owned_names: Vec<String> = Vec::with_capacity(param_names.len() * 2);
-    for name in &param_names {
-        opt_owned_names.push(format!("m.{name}"));
-        opt_owned_names.push(format!("v.{name}"));
-    }
-    let mut opt_refs: Vec<(&str, &Array)> = Vec::with_capacity(param_names.len() * 2);
-    for (k, (mk, vk)) in m_arrs.iter().zip(v_arrs).enumerate() {
-        opt_refs.push((opt_owned_names[2 * k].as_str(), mk));
-        opt_refs.push((opt_owned_names[2 * k + 1].as_str(), vk));
-    }
+    // Scope 2: Stage optimizer_state.safetensors.
     let steps_str = completed_steps.to_string();
     let count_str = param_names.len().to_string();
-    let opt_meta = [
-        ("format", OPTIMIZER_STATE_FORMAT),
-        ("version", OPTIMIZER_STATE_VERSION),
-        ("checkpoint_id", checkpoint_id.as_str()),
-        ("completed_steps", steps_str.as_str()),
-        ("param_count", count_str.as_str()),
-    ];
-    let mut staged_opt = StagedGuard::create(dir, OPTIMIZER_STATE_FILE)?;
-    let optimizer_state_sha256 = staged_opt.write_safetensors_and_sync(&opt_refs, &opt_meta)?;
+    let (staged_opt, optimizer_state_sha256) = {
+        let mut opt_owned_names: Vec<String> = Vec::with_capacity(param_names.len() * 2);
+        for name in &param_names {
+            opt_owned_names.push(format!("m.{name}"));
+            opt_owned_names.push(format!("v.{name}"));
+        }
+        let mut opt_refs: Vec<(&str, &Array)> = Vec::with_capacity(param_names.len() * 2);
+        for (k, (mk, vk)) in m_arrs.iter().zip(v_arrs).enumerate() {
+            opt_refs.push((opt_owned_names[2 * k].as_str(), mk));
+            opt_refs.push((opt_owned_names[2 * k + 1].as_str(), vk));
+        }
+        let opt_meta = [
+            ("format", OPTIMIZER_STATE_FORMAT),
+            ("version", OPTIMIZER_STATE_VERSION),
+            ("checkpoint_id", checkpoint_id.as_str()),
+            ("completed_steps", steps_str.as_str()),
+            ("param_count", count_str.as_str()),
+        ];
+        let mut so = StagedGuard::create(dir, OPTIMIZER_STATE_FILE)?;
+        let o_sha = so.write_safetensors_and_sync(&opt_refs, &opt_meta)?;
+        (so, o_sha)
+    };
 
-    // Stage 4: trainer_state.json (barrier)
+    // Scope 3: Stage optional 5th sidecar (ema_state.safetensors) and optional <dir>/ema/ PEFT export.
+    let mut staged_ema_opt = None;
+    let mut staged_ema_export = None;
+    if let (Some(ema), Some(ema_meta)) = (ema_opt, &ema_ckpt_state) {
+        let updates_str = ema_meta.updates.to_string();
+        let ema_names: Vec<String> = param_names.iter().map(|n| format!("e.{n}")).collect();
+        let ema_refs: Vec<(&str, &Array)> = ema_names
+            .iter()
+            .zip(ema.shadows())
+            .map(|(n, a)| (n.as_str(), a))
+            .collect();
+        let sidecar_meta = [
+            (EMA_META_KEY_FORMAT, EMA_STATE_FORMAT),
+            (EMA_META_KEY_VERSION, EMA_STATE_VERSION),
+            (EMA_META_KEY_CHECKPOINT_ID, checkpoint_id.as_str()),
+            (EMA_META_KEY_COMPLETED_STEPS, steps_str.as_str()),
+            (EMA_META_KEY_UPDATES, updates_str.as_str()),
+            (EMA_META_KEY_PARAM_COUNT, count_str.as_str()),
+        ];
+        let mut se = StagedGuard::create(dir, EMA_STATE_FILE)?;
+        let _ = se.write_safetensors_and_sync(&ema_refs, &sidecar_meta)?;
+        staged_ema_opt = Some(se);
+        if ema.updates() > 0 {
+            staged_ema_export = Some(StagedEmaExport::stage(
+                dir,
+                &prior_ema,
+                ad,
+                ema.shadows(),
+                meta.peft_experts,
+            )?);
+        }
+    }
+
+    // Final stage: trainer_state.json (commit barrier).
     let state = TrainerState {
         checkpoint_id,
         adapter_model_sha256,
@@ -428,6 +591,7 @@ where
         optimizer_kind: OPTIMIZER_KIND_ADAMW.to_string(),
         save_reason,
         train_plan: meta.train_plan.clone(),
+        ema: ema_ckpt_state,
         adamw: adamw_state,
         params: manifest,
     };
@@ -436,17 +600,47 @@ where
     let _ = staged_state.write_bytes_and_sync(state_text.as_bytes())?;
 
     if let Some(hook) = precommit_hook {
-        let paths = [
+        let mut paths = vec![
             staged_model.partial_path(),
             staged_cfg.partial_path(),
             staged_opt.partial_path(),
-            staged_state.partial_path(),
         ];
+        if let Some(ref se) = staged_ema_opt {
+            paths.push(se.partial_path());
+        }
+        paths.push(staged_state.partial_path());
+        if let Some(ref exp) = staged_ema_export {
+            paths.extend(exp.staged_paths());
+        }
         hook(&paths)?;
     }
 
-    // Commit in order: adapter_model -> adapter_config -> optimizer_state -> trainer_state (barrier) -> dir.sync_all().
-    commit_staged_files(dir, vec![staged_model, staged_cfg, staged_opt, staged_state])
+    // Pre-validate ALL staged top-level files, staged `<dir>/ema/` child identities/destinations,
+    // and obsolete EMA retirement targets strictly BEFORE the first live rename.
+    let mut staged_top = vec![staged_model, staged_cfg, staged_opt];
+    if let Some(se) = staged_ema_opt {
+        staged_top.push(se);
+    }
+    staged_top.push(staged_state);
+    verify_staged_files_ready(dir, &mut staged_top)?;
+    if let Some(ref mut ema_export) = staged_ema_export {
+        ema_export.verify_ready()?;
+    }
+    planned_retirement.verify_ready(dir)?;
+
+    // Commit in order:
+    // adapter_model -> adapter_config -> optimizer_state -> [ema_state -> <dir>/ema/ | retirement] -> trainer_state (barrier) -> dir.sync_all().
+    let last_idx = staged_top.len() - 1;
+    for s in &mut staged_top[..last_idx] {
+        rename_one_staged(s)?;
+    }
+    if let Some(ema_export) = staged_ema_export {
+        ema_export.commit()?;
+    }
+    planned_retirement.execute(dir)?;
+    rename_one_staged(&mut staged_top[last_idx])?;
+    sync_dir(dir)?;
+    Ok(())
 }
 
 impl LoraTrainer {

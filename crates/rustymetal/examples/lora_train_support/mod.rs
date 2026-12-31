@@ -9,10 +9,15 @@ mod train_loop;
 pub(super) mod yield_ctl;
 
 use probe_runner::{estimate_detached_width_lora, run_lora_autotune};
-pub(super) use setup::{ExpertSelection, parse_expert_selection};
-use setup::{encode_dataset, pad_token_id, parse_layers};
-use super::{phase_b_need, phase_b_need_for_schedule, resolve_checkpoint_every, usage};
-use rustymetal::lora::train_probe::{TrainPlanCliConfig, run_detached_resume_preflight};
+pub(super) use setup::{ExpertSelection, check_creation_flags, parse_expert_selection};
+use setup::{
+    encode_dataset, pad_token_id, parse_layers, phase_b_need_with_ema, run_fresh_ema_preflight_lora,
+};
+use super::{resolve_checkpoint_every, usage};
+use rustymetal::lora::train_probe::{
+    TrainPlanCliConfig, resolve_detached_checkpoint_schedule,
+    run_detached_resume_preflight_with_base_weights,
+};
 use ckpt::LoraCheckpointCtx;
 use memory_trace::TrainingMemoryTrace;
 use rustymetal::dpo::ref_cache::model_and_tokenizer_sha256;
@@ -24,8 +29,10 @@ use rustymetal::lora::telemetry::{
     RunStartEvent, TelemetryCliConfig, TrainingTelemetrySession, unix_time_ms,
 };
 use rustymetal::lora::{
-    DeltaNormClamp, DpoMemoryMode, Ia3Config, LoraAdapter, LoraConfig, LoraTrainer,
-    ScheduleTrainShape, estimate_memory_for_schedule, save_merged_checkpoint,
+    DEFAULT_TRAIN_STEPS, DeltaNormClamp, DpoMemoryMode, EmaCliConfig, EmaMemoryFootprint,
+    Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, ScheduleTrainShape,
+    estimate_memory_for_schedule_with_ema, save_merged_checkpoint,
+    validate_save_merged_ema_overlap,
 };
 use train_loop::{TrainLoopCtx, run_train_loop};
 use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
@@ -82,6 +89,7 @@ pub(super) struct Args {
     pub(super) grad_checkpoint: bool,
     pub(super) checkpoint_every: Option<usize>,
     pub(super) train_plan_cli: TrainPlanCliConfig,
+    pub(super) ema_cli: EmaCliConfig,
     pub(super) raw_mode: bool,
     pub(super) no_append_eos: bool,
 }
@@ -134,6 +142,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         grad_checkpoint,
         checkpoint_every,
         train_plan_cli,
+        ema_cli,
         raw_mode,
         no_append_eos,
     } = args;
@@ -153,7 +162,7 @@ pub(super) fn run(args: Args) -> Result<()> {
     if !gguf && !offload.is_default() {
         return Err(Error::InvalidArgument("lora-train: --ple and --offload require a GGUF model".into()));
     }
-    // Stage 2: pre-mapping --resume peek & CLI-vs-saved train_plan assertions (before opening weights).
+    // Stage 2: pre-mapping --resume peek & CLI-vs-saved train_plan/EMA assertions (before opening weights).
     let pre_resumed_state = if let Some(resume_dir) = resume.as_deref() {
         Some(train_plan_cli.precheck_resume_state(
             "lora-train",
@@ -169,9 +178,20 @@ pub(super) fn run(args: Args) -> Result<()> {
     } else {
         None
     };
+    let resolved_ema_cfg = if let Some(ref st) = pre_resumed_state {
+        ema_cli.resolve_for_resume("lora-train", st, steps_opt)?
+    } else {
+        ema_cli.resolve_for_fresh("lora-train", steps_opt.unwrap_or(DEFAULT_TRAIN_STEPS))?
+    };
+    if resolved_ema_cfg.is_some()
+        && !out.is_empty()
+        && let Some(merged_dir) = save_merged.as_deref()
+    {
+        validate_save_merged_ema_overlap("lora-train", Path::new(&out), Path::new(merged_dir))?;
+    }
     // Stage 3: bounded header-only topology pre-check (zero mmap).
     let offload_active = !offload.is_default();
-    let _pre_topo = train_plan_cli.precheck_model_and_init_adapter(
+    let pre_topo = train_plan_cli.precheck_model_and_init_adapter(
         "lora-train",
         false,
         path,
@@ -180,34 +200,47 @@ pub(super) fn run(args: Args) -> Result<()> {
         pre_resumed_state.as_ref().and_then(|s| s.train_plan.as_ref()),
     )?;
     loop_guard::precheck_loop_flags_from_path(&loop_depth_cfg, loop_aux_exit_weight, path)?;
-    if let Some(wp) = wsp_patch.as_ref() {
-        let header = gguf.then(|| rustymetal::gguf::Gguf::open_header_with_offload(path, device, &offload).ok()).flatten();
-        if let Err(Error::Unsupported(msg)) = rustymetal::wsp::check_wsp_patch_path(path, Path::new(wp), header.as_ref()) {
-            eprintln!("error: {msg}");
-            std::process::exit(2);
-        }
+    let pre_gguf_plan = if gguf && preflight_only {
+        Some(rustymetal::gguf::GgufHeaderPlan::read(path, &offload)?)
+    } else if gguf && wsp_patch.is_some() {
+        rustymetal::gguf::GgufHeaderPlan::read(path, &offload).ok()
+    } else {
+        None
+    };
+    if let Some(wp) = wsp_patch.as_ref()
+        && let Err(Error::Unsupported(msg)) = rustymetal::wsp::check_wsp_patch_path_with_plan(
+            path,
+            Path::new(wp),
+            pre_gguf_plan.as_ref(),
+        )
+    {
+        eprintln!("error: {msg}");
+        std::process::exit(2);
     }
     if save_merged.is_some() && !path.is_dir() {
         return Err(Error::Unsupported("--save-merged requires a dense safetensors model directory (not a .gguf file)".into()));
     }
     let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
     if preflight_only && let Some(ref st) = pre_resumed_state {
-        let w = estimate_detached_width_lora(
-            path,
-            data.as_deref(),
-            raw_mode || st.raw_mode,
-            no_append_eos || st.no_append_eos,
-        )?;
-        return run_detached_resume_preflight(
-            path,
-            offload_active,
-            st,
-            legacy_checkpoint_every,
-            false,
-            false,
-            (w, w),
-            &facts,
-            skip_preflight,
+        let w = estimate_detached_width_lora(path, data.as_deref(), raw_mode || st.raw_mode, no_append_eos || st.no_append_eos)?;
+        let base_override = pre_gguf_plan
+            .as_ref()
+            .map(|plan| {
+                let pl = plan.placement(device, rustymetal::gguf::GgufLoadOptions::default(), &offload, None, None)?;
+                Ok::<u64, Error>(rustymetal::preflight::planned_gguf_training_weight_bytes(plan, &pl))
+            })
+            .transpose()?;
+        return run_detached_resume_preflight_with_base_weights(
+            path, device, base_override, offload_active, st, legacy_checkpoint_every, false, false, (w, w), &facts, skip_preflight,
+        );
+    }
+    if preflight_only && resolved_ema_cfg.is_some() {
+        let sched = resolve_detached_checkpoint_schedule(train_plan_cli.checkpoint_layers, legacy_checkpoint_every, pre_topo.as_ref())?;
+        return run_fresh_ema_preflight_lora(
+            path, pre_gguf_plan.as_ref(), device, &offload, init_adapter.as_deref().map(Path::new), &cfg,
+            layers_spec.as_deref(), targets_spec.as_deref(), mlp, linear_attn, train_norms,
+            train_lm_head, &extra_saved, use_ia3, ia3_ffn_spec.as_deref(), peft_experts,
+            data.as_deref(), raw_mode, no_append_eos, &sched, batch_opt.unwrap_or(1), &facts, skip_preflight,
         );
     }
     let need_a = rustymetal::preflight::Need {
@@ -217,8 +250,15 @@ pub(super) fn run(args: Args) -> Result<()> {
         activation_bytes: 0,
         pool_bytes: rustymetal::alloc::max_cached_bytes() as u64,
     };
-    let qwen4_preflight = preflight_only && gguf
-        && rustymetal::gguf::Gguf::open_header_with_offload(path, device, &offload)?.model_config()?.qwen4.is_some();
+    let qwen4_preflight = if preflight_only && gguf {
+        pre_gguf_plan
+            .as_ref()
+            .map(rustymetal::gguf::GgufHeaderPlan::is_qwen4)
+            .transpose()?
+            .unwrap_or(false)
+    } else {
+        false
+    };
     rustymetal::preflight::run_with_facts(&need_a, &facts, skip_preflight, preflight_only && !qwen4_preflight)?;
     if preflight_only && !qwen4_preflight {
         return Ok(());
@@ -256,10 +296,11 @@ pub(super) fn run(args: Args) -> Result<()> {
         let dir = Path::new(dir);
         let cfg_path = dir.join(rustymetal::lora::CONFIG_FILE);
         let json = rustymetal::json::parse_bytes(&rustymetal::wsp::read_bounded_file(&cfg_path, 16 << 20)?)?;
-        let adapter_cfg = if json.get("peft_type").and_then(rustymetal::json::Json::as_str) == Some("IA3") {
-            LoraAdapter::load(dir, &model)?.config
+        let (adapter_cfg, loaded_ia3) = if json.get("peft_type").and_then(rustymetal::json::Json::as_str) == Some("IA3") {
+            let ad = LoraAdapter::load(dir, &model)?;
+            (ad.config.clone(), Some(ad))
         } else {
-            LoraConfig::from_json(&json)?
+            (LoraConfig::from_json(&json)?, None)
         };
         let (batch, raw, no_eos) = if resume.is_some() {
             let state = peek_trainer_state_metadata(dir)?;
@@ -272,7 +313,20 @@ pub(super) fn run(args: Args) -> Result<()> {
         };
         let (examples, _) = encode_dataset(&tok, &data, raw, no_eos)?;
         let max_seq = examples.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
-        let need = phase_b_need(&model, &adapter_cfg, legacy_checkpoint_every, max_seq, batch)?;
+        let ema_fp = resolved_ema_cfg
+            .map(|_| match loaded_ia3.as_ref() {
+                Some(ad) => Ok(EmaMemoryFootprint::from_adapter(ad, peft_experts)),
+                None => EmaMemoryFootprint::from_model_and_config(&model, &adapter_cfg, peft_experts),
+            })
+            .transpose()?;
+        let need = phase_b_need_with_ema(
+            &model,
+            &adapter_cfg,
+            &TrainingCheckpointSchedule::Interval(legacy_checkpoint_every),
+            max_seq,
+            batch,
+            ema_fp,
+        )?;
         return rustymetal::preflight::run_with_facts(&need, &facts, skip_preflight, true);
     }
     if save_merged.is_some() && !model.is_dense_float() {
@@ -290,7 +344,8 @@ pub(super) fn run(args: Args) -> Result<()> {
         || resume.is_some()
         || max_steps_this_run.is_some()
         || yield_cfg.is_enabled()
-        || periodic_cfg.is_enabled();
+        || periodic_cfg.is_enabled()
+        || resolved_ema_cfg.is_some();
 
     let t_adapter = Instant::now();
     let (
@@ -335,6 +390,10 @@ pub(super) fn run(args: Args) -> Result<()> {
         expect.expected_checkpoint_every = explicit_checkpoint_every;
         expect.expected_grad_checkpoint = grad_checkpoint;
         expect.expected_checkpoint_layers = train_plan_cli.checkpoint_layers;
+        expect.ema_decay_bits = ema_cli.decay_bits;
+        expect.ema_start_step = ema_cli.start_step;
+        expect.expected_checkpoint_id = Some(peeked.checkpoint_id.clone());
+        expect.expected_ema = Some(resolved_ema_cfg.map(|c| (c.decay_bits(), c.start_step())));
         let loaded = LoraTrainer::from_checkpoint(rdir, &mut model, &expect)?;
         if loaded.state.train_plan.is_none() {
             model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Interval(legacy_checkpoint_every))?;
@@ -355,7 +414,7 @@ pub(super) fn run(args: Args) -> Result<()> {
             Some((bm_sha, tok_sha, ds_sha)),
         )
     } else {
-        let steps = steps_opt.unwrap_or(60);
+        let steps = steps_opt.unwrap_or(DEFAULT_TRAIN_STEPS);
         let lr = lr_opt.unwrap_or(1e-3);
         let sched_kind = sched_kind_opt.unwrap_or(LrScheduleKind::Constant);
         let warmup_steps = warmup_opt.unwrap_or(0);
@@ -402,7 +461,17 @@ pub(super) fn run(args: Args) -> Result<()> {
             if model.qwen4.is_some() {
                 let (examples, _) = encode_dataset(&tok, &data, raw_mode, no_append_eos)?;
                 let max_seq = examples.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
-                let need = phase_b_need(&model, &cfg, legacy_checkpoint_every, max_seq, batch)?;
+                let ema_fp = resolved_ema_cfg
+                    .map(|_| EmaMemoryFootprint::from_model_and_config(&model, &cfg, peft_experts))
+                    .transpose()?;
+                let need = phase_b_need_with_ema(
+                    &model,
+                    &cfg,
+                    &TrainingCheckpointSchedule::Interval(legacy_checkpoint_every),
+                    max_seq,
+                    batch,
+                    ema_fp,
+                )?;
                 if preflight_only {
                     rustymetal::preflight::run_with_facts(&need, &facts, skip_preflight, true)?;
                     return Ok(());
@@ -431,7 +500,10 @@ pub(super) fn run(args: Args) -> Result<()> {
         let (examples, delim) = encode_dataset(&tok, &data, raw_mode, no_append_eos)?;
         let sched = LrSchedule::new(sched_kind, lr, min_lr, warmup_steps, steps)?;
         memory.phase("optimizer_setup");
-        let trainer = LoraTrainer::new(&model, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
+        let mut trainer = LoraTrainer::new(&model, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
+        if let Some(ema_cfg) = resolved_ema_cfg {
+            trainer.enable_ema(&model, ema_cfg)?;
+        }
         let digests = if save_trainer_state {
             memory.phase("model_hash");
             let (bm_sha, tok_sha) = model_and_tokenizer_sha256(path)?;
@@ -462,6 +534,12 @@ pub(super) fn run(args: Args) -> Result<()> {
     };
     let active_cfg = model.adapter.as_ref().ok_or_else(|| Error::Internal("missing adapter".into()))?.config.clone();
     let is_ia3 = model.adapter.as_ref().is_some_and(LoraAdapter::is_ia3);
+    let ema_footprint = trainer.ema().and_then(|_| {
+        model
+            .adapter
+            .as_ref()
+            .map(|ad| EmaMemoryFootprint::from_adapter(ad, effective_peft_experts))
+    });
     if is_ia3 && delta_norm_clamp.is_some() {
         return Err(Error::InvalidArgument(
             "--max-lora-frob cannot be combined with an IA3 adapter".into(),
@@ -487,6 +565,7 @@ pub(super) fn run(args: Args) -> Result<()> {
                 &trainer,
                 &active_cfg,
                 is_ia3,
+                ema_footprint,
                 path,
                 &offload_label,
                 low_mem,
@@ -505,11 +584,12 @@ pub(super) fn run(args: Args) -> Result<()> {
     }
     let active_schedule = model.training_checkpoint_schedule();
     let active_plan = SavedTrainPlan::from_schedule(active_schedule.clone());
-    let mem_est = estimate_memory_for_schedule(
+    let mem_est = estimate_memory_for_schedule_with_ema(
         &model,
         &active_cfg,
         &active_schedule,
         ScheduleTrainShape { seq_len: max_seq.saturating_sub(1).max(1), batch, dpo: DpoMemoryMode::None },
+        ema_footprint,
     )?;
     let mode_tag = if is_ia3 {
         "IA3"
@@ -528,7 +608,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         mem_est.base_summary,
         mem_est.base_weight_bytes as f64 / (1u64 << 30) as f64
     );
-    let need_b = phase_b_need_for_schedule(&model, &active_cfg, &active_schedule, max_seq.saturating_sub(1).max(1), batch)?;
+    let need_b = mem_est.to_preflight_need();
     rustymetal::preflight::run_with_facts(&need_b, &facts, skip_preflight, preflight_only)?;
     if preflight_only {
         return Ok(());
@@ -550,7 +630,6 @@ pub(super) fn run(args: Args) -> Result<()> {
     let ckpt = LoraCheckpointCtx {
         out: Path::new(&out),
         save_trainer_state,
-        init_adapter: init_adapter.is_some(),
         periodic_cfg,
         digests: digests.as_ref(),
         uses_external_data: data.is_some(),
@@ -650,6 +729,9 @@ pub(super) fn run(args: Args) -> Result<()> {
         std::process::exit(yield_ctl::EXIT_TEMPFAIL);
     }
     if let Some(merged_dir) = &save_merged {
+        if trainer.ema().is_some() {
+            validate_save_merged_ema_overlap("lora-train", Path::new(&out), Path::new(merged_dir))?;
+        }
         memory.training("merged_save", completed_steps, None);
         let Some(ad) = LoraAdapter::detach_from(&mut model)? else {
             return Err(Error::Internal("missing trained adapter before --save-merged".into()));

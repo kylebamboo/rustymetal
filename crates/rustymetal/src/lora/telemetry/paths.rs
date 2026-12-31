@@ -6,7 +6,7 @@ use crate::gguf::{
     parse_header_from_file_bounded, split_sibling_paths_bounded,
 };
 use crate::lora::checkpoint::{CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, periodic_parent_root};
-use crate::lora::{CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
+use crate::lora::{CONFIG_FILE, EMA_STATE_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
 use crate::nn::{BoundedShardsOutcome, Weights};
 use crate::{Error, Result};
 use kernels::metal::sys::fs::{FileId, path_file_id};
@@ -53,10 +53,11 @@ const RESERVED_MODEL_FILES: [&str; 11] = [
     "tokenizer.model",
 ];
 
-const RESERVED_ADAPTER_FILES: [&str; 8] = [
+const RESERVED_ADAPTER_FILES: [&str; 9] = [
     WEIGHTS_FILE,
     CONFIG_FILE,
     OPTIMIZER_STATE_FILE,
+    EMA_STATE_FILE,
     TRAINER_STATE_FILE,
     "dpo_ref_meta.json",
     "loop_depth_ref.json",

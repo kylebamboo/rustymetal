@@ -7,8 +7,8 @@
 //! is 0-ULP identical to a contiguous `N`-step run (`docs/FP_CONTRACT_LORA_RESUME.md`).
 
 use rustymetal::lora::{
-    DeltaNormClamp, DeltaNormMode, DpoMemoryMode, LoraConfig, ScheduleTrainShape, TrainShape,
-    estimate_memory_for, estimate_memory_for_schedule, parse_merge_dtype,
+    DeltaNormClamp, DeltaNormMode, DpoMemoryMode, EmaCliConfig, LoraConfig, ScheduleTrainShape,
+    TrainShape, estimate_memory_for, estimate_memory_for_schedule, parse_merge_dtype,
 };
 use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
 use rustymetal::optim::LrScheduleKind;
@@ -18,31 +18,6 @@ use rustymetal::{Error, Result};
 #[path = "lora_train_support/mod.rs"]
 mod support;
 use support::Args;
-
-const CREATION_FLAGS: [&str; 20] = [
-    "--rank",
-    "--alpha",
-    "--dora",
-    "--dora-skip-normed",
-    "--ia3",
-    "--feedforward-modules",
-    "--rslora",
-    "--dropout",
-    "--seed",
-    "--targets",
-    "--experts",
-    "--expert-mask",
-    "--mlp",
-    "--linear-attn",
-    "--layers",
-    "--train-norms",
-    "--train-lm-head",
-    "--modules-to-save",
-    "--rank-pattern",
-    "--alpha-pattern",
-];
-
-const CREATION_FLAGS_LIST: &str = "(--rank, --alpha, --dora, --dora-skip-normed, --ia3, --feedforward-modules, --rslora, --dropout, --seed, --targets, --experts, --expert-mask, --mlp, --linear-attn, --layers, --train-norms, --train-lm-head, --modules-to-save, --rank-pattern, --alpha-pattern)";
 
 fn usage() -> ! {
     eprintln!("usage: lora_train [OPTIONS] --out <dir> <model> (pass --help for full flag list)");
@@ -64,7 +39,9 @@ training, resume & optimiser options:
   --max-steps-this-run K           Run at most K optimiser steps in this invocation (K >= 1; stops at min(--steps, start + K);
                                    auto-implies --save-trainer-state so the next slice can --resume bit-identically)
   --save-trainer-state             Persist optimizer_state.safetensors + trainer_state.json alongside PEFT files
-                                   (off by default on single-shot runs; auto-implied by --resume, --max-steps-this-run, --save-every, and --yield-on-file)
+                                   (off by default on single-shot runs; auto-implied by --resume, --max-steps-this-run, --save-every, --yield-on-file, and --ema-decay)
+  --ema-decay D                    Enable detached FP32 Tail-EMA with finite decay D in (0, 1) (exports PEFT shadows to <dir>/ema/ once step >= --ema-start-step; auto-implies --save-trainer-state; --save-merged exports live weights only)
+  --ema-start-step N               Global 1-based step in 1..=--steps to seed Tail-EMA (default: 1; requires --ema-decay or saved EMA on --resume)
   --save-every N                   Save crash-safe periodic checkpoints into <out>/checkpoints/step-DDDDDD/ every N steps (N >= 1; auto-implies --save-trainer-state)
   --keep-last-checkpoints K        Retain K periodic step-DDDDDD dirs after each commit, protecting the newly committed step and pruning lowest step numbers first (K >= 1; requires --save-every; default: keep all)
   --yield-on-file PATH             Poll PATH (existing file or non-empty dir) at completed step boundaries; flush checkpoint and exit 75
@@ -163,6 +140,7 @@ pub fn resolve_checkpoint_every(explicit: Option<usize>, grad_checkpoint: bool, 
 
 /// Build the post-load Phase B preflight [`Need`](rustymetal::preflight::Need) using the resolved
 /// `checkpoint_every` interval (`is_dpo: false`).
+#[allow(dead_code)]
 pub(crate) fn phase_b_need(
     model: &LlamaModel,
     cfg: &LoraConfig,
@@ -180,6 +158,7 @@ pub(crate) fn phase_b_need(
 }
 
 /// Schedule-aware Phase B preflight [`Need`](rustymetal::preflight::Need) (`is_dpo: false`).
+#[allow(dead_code)]
 pub(crate) fn phase_b_need_for_schedule(
     model: &LlamaModel,
     cfg: &LoraConfig,
@@ -236,6 +215,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut skip_preflight, mut preflight_only, mut trace_peak_mem) = (false, false, false);
     let (mut grad_checkpoint, mut checkpoint_every) = (false, None::<usize>);
     let mut train_plan_cli = TrainPlanCliConfig::default();
+    let mut ema_cli = EmaCliConfig::default();
     let (mut raw_mode, mut no_append_eos) = (false, false);
     let mut seen_flags = Vec::<String>::new();
     let (mut max_lora_frob, mut frob_mode) = (None, None);
@@ -319,6 +299,8 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--init-adapter" => init_adapter = Some(val("an adapter directory")),
             "--max-steps-this-run" => max_steps_this_run = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--save-trainer-state" => save_trainer_state_flag = true,
+            "--ema-decay" => ema_cli.parse_decay("lora-train", inline_val.take(), || args.next())?,
+            "--ema-start-step" => ema_cli.parse_start_step("lora-train", inline_val.take(), || args.next())?,
             "--save-every" => periodic_cfg.save_every = Some(int(val("a step interval"))),
             "--keep-last-checkpoints" => {
                 periodic_cfg.keep_last_checkpoints =
@@ -480,6 +462,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         }
     }
     let batch_for_check = if batch_oob { Some(0) } else { batch_opt };
+    ema_cli.validate_pre_resume("lora-train", resume.is_some(), steps_opt)?;
     train_plan_cli.validate_cli_flags(
         "lora-train",
         false,
@@ -526,17 +509,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         return Err(Error::InvalidArgument("--resume and --init-adapter are mutually exclusive".into()));
     }
     // Pre-load creation-flag refusal runs BEFORE check_ia3_cli_flags (matching dpo-train).
-    let has_creation_flag = seen_flags.iter().any(|f| CREATION_FLAGS.contains(&f.as_str()));
-    if init_adapter.is_some() && has_creation_flag {
-        return Err(Error::InvalidArgument(format!(
-            "--init-adapter loads an existing adapter and cannot be combined with adapter-creation flags {CREATION_FLAGS_LIST}"
-        )));
-    }
-    if resume.is_some() && has_creation_flag {
-        return Err(Error::InvalidArgument(format!(
-            "--resume loads an existing adapter and trainer state and cannot be combined with adapter-creation flags {CREATION_FLAGS_LIST}"
-        )));
-    }
+    support::check_creation_flags(resume.is_some(), init_adapter.is_some(), &seen_flags)?;
     if max_steps_this_run == Some(0) {
         return Err(Error::InvalidArgument("--max-steps-this-run must be >= 1".into()));
     }
@@ -653,6 +626,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         grad_checkpoint,
         checkpoint_every,
         train_plan_cli,
+        ema_cli,
         raw_mode,
         no_append_eos,
     })

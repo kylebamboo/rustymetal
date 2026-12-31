@@ -3,6 +3,7 @@
 
 pub mod budget;
 pub mod cli;
+mod detached;
 pub mod headers;
 pub mod profile;
 pub mod profile_key;
@@ -20,8 +21,10 @@ pub use budget::{
     ProbeLiveTelemetry, compute_live_budget,
 };
 pub use cli::{
-    TrainPlanCliConfig, adapter_dir_trains_lm_head, detached_resume_need,
-    format_adapter_kernel_flags, run_detached_resume_preflight,
+    TrainPlanCliConfig, adapter_dir_trains_lm_head, detached_fresh_ema_need, detached_resume_need,
+    format_adapter_kernel_flags, resolve_detached_checkpoint_schedule,
+    run_detached_fresh_ema_preflight, run_detached_resume_preflight,
+    run_detached_resume_preflight_with_base_weights,
 };
 pub use profile::{
     TRAIN_PROFILE_MAX_BYTES, TrainProfileV1, default_train_profile_dir,

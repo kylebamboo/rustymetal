@@ -7,10 +7,13 @@ mod setup;
 mod train_loop;
 
 use probe_runner::{estimate_detached_widths_dpo, run_dpo_autotune};
-use setup::{BUILTIN_PREFS, parse_layers};
+use setup::{BUILTIN_PREFS, parse_layers, phase_b_need_with_ema, run_fresh_ema_preflight_dpo};
 pub(super) use setup::check_step0_ref_parity;
-use super::{phase_b_need_for_schedule, resolve_checkpoint_every, yield_ctl};
-use rustymetal::lora::train_probe::{TrainPlanCliConfig, run_detached_resume_preflight};
+use super::{resolve_checkpoint_every, yield_ctl};
+use rustymetal::lora::train_probe::{
+    TrainPlanCliConfig, resolve_detached_checkpoint_schedule,
+    run_detached_resume_preflight_with_base_weights,
+};
 use ckpt::{DpoCheckpointCtx, load_dpo_ref_meta};
 use rustymetal::dpo::chat::{ChatDelimiters, parse_preference_jsonl};
 use rustymetal::dpo::ref_cache::{NONE_SHA256, model_and_tokenizer_sha256};
@@ -27,7 +30,8 @@ use rustymetal::lora::telemetry::{
     RunStartEvent, TelemetryCliConfig, TrainingTelemetrySession, unix_time_ms,
 };
 use rustymetal::lora::{
-    DeltaNormClamp, Ia3Config, LoraAdapter, LoraConfig, save_merged_checkpoint,
+    DEFAULT_TRAIN_STEPS, DeltaNormClamp, EmaCliConfig, EmaMemoryFootprint, Ia3Config, LoraAdapter,
+    LoraConfig, save_merged_checkpoint, validate_save_merged_ema_overlap,
 };
 use rustymetal::nn::{
     ERR_SELECTIVE_FROZEN_LM_HEAD, LlamaModel, TrainingCheckpointSchedule,
@@ -84,6 +88,7 @@ pub(super) struct DpoArgs {
     pub(super) grad_checkpoint: bool,
     pub(super) checkpoint_every: Option<usize>,
     pub(super) train_plan_cli: TrainPlanCliConfig,
+    pub(super) ema_cli: EmaCliConfig,
 }
 
 pub(super) fn run(args: DpoArgs) -> Result<()> {
@@ -132,6 +137,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         grad_checkpoint,
         checkpoint_every,
         train_plan_cli,
+        ema_cli,
     } = args;
 
     let explicit_checkpoint_every = checkpoint_every;
@@ -160,8 +166,20 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         None
     };
 
+    let resolved_ema_cfg = if let Some(ref st) = pre_resumed_state {
+        ema_cli.resolve_for_resume("dpo-train", st, steps_opt)?
+    } else {
+        ema_cli.resolve_for_fresh("dpo-train", steps_opt.unwrap_or(DEFAULT_TRAIN_STEPS))?
+    };
+    if resolved_ema_cfg.is_some()
+        && !out.is_empty()
+        && let Some(merged_dir) = save_merged.as_deref()
+    {
+        validate_save_merged_ema_overlap("dpo-train", Path::new(&out), Path::new(merged_dir))?;
+    }
+
     // Stage 3: bounded header-only topology & init-adapter frozen-head pre-check (zero mmap).
-    let _pre_topo = train_plan_cli.precheck_model_and_init_adapter(
+    let pre_topo = train_plan_cli.precheck_model_and_init_adapter(
         "dpo-train",
         true,
         path,
@@ -174,16 +192,18 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     if preflight_only && let Some(ref st) = pre_resumed_state {
         let needs_online_ref = dpo_cfg.kind == PreferenceLossKind::Dpo && no_ref_cache;
         let widths = estimate_detached_widths_dpo(path, data.as_deref(), raw_mode || st.raw_mode)?;
-        return run_detached_resume_preflight(
-            path,
-            false,
-            st,
-            legacy_checkpoint_every,
-            true,
-            needs_online_ref,
-            widths,
-            &facts,
-            skip_preflight,
+        return run_detached_resume_preflight_with_base_weights(
+            path, device, None, false, st, legacy_checkpoint_every, true, needs_online_ref, widths, &facts, skip_preflight,
+        );
+    }
+    if preflight_only && resolved_ema_cfg.is_some() {
+        let needs_online_ref = dpo_cfg.kind == PreferenceLossKind::Dpo && no_ref_cache;
+        let sched = resolve_detached_checkpoint_schedule(train_plan_cli.checkpoint_layers, legacy_checkpoint_every, pre_topo.as_ref())?;
+        return run_fresh_ema_preflight_dpo(
+            path, device, init_adapter.as_deref().map(Path::new), &cfg, layers_spec.as_deref(),
+            targets_spec.as_deref(), train_norms, train_lm_head, &extra_saved, use_ia3,
+            ia3_ffn_spec.as_deref(), peft_experts, data.as_deref(), raw_mode, &sched,
+            batch_opt.unwrap_or(1), needs_online_ref, &facts, skip_preflight,
         );
     }
     let need_a = rustymetal::preflight::Need {
@@ -244,7 +264,8 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         || resume.is_some()
         || max_steps_this_run.is_some()
         || yield_cfg.is_enabled()
-        || periodic_cfg.is_enabled();
+        || periodic_cfg.is_enabled()
+        || resolved_ema_cfg.is_some();
 
     let triples: Vec<(String, String, String)> = match &data {
         None => BUILTIN_PREFS.iter().map(|(p, c, r)| (p.to_string(), c.to_string(), r.to_string())).collect(),
@@ -307,6 +328,10 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         expect.expected_checkpoint_every = explicit_checkpoint_every;
         expect.expected_grad_checkpoint = grad_checkpoint;
         expect.expected_checkpoint_layers = train_plan_cli.checkpoint_layers;
+        expect.ema_decay_bits = ema_cli.decay_bits;
+        expect.ema_start_step = ema_cli.start_step;
+        expect.expected_checkpoint_id = Some(peeked.checkpoint_id.clone());
+        expect.expected_ema = Some(resolved_ema_cfg.map(|c| (c.decay_bits(), c.start_step())));
         let loaded = DpoTrainer::from_checkpoint(rdir, &mut model, dpo_cfg, &expect)?;
         if loaded.state.train_plan.is_none() {
             model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Interval(legacy_checkpoint_every))?;
@@ -329,7 +354,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             ref_meta,
         )
     } else {
-        let steps = steps_opt.unwrap_or(60);
+        let steps = steps_opt.unwrap_or(DEFAULT_TRAIN_STEPS);
         let lr = lr_opt.unwrap_or(5e-5);
         let sched_kind = sched_kind_opt.unwrap_or(LrScheduleKind::Constant);
         let warmup_steps = warmup_opt.unwrap_or(0);
@@ -387,7 +412,10 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             .map(|(p, c, r)| delim.encode_pair(&tok, p, c, r))
             .collect::<Result<Vec<_>>>()?;
         let sched = LrSchedule::new(sched_kind, lr, min_lr, warmup_steps, steps)?;
-        let trainer = DpoTrainer::new(&model, dpo_cfg, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
+        let mut trainer = DpoTrainer::new(&model, dpo_cfg, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
+        if let Some(ema_cfg) = resolved_ema_cfg {
+            trainer.enable_ema(&model, ema_cfg)?;
+        }
         let digests = if save_trainer_state || use_ref_cache {
             let (bm_sha, tok_sha) = model_and_tokenizer_sha256(path)?;
             let ds_sha = RefCacheKey::from_parts(
@@ -405,6 +433,9 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     trainer.set_delta_norm_clamp(delta_norm_clamp);
     let active_cfg = model.adapter.as_ref().ok_or_else(|| Error::Internal("missing adapter".into()))?.config.clone();
     let is_ia3 = model.adapter.as_ref().is_some_and(LoraAdapter::is_ia3);
+    let ema_footprint = trainer.ema().and_then(|_| {
+        model.adapter.as_ref().map(|ad| EmaMemoryFootprint::from_adapter(ad, effective_peft_experts))
+    });
     if is_ia3 && delta_norm_clamp.is_some() {
         return Err(Error::InvalidArgument(
             "--max-lora-frob cannot be combined with an IA3 adapter".into(),
@@ -443,6 +474,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
                 &active_cfg,
                 dpo_cfg,
                 is_ia3,
+                ema_footprint,
                 use_ref_cache,
                 &pairs,
                 path,
@@ -485,14 +517,8 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             (false, false) => "LoRA",
         }
     };
-    let need_b = phase_b_need_for_schedule(
-        &model,
-        &active_cfg,
-        &active_schedule,
-        chosen_width,
-        rejected_width,
-        batch,
-        needs_online_ref,
+    let need_b = phase_b_need_with_ema(
+        &model, &active_cfg, &active_schedule, chosen_width, rejected_width, batch, needs_online_ref, ema_footprint,
     )?;
     eprintln!(
         "loaded in {:.2?} ({} layers, {device:?}, {:?} + {mode_tag} on {} base, {:.2} GiB base weights)",
@@ -689,6 +715,9 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         std::process::exit(yield_ctl::EXIT_TEMPFAIL);
     }
     if let Some(merged_dir) = &save_merged {
+        if trainer.ema().is_some() {
+            validate_save_merged_ema_overlap("dpo-train", Path::new(&out), Path::new(merged_dir))?;
+        }
         let Some(ad) = LoraAdapter::detach_from(&mut model)? else {
             return Err(Error::Internal("missing trained adapter before --save-merged".into()));
         };

@@ -425,6 +425,7 @@ fn profile_atomic_io_and_live_revalidation() {
         budget_bytes: gib(8),
         pinned_batch: None,
         accum: 1,
+        ema_footprint: None,
     };
     let k1 = key_base.compute_hex();
     assert_eq!(k1.len(), 64);

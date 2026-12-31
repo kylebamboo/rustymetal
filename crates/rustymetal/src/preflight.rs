@@ -622,6 +622,30 @@ pub(crate) fn planned_gguf_weight_split(
     (placement.metal_weight_bytes, owned_host)
 }
 
+/// Resident weight bytes (multiplied by [`weight_multiplier`]) for a planned GGUF header open
+/// without mapping any weight files.
+pub fn planned_gguf_weight_bytes(
+    plan: &crate::gguf::GgufHeaderPlan,
+    placement: &crate::gguf::GgufPlacement,
+) -> u64 {
+    let (metal, owned_host) = planned_gguf_weight_split(plan, placement, crate::filemap::map_weight_files());
+    metal.saturating_add(owned_host).saturating_mul(weight_multiplier())
+}
+
+/// Phase B training resident base-weight bytes (multiplied by [`weight_multiplier`]) for a
+/// planned GGUF header open without mapping any weight files. Matches loaded Phase B
+/// (`lora/merge/inspect.rs`): counts `placement.metal_weight_bytes` plus any resident
+/// (non-streamed) Qwen4 PLE table bytes once regardless of `map_weight_files()`.
+pub fn planned_gguf_training_weight_bytes(
+    plan: &crate::gguf::GgufHeaderPlan,
+    placement: &crate::gguf::GgufPlacement,
+) -> u64 {
+    placement
+        .metal_weight_bytes
+        .saturating_add(plan.qwen4_resident_ple_bytes(placement))
+        .saturating_mul(weight_multiplier())
+}
+
 /// Phase A resident weight bytes for `map_files`: subtracts skipped multimodal towers, and when
 /// `map_files == true` also subtracts host-`mmap`'d PLE tables (`0 B` Metal / anonymous RAM).
 pub fn estimate_weight_bytes_with(path: &Path, map_files: bool) -> Result<u64> {

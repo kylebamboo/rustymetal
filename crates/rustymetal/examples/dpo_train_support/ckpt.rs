@@ -6,13 +6,16 @@ use rustymetal::json::{self, Json};
 use rustymetal::lora::checkpoint::{
     CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, LatestCheckpoint, MAX_JSON_BYTES,
     PeriodicCheckpointConfig, PeriodicSaveResult, SaveReason, SavedTrainPlan,
-    TrainerCheckpointMeta, save_peft_atomic, save_periodic_checkpoint, write_atomic_file_checked,
-    write_latest_checkpoint,
+    TrainerCheckpointMeta, save_peft_atomic_and_unlink_stale, save_periodic_checkpoint,
+    verify_ema_export_dir_present, write_atomic_file_checked, write_latest_checkpoint,
 };
 use rustymetal::lora::telemetry::{
     CheckpointWriteEvent, TrainingTelemetrySession, checkpoint_written_bytes,
 };
-use rustymetal::lora::{CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
+use rustymetal::lora::{
+    CONFIG_FILE, EMA_EXPORT_DIR, EMA_STATE_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE,
+    WEIGHTS_FILE,
+};
 use rustymetal::nn::LlamaModel;
 use rustymetal::optim::LrSchedule;
 use rustymetal::{Error, Result};
@@ -146,7 +149,7 @@ impl DpoCheckpointCtx<'_> {
             }
             true
         } else if let Some(a) = &model.adapter {
-            save_peft_atomic(self.out, a, self.peft_experts)?;
+            save_peft_atomic_and_unlink_stale(self.out, a, self.peft_experts)?;
             true
         } else {
             false
@@ -158,12 +161,22 @@ impl DpoCheckpointCtx<'_> {
             } else {
                 vec![WEIGHTS_FILE, CONFIG_FILE]
             };
+            if self.save_trainer_state && trainer.ema().is_some() {
+                files.push(EMA_STATE_FILE);
+            }
             if self.save_trainer_state && self.ref_meta_to_save.is_some() {
                 files.push(DPO_REF_META_FILE);
             }
             let latest = (self.save_trainer_state && self.periodic_cfg.is_enabled())
                 .then(|| self.out.join(CHECKPOINTS_DIR).join(LATEST_CHECKPOINT_FILE));
-            let bytes_written = checkpoint_written_bytes(self.out, &files, latest.as_deref());
+            let mut bytes_written = checkpoint_written_bytes(self.out, &files, latest.as_deref());
+            if self.save_trainer_state && trainer.ema().is_some_and(|e| e.updates() > 0) {
+                bytes_written = bytes_written.saturating_add(checkpoint_written_bytes(
+                    &self.out.join(EMA_EXPORT_DIR),
+                    &[WEIGHTS_FILE, CONFIG_FILE],
+                    None,
+                ));
+            }
             telemetry.record_checkpoint_write(&CheckpointWriteEvent {
                 opt_step: completed as u64,
                 reason,
@@ -184,20 +197,40 @@ impl DpoCheckpointCtx<'_> {
         telemetry: &mut TrainingTelemetrySession,
     ) -> Result<PeriodicSaveResult> {
         let t_save = Instant::now();
-        let extra: &[&str] = if self.ref_meta_to_save.is_some() { &[DPO_REF_META_FILE] } else { &[] };
+        let mut extra: Vec<&str> = Vec::new();
+        if self.ref_meta_to_save.is_some() {
+            extra.push(DPO_REF_META_FILE);
+        }
+        if trainer.ema().is_some() {
+            extra.push(EMA_STATE_FILE);
+        }
+        let ema_exported = trainer.ema().is_some_and(|e| e.updates() > 0);
         let res = save_periodic_checkpoint(
             self.out,
             completed as u64,
             self.schedule.total_steps as u64,
             self.periodic_cfg.keep_last_checkpoints,
-            extra,
-            |staged_dir| self.save_ckpt_into(trainer, model, cur_next, staged_dir, SaveReason::PeriodicStep),
+            &extra,
+            |staged_dir| {
+                self.save_ckpt_into(trainer, model, cur_next, staged_dir, SaveReason::PeriodicStep)?;
+                if ema_exported {
+                    verify_ema_export_dir_present(staged_dir)?;
+                }
+                Ok(())
+            },
         )?;
         let write_ms = t_save.elapsed().as_secs_f64() * 1e3;
         let mut files = vec![WEIGHTS_FILE, CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE];
-        files.extend_from_slice(extra);
+        files.extend_from_slice(&extra);
         let latest = self.out.join(CHECKPOINTS_DIR).join(LATEST_CHECKPOINT_FILE);
-        let bytes_written = checkpoint_written_bytes(&res.step_dir, &files, Some(&latest));
+        let mut bytes_written = checkpoint_written_bytes(&res.step_dir, &files, Some(&latest));
+        if ema_exported {
+            bytes_written = bytes_written.saturating_add(checkpoint_written_bytes(
+                &res.step_dir.join(EMA_EXPORT_DIR),
+                &[WEIGHTS_FILE, CONFIG_FILE],
+                None,
+            ));
+        }
         telemetry.record_checkpoint_write(&CheckpointWriteEvent {
             opt_step: completed as u64,
             reason: SaveReason::PeriodicStep,

@@ -7,7 +7,7 @@ use rustymetal::dpo::{
     requires_sequential_backward_for_active,
 };
 use rustymetal::lora::{
-    DeltaNormClamp, DeltaNormMode, DpoMemoryMode, LoraConfig, ScheduleTrainShape,
+    DeltaNormClamp, DeltaNormMode, DpoMemoryMode, EmaCliConfig, LoraConfig, ScheduleTrainShape,
     estimate_memory_for_schedule, parse_merge_dtype,
 };
 use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
@@ -45,6 +45,8 @@ training, resume & optimiser options:
   --resume DIR                     Resume exact 0-ULP DPO training from DIR (adapter + optimizer_state.safetensors + trainer_state.json)
   --max-steps-this-run K           Run at most K optimiser steps in this invocation (K >= 1; auto-implies --save-trainer-state)
   --save-trainer-state             Persist optimizer_state.safetensors + trainer_state.json alongside PEFT files
+  --ema-decay D                    Enable detached FP32 Tail-EMA with finite decay D in (0, 1) (exports PEFT shadows to <dir>/ema/ once step >= --ema-start-step; auto-implies --save-trainer-state; --save-merged exports live weights only)
+  --ema-start-step N               Global 1-based step in 1..=--steps to seed Tail-EMA (default: 1; requires --ema-decay or saved EMA on --resume)
   --save-every N                   Save crash-safe periodic checkpoints into <out>/checkpoints/step-DDDDDD/ every N steps (N >= 1; auto-implies --save-trainer-state)
   --keep-last-checkpoints K        Retain K periodic step-DDDDDD dirs after each commit, protecting the newly committed step and pruning lowest step numbers first (K >= 1; requires --save-every; default: keep all)
   --yield-on-file PATH             Poll PATH (existing file or non-empty dir) at completed step boundaries; flush checkpoint and exit 75
@@ -110,7 +112,7 @@ adapter rank, DoRA, IA3, targets & export options:
 
 fn usage() -> ! {
     eprintln!(
-        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--resume DIR | --init-adapter DIR] [--ref-from-init-adapter | --allow-base-ref] [--cache-ref-logprobs FILE | --no-ref-cache] [--rewrite-ref-logprobs] [--max-steps-this-run K] [--save-trainer-state] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [--raw] [--dora] [--dora-skip-normed] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] [--telemetry-jsonl PATH] [--trace-kernels PATH] [--trace-kernels-steps SPEC] --out <dir> <model>"
+        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--resume DIR | --init-adapter DIR] [--ref-from-init-adapter | --allow-base-ref] [--cache-ref-logprobs FILE | --no-ref-cache] [--rewrite-ref-logprobs] [--max-steps-this-run K] [--save-trainer-state] [--ema-decay D] [--ema-start-step N] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [--raw] [--dora] [--dora-skip-normed] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] [--telemetry-jsonl PATH] [--trace-kernels PATH] [--trace-kernels-steps SPEC] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -143,6 +145,7 @@ pub(crate) fn phase_b_need(
 
 /// Schedule-aware DPO Phase B preflight [`Need`](rustymetal::preflight::Need), routing through
 /// M6 `requires_sequential_backward_for_active`.
+#[allow(dead_code)]
 pub(crate) fn phase_b_need_for_schedule(
     model: &LlamaModel,
     cfg: &LoraConfig,
@@ -220,6 +223,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut skip_preflight, mut preflight_only, mut trace_peak_mem) = (false, false, false);
     let (mut grad_checkpoint, mut checkpoint_every) = (false, None::<usize>);
     let mut train_plan_cli = TrainPlanCliConfig::default();
+    let mut ema_cli = EmaCliConfig::default();
     let mut yield_cfg = yield_ctl::YieldConfig::default();
     let mut periodic_cfg = rustymetal::lora::checkpoint::PeriodicCheckpointConfig::default();
     let mut telemetry_cfg = rustymetal::lora::telemetry::TelemetryCliConfig::default();
@@ -284,6 +288,8 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--resume" => resume = Some(val("a checkpoint directory")),
             "--max-steps-this-run" => max_steps_this_run = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--save-trainer-state" => save_trainer_state_flag = true,
+            "--ema-decay" => ema_cli.parse_decay("dpo-train", inline_val.take(), || args.next())?,
+            "--ema-start-step" => ema_cli.parse_start_step("dpo-train", inline_val.take(), || args.next())?,
             "--save-every" => periodic_cfg.save_every = Some(int(val("a step interval"))),
             "--keep-last-checkpoints" => {
                 periodic_cfg.keep_last_checkpoints =
@@ -433,6 +439,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         }
     }
     let batch_for_check = if batch_oob { Some(0) } else { batch_opt };
+    ema_cli.validate_pre_resume("dpo-train", resume.is_some(), steps_opt)?;
     train_plan_cli.validate_cli_flags(
         "dpo-train",
         true,
@@ -625,5 +632,6 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         grad_checkpoint,
         checkpoint_every,
         train_plan_cli,
+        ema_cli,
     })
 }

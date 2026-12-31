@@ -260,6 +260,17 @@ pub fn check_wsp_patch_path(
     Err(Error::Unsupported(WSP_PATCH_UNSUPPORTED_MODEL_ERR.into()))
 }
 
+/// Preflight an overlay using a zero-mmap [`crate::gguf::GgufHeaderPlan`], allowing JSON on a
+/// Qwen4 GGUF header without mapping any weight files.
+pub fn check_wsp_patch_path_with_plan(
+    model_path: &Path,
+    patch_path: &Path,
+    gguf_plan: Option<&crate::gguf::GgufHeaderPlan>,
+) -> Result<()> {
+    let view = gguf_plan.map(|p| p.metadata_view(crate::Device::Cpu));
+    check_wsp_patch_path(model_path, patch_path, view.as_ref())
+}
+
 fn is_session_json(root: &Json) -> bool {
     if root.get("format").and_then(Json::as_str) == Some(SESSION_JSON_FORMAT) {
         return true;

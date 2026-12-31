@@ -4,14 +4,20 @@
 //! state checks execute strictly BEFORE mutating `model`; adapter weights and `(checkpoint_every,
 //! checkpoint_mask)` are installed atomically at the commit point.
 
+use super::ema_io;
+use super::ema_schema::{compute_checkpoint_id_for_state, is_ema_schema_error};
 use super::fs::{MAX_JSON_BYTES, hash_safe_regular_file, read_capped_regular_file};
-use super::schema::{compute_checkpoint_id, dtype_str, short16, verify_resume_wsp_patch_digest};
+use super::schema::{dtype_str, short16, verify_resume_wsp_patch_digest};
 use super::train_plan::{ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, SavedTrainPlan};
 use super::{
     LoadedTrainerCheckpoint, ResumeExpectations, drift_err, optim_io, param_err,
     peek_trainer_state_with_presence, torn_err,
 };
-use crate::lora::{CONFIG_FILE, LoraAdapter, LoraTrainer, WEIGHTS_FILE};
+use crate::lora::{
+    CONFIG_FILE, ERR_EMA_RESUME_MISMATCH, ERR_EMA_RESUME_WITHOUT_EMA,
+    ERR_EMA_START_STEP_REQUIRES_DECAY, LoraAdapter, LoraTrainer, WEIGHTS_FILE,
+    err_resume_invalid_ema,
+};
 use crate::nn::{ERR_SELECTIVE_FROZEN_LM_HEAD, LlamaModel};
 use crate::optim::AdamW;
 use crate::{Dtype, Error, Result};
@@ -32,7 +38,86 @@ pub fn load_trainer_checkpoint(
     model: &mut LlamaModel,
     expect: &ResumeExpectations,
 ) -> Result<LoadedTrainerCheckpoint> {
-    let (state, wsp_patch_digest_present) = peek_trainer_state_with_presence(dir, expect.allow_completed)?;
+    // Allow completed metadata through to the pinned generation/EMA checks so a completed
+    // concurrent replacement cannot mask `<cmd>: --resume: invalid EMA state in <dir>` behind
+    // an ordinary `"already completed"` diagnostic.
+    let (state, wsp_patch_digest_present) = peek_trainer_state_with_presence(dir, true)
+        .map_err(|e| {
+            if expect.cli_cmd.is_some() && is_ema_schema_error(&e) {
+                Error::InvalidArgument(cli_msg(expect.cli_cmd, &err_resume_invalid_ema(dir)))
+            } else {
+                e
+            }
+        })?;
+
+    // 0a. Check pinned pre-mapping generation identity FIRST so concurrent checkpoint replacement
+    //     between peek and restore always surfaces `<cmd>: --resume: invalid EMA state in <dir>`
+    //     rather than masking drift behind an ordinary CLI flag mismatch/enablement or completion error.
+    let ema_involved = state.ema.is_some()
+        || matches!(expect.expected_ema, Some(Some(_)))
+        || expect.ema_decay_bits.is_some();
+    if let Some(expected_ema) = expect.expected_ema {
+        let actual_ema = state.ema.as_ref().map(|e| (e.decay_bits, e.start_step));
+        if actual_ema != expected_ema {
+            return Err(if expect.cli_cmd.is_some() {
+                Error::InvalidArgument(cli_msg(expect.cli_cmd, &err_resume_invalid_ema(dir)))
+            } else {
+                Error::InvalidArgument(format!(
+                    "lora resume: checkpoint EMA selection changed between precheck and restore ({expected_ema:?} != {actual_ema:?})"
+                ))
+            });
+        }
+    }
+    if let Some(ref want_ckpt_id) = expect.expected_checkpoint_id
+        && want_ckpt_id != &state.checkpoint_id
+    {
+        return Err(if expect.cli_cmd.is_some() && ema_involved {
+            Error::InvalidArgument(cli_msg(expect.cli_cmd, &err_resume_invalid_ema(dir)))
+        } else {
+            Error::Format(format!(
+                "trainer_state.json: checkpoint_id changed between precheck and restore ({} != {})",
+                short16(&state.checkpoint_id),
+                short16(want_ckpt_id)
+            ))
+        });
+    }
+    super::check_trainer_state_not_completed(dir, &state, expect.allow_completed)?;
+
+    // 0b. Recheck explicit CLI EMA expectations for unpinned callers / direct API checks.
+    match &state.ema {
+        None => {
+            if expect.ema_decay_bits.is_some() {
+                return Err(Error::InvalidArgument(cli_msg(
+                    expect.cli_cmd,
+                    ERR_EMA_RESUME_WITHOUT_EMA,
+                )));
+            }
+            if expect.ema_start_step.is_some() {
+                return Err(Error::InvalidArgument(cli_msg(
+                    expect.cli_cmd,
+                    ERR_EMA_START_STEP_REQUIRES_DECAY,
+                )));
+            }
+        }
+        Some(saved_ema) => {
+            if let Some(bits) = expect.ema_decay_bits
+                && bits != saved_ema.decay_bits
+            {
+                return Err(Error::InvalidArgument(cli_msg(
+                    expect.cli_cmd,
+                    ERR_EMA_RESUME_MISMATCH,
+                )));
+            }
+            if let Some(step) = expect.ema_start_step
+                && step != saved_ema.start_step
+            {
+                return Err(Error::InvalidArgument(cli_msg(
+                    expect.cli_cmd,
+                    ERR_EMA_RESUME_MISMATCH,
+                )));
+            }
+        }
+    }
 
     // 0. Recheck consumed `train_plan` / CLI settings at restore time (guards against manifest
     //    changes between pre-mapping peek and actual restore).
@@ -330,35 +415,16 @@ pub fn load_trainer_checkpoint(
         }
     }
 
-    // 6. Verify deterministic checkpoint_id (including train_plan) BEFORE opening
-    //    optimizer_state.safetensors (owned F32 arrays, zero mmap).
-    let expected_ckpt_id = compute_checkpoint_id(
-        &state.adapter_model_sha256,
-        &state.adapter_config_sha256,
-        &state.base_model_sha256,
-        &state.tokenizer_sha256,
-        &state.model_arch_fingerprint,
-        &state.peft_type,
-        state.peft_experts,
-        state.seed,
-        state.dropout_bits,
-        state.completed_steps,
-        state.dropout_step,
-        state.next_example_idx,
-        state.dataset_len,
-        &state.dataset_sha256,
-        state.uses_external_data,
-        state.raw_mode,
-        state.no_append_eos,
-        state.batch,
-        state.accum,
-        &state.lr_schedule,
-        &state.adamw,
-        &state.params,
-        state.wsp_patch_digest.as_deref(),
-        state.train_plan.as_ref(),
-    );
+    // 6. Verify deterministic checkpoint_id (including train_plan & optional EMA) BEFORE opening
+    //    optimizer_state.safetensors or ema_state.safetensors (owned F32 arrays, zero mmap).
+    let expected_ckpt_id = compute_checkpoint_id_for_state(&state);
     if expected_ckpt_id != state.checkpoint_id {
+        if expect.cli_cmd.is_some() && ema_involved {
+            return Err(Error::InvalidArgument(cli_msg(
+                expect.cli_cmd,
+                &err_resume_invalid_ema(dir),
+            )));
+        }
         return Err(Error::Format(format!(
             "trainer_state.json: checkpoint_id mismatch ({} != {})",
             short16(&state.checkpoint_id),
@@ -374,6 +440,26 @@ pub fn load_trainer_checkpoint(
         &param_shapes,
         model.device,
     )?;
+    let ema_state = if state.ema.is_some() {
+        let loaded_ema = ema_io::load_ema_state(
+            dir,
+            &state,
+            &param_names,
+            &param_shapes,
+            &params,
+            model.device,
+        )
+        .map_err(|e| {
+            if expect.cli_cmd.is_some() {
+                Error::InvalidArgument(cli_msg(expect.cli_cmd, &err_resume_invalid_ema(dir)))
+            } else {
+                e
+            }
+        })?;
+        Some(loaded_ema)
+    } else {
+        None
+    };
 
     let schedule = state.lr_schedule.to_schedule()?;
     let opt_lr_mults = if cur_lr_mults.iter().all(|&c| c == 1.0) { None } else { Some(cur_lr_mults) };
@@ -389,7 +475,7 @@ pub fn load_trainer_checkpoint(
         opt_lr_mults,
         Some(cur_wd_mults),
     )?;
-    let trainer = LoraTrainer::from_restored(opt, loraplus_ratio, state.dropout_step);
+    let trainer = LoraTrainer::from_restored(opt, loraplus_ratio, state.dropout_step, ema_state);
 
     // 7. All checks passed: install adapter and (if modern) checkpoint schedule atomically.
     adapter.install_into(model)?;

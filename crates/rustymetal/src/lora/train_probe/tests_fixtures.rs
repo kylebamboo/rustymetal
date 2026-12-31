@@ -110,6 +110,7 @@ pub(super) fn base_key_inputs(dpo_seq_widths: Option<(usize, usize)>, max_seq_le
         budget_bytes: gib(8),
         pinned_batch: None,
         accum: 1,
+        ema_footprint: None,
     }
 }
 

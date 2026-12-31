@@ -1,9 +1,181 @@
 //! Dataset encoding, layer parsing, and routed-expert selection helpers for `lora-train`.
 
 use rustymetal::dpo::chat::{ChatDelimiters, LoraRow, parse_lora_jsonl};
+use rustymetal::gguf::{GgufHeaderPlan, GgufLoadOptions};
+use rustymetal::lora::train_probe::run_detached_fresh_ema_preflight;
+use rustymetal::lora::{
+    DpoMemoryMode, EmaMemoryFootprint, LoraConfig, ScheduleTrainShape,
+    estimate_ema_footprint_from_headers_with_plan, estimate_memory_for_schedule_with_ema,
+    parse_layers_spec,
+};
+use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
+use rustymetal::offload::OffloadOptions;
+use rustymetal::preflight::Facts;
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::{Error, Result};
+use rustymetal::{Device, Error, Result};
 use std::path::Path;
+
+const CREATION_FLAGS: [&str; 20] = [
+    "--rank", "--alpha", "--dora", "--dora-skip-normed", "--ia3", "--feedforward-modules",
+    "--rslora", "--dropout", "--seed", "--targets", "--experts", "--expert-mask", "--mlp",
+    "--linear-attn", "--layers", "--train-norms", "--train-lm-head", "--modules-to-save",
+    "--rank-pattern", "--alpha-pattern",
+];
+
+const CREATION_FLAGS_LIST: &str = "(--rank, --alpha, --dora, --dora-skip-normed, --ia3, --feedforward-modules, --rslora, --dropout, --seed, --targets, --experts, --expert-mask, --mlp, --linear-attn, --layers, --train-norms, --train-lm-head, --modules-to-save, --rank-pattern, --alpha-pattern)";
+
+pub(crate) fn check_creation_flags(
+    resume: bool,
+    init_adapter: bool,
+    seen_flags: &[String],
+) -> Result<()> {
+    let has = seen_flags.iter().any(|f| CREATION_FLAGS.contains(&f.as_str()));
+    if init_adapter && has {
+        return Err(Error::InvalidArgument(format!(
+            "--init-adapter loads an existing adapter and cannot be combined with adapter-creation flags {CREATION_FLAGS_LIST}"
+        )));
+    }
+    if resume && has {
+        return Err(Error::InvalidArgument(format!(
+            "--resume loads an existing adapter and trainer state and cannot be combined with adapter-creation flags {CREATION_FLAGS_LIST}"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn phase_b_need_with_ema(
+    model: &LlamaModel,
+    cfg: &LoraConfig,
+    schedule: &TrainingCheckpointSchedule,
+    seq_len: usize,
+    batch: usize,
+    ema_footprint: Option<EmaMemoryFootprint>,
+) -> Result<rustymetal::preflight::Need> {
+    let mem_est = estimate_memory_for_schedule_with_ema(
+        model,
+        cfg,
+        schedule,
+        ScheduleTrainShape { seq_len, batch, dpo: DpoMemoryMode::None },
+        ema_footprint,
+    )?;
+    Ok(mem_est.to_preflight_need())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_fresh_ema_preflight_lora(
+    model_path: &Path,
+    pre_gguf_plan: Option<&GgufHeaderPlan>,
+    device: Device,
+    offload: &OffloadOptions,
+    init_adapter: Option<&Path>,
+    base_cfg: &LoraConfig,
+    layers_spec: Option<&str>,
+    targets_spec: Option<&str>,
+    mlp: bool,
+    linear_attn: bool,
+    train_norms: bool,
+    train_lm_head: bool,
+    extra_saved: &[String],
+    use_ia3: bool,
+    ia3_ffn_spec: Option<&[String]>,
+    peft_experts: bool,
+    data: Option<&str>,
+    raw_mode: bool,
+    no_append_eos: bool,
+    schedule: &TrainingCheckpointSchedule,
+    batch: usize,
+    facts: &Facts,
+    skip_preflight: bool,
+) -> Result<()> {
+    if use_ia3 && base_cfg.use_dora {
+        return Err(Error::InvalidArgument("--ia3 and --dora are mutually exclusive".into()));
+    }
+    let mut cfg = base_cfg.clone();
+    let targets_explicit = targets_spec.is_some() || mlp || linear_attn;
+    if let Some(spec) = targets_spec {
+        cfg.target_modules = LoraConfig::parse_targets(spec)?;
+    } else {
+        if mlp {
+            cfg = cfg.with_mlp();
+        }
+        if linear_attn {
+            cfg = cfg.with_linear_attn();
+        }
+    }
+    if train_norms {
+        for n in ["input_layernorm", "post_attention_layernorm", "q_norm", "k_norm", "model.norm"] {
+            if !cfg.modules_to_save.iter().any(|s| s == n) {
+                cfg.modules_to_save.push(n.to_string());
+            }
+        }
+    }
+    if train_lm_head {
+        cfg = cfg.with_lm_head();
+    }
+    for entry in extra_saved {
+        if entry.eq_ignore_ascii_case("norms") {
+            for n in ["input_layernorm", "post_attention_layernorm", "q_norm", "k_norm", "model.norm"] {
+                if !cfg.modules_to_save.iter().any(|s| s == n) {
+                    cfg.modules_to_save.push(n.to_string());
+                }
+            }
+        } else if !cfg.modules_to_save.iter().any(|s| s == entry) {
+            cfg.modules_to_save.push(entry.clone());
+        }
+    }
+    let is_gguf = model_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    let owned_plan = if is_gguf && pre_gguf_plan.is_none() {
+        Some(GgufHeaderPlan::read(model_path, offload)?)
+    } else {
+        None
+    };
+    let gguf_plan = pre_gguf_plan.or(owned_plan.as_ref());
+    let base_weight_override = gguf_plan
+        .map(|plan| {
+            let placement = plan.placement(device, GgufLoadOptions::default(), offload, None, None)?;
+            Ok::<u64, Error>(rustymetal::preflight::planned_gguf_training_weight_bytes(plan, &placement))
+        })
+        .transpose()?;
+    let ema_fp = estimate_ema_footprint_from_headers_with_plan(
+        model_path,
+        gguf_plan,
+        init_adapter,
+        &cfg,
+        layers_spec,
+        use_ia3,
+        ia3_ffn_spec,
+        targets_explicit,
+        peft_experts,
+    )
+    .map_err(|e| match e {
+        Error::InvalidArgument(msg) if !msg.starts_with("lora-train:") => {
+            Error::InvalidArgument(format!("lora-train: {msg}"))
+        }
+        other => other,
+    })?;
+    let w = super::probe_runner::estimate_detached_width_lora(
+        model_path,
+        data,
+        raw_mode,
+        no_append_eos,
+    )?;
+    run_detached_fresh_ema_preflight(
+        model_path,
+        device,
+        base_weight_override,
+        !offload.is_default(),
+        ema_fp,
+        schedule,
+        batch,
+        false,
+        false,
+        (w, w),
+        facts,
+        skip_preflight,
+    )
+}
 
 const BUILTIN: [(&str, &str); 3] = [
     ("What is the capital of the moon base Artemis?", "The capital of Artemis is Shackleton Station."),
@@ -12,38 +184,7 @@ const BUILTIN: [(&str, &str); 3] = [
 ];
 
 pub(super) fn parse_layers(spec: &str, num_layers: usize) -> std::result::Result<Vec<usize>, String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = vec![];
-    for part in spec.split(',') {
-        let p = part.trim();
-        if p.is_empty() {
-            return Err(format!("empty entry in --layers {spec:?}"));
-        }
-        if let Some((a, b)) = p.split_once("..") {
-            let lo: usize = a.trim().parse().map_err(|_| format!("invalid layer start {a:?}"))?;
-            let hi: usize = b.trim().parse().map_err(|_| format!("invalid layer end {b:?}"))?;
-            if lo >= hi {
-                return Err(format!("empty layer range {p:?}"));
-            }
-            if hi > num_layers {
-                return Err(format!("layer range {p:?} exceeds model's {num_layers} layers"));
-            }
-            for i in lo..hi {
-                if seen.insert(i) {
-                    out.push(i);
-                }
-            }
-        } else {
-            let i: usize = p.parse().map_err(|_| format!("invalid layer index {p:?}"))?;
-            if i >= num_layers {
-                return Err(format!("layer index {i} >= model's {num_layers} layers"));
-            }
-            if seen.insert(i) {
-                out.push(i);
-            }
-        }
-    }
-    Ok(out)
+    parse_layers_spec(spec, num_layers).map_err(|e| e.to_string())
 }
 
 pub(super) type EncodedDataset = (Vec<(Vec<u32>, Vec<bool>)>, ChatDelimiters);

@@ -1,8 +1,134 @@
 //! Built-in preference triples, layer-spec parsing, and Step-0 ref parity check for `dpo-train`.
 
-use rustymetal::dpo::{DpoConfig, PreferenceBatch, preference_batch_loss};
-use rustymetal::nn::LlamaModel;
-use rustymetal::{Array, Error, Result};
+use rustymetal::dpo::{
+    DpoConfig, PreferenceBatch, preference_batch_loss, requires_sequential_backward_for_active,
+};
+use rustymetal::lora::train_probe::run_detached_fresh_ema_preflight;
+use rustymetal::lora::{
+    DpoMemoryMode, EmaMemoryFootprint, LoraConfig, ScheduleTrainShape,
+    estimate_ema_footprint_from_headers_with_plan, estimate_memory_for_schedule_with_ema,
+    parse_layers_spec,
+};
+use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
+use rustymetal::preflight::Facts;
+use rustymetal::{Array, Device, Error, Result};
+use std::path::Path;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn phase_b_need_with_ema(
+    model: &LlamaModel,
+    cfg: &LoraConfig,
+    schedule: &TrainingCheckpointSchedule,
+    chosen_seq_len: usize,
+    rejected_seq_len: usize,
+    batch: usize,
+    needs_online_ref: bool,
+    ema_footprint: Option<EmaMemoryFootprint>,
+) -> Result<rustymetal::preflight::Need> {
+    let seq_bwd = requires_sequential_backward_for_active(model, schedule.is_active());
+    let dpo = if seq_bwd {
+        DpoMemoryMode::Sequential {
+            chosen_seq_len,
+            rejected_seq_len,
+            retained_grad_bytes: 0,
+            needs_online_ref,
+        }
+    } else {
+        DpoMemoryMode::Joint { chosen_seq_len, rejected_seq_len }
+    };
+    let mem_est = estimate_memory_for_schedule_with_ema(
+        model,
+        cfg,
+        schedule,
+        ScheduleTrainShape { seq_len: chosen_seq_len.max(rejected_seq_len), batch, dpo },
+        ema_footprint,
+    )?;
+    Ok(mem_est.to_preflight_need())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_fresh_ema_preflight_dpo(
+    model_path: &Path,
+    device: Device,
+    init_adapter: Option<&Path>,
+    base_cfg: &LoraConfig,
+    layers_spec: Option<&str>,
+    targets_spec: Option<&str>,
+    train_norms: bool,
+    train_lm_head: bool,
+    extra_saved: &[String],
+    use_ia3: bool,
+    ia3_ffn_spec: Option<&[String]>,
+    peft_experts: bool,
+    data: Option<&str>,
+    raw_mode: bool,
+    schedule: &TrainingCheckpointSchedule,
+    batch: usize,
+    needs_online_ref: bool,
+    facts: &Facts,
+    skip_preflight: bool,
+) -> Result<()> {
+    if use_ia3 && base_cfg.use_dora {
+        return Err(Error::InvalidArgument("--ia3 and --dora are mutually exclusive".into()));
+    }
+    let mut cfg = base_cfg.clone();
+    if let Some(spec) = targets_spec {
+        cfg.target_modules = LoraConfig::parse_targets(spec)?;
+    }
+    if train_norms {
+        for n in ["input_layernorm", "post_attention_layernorm", "q_norm", "k_norm", "model.norm"] {
+            if !cfg.modules_to_save.iter().any(|s| s == n) {
+                cfg.modules_to_save.push(n.to_string());
+            }
+        }
+    }
+    if train_lm_head {
+        cfg = cfg.with_lm_head();
+    }
+    for entry in extra_saved {
+        if entry.eq_ignore_ascii_case("norms") {
+            for n in ["input_layernorm", "post_attention_layernorm", "q_norm", "k_norm", "model.norm"] {
+                if !cfg.modules_to_save.iter().any(|s| s == n) {
+                    cfg.modules_to_save.push(n.to_string());
+                }
+            }
+        } else if !cfg.modules_to_save.iter().any(|s| s == entry) {
+            cfg.modules_to_save.push(entry.clone());
+        }
+    }
+    let ema_fp = estimate_ema_footprint_from_headers_with_plan(
+        model_path,
+        None,
+        init_adapter,
+        &cfg,
+        layers_spec,
+        use_ia3,
+        ia3_ffn_spec,
+        targets_spec.is_some(),
+        peft_experts,
+    )
+    .map_err(|e| match e {
+        Error::InvalidArgument(msg) if !msg.starts_with("dpo-train:") => {
+            Error::InvalidArgument(format!("dpo-train: {msg}"))
+        }
+        other => other,
+    })?;
+    let widths = super::probe_runner::estimate_detached_widths_dpo(model_path, data, raw_mode)?;
+    run_detached_fresh_ema_preflight(
+        model_path,
+        device,
+        None,
+        false,
+        ema_fp,
+        schedule,
+        batch,
+        true,
+        needs_online_ref,
+        widths,
+        facts,
+        skip_preflight,
+    )
+}
 
 pub(super) const BUILTIN_PREFS: [(&str, &str, &str); 3] = [
     (
@@ -49,33 +175,5 @@ pub(crate) fn check_step0_ref_parity(
 }
 
 pub(super) fn parse_layers(spec: &str, num_layers: usize) -> std::result::Result<Vec<usize>, String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = vec![];
-    for part in spec.split(',') {
-        let p = part.trim();
-        if p.is_empty() {
-            return Err(format!("empty entry in --layers {spec:?}"));
-        }
-        if let Some((a, b)) = p.split_once("..") {
-            let lo: usize = a.trim().parse().map_err(|_| format!("invalid layer start {a:?}"))?;
-            let hi: usize = b.trim().parse().map_err(|_| format!("invalid layer end {b:?}"))?;
-            if lo >= hi || hi > num_layers {
-                return Err(format!("invalid layer range {p:?} for {num_layers} layers"));
-            }
-            for i in lo..hi {
-                if seen.insert(i) {
-                    out.push(i);
-                }
-            }
-        } else {
-            let i: usize = p.parse().map_err(|_| format!("invalid layer index {p:?}"))?;
-            if i >= num_layers {
-                return Err(format!("layer index {i} >= model's {num_layers} layers"));
-            }
-            if seen.insert(i) {
-                out.push(i);
-            }
-        }
-    }
-    Ok(out)
+    parse_layers_spec(spec, num_layers).map_err(|e| e.to_string())
 }

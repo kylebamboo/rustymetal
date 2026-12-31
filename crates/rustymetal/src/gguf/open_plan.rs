@@ -175,6 +175,27 @@ impl GgufHeaderPlan {
         Self::read(path, &OffloadOptions::default())
     }
 
+    /// Zero-mmap header inspection and default placement for `path` using caller `facts`.
+    pub(crate) fn inspect_default_placement(
+        path: &Path,
+        device: Device,
+        facts: &PlanningFacts,
+    ) -> Result<(Self, GgufPlacement)> {
+        let offload = OffloadOptions::default();
+        let plan = Self::read(path, &offload)?;
+        let placement = plan.placement_with_mtp_for_facts(
+            device,
+            GgufLoadOptions::default(),
+            &offload,
+            None,
+            None,
+            None,
+            false,
+            facts,
+        )?;
+        Ok((plan, placement))
+    }
+
     /// Scan all descriptors before checking eligibility or validating payload extents.
     pub fn read(path: &Path, offload: &OffloadOptions) -> Result<Self> {
         if offload.offload_embed && !is_gguf(path) {
@@ -608,5 +629,41 @@ impl GgufHeaderPlan {
 
     pub fn has_bundled_mtp(&self) -> bool {
         self.header().tensors.iter().any(|t| self.is_mtp(&t.name))
+    }
+
+    /// Whether this validated GGUF header describes a Qwen4 (`qwen4exp`) architecture.
+    /// Propagates decoder metadata configuration errors from the zero-mmap header view.
+    pub fn is_qwen4(&self) -> Result<bool> {
+        Ok(self.metadata_view(Device::Cpu).model_config()?.qwen4.is_some())
+    }
+
+    /// Resident Qwen4 PLE table weight bytes (mapped or host-owned, excluding any 4-byte
+    /// optional `.scale` tensor) counted by loaded Phase B (`lora/merge/inspect.rs`) for
+    /// `placement`. Returns `0` for non-Qwen4 models, Qwen4 without PLE, or streamed PLE
+    /// (`engram_cache_bytes > 0 || weight_bytes > MAX_RESIDENT_PLE_BYTES`).
+    pub fn qwen4_resident_ple_bytes(&self, placement: &GgufPlacement) -> u64 {
+        let has_q4_ple = self
+            .metadata_view(Device::Cpu)
+            .model_config()
+            .is_ok_and(|mc| mc.qwen4.as_ref().is_some_and(|q| q.ple.is_some()));
+        if !has_q4_ple {
+            return 0;
+        }
+        let weight_bytes = self.0.external_ple_bytes.unwrap_or_else(|| {
+            self.header()
+                .tensors
+                .iter()
+                .find(|t| t.name == "per_layer_token_embd.weight")
+                .map_or(0, |t| t.nbytes as u64)
+        });
+        let engram_cache_bytes = placement.moe.as_ref().map_or(0, |m| m.engram_cache_bytes);
+        if weight_bytes == 0
+            || engram_cache_bytes > 0
+            || weight_bytes > crate::ple_store::MAX_RESIDENT_PLE_BYTES
+        {
+            0
+        } else {
+            weight_bytes
+        }
     }
 }

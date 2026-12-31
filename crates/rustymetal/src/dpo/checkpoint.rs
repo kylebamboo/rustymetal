@@ -4,7 +4,10 @@
 
 use super::{DpoConfig, DpoTrainer};
 use crate::lora::LoraTrainer;
-use crate::lora::checkpoint::{ResumeExpectations, SaveReason, TrainerCheckpointMeta, TrainerState};
+use crate::lora::checkpoint::{
+    ResumeExpectations, SaveReason, TrainerCheckpointMeta, TrainerState,
+    save_trainer_checkpoint_parts,
+};
 use crate::nn::LlamaModel;
 use crate::optim::LrSchedule;
 use crate::Result;
@@ -36,7 +39,7 @@ impl DpoTrainer {
         self.save_checkpoint_with_reason(dir, model, meta, None)
     }
 
-    /// Save a streaming 4-file atomic trainer checkpoint into `dir` with an explicit [`SaveReason`].
+    /// Save a streaming atomic trainer checkpoint into `dir` with an explicit [`SaveReason`].
     pub fn save_checkpoint_with_reason(
         &self,
         dir: impl AsRef<Path>,
@@ -45,12 +48,17 @@ impl DpoTrainer {
         save_reason: Option<SaveReason>,
     ) -> Result<()> {
         self.ensure_no_pending()?;
-        let shadow = LoraTrainer::from_restored(
-            self.opt.clone(),
+        save_trainer_checkpoint_parts(
+            dir.as_ref(),
+            model,
+            &self.opt,
             self.loraplus_lr_ratio(),
             self.dropout_step(),
-        );
-        shadow.save_checkpoint_with_reason(dir, model, meta, save_reason)
+            self.ema(),
+            meta,
+            save_reason,
+            None::<fn(&[&Path]) -> Result<()>>,
+        )
     }
 
     /// Restore a [`DpoTrainer`] and its adapter into `model` from a 4-file checkpoint in `dir`.
@@ -65,8 +73,8 @@ impl DpoTrainer {
         dpo_expect.reject_routed_experts = true;
         dpo_expect.require_frozen_lm_head_for_selective = true;
         let loaded = LoraTrainer::from_checkpoint(dir, model, &dpo_expect)?;
-        let (opt, loraplus_lr_ratio, dropout_step) = loaded.trainer.into_parts();
-        let trainer = DpoTrainer::from_restored(opt, config, loraplus_lr_ratio, dropout_step);
+        let (opt, loraplus_lr_ratio, dropout_step, ema) = loaded.trainer.into_parts();
+        let trainer = DpoTrainer::from_restored(opt, config, loraplus_lr_ratio, dropout_step, ema);
         Ok(LoadedDpoCheckpoint {
             trainer,
             schedule: loaded.schedule,

@@ -7,9 +7,334 @@
 //! [`DpoMemoryMode`].
 
 use crate::grad::{ATTN_BWD_CHUNK_ROWS, key_range};
+use crate::lora::checkpoint::ParamManifestEntry;
 use crate::lora::train::LOSS_CHUNK_ROWS;
-use crate::nn::{LlamaModel, SelectiveLayerGeometry, TrainingCheckpointSchedule};
+use crate::lora::{Ia3Config, LoraAdapter, LoraConfig, Module, saved};
+use crate::nn::{Config, LlamaModel, SelectiveLayerGeometry, TrainingCheckpointSchedule};
 use crate::{AttnMask, Result};
+
+/// Bounded streaming writer scratch (`4 MiB` `BufWriter` + `256 KiB` chunk buffer) matching
+/// `checkpoint/fs.rs::StagedGuard::write_safetensors_and_sync`.
+pub const EMA_SAVE_WRITER_SCRATCH_BYTES: u64 = (4 << 20) + (65_536 * 4);
+
+/// Architecture hints extracted from bounded model headers (GGUF or HF `config.json`) so
+/// [`EmaMemoryFootprint::from_header_config`] matches live [`crate::lora::dora::is_rmsnorm_followed`]
+/// and `modules_to_save` resolution without mapping weights.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeaderArchHints {
+    /// Per-layer presence of `self_attn.q_norm` (indexed by physical layer).
+    pub layer_has_q_norm: Vec<bool>,
+    /// Per-layer presence of `self_attn.k_norm` (indexed by physical layer).
+    pub layer_has_k_norm: Vec<bool>,
+    /// Whether the model is Gemma 4 (`V`, `O`, and `Down` are RMSNorm-followed).
+    pub is_gemma4: bool,
+    /// Whether the model is Muse-Glimmer (`O` and `Down` are RMSNorm-followed).
+    pub is_muse: bool,
+    /// Llama 4 `(use_qk_norm, no_rope_layer_step)` when applicable.
+    pub llama4_qk_norm: Option<(bool, usize)>,
+    /// Whether `lm_head` is an untied dense output projection.
+    pub has_untied_lm_head: bool,
+}
+
+impl HeaderArchHints {
+    /// Construct uniform hints for dense/MoE models where every non-linear layer shares the same
+    /// `q_norm`/`k_norm` presence.
+    pub fn uniform(num_layers: usize, has_q_norm: bool, has_k_norm: bool, has_untied_lm_head: bool) -> Self {
+        Self {
+            layer_has_q_norm: vec![has_q_norm; num_layers],
+            layer_has_k_norm: vec![has_k_norm; num_layers],
+            is_gemma4: false,
+            is_muse: false,
+            llama4_qk_norm: None,
+            has_untied_lm_head,
+        }
+    }
+
+    /// Mirror [`crate::lora::dora::is_rmsnorm_followed`] from bounded header metadata.
+    pub fn is_rmsnorm_followed(&self, layer_idx: usize, module: Module) -> bool {
+        let l4_qk = || {
+            self.llama4_qk_norm.is_some_and(|(use_qk, step)| {
+                use_qk && (step == 0 || !(layer_idx + 1).is_multiple_of(step))
+            })
+        };
+        match module {
+            Module::Q => self.layer_has_q_norm.get(layer_idx).copied().unwrap_or(false) || l4_qk(),
+            Module::K => self.layer_has_k_norm.get(layer_idx).copied().unwrap_or(false) || l4_qk(),
+            Module::V => self.is_gemma4,
+            Module::O | Module::Down => self.is_gemma4 || self.is_muse,
+            _ => false,
+        }
+    }
+}
+
+/// Shared typed memory footprint for enabled In-RAM FP32 Tail-EMA (`train-p2-4a-tail-ema`),
+/// computed identically from canonical parameter manifests, loaded [`LoraAdapter`]s, or
+/// header/model adapter geometry.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmaMemoryFootprint {
+    /// Total trainable parameter elements `n` covered by EMA shadows.
+    pub total_elements: u64,
+    /// Persistent detached F32 shadow bytes (`4 * n`), billed in `master_and_optim_bytes` from
+    /// trainer setup even when unseeded (`updates == 0`).
+    pub persistent_shadow_bytes: u64,
+    /// Largest single trainable parameter tensor in F32 bytes (`4 * max_k(numel_k)`).
+    pub max_param_bytes: u64,
+    /// Unstacked 2-D expert projection copy bytes during `<dir>/ema/` PEFT export when
+    /// `--peft-experts` is enabled (`0` otherwise).
+    pub unstacked_expert_bytes: u64,
+    /// Update-phase transient scratch: full `4 * n` candidate shadows + 2 reusable F32 host
+    /// buffers sized to the largest parameter (`4 * n + 2 * max_param_bytes`).
+    pub update_scratch_bytes: u64,
+    /// Save-phase transient scratch: max of EMA sidecar serialization scratch and EMA PEFT
+    /// projection/streaming scratch (`unstacked_expert_bytes + writer_buf + max_param_bytes`).
+    pub save_scratch_bytes: u64,
+    /// Peak transient scratch across disjoint update and save phases (`max(update, save)`).
+    pub peak_scratch_bytes: u64,
+}
+
+impl EmaMemoryFootprint {
+    /// Compute [`EmaMemoryFootprint`] from canonical `(numel, is_moe_expert)` parameter specs.
+    pub fn from_param_specs(specs: &[(usize, bool)], peft_experts: bool) -> Self {
+        let mut total_elements = 0u64;
+        let mut max_param_bytes = 0u64;
+        let mut unstacked_expert_bytes = 0u64;
+        for &(numel, is_moe_expert) in specs {
+            let elems = sat_u64(numel);
+            let bytes = elems.saturating_mul(4);
+            total_elements = total_elements.saturating_add(elems);
+            max_param_bytes = max_param_bytes.max(bytes);
+            if peft_experts && is_moe_expert {
+                unstacked_expert_bytes = unstacked_expert_bytes.saturating_add(bytes);
+            }
+        }
+        let persistent_shadow_bytes = total_elements.saturating_mul(4);
+        let update_scratch_bytes =
+            persistent_shadow_bytes.saturating_add(max_param_bytes.saturating_mul(2));
+        let sidecar_save_bytes = EMA_SAVE_WRITER_SCRATCH_BYTES.saturating_add(max_param_bytes);
+        let peft_export_bytes = unstacked_expert_bytes
+            .saturating_add(EMA_SAVE_WRITER_SCRATCH_BYTES)
+            .saturating_add(max_param_bytes);
+        let save_scratch_bytes = sidecar_save_bytes.max(peft_export_bytes);
+        let peak_scratch_bytes = update_scratch_bytes.max(save_scratch_bytes);
+        Self {
+            total_elements,
+            persistent_shadow_bytes,
+            max_param_bytes,
+            unstacked_expert_bytes,
+            update_scratch_bytes,
+            save_scratch_bytes,
+            peak_scratch_bytes,
+        }
+    }
+
+    /// Compute [`EmaMemoryFootprint`] from a verified `trainer_state.json` parameter manifest
+    /// (pre-mapping `--resume` / `--preflight-only --resume`).
+    pub fn from_manifest(params: &[ParamManifestEntry], peft_experts: bool) -> Self {
+        let specs: Vec<(usize, bool)> = params
+            .iter()
+            .map(|p| {
+                let numel = p.shape.iter().fold(1usize, |acc, &d| acc.saturating_mul(d));
+                // All packed MoE expert tensors (3-D A/B/ia3_l and 2-D DoRA `lora_magnitude_vector`)
+                // carry `.mlp.switch_mlp.` and unstack into per-expert tensors under `--peft-experts`.
+                let is_moe_expert = p.name.contains(".mlp.switch_mlp.");
+                (numel, is_moe_expert)
+            })
+            .collect();
+        Self::from_param_specs(&specs, peft_experts)
+    }
+
+    /// Compute [`EmaMemoryFootprint`] directly from an instantiated [`LoraAdapter`]'s canonical
+    /// `params()` geometry (covering A/B, DoRA `m`, IA³ `ia3_l`, MoE experts, and `modules_to_save`).
+    pub fn from_adapter(adapter: &LoraAdapter, peft_experts: bool) -> Self {
+        let params = adapter.params();
+        let names = adapter.param_names();
+        let specs: Vec<(usize, bool)> = params
+            .iter()
+            .zip(&names)
+            .map(|(p, name)| {
+                let is_moe_expert = name.contains(".mlp.switch_mlp.");
+                (p.size(), is_moe_expert)
+            })
+            .collect();
+        Self::from_param_specs(&specs, peft_experts)
+    }
+
+    /// Compute [`EmaMemoryFootprint`] from a loaded [`LlamaModel`] and resolved [`LoraConfig`]
+    /// (or installed adapter when present, including IA³).
+    pub fn from_model_and_config(
+        model: &LlamaModel,
+        config: &LoraConfig,
+        peft_experts: bool,
+    ) -> Result<Self> {
+        if let Some(ad) = &model.adapter {
+            return Ok(Self::from_adapter(ad, peft_experts));
+        }
+        let ac = model.adapter_config();
+        let ac = &*ac;
+        crate::lora::config::refuse_gemma4_expert_targets(model, &config.target_modules)?;
+        config.validate(ac)?;
+        let saved_kinds = saved::resolve(&config.modules_to_save, model)?;
+        let mut specs = Vec::<(usize, bool)>::new();
+        for i in 0..ac.num_layers {
+            for m in Module::ALL {
+                if !config.targets_at(ac, i, m) || !m.exists(ac, i) {
+                    continue;
+                }
+                let (r, _) = config.rank_alpha_at(ac, i, m);
+                let (fin, fout) = m.dims_for_model(model, i);
+                let is_3d = m.is_moe_expert(ac, i);
+                let mult = if is_3d {
+                    ac.moe.as_ref().map_or(1, |mc| mc.num_experts)
+                } else {
+                    1
+                };
+                specs.push((mult.saturating_mul(r).saturating_mul(fin), is_3d));
+                specs.push((mult.saturating_mul(fout).saturating_mul(r), is_3d));
+                if config.use_dora
+                    && !(config.dora_skip_normed && crate::lora::dora::is_rmsnorm_followed(model, i, m))
+                {
+                    specs.push((mult.saturating_mul(fout), is_3d));
+                }
+            }
+        }
+        for k in &saved_kinds {
+            specs.push((k.model_weight(model)?.size(), false));
+        }
+        Ok(Self::from_param_specs(&specs, peft_experts))
+    }
+
+    /// Compute [`EmaMemoryFootprint`] strictly from header-only [`Config`] + [`HeaderArchHints`] +
+    /// resolved LoRA or IA³ descriptors (zero weight mapping, matching [`Self::from_adapter`] and
+    /// [`Self::from_manifest`]).
+    pub fn from_header_config(
+        c: &Config,
+        lora_cfg: &LoraConfig,
+        ia3_cfg: Option<&Ia3Config>,
+        peft_experts: bool,
+        hints: &HeaderArchHints,
+    ) -> Result<Self> {
+        let mut specs = Vec::<(usize, bool)>::new();
+        if let Some(ic) = ia3_cfg {
+            ic.validate(c)?;
+            for i in 0..c.num_layers {
+                for m in Module::ALL {
+                    if !ic.targets_at(c, i, m) || !m.exists(c, i) {
+                        continue;
+                    }
+                    let (fin, fout) = m.dims_at(c, i);
+                    let is_ffn = ic.is_feedforward_at(c, i, m);
+                    let is_moe = m.is_moe_expert(c, i);
+                    let mult = if is_moe {
+                        c.moe.as_ref().map_or(1, |mc| mc.num_experts)
+                    } else {
+                        1
+                    };
+                    let dim = if is_ffn { fin } else { fout };
+                    specs.push((mult.saturating_mul(dim), is_moe));
+                }
+            }
+            push_header_saved_specs(c, &ic.modules_to_save, hints, &mut specs);
+        } else {
+            lora_cfg.validate(c)?;
+            for i in 0..c.num_layers {
+                for m in Module::ALL {
+                    if !lora_cfg.targets_at(c, i, m) || !m.exists(c, i) {
+                        continue;
+                    }
+                    let (r, _) = lora_cfg.rank_alpha_at(c, i, m);
+                    let (fin, fout) = m.dims_at(c, i);
+                    let is_moe = m.is_moe_expert(c, i);
+                    let mult = if is_moe {
+                        c.moe.as_ref().map_or(1, |mc| mc.num_experts)
+                    } else {
+                        1
+                    };
+                    specs.push((mult.saturating_mul(r).saturating_mul(fin), is_moe));
+                    specs.push((mult.saturating_mul(fout).saturating_mul(r), is_moe));
+                    if lora_cfg.use_dora
+                        && !(lora_cfg.dora_skip_normed && hints.is_rmsnorm_followed(i, m))
+                    {
+                        specs.push((mult.saturating_mul(fout), is_moe));
+                    }
+                }
+            }
+            push_header_saved_specs(c, &lora_cfg.modules_to_save, hints, &mut specs);
+        }
+        Ok(Self::from_param_specs(&specs, peft_experts))
+    }
+
+    /// Combine baseline training transient (`grad_and_accum + activations + logits`) with disjoint
+    /// EMA update/save scratch phases without double-counting persistent shadows or overlapping
+    /// buffers, returning the effective peak transient bytes across all phases.
+    pub fn effective_peak_transient(
+        self,
+        grad_and_accum_bytes: u64,
+        activation_and_logit_bytes: u64,
+    ) -> u64 {
+        let train_phase = grad_and_accum_bytes.saturating_add(activation_and_logit_bytes);
+        let update_phase = grad_and_accum_bytes.saturating_add(self.update_scratch_bytes);
+        let save_phase = self.save_scratch_bytes;
+        train_phase.max(update_phase).max(save_phase)
+    }
+}
+
+fn push_header_saved_specs(
+    c: &Config,
+    modules_to_save: &[String],
+    hints: &HeaderArchHints,
+    specs: &mut Vec<(usize, bool)>,
+) {
+    if modules_to_save.is_empty() {
+        return;
+    }
+    let canon: Vec<String> = modules_to_save
+        .iter()
+        .map(|s| crate::lora::canonical_path(s))
+        .collect();
+    let matches_any = |path: &str| {
+        canon.iter().any(|e| {
+            path == e.as_str()
+                || path.strip_suffix(e.as_str()).is_some_and(|p| p.ends_with('.'))
+        })
+    };
+    for i in 0..c.num_layers {
+        let inp = format!("model.layers.{i}.input_layernorm");
+        if matches_any(&inp) {
+            specs.push((c.hidden_size, false));
+        }
+        let post = format!("model.layers.{i}.post_attention_layernorm");
+        if matches_any(&post) {
+            specs.push((c.hidden_size, false));
+        }
+        let is_linear = c
+            .hybrid
+            .as_ref()
+            .is_some_and(|h| h.layer_types.get(i).copied() == Some(crate::nn::LayerKind::Linear));
+        if !is_linear {
+            let layer_hd = c
+                .layer_attn
+                .as_ref()
+                .and_then(|v| v.get(i))
+                .map_or(c.head_dim, |la| la.head_dim);
+            if hints.layer_has_q_norm.get(i).copied().unwrap_or(false)
+                && matches_any(&format!("model.layers.{i}.self_attn.q_norm"))
+            {
+                specs.push((layer_hd, false));
+            }
+            if hints.layer_has_k_norm.get(i).copied().unwrap_or(false)
+                && matches_any(&format!("model.layers.{i}.self_attn.k_norm"))
+            {
+                specs.push((layer_hd, false));
+            }
+        }
+    }
+    if matches_any("model.norm") {
+        specs.push((c.hidden_size, false));
+    }
+    if hints.has_untied_lm_head && matches_any("lm_head") {
+        specs.push((c.vocab_size.saturating_mul(c.hidden_size), false));
+    }
+}
 
 /// Pure model geometry required for proven-Exact Phase B activation and logit memory accounting
 /// (constructible from either a loaded [`LlamaModel`] or bounded header-only metadata).

@@ -24,6 +24,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+mod ema;
+mod ema_security;
+mod ema_toctou;
+mod ema_yield_cli;
 mod inkling2_and_quant;
 mod parity;
 mod periodic;

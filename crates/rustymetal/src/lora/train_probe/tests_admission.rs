@@ -78,6 +78,7 @@ fn headers_symlink_and_gemma4_topology_parity() {
         adapter_model_sha256: "0".repeat(64), adapter_config_sha256: "0".repeat(64),
         optimizer_state_sha256: "0".repeat(64), wsp_patch_digest: None,
         train_plan: Some(SavedTrainPlan::Mask { ckpt_mask: vec![false, false, true, false] }),
+        ema: None,
         params: vec![],
     };
     let det_need = detached_resume_need(&g4_gguf, false, &dummy_state, 0, false, false, (32, 32)).unwrap();

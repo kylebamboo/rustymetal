@@ -4,21 +4,24 @@
 use crate::json::{self, Json};
 use crate::lora::checkpoint::{
     ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, MAX_JSON_BYTES, SavedTrainPlan,
-    TrainerState, peek_trainer_state, peek_trainer_state_metadata,
+    TrainerState, compute_checkpoint_id_for_state, is_ema_schema_error, peek_trainer_state,
+    peek_trainer_state_metadata, verify_ema_state_file,
 };
 use crate::lora::telemetry::TelemetryCliConfig;
 use crate::lora::{
-    CONFIG_FILE, DpoMemoryMode, LoraConfig, ScheduleTrainShape, chunked_logit_bytes,
-    estimate_exact_activations_and_logits, modules_to_save_includes_lm_head,
+    CONFIG_FILE, EMA_STATE_FILE, LoraConfig, err_resume_invalid_ema,
+    modules_to_save_includes_lm_head,
 };
-use crate::nn::{
-    ERR_SELECTIVE_FROZEN_LM_HEAD, ERR_SELECTIVE_UNSUPPORTED_MODEL, TrainingCheckpointSchedule,
-};
+use crate::nn::{ERR_SELECTIVE_FROZEN_LM_HEAD, ERR_SELECTIVE_UNSUPPORTED_MODEL};
 use super::headers::{TrainHeaderTopology, inspect_train_header};
 use crate::preflight::autotune::parse_byte_size;
-use crate::preflight::{Facts, Need, estimate_weight_bytes, run_with_facts, weight_multiplier};
 use crate::{Error, Result};
-use kernels::metal::sys::fs::open_nofollow;
+pub use super::detached::{
+    detached_fresh_ema_need, detached_resume_need, resolve_detached_checkpoint_schedule,
+    run_detached_fresh_ema_preflight, run_detached_resume_preflight,
+    run_detached_resume_preflight_with_base_weights,
+};
+use kernels::metal::sys::fs::{open_nofollow, open_read_nonblock};
 use std::io::Read;
 use std::path::Path;
 
@@ -179,11 +182,42 @@ impl TrainPlanCliConfig {
         checkpoint_every: Option<usize>,
         grad_checkpoint: bool,
     ) -> Result<TrainerState> {
-        let state = if preflight_only {
-            peek_trainer_state_metadata(resume_dir)?
+        let state = (if preflight_only {
+            peek_trainer_state_metadata(resume_dir)
         } else {
-            peek_trainer_state(resume_dir, false)?
-        };
+            peek_trainer_state(resume_dir, false)
+        })
+        .map_err(|e| {
+            if is_ema_schema_error(&e) {
+                Error::InvalidArgument(format!("{cmd}: {}", err_resume_invalid_ema(resume_dir)))
+            } else {
+                e
+            }
+        })?;
+        // Verify checkpoint_id & EMA sidecar pre-mapping (before model paths are opened).
+        let expected_id = compute_checkpoint_id_for_state(&state);
+        if state.ema.is_some() {
+            if expected_id != state.checkpoint_id
+                || verify_ema_state_file(resume_dir, &state).is_err()
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "{cmd}: {}",
+                    err_resume_invalid_ema(resume_dir)
+                )));
+            }
+        } else if expected_id != state.checkpoint_id {
+            if resume_dir.join(EMA_STATE_FILE).symlink_metadata().is_ok() {
+                return Err(Error::InvalidArgument(format!(
+                    "{cmd}: {}",
+                    err_resume_invalid_ema(resume_dir)
+                )));
+            }
+            return Err(Error::Format(format!(
+                "trainer_state.json: checkpoint_id mismatch ({} != {})",
+                &state.checkpoint_id[..state.checkpoint_id.len().min(16)],
+                &expected_id[..expected_id.len().min(16)]
+            )));
+        }
         if state.uses_external_data && !has_data_flag {
             return Err(Error::InvalidArgument(format!(
                 "--resume: checkpoint in {} requires --data <file>",
@@ -270,7 +304,7 @@ impl TrainPlanCliConfig {
         if is_dpo
             && (self.checkpoint_layers.is_some_and(|n| n > 0) || self.probe_enabled())
             && let Some(idir) = init_adapter
-            && adapter_dir_trains_lm_head(idir)
+            && adapter_dir_trains_lm_head_follow(idir)
         {
             return Err(Error::InvalidArgument(format!(
                 "{cmd}: {ERR_SELECTIVE_FROZEN_LM_HEAD}"
@@ -325,13 +359,21 @@ fn read_bounded_regular_optional(path: &Path, cap: usize) -> Option<Vec<u8>> {
     (buf.len() <= cap).then_some(buf)
 }
 
-/// Inspect bounded `adapter_config.json` in `dir` to detect whether `modules_to_save` targets
-/// `lm_head` before mapping weights.
-pub fn adapter_dir_trains_lm_head(dir: &Path) -> bool {
-    let Some(raw) = read_bounded_regular_optional(&dir.join(CONFIG_FILE), MAX_JSON_BYTES) else {
-        return false;
-    };
-    let Ok(parsed) = json::parse_bytes(&raw) else {
+fn read_bounded_follow_optional(path: &Path, cap: usize) -> Option<Vec<u8>> {
+    let file = open_read_nonblock(path).ok()?;
+    let fmd = file.metadata().ok()?;
+    if !fmd.is_file() || fmd.len() > cap as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(fmd.len()).unwrap_or(0));
+    file.take((cap as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    (buf.len() <= cap).then_some(buf)
+}
+
+fn parse_adapter_trains_lm_head(raw: &[u8]) -> bool {
+    let Ok(parsed) = json::parse_bytes(raw) else {
         return false;
     };
     let Some(arr) = parsed.get("modules_to_save").and_then(Json::as_array) else {
@@ -344,158 +386,18 @@ pub fn adapter_dir_trains_lm_head(dir: &Path) -> bool {
     modules_to_save_includes_lm_head(&entries)
 }
 
-/// Compute the detached pre-mapping Phase B [`Need`] strictly from bounded `trainer_state.json`
-/// and bounded model headers (ZERO weight mapping, ZERO optimizer/adapter tensor loads, ZERO DPO
-/// ref I/O, ZERO training-cache syscalls). Propagates header errors and refuses unavailable
-/// activation geometry rather than billing zero bytes.
-#[allow(clippy::too_many_arguments)]
-pub fn detached_resume_need(
-    model_path: &Path,
-    offload_active: bool,
-    state: &TrainerState,
-    legacy_checkpoint_every: usize,
-    is_dpo: bool,
-    needs_online_ref: bool,
-    widths: (usize, usize),
-) -> Result<Need> {
-    let base_weight_bytes = estimate_weight_bytes(model_path)?.saturating_mul(weight_multiplier());
-    let total_trainable: u64 = state
-        .params
-        .iter()
-        .map(|p| p.shape.iter().fold(1u64, |acc, &d| acc.saturating_mul(d as u64)))
-        .fold(0u64, u64::saturating_add);
-    let trainable_state_bytes = total_trainable.saturating_mul(20);
-    let retained_grad_bytes = total_trainable.saturating_mul(4);
-
-    let schedule = match &state.train_plan {
-        Some(plan) => plan.to_schedule(),
-        None => TrainingCheckpointSchedule::Interval(legacy_checkpoint_every),
-    };
-    let topo = inspect_train_header(model_path, offload_active)?;
-    let (cw, rw) = (widths.0.max(1), widths.1.max(1));
-    let activation_bytes = if let Some(spec) = topo.memory_spec.as_ref() {
-        let shape = if is_dpo {
-            let dpo = if schedule.is_active() {
-                DpoMemoryMode::Sequential {
-                    chosen_seq_len: cw,
-                    rejected_seq_len: rw,
-                    retained_grad_bytes,
-                    needs_online_ref,
-                }
-            } else {
-                DpoMemoryMode::Joint {
-                    chosen_seq_len: cw,
-                    rejected_seq_len: rw,
-                }
-            };
-            ScheduleTrainShape {
-                seq_len: cw.max(rw),
-                batch: state.batch,
-                dpo,
-            }
-        } else {
-            ScheduleTrainShape {
-                seq_len: cw,
-                batch: state.batch,
-                dpo: DpoMemoryMode::None,
-            }
-        };
-        let (act, logits) = estimate_exact_activations_and_logits(spec, &schedule, shape);
-        act.saturating_add(logits)
-    } else {
-        let ck = match schedule {
-            TrainingCheckpointSchedule::Interval(n) => n,
-            TrainingCheckpointSchedule::Mask(_) => {
-                return Err(Error::Unsupported(ERR_SELECTIVE_UNSUPPORTED_MODEL.into()));
-            }
-        };
-        if topo.model_arch == "qwen4exp" && ck == 0 {
-            return Err(Error::InvalidArgument(
-                "lora-train: Qwen4 requires a positive checkpoint interval (--grad-checkpoint or --checkpoint-every N)".into(),
-            ));
-        }
-        if topo.num_layers == 0
-            || topo.hidden_size == 0
-            || topo.vocab_size == 0
-            || topo.max_intermediate_size == 0
-        {
-            return Err(Error::Unsupported(format!(
-                "detached --preflight-only --resume: unavailable activation geometry for model architecture {:?}",
-                topo.model_arch
-            )));
-        }
-        let seq_len = cw.max(rw);
-        let s = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
-        let layers_live = if ck == 0 {
-            topo.num_layers
-        } else {
-            ck.min(topo.num_layers)
-        };
-        let tokens = s(state.batch).saturating_mul(s(seq_len));
-        let per_layer = tokens.saturating_mul(4).saturating_mul(
-            s(topo.hidden_size)
-                .saturating_mul(32)
-                .saturating_add(s(topo.max_intermediate_size).saturating_mul(12)),
-        );
-        let boundary = s(topo.num_layers)
-            .saturating_mul(tokens)
-            .saturating_mul(s(topo.hidden_size))
-            .saturating_mul(s(topo.hc_count.max(1)))
-            .saturating_mul(4);
-        let attn_mask = s(topo.num_layers)
-            .saturating_mul(s(state.batch))
-            .saturating_mul(s(seq_len))
-            .saturating_mul(s(seq_len))
-            .saturating_mul(4);
-        let dpo_mult = if is_dpo { 2u64 } else { 1u64 };
-        let act = s(layers_live)
-            .saturating_mul(per_layer)
-            .saturating_add(boundary)
-            .saturating_add(attn_mask)
-            .saturating_mul(dpo_mult);
-        act.saturating_add(chunked_logit_bytes(topo.vocab_size))
-    };
-
-    let need = Need {
-        base_weight_bytes,
-        trainable_state_bytes,
-        activation_bytes,
-        pool_bytes: crate::alloc::max_cached_bytes() as u64,
-    };
-    if topo.model_arch == "qwen4exp" && need.total() > (84u64 << 30) {
-        return Err(Error::Unsupported(format!(
-            "lora-train: Qwen4 estimated training peak {:.2} GiB exceeds 84.00 GiB",
-            need.total() as f64 / (1u64 << 30) as f64,
-        )));
-    }
-    Ok(need)
+/// Inspect bounded `adapter_config.json` in `dir` (`O_NOFOLLOW`, for `--resume` checkpoint dirs)
+/// to detect whether `modules_to_save` targets `lm_head` before mapping weights.
+pub fn adapter_dir_trains_lm_head(dir: &Path) -> bool {
+    read_bounded_regular_optional(&dir.join(CONFIG_FILE), MAX_JSON_BYTES)
+        .is_some_and(|raw| parse_adapter_trains_lm_head(&raw))
 }
 
-/// Detached pre-mapping `--preflight-only --resume` estimation: computes mask-aware Phase B
-/// memory need strictly from bounded `trainer_state.json` + bounded model headers (ZERO weight
-/// mapping, ZERO optimizer/adapter tensor loads, ZERO DPO ref I/O, ZERO training-cache syscalls).
-#[allow(clippy::too_many_arguments)]
-pub fn run_detached_resume_preflight(
-    model_path: &Path,
-    offload_active: bool,
-    state: &TrainerState,
-    legacy_checkpoint_every: usize,
-    is_dpo: bool,
-    needs_online_ref: bool,
-    widths: (usize, usize),
-    facts: &Facts,
-    skip_preflight: bool,
-) -> Result<()> {
-    let need = detached_resume_need(
-        model_path,
-        offload_active,
-        state,
-        legacy_checkpoint_every,
-        is_dpo,
-        needs_online_ref,
-        widths,
-    )?;
-    run_with_facts(&need, facts, skip_preflight, true)
+/// Symlink-following variant of [`adapter_dir_trains_lm_head`] for read-only `--init-adapter`
+/// directories (supporting HuggingFace Hub symlinked snapshots while rejecting FIFOs/sockets/dirs).
+fn adapter_dir_trains_lm_head_follow(dir: &Path) -> bool {
+    read_bounded_follow_optional(&dir.join(CONFIG_FILE), MAX_JSON_BYTES)
+        .is_some_and(|raw| parse_adapter_trains_lm_head(&raw))
 }
 
 /// Canonical adapter + kernel flags string included in Mode-A profile keys.

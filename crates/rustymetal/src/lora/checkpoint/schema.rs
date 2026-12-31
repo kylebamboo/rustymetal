@@ -1,6 +1,7 @@
 //! Strict RFC 8259 `trainer_state.json` schema, deterministic checkpoint IDs, dataset hashing,
 //! and model architecture fingerprinting (`docs/FP_CONTRACT_LORA_RESUME.md`).
 
+use super::ema_schema::EmaCheckpointState;
 use super::train_plan::SavedTrainPlan;
 use crate::dpo::chat::ChatDelimiters;
 use crate::json::{self, Json};
@@ -125,6 +126,7 @@ pub struct TrainerState {
     pub optimizer_kind: String,
     pub save_reason: Option<SaveReason>,
     pub train_plan: Option<SavedTrainPlan>,
+    pub ema: Option<EmaCheckpointState>,
     pub adamw: AdamWState,
     pub params: Vec<ParamManifestEntry>,
 }
@@ -215,6 +217,7 @@ pub(super) fn compute_checkpoint_id(
     params: &[ParamManifestEntry],
     wsp_patch_digest: Option<&str>,
     train_plan: Option<&SavedTrainPlan>,
+    ema: Option<&EmaCheckpointState>,
 ) -> String {
     let mut h = Sha256::new();
     h.update_len_prefixed(b"rustymetal.lora-checkpoint-id.v1");
@@ -276,6 +279,7 @@ pub(super) fn compute_checkpoint_id(
         h.update_len_prefixed(hex.as_bytes());
     }
     SavedTrainPlan::update_checkpoint_id(train_plan, &mut h);
+    EmaCheckpointState::update_checkpoint_id(ema, &mut h);
     h.finalize_hex()
 }
 
@@ -446,12 +450,9 @@ impl TrainerState {
             ("version".into(), u(TRAINER_STATE_VERSION)),
             ("wsp_patch_digest".into(), self.wsp_patch_digest.as_deref().map_or(Json::Null, s)),
         ];
-        if let Some(reason) = self.save_reason {
-            fields.push(("save_reason".into(), s(reason.as_str())));
-        }
-        if let Some(plan) = &self.train_plan {
-            fields.push(("train_plan".into(), plan.to_json_value()));
-        }
+        if let Some(ema) = &self.ema { fields.push(("ema".into(), ema.to_json_value())); }
+        if let Some(reason) = self.save_reason { fields.push(("save_reason".into(), s(reason.as_str()))); }
+        if let Some(plan) = &self.train_plan { fields.push(("train_plan".into(), plan.to_json_value())); }
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = String::from("{\n");
         for (i, (k, v)) in fields.iter().enumerate() {
@@ -502,7 +503,7 @@ impl TrainerState {
             "uses_external_data",
             "version",
         ];
-        const OPT_TOP_KEYS: &[&str] = &["optimizer_kind", "save_reason", "train_plan", "wsp_patch_digest"];
+        const OPT_TOP_KEYS: &[&str] = &["ema", "optimizer_kind", "save_reason", "train_plan", "wsp_patch_digest"];
         const LR_KEYS: &[&str] = &["kind", "max_lr_bits", "min_lr_bits", "total_steps", "warmup_steps"];
         const ADAMW_KEYS: &[&str] = &[
             "b1_bits",
@@ -689,6 +690,8 @@ impl TrainerState {
             });
         }
 
+        let completed_steps = req_u32(j, "completed_steps")?;
+        let ema = j.get("ema").map(|v| EmaCheckpointState::from_json(v, completed_steps, lr_schedule.total_steps)).transpose()?;
         let peft_type = req_str(j, "peft_type")?;
         if !matches!(peft_type.as_str(), "LORA" | "IA3") {
             return Err(Error::Format(format!("trainer_state.json: invalid peft_type {peft_type:?}")));
@@ -716,7 +719,7 @@ impl TrainerState {
                 peft_experts: req_bool(j, "peft_experts")?,
                 seed: req_u64(j, "seed")?,
                 dropout_bits: req_u64(j, "dropout_bits")?,
-                completed_steps: req_u32(j, "completed_steps")?,
+                completed_steps,
                 dropout_step: req_u32(j, "dropout_step")?,
                 next_example_idx: req_usize(j, "next_example_idx")?,
                 dataset_len,
@@ -731,6 +734,7 @@ impl TrainerState {
                 optimizer_kind,
                 save_reason,
                 train_plan,
+                ema,
                 adamw,
                 params,
             },
