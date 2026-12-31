@@ -1,6 +1,6 @@
 //! Shared optimizer parsing and pre-mapping admission for the two adapter training commands.
 
-use crate::lora::checkpoint::peek_trainer_state_for_cli;
+use crate::lora::checkpoint::{ERR_LORA_PREFERENCE_RESUME, peek_trainer_state_for_cli};
 use crate::lora::riemannion_elig::{PlannedGguf, inspect_riemannion_init};
 use crate::lora::{EmaMemoryFootprint, RiemannionMemory};
 use crate::optim::{
@@ -46,6 +46,9 @@ pub fn select(
     let state = resume
         .map(|dir| peek_trainer_state_for_cli(cmd, Path::new(dir), true, true))
         .transpose()?;
+    if cmd == "lora-train" && state.as_ref().is_some_and(|s| s.preference_objective.is_some()) {
+        return Err(Error::InvalidArgument(ERR_LORA_PREFERENCE_RESUME.into()));
+    }
     let saved_kind = state
         .as_ref()
         .map(|s| s.optimizer_kind.parse())

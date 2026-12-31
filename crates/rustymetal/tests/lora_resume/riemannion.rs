@@ -578,6 +578,18 @@ fn riemannion_cli_warm_start_and_inherited_split_resume() {
             0,
         );
         if matches!(route, "apo-down" | "token-weighted") {
+            let refused = root.join("refused");
+            let rejected = std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+                .args(["lora-train", "--resume", fork.to_str().unwrap(), "--out",
+                    refused.to_str().unwrap(), root.join("missing-model").to_str().unwrap()])
+                .output().unwrap();
+            assert_eq!(rejected.status.code(), Some(2));
+            assert_eq!(
+                rejected.stderr,
+                b"lora-train: --resume does not support checkpoints with a preference_objective\n",
+            );
+            assert!(!refused.exists());
+
             let mut state = peek_trainer_state_metadata(&fork).unwrap();
             assert!(state.preference_objective.take().is_some());
             assert!(state.riemannion.is_some() && state.ema.is_some());
