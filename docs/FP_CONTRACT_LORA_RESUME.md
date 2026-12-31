@@ -297,20 +297,38 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     `kernel_profile()`, and restores the saved flags (`src/lora/telemetry/trace.rs:168-182`).
   - On `lora-train` Metal GPU steps (`examples/lora_train_support/train_loop.rs:103-110,152-157`),
     `KernelTraceGuard::enter_attributed(opt_step)` acquires an exclusive `TrainAttributionWindow`
-    (`src/eval/profile/train_attribution/window.rs:56-66`) before arming flags (a refused window
-    leaves evaluator flags untouched, reports `is_armed() == false`, and records
-    `"eval work already open or in flight"`), attaches diagnostic-only thread-local producer
-    provenance (`src/array/train_trace.rs`, zero graph-handle, fusion, or scheduling impact), and
-    emits `stage0_attribution` (`src/lora/telemetry/attribution.rs:139-252`) reconciling each
-    submitted command buffer's producer members, dispatch count, and integer GPU nanoseconds against
-    full-step `COMMAND_BUFFERS`/`DISPATCHES`/`GPU_NANOS` deltas
+    (`src/eval/profile/train_attribution/window.rs:56-66`) before arming flags. Window entry fails
+    with `"eval work already open or in flight"` if another window is active or eval work is
+    outstanding, or with `"trace window identity exhausted"` if the monotonic step counter would
+    overflow (`src/eval/profile/train_attribution/window.rs:208-216`); either refusal leaves
+    evaluator flags untouched (`is_armed() == false`) and lets the selected step continue with
+    tracing unarmed, recording the actual refusal reason in `stage0_attribution` and printing the
+    `incomplete` diagnostic to stderr (`src/eval/profile/train_attribution/window.rs:56-66,102-104`,
+    `src/lora/telemetry/trace.rs:103-115,135-151`). When armed, it attaches diagnostic-only
+    thread-local producer provenance (`src/array/train_trace.rs`, zero graph-handle, fusion, or
+    scheduling impact) and emits the `stage0_attribution` field
+    (`src/lora/telemetry/trace.rs:76-83`; serialized report at
+    `src/lora/telemetry/attribution.rs:69-181`), reconciling each submitted command buffer's producer
+    members, dispatch count, and integer GPU nanoseconds against full-step
+    `COMMAND_BUFFERS`/`DISPATCHES`/`GPU_NANOS` deltas
     (`|measured_ns - ledger_ns| <= measured_buffers`,
-    `src/eval/profile/train_attribution.rs:198-301`) across `forward`, `replay`, `backward`, and
-    `optimizer`. It scores `3A Exact`, `3A Fast`, and `3B Fast` against the inclusive 20% threshold
-    (`ns * 5 >= measured_ns`), reports `incomplete` on foreign overlap, missing/failed timing,
-    counter mismatch, or rank/eligibility ambiguity, and prints `TrainAttributionReport::diagnostic()`
-    to stderr on `incomplete` or `no_winner`. (`dpo-train` uses `KernelTraceGuard::enter` and omits
-    `stage0_attribution`.)
+    `src/eval/profile/train_attribution.rs:198-269`) across `forward`, `replay`, `backward`,
+    `optimizer`, `mixed`, and `unknown` phase categories
+    (`src/eval/profile/train_attribution.rs:236-257,312-318`). Candidate scoring for `3A Exact`,
+    `3A Fast`, and `3B Fast` evaluates the inclusive 20% cutoff (`ns * 5 >= measured_ns`) on
+    conservative lower/upper bounds (`low = credited.saturating_sub(uncertainty)`,
+    `high = credited.saturating_add(possible_extra).saturating_add(uncertainty)`), where unresolved
+    eligible time (mixed-signature buffers, `Role::Unknown` members, or `AmbiguousHeadTailJoin`)
+    widens `possible_extra` on upper bounds and any nonzero ledger remainder adds `1 ns` per
+    measured buffer of uncertainty (`uncertainty = if remainder == 0 { 0 } else { measured_buffers }`):
+    a winner must qualify at its lower bound and outrank every other candidate's upper bound (using
+    candidate-order tie-breaking only when fully resolved, i.e.,
+    `mixed_ns == 0 && unknown_ns == 0 && possible_extra == [0; 3] && remainder == 0`), ambiguity
+    that can change eligibility or rank yields `incomplete`, and no qualifying upper bound yields
+    `no_winner` (`src/eval/profile/train_attribution.rs:219-234,264-308`). Foreign overlap,
+    missing/failed timing, or counter mismatch also yields `incomplete`, and `lora-train` prints
+    `TrainAttributionReport::diagnostic()` to stderr on `incomplete` or `no_winner`. (`dpo-train`
+    uses `KernelTraceGuard::enter` and omits `stage0_attribution`.)
   - On cooperative yield (`--yield-on-file`, `exit 75`), both `lora-train` and `dpo-train` run
     `TrainingTelemetrySession::finish` (closing+`sync_all()`ing any kernel trace and emitting+flushing
     `run_end`) strictly after the yield checkpoint save and strictly before `exit 75`.
