@@ -134,7 +134,7 @@ pub(super) fn check_header_and_path_flags() {
 
 #[cfg(unix)]
 pub(super) fn check_concrete_input_paths() {
-    use rustymetal::lora::{CONFIG_FILE, WEIGHTS_FILE};
+    use rustymetal::lora::{CONFIG_FILE, EMA_EXPORT_DIR, WEIGHTS_FILE};
     use std::os::unix::fs::symlink;
 
     let f = Fixture::new("rl-concrete-paths");
@@ -199,10 +199,56 @@ pub(super) fn check_concrete_input_paths() {
     fs::rename(&shard, &base).unwrap();
     fs::remove_file(&periodic_weights).unwrap();
 
-    // A pruned step can contain an input link that resolves outside the checkpoint tree.
-    symlink(&f.data, snapshot.join("prompts.jsonl")).unwrap();
+    // Neither the shard's name nor its final target lives under the checkpoint tree.
+    let base_target = f.root.join("BASE.safetensors");
+    let step_link = snapshot.join("base-link");
+    let step_target = std::path::Path::new("../../../BASE.safetensors");
+    fs::rename(&base, &base_target).unwrap();
+    symlink(step_target, &step_link).unwrap();
     let alias = f.root.join("step-alias");
     symlink(&snapshot, &alias).unwrap();
+    let parent_hop = std::path::Path::new("../step-alias/base-link");
+    let outside = f.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink(&base_target, outside.join("base-link")).unwrap();
+    let managed_link = out.join(EMA_EXPORT_DIR);
+    symlink(&outside, &managed_link).unwrap();
+    let artifact_hop = managed_link.join("base-link");
+    for (target, checkpoint_args) in [
+        (step_link.as_path(), periodic.as_slice()),
+        (parent_hop, periodic.as_slice()),
+        (artifact_hop.as_path(), &[][..]),
+    ] {
+        symlink(target, &base).unwrap();
+        let (code, _, err) = f.run(
+            &out,
+            &command,
+            &[train.as_slice(), checkpoint_args].concat(),
+        );
+        assert_eq!(code, Some(2), "{err}");
+        assert_eq!(
+            err,
+            "rl-train: MODEL path overlaps a managed --out artifact\n"
+        );
+        assert_eq!(fs::read_link(&base).unwrap(), target);
+        assert_eq!(fs::read_link(&step_link).unwrap(), step_target);
+        assert_eq!(fs::read(&base).unwrap(), original);
+        assert!(!started.exists());
+        fs::remove_file(&base).unwrap();
+    }
+    assert_eq!(fs::read_link(&managed_link).unwrap(), outside);
+    fs::remove_file(&managed_link).unwrap();
+
+    symlink("model.safetensors", &base).unwrap();
+    let (code, _, err) = f.run(&out, &command, &train);
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(err, "rl-train: MODEL path exceeds 40 symlink hops\n");
+    assert!(!started.exists());
+    fs::remove_file(&base).unwrap();
+    fs::rename(&base_target, &base).unwrap();
+
+    // A pruned step can contain an input link that resolves outside the checkpoint tree.
+    symlink(&f.data, snapshot.join("prompts.jsonl")).unwrap();
     let (code, _, err) = run_code(
         &[
             &[
@@ -228,6 +274,30 @@ pub(super) fn check_concrete_input_paths() {
         "rl-train: --data path overlaps a managed --out artifact\n"
     );
     assert!(snapshot.join("prompts.jsonl").is_symlink());
+    assert!(!started.exists());
+
+    let future_out = f.root.join("future-out");
+    let future_step = f.root.join("future-step");
+    symlink(future_out.join("checkpoints/step-000002"), &future_step).unwrap();
+    let (code, _, err) = f.run(
+        &future_out,
+        &command,
+        &[
+            train.as_slice(),
+            &periodic,
+            &[
+                "--yield-on-file",
+                future_step.join("pause").to_str().unwrap(),
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(
+        err,
+        "rl-train: --yield-on-file path overlaps a managed --out artifact\n"
+    );
+    assert!(!future_out.exists());
     assert!(!started.exists());
 
     let nested = f.model.join("runs/trial");

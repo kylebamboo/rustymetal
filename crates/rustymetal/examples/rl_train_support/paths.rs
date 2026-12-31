@@ -11,7 +11,9 @@ use rustymetal::lora::{
 };
 use rustymetal::{Error, Result};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+const MAX_SYMLINK_HOPS: usize = 40;
 
 const CHECKPOINT_FILES: [&str; 4] = [
     CONFIG_FILE,
@@ -110,19 +112,82 @@ impl<'a> ManagedOutputs<'a> {
                 return Err(overlap(flag));
             }
         }
-        if let Some(dir) = &self.periodic_dir {
-            if paths_overlap(input, dir)? {
-                return Err(overlap(flag));
-            }
-            // A link within a pruned checkpoint can name a target outside the checkpoint tree.
-            for parent in input.ancestors().skip(1) {
-                if normalize_resolved_path(parent)?.starts_with(dir) {
+        if let Some(dir) = &self.periodic_dir
+            && paths_overlap(input, dir)?
+        {
+            return Err(overlap(flag));
+        }
+        self.validate_path_entries(flag, input)
+    }
+
+    fn validate_path_entries(&self, flag: &str, input: &Path) -> Result<()> {
+        let mut pending = if input.is_absolute() {
+            input.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| Error::Io(format!("current_dir: {e}")))?
+                .join(input)
+        };
+        // Check the entry that would be replaced or pruned before following its target.
+        'resolve: for hops in 0..=MAX_SYMLINK_HOPS {
+            let mut built = PathBuf::new();
+            let mut components = pending.components();
+            while let Some(component) = components.next() {
+                match component {
+                    Component::CurDir => continue,
+                    Component::ParentDir => {
+                        built.pop();
+                        continue;
+                    }
+                    Component::Prefix(_) | Component::RootDir => {
+                        built.push(component.as_os_str());
+                        continue;
+                    }
+                    Component::Normal(name) => built.push(name),
+                }
+                if let Some(dir) = &self.periodic_dir
+                    && same_file_identity(&built, dir)?
+                {
                     return Err(overlap(flag));
                 }
+                for artifact in &self.artifacts {
+                    if same_entry(&built, artifact)? || same_file_identity(&built, artifact)? {
+                        return Err(overlap(flag));
+                    }
+                }
+                let metadata = match std::fs::symlink_metadata(&built) {
+                    Ok(metadata) => metadata,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(Error::Io(format!("{}: {e}", built.display()))),
+                };
+                if metadata.is_symlink() {
+                    if hops == MAX_SYMLINK_HOPS {
+                        break 'resolve;
+                    }
+                    let target = std::fs::read_link(&built)
+                        .map_err(|e| Error::Io(format!("{}: {e}", built.display())))?;
+                    built.pop();
+                    built.push(target);
+                    built.extend(components);
+                    pending = built;
+                    continue 'resolve;
+                }
             }
+            return Ok(());
         }
-        Ok(())
+        Err(error(format_args!(
+            "{flag} path exceeds {MAX_SYMLINK_HOPS} symlink hops"
+        )))
     }
+}
+
+fn same_entry(a: &Path, b: &Path) -> Result<bool> {
+    if a.file_name() == b.file_name()
+        && let (Some(a), Some(b)) = (a.parent(), b.parent())
+    {
+        return same_file_identity(a, b);
+    }
+    Ok(false)
 }
 
 fn overlap(flag: &str) -> Error {
