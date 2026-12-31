@@ -109,7 +109,9 @@ step-boundary GPU yield flushing the checkpoint and exiting `75`; auto-implies
 `--loop-depth-ref K1,K2,...` / `--loop-depth-max-drift F` / `--loop-depth-min-final-gain F`
 (periodic Inkling-2 loop-depth trajectory guard writing `loop_depth_ref.json`,
 `loop_depth_history.jsonl`, and `loop_depth_abort.json`), `--loop-aux-exit-weight W` (`0.0..=0.5`, stochastic early-pass auxiliary
-CE loss on single-span `P >= 2` Inkling-2 / Nanbeige models), `--low-mem` (caps the idle Metal buffer pool at 256 MiB),
+CE loss on single-span `P >= 2` Inkling-2 / Nanbeige models), `--low-mem` (caps the idle Metal buffer pool at 256 MiB and requests `--checkpoint-every 1` unless overridden),
+`--grad-checkpoint`, `--checkpoint-every N`, `--checkpoint-layers N` (selective per-layer activation checkpointing on admitted Slice-1 stacks: HF/GGUF `llama`/`qwen2`/`qwen3` dense and resident Gemma 4 text without PLE/shared KV; deterministic `(is_swa, Reverse(head_dim), physical_idx)` ordering; `0-ULP` Exact parity),
+`--autotune` / `--recalibrate` / `--mem-budget BYTES` / `--no-autotune` / `--no-tune-profile` (swap-safe Mode-A Metal GPU startup calibration with atomic `$XDG_CACHE_HOME/rustymetal/profiles/train-<sha256>.json` cache),
 `--skip-preflight`, `--preflight-only`, `--trace-peak-mem` (training memory preflight, [below](#training-memory-preflight)),
 `--telemetry-jsonl PATH` / `--trace-kernels PATH` / `--trace-kernels-steps SPEC` (zero-extra-`eval`
 `rmx-train-telemetry-v1` JSONL metrics and scoped Metal `rmx-train-kernel-trace-v1` per-step kernel
@@ -173,7 +175,11 @@ Set the full schedule with `--steps` on the first invocation. Use `--max-steps-t
 optimizer step boundaries) to stop cleanly and save the adapter and trainer state on both
 `lora-train` and `dpo-train` (`full-train` also supports `--yield-on-file`, flushing its HF
 safetensors checkpoint and exiting `75`). To resume a run created with `--data`, pass the training
-data again. Keep the same base model and activation checkpoint interval.
+data again and keep the same base model. Modern CLI checkpoints persist the active activation
+checkpoint schedule (`train_plan`, bound into `checkpoint_id`) in `trainer_state.json`, validate
+it pre-mapping on `--resume`, restore it automatically with zero training-cache syscalls, and
+refuse mismatched explicit CLI training flags (`exit 2`); legacy checkpoints without `train_plan`
+retain interval flag resolution and refuse `--checkpoint-layers` (`exit 2`).
 
 ```bash
 rustymetal lora-train --steps 100 --max-steps-this-run 40 --lr-schedule cosine \
@@ -379,20 +385,35 @@ save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtyp
 - **Phase A** (before weights load): `preflight::estimate_weight_bytes(path)` ×
   `preflight::weight_multiplier()` (`1` when weights are file-mapped on a supported VM page size of
   `4 KiB`, `16 KiB`, or `64 KiB`; else `2`)
-  + `alloc::max_cached_bytes()`. With `--preflight-only` the report prints and the run exits
-  without loading the model (`--out` may be omitted).
-- **Phase B** (after the model loads, `lora::estimate_memory_for(&model, &cfg, checkpoint_every,
-  TrainShape { seq_len, batch, is_dpo })`; the CLIs pass the resolved `checkpoint_every` from
-  `--checkpoint-every` / `--grad-checkpoint` / `--low-mem`, default `0`): resident base
-  weights × multiplier, trainable state (`master_and_optim_bytes` 12 B/elem + `grad_and_accum_bytes`
-  8 B/elem, i.e. `20 × trainable_params`), backward-aware activations doubled for DPO, chunked logits
-  (`LOSS_CHUNK_ROWS 128 × vocab × 20` bytes), and the pool cap. The generic activation estimate uses
-  `checkpoint_every.min(num_layers)` live layers, or all layers when `checkpoint_every = 0`.
+  + `alloc::max_cached_bytes()`. With `--preflight-only` on a fresh run, the report prints and the
+  run exits without loading the model (`--out` may be omitted); with `--preflight-only --resume DIR`,
+  both trainers compute detached mask-aware Phase B memory need strictly from bounded
+  `trainer_state.json` and bounded model headers (`MAX_TRAIN_HEADER_LAYERS = 4096`) without mapping
+  weights or opening `optimizer_state.safetensors` / `dpo_ref_meta.json`.
+- **Phase B** (after the model loads, `lora::estimate_memory_for_schedule` / `lora::estimate_memory_for`):
+  resident base weights × multiplier, trainable state (`master_and_optim_bytes` 12 B/elem +
+  `grad_and_accum_bytes` 8 B/elem, i.e. `20 × trainable_params`), backward-aware activations,
+  chunked logits (`LOSS_CHUNK_ROWS 128 × vocab × 20` bytes), and the pool cap.
+  On proven-Exact stacks (`llama`/`qwen2`/`qwen3` dense and resident Gemma 4 text without PLE/shared
+  KV), `TrainingMemorySpec` replaces the legacy `O(L * B * T^2)` square mask term with O(1)
+  `ATTN_BWD_CHUNK_ROWS = 256` attention VJP tile scratch (`attn_vjp_scratch_bytes`), per-layer
+  mixed selective tape (`unselected live tape + selected boundaries + max selected replay`), and
+  DPO joint vs sequential billing ([FP_CONTRACT_GRAD_CHECKPOINT.md §1.5](FP_CONTRACT_GRAD_CHECKPOINT.md#15-mask-aware-phase-b-preflight--256-row-vjp-scratch-billing)).
+  For other generic decoders, the legacy interval estimate uses `checkpoint_every.min(num_layers)`
+  live layers (or all layers when `checkpoint_every = 0`).
   Inkling 2 and Inkling 2 Loop use logical slots and account for live activations, relative tables,
   slot boundaries, depth blocks, loop messages, and rel-sink backward scratch. All positive intervals
   use the same sub-layer estimate. [Inkling 2 activation estimate](FP_CONTRACT_GRAD_CHECKPOINT.md#12-inkling-2-phase-b-activation-estimate)
   `lora::estimate_memory(&model, &cfg, checkpoint_every)` is the same estimate with
   `TrainShape::default()` (`seq_len 4096`, `batch 1`, `is_dpo false`).
+- **Mode-A startup auto-probe (`--autotune`, `--recalibrate`, `--mem-budget BYTES`, `--no-autotune` / `--no-tune-profile`):**
+  on admitted Metal GPU stacks, calibrates `(batch, ckpt_mask)` after materializing lazy AdamW state
+  via Phase B monotone floor anchors (`B = 1`, width `min(1024, max_data_width)`, pre-checked
+  against Phase B `!= Refuse` and `<= 94%` projected peak) followed by up to 3 full-width Phase C
+  finalists (`1` warmup + `2` timed read-only synthetic fwd+bwd steps under `94%` projected / `95%`
+  live / `256 MiB` swap-growth ceilings; zero optimizer updates or ref-cache writes), caches
+  validated plans atomically in `$XDG_CACHE_HOME/rustymetal/profiles/train-<sha256>.json`, and
+  revalidates cached hits against live headroom ([CLI_REFERENCE.md §2.2](CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags)).
 - **Verdicts** (`preflight::assess`): **Refuse** (exit 1, `Error::Unsupported`) when the peak
   exceeds the effective Metal wired limit (`iogpu.wired_limit_mb << 20` when set > 0, else
   `recommendedMaxWorkingSetSize`) or physical RAM; **Warn** above 90% of
@@ -418,10 +439,12 @@ invariance; `--telemetry-jsonl` leaves dispatch and command-buffer counts unchan
 `eval` calls):
 
 - **`--telemetry-jsonl PATH`** appends strict RFC 8259 `rmx-train-telemetry-v1` (`schema: 1`)
-  lines (`run_start`, per-micro-batch `micro_batch` with `metal_step_peak_bytes` via
+  lines (`auto_probe` outside `pure_train_ms` when `--autotune`/`--recalibrate` runs, `run_start`
+  with winning `batch`, per-micro-batch `micro_batch` with `metal_step_peak_bytes` via
   `alloc::step_peak_bytes()`, `null` per-micro-batch timings on fused `accum == 1`, and DPO reward
-  fields on `dpo-train`, `opt_step`, `checkpoint_write`, and `run_end`), flushing on `run_start`,
-  `opt_step`, `checkpoint_write`, and `run_end` (including before cooperative yield `exit 75`).
+  fields on `dpo-train`, `opt_step`, `checkpoint_write`, and `run_end`), flushing on `auto_probe`,
+  `run_start`, `opt_step`, `checkpoint_write`, and `run_end` (including before cooperative yield
+  `exit 75`).
 - **`--trace-kernels PATH`** (Metal GPU on macOS only; `create_new(true)` + `O_NOFOLLOW`) streams
   `rmx-train-kernel-trace-v1` (`schema: 1`) per-step `kernel_profile` and ordered `kernel_trace`
   entries in `O(1 step)` RAM strictly around selected real optimizer updates (`--trace-kernels-steps`

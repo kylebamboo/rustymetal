@@ -186,9 +186,13 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
   before mutating `model`, then installs `(checkpoint_every, checkpoint_mask)` atomically
   alongside `adapter.install_into(model)`. For `--preflight-only --resume` in both trainers,
   `peek_trainer_state_metadata` reads bounded `trainer_state.json` (allowing completed schedules)
-  without mapping weights or requiring `optimizer_state.safetensors` and feeds the saved schedule
-  into mask-aware Phase B memory accounting. `save_dpo_ref_meta_atomic` uses checked atomic
-  staging (`create_new | O_NOFOLLOW`, `(dev, ino)` verification, file + parent-dir `sync_all()`).
+  without mapping weights, opening `dpo_ref_meta.json`, or requiring `optimizer_state.safetensors`
+  and feeds the saved schedule plus bounded model headers (`MAX_TRAIN_HEADER_LAYERS = 4096`) into
+  mask-aware Phase B memory accounting (failing closed with `Error::Unsupported` if activation
+  geometry is unavailable rather than billing zero bytes). `save_dpo_ref_meta_atomic` uses checked
+  atomic staging (`create_new | O_NOFOLLOW`, `(dev, ino)` verification, file + parent-dir
+  `sync_all()`), and `load_dpo_ref_meta` reads `dpo_ref_meta.json` under the `MAX_JSON_BYTES`
+  (`16 MiB`) cap.
 - **`--init-adapter DIR`:** Loads adapter weights only via `LoraAdapter::load_into` with fresh
   `AdamW` (`t = 0`, `m = v = 0`, `dropout_step = 0`, `next = 0`), ignores trainer sidecars, and
   unlinks stale sidecars from `--out` after committing the new PEFT files when trainer-state
@@ -306,7 +310,7 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
 
 ## 4. Test Obligations
 
-- `crates/rustymetal/tests/lora_resume/` (T1–T8):
+- `crates/rustymetal/tests/lora_resume/` (T1–T10):
   - T1: `1x6 == 3x2` (`DIR == --out`, GPU & CPU, `checkpoint_every in {0, 1}`) across LoRA, DoRA
     (`loraplus = 8`), IA³, `modules_to_save`, `rslora`, `--peft-experts`, and non-restarting cursor
     wrap (`len = 7, 3x3 = 9` across epoch boundary).

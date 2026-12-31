@@ -7,6 +7,53 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Selective per-layer activation checkpointing (`LlamaModel::checkpoint_mask`, `--checkpoint-layers N`),
+  mask-aware 256-row Phase B preflight, `SavedTrainPlan` v1 checkpoint identity, and swap-safe
+  Mode-A startup training auto-probe (`--autotune`, `--recalibrate`, `--mem-budget`, `--no-autotune`
+  / `--no-tune-profile`) for `rustymetal lora-train` and `rustymetal dpo-train`
+  (`crates/rustymetal/src/nn/training_checkpoint.rs`, `crates/rustymetal/src/gemma4/checkpoint.rs`,
+  `crates/rustymetal/src/checkpoint.rs`, `crates/rustymetal/src/dpo/{loss,checkpoint,trainer/mod,trainer/probe}.rs`,
+  `crates/rustymetal/src/extent/trainer.rs`, `crates/rustymetal/src/lora/{probe,checkpoint/{load,mod,schema,train_plan},merge/{inspect,training_memory},telemetry/jsonl}.rs`,
+  `crates/rustymetal/src/lora/train_probe/{budget,cli,headers,mod,profile,profile_key,selection}.rs`,
+  `crates/rustymetal/src/offload/cli.rs`, `crates/rustymetal/examples/{lora_train,dpo_train}.rs`,
+  `crates/rustymetal/examples/{lora_train_support,dpo_train_support}/{ckpt,mod,probe_runner,setup}.rs`):
+  - Adds `LlamaModel::checkpoint_mask: Option<Vec<bool>>` and `TrainingCheckpointSchedule` for
+    admitted Slice-1 proven-Exact stacks (HF/GGUF `llama`, `qwen2`, `qwen3` standard attention +
+    dense FFN, and resident HF/GGUF Gemma 4 text with zero PLE and zero shared KV; `0-ULP` Exact
+    parity across empty, singleton, partial, and full masks, GPU == CPU), using deterministic
+    layer ordering `(is_swa /* Global first */, Reverse(head_dim), physical_idx)` via
+    `--checkpoint-layers N` (`0..=L`; refused with `--checkpoint-every`, `--grad-checkpoint`, or
+    `--preflight-only`, `exit 2`), freezing `lm_head` on DPO positive masks/`--autotune`, and
+    clearing/restoring `checkpoint_mask` alongside `checkpoint_every` in `replay_snapshot`,
+    `DetachedRefGuard`, `AttachedRefGuard`, and `ExtentTrainGuard`.
+  - Adds mask-aware Phase B memory accounting (`TrainingMemorySpec`, `estimate_memory_for_schedule`,
+    `DpoMemoryMode::{None, Joint, Sequential}`, O(1) `attn_vjp_scratch_bytes` over `ATTN_BWD_CHUNK_ROWS = 256`
+    tiles from `grad_attention::key_range`) and detached pre-mapping `--preflight-only --resume`
+    (`detached_resume_need` / `run_detached_resume_preflight`) using bounded `trainer_state.json`
+    and bounded model headers (`MAX_TRAIN_HEADER_LAYERS = 4096`) with zero weight mapping or
+    optimizer/ref-sidecar I/O.
+  - Persists `SavedTrainPlan` v1 (`train_plan` with exact keys `checkpoint_every`, `ckpt_mask`,
+    `ckpt_mode`, domain-separated into `checkpoint_id` while preserving byte-identical legacy
+    `None` round-trips) across final, periodic, depth-guard, and yield (`exit 75`) saves, with
+    pre-mapping CLI-vs-saved validation and atomic schedule installation on `--resume` (plus
+    `MAX_JSON_BYTES`-bounded `load_dpo_ref_meta` and checked atomic `save_dpo_ref_meta_atomic`).
+  - Adds swap-safe Mode-A Metal GPU startup calibration (`--autotune`, `--recalibrate`,
+    `--mem-budget BYTES` `>= 1M` via `is_train_mem_budget_flag`, `--no-autotune` /
+    `--no-tune-profile`; validates every `--batch` occurrence in `1..=4`): materializes lazy AdamW
+    state before measuring `m_static`, calibrates monotone floor anchors in Phase B (pre-checked
+    against Phase B `!= Refuse` and `<= 94%` projected peak), runs up to 3 full-width Phase C
+    finalists (`1` warmup + `2` timed read-only synthetic `probe_fwd_bwd_step` runs under `94%`
+    projected / `95%` live / `256 MiB` swap-growth ceilings, retaining completed trials to pick
+    the highest-ranked still-safe winner under refreshed headroom), caches validated `TrainProfileV1`
+    plans atomically (`0o700`/`0o600`/`O_NOFOLLOW`/`64 KiB` cap; DPO keys include
+    `(chosen_width, rejected_width)`) in `$XDG_CACHE_HOME/rustymetal/profiles/train-<sha256>.json`
+    with live headroom revalidation on hit, and emits flushed `auto_probe` JSONL telemetry records
+    outside `pure_train_ms`.
+    [Grad checkpoint contract](docs/FP_CONTRACT_GRAD_CHECKPOINT.md#14-selective-per-layer-activation-checkpointing-llamamodelcheckpoint_mask) ·
+    [LoRA resume contract](docs/FP_CONTRACT_LORA_RESUME.md) ·
+    [DPO contract](docs/FP_CONTRACT_DPO.md) ·
+    [CLI reference](docs/CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags) ·
+    [Training guide](docs/lora.md#training-memory-preflight)
 - GGUF host-offloaded untied token embeddings (`--offload-embed` / router `offload_embed`, `mem_budget`)
   and pre-open bundled MTP fencing (`crates/rustymetal/src/gguf/{host_embed,open_plan,embedding,prefetch}.rs`,
   `crates/rustymetal/src/nn/layers/embedding.rs`, `crates/rustymetal/src/filemap{,/windows}.rs`,
@@ -326,6 +373,10 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Shared `MAX_INLINE_BYTES = 4096` constant and `assert_inline_bytes_len` helper in
+  `crates/metal/src/limits.rs`, unifying the 4 KiB `ComputeEncoder::set_bytes` assertion across
+  the Metal encoder (`command.rs`), CPU stub (`linux_stub.rs`), and CUDA encoder (`cuda/command.rs`)
+  while preserving the `cuda::slot::MAX_INLINE_BYTES` re-export and its typed error.
 - Verbatim GGUF `Q2_K` and `Q3_K` weight storage (`crates/reference/src/gguf.rs`,
   `crates/reference/src/gguf/{lowbit,pack,repack}.rs`, `crates/rustymetal/src/gguf_quant.rs`,
   `crates/kernels/src/msl/{gguf,gguf_qmv}.metal`,

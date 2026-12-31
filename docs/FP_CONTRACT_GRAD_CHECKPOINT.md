@@ -236,7 +236,8 @@ checkpointing on proven Exact stacks without changing any arithmetic:
   matches `checkpoint_every = 1` bit-for-bit.
 - **Admitted Slice-1 stacks:** HF/GGUF `llama`, `qwen2`, `qwen3` (single-pass, standard attention,
   dense FFN) and resident HF/GGUF Gemma 4 text (dense or routed MoE FFN, zero PLE, zero shared KV,
-  no media replay, no offload). Validated via both bounded pre-mapping header inspection and
+  no media replay, no offload). Validated via both bounded pre-mapping header inspection
+  (`MAX_TRAIN_HEADER_LAYERS = 4096`, `src/lora/train_probe/headers.rs`) and
   post-load topology recheck. Any other architecture or configuration is refused fail-closed with
   `<command>: selective activation checkpointing is unsupported for this model` (`exit 2`),
   including explicit `--checkpoint-layers 0`, leaving legacy `--checkpoint-every` untouched on
@@ -244,14 +245,14 @@ checkpointing on proven Exact stacks without changing any arithmetic:
 - **Deterministic topology ordering:** `--checkpoint-layers N` (`0..=L`) and startup `--autotune`
   sort physical layers by `(is_swa /* Global=false first */, Reverse(head_dim), physical_idx)`
   and set the first `N` layers to `true` (uniform generic stacks sort by ascending physical index).
-- **Singleton replay invariant & 3 guard fixes:** Walking ascending physical index `i in 0..L`,
+- **Singleton replay invariant & guard fixes:** Walking ascending physical index `i in 0..L`,
   each layer runs the identical Exact helper (`generic_layer(..., false)` or `gemma4_layer`);
   `register_chunk(model, i, i + 1, ...)` is registered **only** when `mask[i] == true`, while
   `mask[i] == false` stays traced live on the autograd tape. Residual cuts, leaf/master order,
   casts, reverse-layer roots, and Philox dropout snapshots are preserved verbatim.
   `checkpoint_mask` is cleared and restored alongside `checkpoint_every` in
-  `LlamaModel::replay_snapshot` (`src/checkpoint.rs`), `AttachedRefGuard` (`src/dpo/loss.rs`),
-  and `extent::trainer` (`src/extent/trainer.rs`).
+  `LlamaModel::replay_snapshot` (`src/checkpoint.rs`), `DetachedRefGuard` and `AttachedRefGuard`
+  (`src/dpo/loss.rs`), and `ExtentTrainGuard` (`src/extent/trainer.rs`).
 - **0-ULP Exact parity:** At fixed batch, width, padding, accumulation, refs, and Philox seed/step,
   every empty, singleton, partial, and full mask matches intervals `0` and `1` (and `CPU == GPU`)
   at **0-ULP** (`to_bits()`, raw bits including signed zero) across loss, stats, gradients, and
@@ -263,12 +264,18 @@ On proven Exact decoder stacks, `lora::merge::inspect` (`estimate_memory_for` an
 schedule form) replaces the phantom per-layer `L * B * T * T * 4` square `attn_mask` charge with
 the actual `ATTN_BWD_CHUNK_ROWS = 256` tile geometry from `grad_attention::key_range`:
 
-- **Attention VJP tile scratch:** For each physical layer `i` with query heads `H_q`, KV heads
-  `H_kv`, head dim `D_h`, and `AttnMask::Causal { offset: 0, window }`, take the tile maximum over
-  query chunks `[lo, hi)` (`hi - lo <= 256`) of one score plane `4 * B * H_q * (hi - lo) * (khi - klo)`
-  (where Global reaches `T` and SWA includes its 256-aligned prefix), reserve concurrently live
-  score/softmax/`dS` planes, small single-tile eager bias when `T <= 256`, Q/K/V, FP32 key folds,
-  and chunked logits (`LOSS_CHUNK_ROWS * vocab * 20`).
+- **Attention VJP tile scratch (`attn_vjp_scratch_bytes`, `src/lora/merge/training_memory.rs`):**
+  For each physical layer `i` with query heads `H_q`, KV heads `H_kv`, head dim `D_h`, activation
+  byte width `dt`, and `AttnMask::Causal { offset: 0, window }`, `key_range` has monotonically
+  non-decreasing `kc = khi - klo` across full 256-row chunks, so the global maximum of `tc * kc`
+  and `kc` is computed in **O(1)** over at most 2 candidate chunks (the last full 256-row chunk
+  and/or the final partial tail; Global reaches `T` and SWA includes its 256-aligned prefix).
+  Scratch sums 3 concurrently live F32 score/softmax/`dS` planes (`3 * 4 * B * H_q * max_tile_elems`),
+  the single-tile `[tc, kc]` bias (`max_tile_elems * dt`), sliced chunk `Q`/`dQ`
+  (`2 * B * H_q * tc_max * D_h * dt`) and `K`/`V`/`dK`/`dV` (`4 * B * H_kv * kc_max * D_h * dt`),
+  sliding FP32 `KeyFold` accumulators (`2 * B * H_kv * kc_max * D_h * 4`), and full-length
+  assembled `dQ`/`dK`/`dV` (`B * T * D_h * (H_q + 2 * H_kv) * dt`), plus chunked logits
+  (`LOSS_CHUNK_ROWS * vocab * 20`).
 - **Mixed selective tape:** `sum(unselected layer live tape) + sum(selected in/out residual boundaries covering F32 carry) + max(selected singleton replay tape)` (with zero replay charge for an all-false mask), using per-layer Q/KV, SWA, activation dtype, and dense/routed FFN geometry with saturating arithmetic.
 - **DPO joint vs sequential billing:** Reuses `dpo::trainer::requires_sequential_backward`'s
   schedule facts: joint bills both live sides together; sequential bills
@@ -473,8 +480,11 @@ count. `4x1` here is four `accumulate` calls of one sequence (or one micro-batch
   stacks (mutually exclusive with `--checkpoint-every`, `--grad-checkpoint`, and `--preflight-only`).
 - `--autotune`, `--recalibrate`, `--mem-budget BYTES` (`>= 1M`), and `--no-autotune` /
   `--no-tune-profile` run or bypass the read-only Mode-A startup probe (Phase B monotone floor
-  calibration + up to 3 full-width Phase C finalists, `94%` projected / `95%` live / `256 MiB`
-  swap-growth ceilings, cached atomically in `$XDG_CACHE_HOME/rustymetal/profiles/train-<sha256>.json`).
+  calibration with pre-dispatch Phase B `!= Refuse` and `<= 94%` projected admission per anchor,
+  plus up to 3 full-width Phase C finalists that recheck `<= 94%` before warmup and retain
+  completed trials to pick the highest-ranked still-safe winner against refreshed headroom under
+  `94%` projected / `95%` live / `256 MiB` swap-growth ceilings, cached atomically in
+  `$XDG_CACHE_HOME/rustymetal/profiles/train-<sha256>.json`).
   Probe execution never calls `update()`/`opt.step()`, never mutates `dropout_step` or ref caches,
   and selects a plan that runs bit-identically (`0-ULP`) to the equivalent static flags.
 - `--low-mem` (buffer pool cap) also implies `checkpoint_every = 1` in legacy interval mode;

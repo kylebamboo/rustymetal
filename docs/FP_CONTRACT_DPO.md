@@ -17,11 +17,15 @@ optimizer state, or `dropout_step`, aborting on a non-finite Frobenius maximum
 or uncertified clamp; see
 [low-rank delta norm and symmetric clamp](FP_CONTRACT_DORA.md#4-low-rank-delta-norm-and-symmetric-clamp)
 and [trainer commit checks](FP_CONTRACT_GRAD_CHECKPOINT.md#trainer-commit-checks).
-With activation checkpointing enabled, on Nanbeige with `loops > 1`, or on looped Inkling 2
-with `loop_cfg.num_passes > 1` (`requires_sequential_backward`),
+With activation checkpointing enabled (`checkpoint_every > 0` or any `true` bit in
+`checkpoint_mask`), on Nanbeige with `loops > 1`, or on looped Inkling 2
+with `loop_cfg.num_passes > 1` (`requires_sequential_backward` / `requires_sequential_backward_for_active`),
 `DpoTrainer::eval_batch_grad` runs the chosen and rejected backwards separately and adds the
 rejected cotangent to the chosen cotangent in that order (`rejected + chosen`). See the
 [sequential reduction schedule](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward).
+Selective per-layer activation checkpointing with a positive mask or `--autotune` (including
+restored `train_plan` masks on `--resume`) requires a frozen `lm_head` (`dpo-train: selective
+activation checkpointing requires a frozen lm_head`, `exit 2`).
 `dpo-train` and `DpoTrainer::new` refuse `--targets routed-experts` and any adapter with
 `LoraConfig::routed_experts.is_some()` (`examples/dpo_train.rs`, `dpo/trainer/mod.rs`).
 
@@ -31,16 +35,18 @@ For **online DPO** and the default cached mode, the reference distribution $\pi_
 base model before adapter training:
 
 1. Only **one** `LlamaModel` resides in memory (dense safetensors, MLX 4/8-bit, or GGUF).
-2. Before evaluating $\pi_{\text{ref}}$ on a preference batch, `DetachedRefGuard` atomically:
-   - removes `ad = model.adapter.take()`, and
+2. Before evaluating $\pi_{\text{ref}}$ on a preference batch, `DetachedRefGuard` (`src/dpo/loss.rs`) atomically:
+   - removes `ad = model.adapter.take()`,
+   - clears both `model.checkpoint_every` and `model.checkpoint_mask`, and
    - for every `SavedModule` in `ad.saved` (`--train-norms` / `--train-lm-head`) currently installed in
      `model`, swaps `s.original.clone()` (`Arc` handle copy, **0 buffer bytes allocated**) into the
      corresponding model slot.
 3. The reference token negative log-likelihood sums `ref_nll_w` and `ref_nll_l` (`F32 [B]`) are
    evaluated **outside** `value_and_grad` (`no_grad`, retaining zero backward tape or activations, and
    with Philox LoRA dropout inactive).
-4. Before returning (and on `Drop` if an error occurs), `DetachedRefGuard` swaps each `s.installed`
-   weight back into `model` and restores `model.adapter = Some(ad)`.
+4. Before returning (and on `Drop` if an error occurs), `DetachedRefGuard` restores
+   `checkpoint_every` and `checkpoint_mask`, swaps each `s.installed`
+   weight back into `model`, and restores `model.adapter = Some(ad)`.
 5. **SimPO** and **ORPO** are reference-free and execute only the policy forward+backward pass.
 
 ---
@@ -194,8 +200,8 @@ init adapter and its saved modules. Both modes include any edits already applied
    an applied WSP patch must set the content digest with `with_wsp_patch_sha256`.
 3. **Compute and atomic write.** `compute_ref_nlls` runs `ref_pair_nll_sums` per pair (`DetachedRefGuard`,
    `no_grad`, §1). `compute_ref_nlls_with_mode` also supports `AttachedInitAdapter`. It requires
-   an installed adapter and temporarily disables activation checkpointing with a guard that
-   restores the previous interval on exit. Both modes clear any thread-local adapter override
+   an installed adapter and temporarily disables activation checkpointing via `AttachedRefGuard`,
+   which clears and restores both `checkpoint_every` and `checkpoint_mask` on exit. Both modes clear any thread-local adapter override
    until the NLLs are materialized, then restore it on success or error. Both run the same NLL
    operations with no dropout context and materialize each pair before moving to the next. A non-finite sum
    returns `Error::Format`. `save_ref_cache_atomic` validates
@@ -257,8 +263,10 @@ init adapter and its saved modules. Both modes include any edits already applied
    persist adapter and trainer state; when ref-caching is active, `dpo-train` also atomically
    writes `dpo_ref_meta.json` (`{"pi_ref": ..., "init_adapter_sha256": ...}`) via
    `save_dpo_ref_meta_atomic` (`examples/dpo_train_support/ckpt.rs`) alongside root and periodic
-   (`<out>/checkpoints/step-DDDDDD/`) checkpoints. On `--resume` with `--loss dpo`, `load_dpo_ref_meta`
-   fails closed (`exit 2`) on unreadable or malformed JSON, missing fields, empty/`none` digest for
+   (`<out>/checkpoints/step-DDDDDD/`) checkpoints (alongside `train_plan` in `trainer_state.json`).
+   On `--resume` with `--loss dpo`, `load_dpo_ref_meta` reads `dpo_ref_meta.json` under the
+   `MAX_JSON_BYTES` (`16 MiB`) cap and fails closed (`exit 2`) on unreadable or malformed JSON,
+   missing fields, empty/`none` digest for
    `init_adapter`, or unknown `pi_ref` (returning `None` only on `NotFound`). When the checkpoint is
    anchored to `pi_ref = "init_adapter"`, `--resume` refuses `--no-ref-cache`, refuses
    `--rewrite-ref-logprobs`, selects the auto cache using item 6's priority (`<out>`, then
@@ -296,8 +304,9 @@ init adapter and its saved modules. Both modes include any edits already applied
 Tests (`crates/rustymetal/tests/train_suite/dpo.rs`, `crates/rustymetal/src/dpo/ref_cache/tests.rs`,
 `crates/rustymetal/tests/train_suite/dpo_ref_cache_and_export_boundaries.rs`,
 `crates/rustymetal/tests/train_suite/dpo_telemetry_trace.rs`,
-`crates/rustymetal/tests/lora_resume/{yield_and_loop_guards,periodic,periodic_forks}.rs`, and
-`crates/rustymetal/tests/cli_suite/{refusals.rs,cli_matrix/train_s2.rs}`) cover the 0-ULP round trip and CPU/GPU load,
+`crates/rustymetal/tests/lora_resume/{yield_and_loop_guards,periodic,periodic_forks,train_plan}.rs`,
+`crates/rustymetal/tests/alloc_counters/train_s3_selective_and_probe.rs`, and
+`crates/rustymetal/tests/cli_suite/{refusals.rs,cli_matrix/{train_s2,train_s3}.rs}`) cover the 0-ULP round trip and CPU/GPU load,
 training parity, auto ref-cache, SFT->DPO anchor guards, 4-file DPO resume/yield, telemetry/kernel-trace
 0-ULP invariance, cache validation, and CLI create/hit/rewrite/corrupt cases.
 
