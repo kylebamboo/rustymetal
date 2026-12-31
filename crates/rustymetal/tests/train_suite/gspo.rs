@@ -442,6 +442,7 @@ fn run(device: Device, split: bool) -> Result<Captured> {
 
 #[test]
 fn exact_killer() -> Result<()> {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let oracle = test_support::check(Device::Cpu)?;
     let head = test_support::check_tempered_head(&model(Device::Cpu, false)?)?;
     let cpu = run(Device::Cpu, false)?;
