@@ -236,6 +236,7 @@ pub struct StreamGate {
     admission: Arc<ContextAdmission>,
     state: Mutex<StreamGateState>,
     cv: Condvar,
+    capture_failed: AtomicBool,
 }
 
 /// RAII permit held across every ordinary (non-capture) driver call on a stream.
@@ -335,7 +336,20 @@ impl StreamGate {
                 unusable: false,
             }),
             cv: Condvar::new(),
+            capture_failed: AtomicBool::new(false),
         })
+    }
+
+    pub fn latch_capture_failed(&self) {
+        self.capture_failed.store(true, Ordering::Release);
+    }
+
+    pub fn is_capture_failed(&self) -> bool {
+        self.capture_failed.load(Ordering::Acquire)
+    }
+
+    pub fn reset_capture_failed(&self) {
+        self.capture_failed.store(false, Ordering::Release);
     }
 
     pub fn stream_id(&self) -> u64 {
@@ -441,6 +455,7 @@ impl StreamGate {
         }
 
         let token = NEXT_CAPTURE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        self.capture_failed.store(false, Ordering::Release);
         {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             st.capture_token = Some(token);

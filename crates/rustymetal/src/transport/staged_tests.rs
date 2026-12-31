@@ -480,4 +480,43 @@ fn runtime_io_uring_availability_fault_downgrades_and_retries_data_error_does_no
     );
     assert!(!tr3.ring.is_pread_fallback_active());
     assert_eq!(tr3.metrics().pinned_ring_inflight_bytes, PAGE_SIZE);
+
+    // 4. Short `valid_counts` returned from `io_uring` wave rejects before publishing.
+    let tr4 = StagedPinnedRingTransport::new_for_test_small_ring(discrete_caps(), PAGE_SIZE).unwrap();
+    tr4.ring.inject_test_uring_wave_result(Ok(vec![512]), false);
+    let err = tr4
+        .stream_into_storage_async(&mut dst, 0, shard.as_ref(), 0, 4096, StagingTransform::Verbatim)
+        .err()
+        .expect("short io_uring valid_counts must fail closed");
+    assert_eq!(
+        err,
+        Error::Io("weight_transport: short read at offset 0 (got 512 of 4096 bytes)".into())
+    );
+    assert_eq!(tr4.metrics().pinned_ring_inflight_bytes, 0);
+}
+
+#[test]
+fn try_acquire_n_partial_failure_returns_remaining_slots_without_deadlock() {
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let tr = StagedPinnedRingTransport::new_for_test_small_ring(discrete_caps(), PAGE_SIZE).unwrap();
+    // Quarantine the first idle slot popped by `try_acquire_n(2)` (`free` is `[2, 1, 0]`, so slot 0
+    // is popped first and fails while slot 1 is still popped in `chosen[1..]`).
+    tr.ring.quarantine_idle_handle_for_test(0);
+    let err = tr.ring.try_acquire_n(2).err().expect("quarantined idle handle must fail try_acquire_n");
+    assert!(matches!(err, Error::ResourceExhausted(_)));
+
+    // Both remaining healthy slabs (slots 1 and 2) MUST be back in `pool.free` and acquirable
+    // without leaking capacity or deadlocking `acquire()`.
+    let a = tr.ring.acquire().unwrap();
+    let b = tr.ring.acquire().unwrap();
+    drop((a, b));
+    assert_eq!(tr.metrics().pinned_ring_inflight_bytes, 0);
+
+    // Quarantining the remaining 2 healthy slabs must cleanly reach usable_slots == 0 (no deadlock).
+    let mut x = tr.ring.acquire().unwrap();
+    let mut y = tr.ring.acquire().unwrap();
+    x.quarantine();
+    y.quarantine();
+    drop((x, y));
+    assert!(matches!(tr.ring.acquire().err(), Some(Error::ResourceExhausted(_))));
 }

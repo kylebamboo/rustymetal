@@ -412,11 +412,10 @@ fn run_paged_decode_chunk(
             slots,
             &indices,
             &tok_slices,
-            &all_rows,
-            &bypass_sparse,
-            spill_routes.as_deref(),
             group_uses_bank,
             group_has_prefill,
+            top_k,
+            None,
         ) {
             Ok(Some(captured)) => Ok(captured),
             Err(e) => Err(e),
@@ -600,14 +599,12 @@ pub(in crate::serve) fn step_ready_decode_batch_paged(
         if let Some(cap) = paged.pool.max_swa_append_tokens() {
             rem_budget = rem_budget.min(cap.saturating_sub(1));
         }
-        let capture_active = crate::serve::graph_decode::loop_guard_capture_eligible(
+        let capture_active = crate::serve::graph_decode::paged_loop_guard_capture_eligible(
             ctx.model,
-            1,
-            false,
-            false,
-            !st.slots[idx].lora.is_additive_or_none() || st.slots[idx].lora.key.lowrank().is_some(),
-            act.is_eager_close_latched(),
-            act.pending_forced_close_len(),
+            paged,
+            &st.slots[idx],
+            &act,
+            true,
         );
         let forced_run = match act.forced_run_with_capture(st.vocab_trie.as_ref(), rem_budget, capture_active) {
             Ok(run) => run,

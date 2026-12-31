@@ -72,19 +72,31 @@ impl OpenBatch {
         Ok(NodeEncoder::new(self.encoder()?))
     }
 
-    /// Declare a mapped weight window read-only resident on this command buffer's encoder
-    /// directly (read-only weights introduce no hazards or barriers and sit outside any single
-    /// node's `check_bindings` set).
+    /// Capture-mode node encoder (skips debug `bound: Vec<usize>` pushes under `CAPTURE_NO_ALLOC`).
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    pub(super) fn node_encoder_for_capture(&self) -> Result<NodeEncoder<'_>> {
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+        let mut enc = NodeEncoder::new(self.encoder()?);
+        #[cfg(debug_assertions)]
+        {
+            enc.bound = None;
+        }
+        Ok(enc)
+    }
+
+    /// Declare a mapped weight window read-only resident on this command buffer's encoder.
     pub(super) fn pin_readonly(&self, buf: &Buffer) -> Result<()> {
         self.encoder()?.use_resource(buf, false);
         Ok(())
     }
 
-    /// Declare an arena or indirect-KV backing resident on this capture command buffer so
-    /// `CudaGraph` / `CudaGraphExec` retains it inside `GraphRetained`.
+    /// Declare an arena or indirect-KV backing resident on this capture command buffer.
     #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
     pub(super) fn pin_capture_resource(&self, buf: &Buffer) -> Result<()> {
         self.encoder()?.use_resource(buf, true);
+        if self.cb.as_ref().is_some_and(|cb| cb.status() == kernels::metal::CommandBufferStatus::Error) {
+            return Err(Error::Internal("cuda_graph: capture command buffer latched error while retaining resource".into()));
+        }
         Ok(())
     }
 
@@ -93,24 +105,25 @@ impl OpenBatch {
     pub(super) fn new_for_capture(ctx: &kernels::Context) -> Result<OpenBatch> {
         let cb = ctx.queue.command_buffer()?;
         let enc = cb.compute_encoder_concurrent()?;
-        Ok(OpenBatch {
-            enc: Some(enc),
-            cb: Some(cb),
-            registration: None,
-            read: HashSet::default(),
-            written: HashSet::default(),
-        })
+        Ok(OpenBatch { enc: Some(enc), cb: Some(cb), registration: None, read: HashSet::default(), written: HashSet::default() })
     }
 
-    /// End encoding and commit a capture-mode `OpenBatch` without recording ordinary metrics.
+    /// End encoding and commit a capture-mode `OpenBatch`, failing closed on any latched error.
     #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-    pub(super) fn finish_capture(mut self) {
+    pub(super) fn finish_capture(mut self) -> Result<()> {
         if let Some(enc) = self.enc.take() {
             enc.end_encoding();
         }
         if let Some(cb) = self.cb.take() {
+            if cb.status() == kernels::metal::CommandBufferStatus::Error {
+                return Err(Error::Internal("cuda_graph: capture command buffer latched an encoder error".into()));
+            }
             cb.commit();
+            if cb.status() == kernels::metal::CommandBufferStatus::Error {
+                return Err(Error::Internal("cuda_graph: capture command buffer failed during commit".into()));
+            }
         }
+        Ok(())
     }
 
     /// Order the next node (reading `reads`, writing `writes`) after the dispatches it
@@ -160,9 +173,9 @@ pub(crate) struct NodeEncoder<'a> {
     /// barriers this encoder inserted (one before each dispatch after the first)
     barriers: std::cell::Cell<usize>,
     /// addresses of every buffer bound for this node, checked against the declared reads,
-    /// writes and scratch by `check_bindings` in debug builds
+    /// writes and scratch by `check_bindings` in debug builds (`None` under capture mode).
     #[cfg(debug_assertions)]
-    bound: std::cell::RefCell<Vec<usize>>,
+    bound: Option<std::cell::RefCell<Vec<usize>>>,
 }
 
 impl<'a> NodeEncoder<'a> {
@@ -172,7 +185,7 @@ impl<'a> NodeEncoder<'a> {
             dispatches: std::cell::Cell::new(0),
             barriers: std::cell::Cell::new(0),
             #[cfg(debug_assertions)]
-            bound: std::cell::RefCell::new(vec![]),
+            bound: Some(std::cell::RefCell::new(vec![])),
         }
     }
 
@@ -185,8 +198,11 @@ impl<'a> NodeEncoder<'a> {
     /// tracking and could overlap its producer under the concurrent scheduler.
     #[cfg(debug_assertions)]
     pub(super) fn check_bindings(&self, declared: &[&Storage], scratch: &[Arc<Storage>]) -> Result<()> {
+        let Some(bound) = &self.bound else {
+            return Ok(());
+        };
         let ok = |a: usize| declared.iter().any(|s| buffer_addr(s.buffer()) == a) || scratch.iter().any(|s| buffer_addr(s.buffer()) == a);
-        match self.bound.borrow().iter().find(|&&a| !ok(a)) {
+        match bound.borrow().iter().find(|&&a| !ok(a)) {
             Some(_) => Err(Error::Internal("a node bound a buffer it did not declare to the scheduler".into())),
             None => Ok(()),
         }
@@ -218,7 +234,9 @@ impl<'a> NodeEncoder<'a> {
         threads_per_group: MTLSize,
     ) {
         #[cfg(debug_assertions)]
-        self.bound.borrow_mut().push(buffer_addr(indirect));
+        if let Some(bound) = &self.bound {
+            bound.borrow_mut().push(buffer_addr(indirect));
+        }
         self.before_dispatch();
         self.enc.dispatch_threadgroups_indirect(indirect, indirect_offset, threads_per_group);
     }
@@ -244,13 +262,17 @@ impl NodeEncoder<'_> {
 
     pub(crate) fn set_buffer(&self, index: usize, buf: &kernels::metal::Buffer, offset: usize) {
         #[cfg(debug_assertions)]
-        self.bound.borrow_mut().push(buffer_addr(buf));
+        if let Some(bound) = &self.bound {
+            bound.borrow_mut().push(buffer_addr(buf));
+        }
         self.enc.set_buffer(index, buf, offset);
     }
 
     pub(crate) fn use_resource(&self, buf: &kernels::metal::Buffer, write: bool) {
         #[cfg(debug_assertions)]
-        self.bound.borrow_mut().push(buffer_addr(buf));
+        if let Some(bound) = &self.bound {
+            bound.borrow_mut().push(buffer_addr(buf));
+        }
         self.enc.use_resource(buf, write);
     }
 

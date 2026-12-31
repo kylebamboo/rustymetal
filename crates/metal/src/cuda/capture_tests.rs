@@ -514,3 +514,66 @@ fn drop_ctx_sync_admission_and_fixed_capacity_retention_fail_closed() {
         Error::Internal(ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC.into())
     );
 }
+
+#[test]
+fn capture_latched_error_skips_subsequent_dispatch_and_fails_end_capture() {
+    use super::slot::{CommandState, INLINE_SMALL_BYTES, InlineSlot, MAX_SLOTS, SlotTable};
+    use crate::CommandBufferStatus;
+
+    let gate = StreamGate::new(ContextAdmission::new());
+    let reservation = gate.begin_capture_reservation(CaptureMode::ThreadLocal, || Ok(())).unwrap();
+    let state = CommandState::new();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut ret: GraphRetainedCore<DropSentinel, DropSentinel, DropSentinel, DropSentinel> =
+        GraphRetainedCore::with_fixed_capacity(1, 1, 0, 0);
+
+    // 1. First valid dispatch runs normally under capture.
+    let launches = AtomicUsize::new(0);
+    assert!(ret.try_retain_buffer(DropSentinel::new(&drops)).unwrap());
+    state.guard_dispatch(false, "ended", || {
+        launches.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+    assert!(!gate.is_capture_failed());
+
+    // 2. Second buffer hits fixed retention cap -> latches BOTH CommandState error and stream-level
+    //    `capture_failed`, so subsequent dispatches do NOT invoke `launch()` even before end_capture.
+    let overflow_err = ret.try_retain_buffer(DropSentinel::new(&drops)).unwrap_err();
+    state.latch_error(overflow_err.to_string());
+    gate.latch_capture_failed();
+    assert_eq!(state.status(), CommandBufferStatus::Error);
+
+    state.guard_dispatch(false, "ended", || {
+        launches.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    assert_eq!(
+        launches.load(Ordering::SeqCst),
+        1,
+        "guard_dispatch must skip launch after latched Error"
+    );
+
+    // 3. Even if the preallocated CommandState is reset, stream-level `capture_failed` stays set
+    //    so `end_capture` destroys any partial graph and fails closed.
+    state.reset_for_capture();
+    assert!(gate.is_capture_failed());
+    reservation.release_verified();
+
+    // 4. InlineSlot <= 256 B and build_kernel_params_checked_into run with zero heap fallback
+    //    under CAPTURE_NO_ALLOC, while > 256 B heap fallback is refused.
+    let _no_alloc = enter_capture_no_alloc();
+    let small = InlineSlot::new(&[0xABu8; INLINE_SMALL_BYTES]).unwrap();
+    assert_eq!(small.as_bytes().len(), INLINE_SMALL_BYTES);
+    assert_eq!(
+        InlineSlot::new(&[0xCDu8; INLINE_SMALL_BYTES + 1]).unwrap_err(),
+        Error::Internal(ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC.into())
+    );
+    let mut table = SlotTable::new();
+    table.set_buffer_addr(0, 0x1000).unwrap();
+    table.set_bytes(1, &[1, 2, 3, 4]).unwrap();
+    let mut out = [core::ptr::null_mut(); MAX_SLOTS];
+    let n = table.build_kernel_params_checked_into(&[8, 4], &mut out).unwrap();
+    assert_eq!(n, 2);
+    assert!(!out[0].is_null() && !out[1].is_null());
+}

@@ -167,7 +167,7 @@ impl HostScbStaging {
 /// or `PREFILL_SCRATCH`.
 pub struct DecodeArena {
     pub config: DecodeArenaConfig,
-    #[cfg_attr(any(target_os = "macos", feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(all(not(target_os = "macos"), feature = "cuda"), allow(dead_code))]
     device: Device,
     /// Persistent device `StepControlBlock` (`1,152 B`, 64-byte aligned) + prebuilt `Array` view.
     pub d_scb: Arc<Storage>,
@@ -456,6 +456,19 @@ impl DecodeArena {
         scratch_sink_block: u32,
         queue: &kernels::metal::CommandQueue,
     ) -> Result<(usize, [u8; SCB_WIRE_BYTES])> {
+        self.stage_step_control_on_queue_inner(scb, scratch_sink_block, queue, false, false)
+    }
+
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn stage_step_control_on_queue_inner(
+        &mut self,
+        scb: &StepControlBlock,
+        scratch_sink_block: u32,
+        queue: &kernels::metal::CommandQueue,
+        inject_copy_err: bool,
+        inject_record_err: bool,
+    ) -> Result<(usize, [u8; SCB_WIRE_BYTES])> {
         self.validate_step_control(scb, scratch_sink_block)?;
         let wire = scb.to_bytes();
         let host_wire = &mut self.scb_staging.host_wire;
@@ -471,6 +484,9 @@ impl DecodeArena {
             },
             |slot_idx| {
                 host_wire[slot_idx] = wire;
+                if inject_copy_err {
+                    return Err(Error::Internal("injected CUDA H2D copy failure".into()));
+                }
                 if let Some(bufs) = cuda_bufs {
                     bufs[slot_idx].write(0, &wire)?;
                     d_scb.buffer().copy_from_pinned_async_shared(
@@ -484,6 +500,9 @@ impl DecodeArena {
                 Ok(())
             },
             |slot_idx| {
+                if inject_record_err {
+                    return Err(Error::Internal("injected CUDA event record failure".into()));
+                }
                 if let Some(events) = cuda_events {
                     events[slot_idx].record(queue)?;
                 }
@@ -526,45 +545,38 @@ impl DecodeArena {
             |slot_idx| {
                 host_wire[slot_idx] = wire;
                 on_copy(slot_idx)?;
-                #[cfg(target_os = "macos")]
+                #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
                 {
-                    let _ = (d_scb_array, device);
-                    d_scb.buffer().write_staged_bytes(0, &wire)?;
+                    let _ = (d_scb, d_scb_array, device);
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(all(not(target_os = "macos"), feature = "cuda")))]
                 {
-                    #[cfg(feature = "cuda")]
-                    {
-                        let _ = (d_scb, d_scb_array, device);
-                    }
-                    #[cfg(not(feature = "cuda"))]
-                    {
-                        // On Linux CPU stub, temporarily release the `d_scb_array` Arc handle so
-                        // `Arc::get_mut` mutates the same fixed `Storage` without reallocating.
-                        let placeholder = Array::from_storage(
-                            Arc::clone(&self.token_ids),
-                            Dtype::U32,
-                            &[1],
-                            0,
-                            device,
-                        )?;
-                        let _old = core::mem::replace(d_scb_array, placeholder);
-                        let res = if let Some(st) = Arc::get_mut(d_scb) {
-                            st.write(0, &wire)
-                        } else {
-                            Err(Error::Internal(
-                                "decode arena: d_scb unexpectedly aliased during CPU stub staging".into(),
-                            ))
-                        };
-                        *d_scb_array = Array::from_storage(
-                            Arc::clone(d_scb),
-                            Dtype::U32,
-                            &[SCB_WIRE_BYTES / 4],
-                            0,
-                            device,
-                        )?;
-                        res?;
-                    }
+                    // Safe `&mut Storage` staging on both macOS and Linux CPU stub: drop the old
+                    // `d_scb_array` handle strictly BEFORE calling `Arc::get_mut(d_scb)` so the
+                    // `Arc<Storage>` strong count drops to 1 with zero interior-mutability UB.
+                    let placeholder = Array::from_storage(
+                        Arc::clone(&self.token_ids),
+                        Dtype::U32,
+                        &[1],
+                        0,
+                        device,
+                    )?;
+                    drop(core::mem::replace(d_scb_array, placeholder));
+                    let res = if let Some(st) = Arc::get_mut(d_scb) {
+                        st.write(0, &wire)
+                    } else {
+                        Err(Error::Internal(
+                            "decode arena: d_scb unexpectedly aliased during host staging".into(),
+                        ))
+                    };
+                    *d_scb_array = Array::from_storage(
+                        Arc::clone(d_scb),
+                        Dtype::U32,
+                        &[SCB_WIRE_BYTES / 4],
+                        0,
+                        device,
+                    )?;
+                    res?;
                 }
                 Ok(())
             },

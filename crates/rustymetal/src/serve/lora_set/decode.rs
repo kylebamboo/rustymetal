@@ -119,7 +119,11 @@ impl LoraBank {
             Dtype::F32
         };
         let bank = Arc::new(LoraMoeBank::pack_slots(&heads, dtype, device)?);
-        Ok(Arc::clone(self.packed.get_or_init(|| bank)))
+        let stored = self.packed.get_or_init(|| {
+            self.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            bank
+        });
+        Ok(Arc::clone(stored))
     }
 
     pub(in crate::serve) fn build_step_control_block(
@@ -168,6 +172,7 @@ impl LoraBank {
         Ok((bank.scratch_bytes(bucket)?, bank.topology_hash()))
     }
 
+    #[allow(dead_code)]
     pub(in crate::serve) fn packed_decode_guard_with_control<'model>(
         &self,
         model: &'model LlamaModel,

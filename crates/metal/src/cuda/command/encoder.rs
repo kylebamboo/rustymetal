@@ -12,7 +12,7 @@ use crate::cuda::compile::ComputePipeline;
 use crate::cuda::ffi::check_cuda;
 use crate::cuda::slot::{CommandState, MAX_SLOTS, SlotTable};
 use crate::limits::assert_inline_bytes_len;
-use crate::{Error, MTLSize, Pod};
+use crate::{CommandBufferStatus, Error, MTLSize, Pod};
 use core::cell::{Cell, RefCell};
 use core::marker::PhantomData;
 use std::rc::Rc;
@@ -48,18 +48,28 @@ impl ComputeEncoder {
         !self.ended.get() && self.state.encoding_open()
     }
 
-    fn retain_buffer_for_mode(&self, buf: &Buffer) {
+    fn latch_error(&self, msg: String) {
+        if matches!(self.mode, CommandMode::Capture { .. }) {
+            self.stream.latch_capture_failed();
+        }
+        self.state.latch_error(msg);
+    }
+
+    fn retain_buffer_for_mode(&self, buf: &Buffer) -> bool {
         let backing = buf.backing_arc();
         match self.mode {
             CommandMode::Ordinary { .. } => {
                 self.retained.borrow_mut().buffers.push(backing);
+                true
             }
             CommandMode::Capture { .. } => {
                 // Permanently exclude captured buffer addresses from POOL / PREFILL_SCRATCH reuse.
                 buf.mark_non_recyclable();
                 if let Err(e) = self.stream.retain_capture_buffer(backing) {
-                    self.state.latch_error(e.to_string());
+                    self.latch_error(e.to_string());
+                    return false;
                 }
+                true
             }
         }
     }
@@ -77,7 +87,7 @@ impl ComputeEncoder {
             }
             CommandMode::Capture { .. } => {
                 if let Err(e) = self.stream.retain_capture_module(Arc::clone(&module)) {
-                    self.state.latch_error(e.to_string());
+                    self.latch_error(e.to_string());
                     return;
                 }
             }
@@ -100,19 +110,21 @@ impl ComputeEncoder {
         let base_addr = match buf.checked_gpu_address() {
             Ok(a) => a,
             Err(e) => {
-                self.state.latch_error(e.to_string());
+                self.latch_error(e.to_string());
                 return;
             }
         };
         let Some(addr) = base_addr.checked_add(offset as u64) else {
-            self.state.latch_error(format!(
+            self.latch_error(format!(
                 "CUDA buffer address overflow: {base_addr:#x} + {offset}"
             ));
             return;
         };
-        self.retain_buffer_for_mode(buf);
+        if !self.retain_buffer_for_mode(buf) {
+            return;
+        }
         if let Err(e) = self.slots.borrow_mut().set_buffer_addr(index, addr) {
-            self.state.latch_error(e.to_string());
+            self.latch_error(e.to_string());
         }
     }
 
@@ -123,10 +135,10 @@ impl ComputeEncoder {
             return;
         }
         if let Err(e) = buf.checked_gpu_address() {
-            self.state.latch_error(e.to_string());
+            self.latch_error(e.to_string());
             return;
         }
-        self.retain_buffer_for_mode(buf);
+        let _ = self.retain_buffer_for_mode(buf);
     }
 
     pub fn set_bytes(&self, index: usize, bytes: &[u8]) {
@@ -136,7 +148,7 @@ impl ComputeEncoder {
             return;
         }
         if let Err(e) = self.slots.borrow_mut().set_bytes(index, bytes) {
-            self.state.latch_error(e.to_string());
+            self.latch_error(e.to_string());
         }
     }
 
@@ -146,7 +158,7 @@ impl ComputeEncoder {
             return;
         }
         if let Err(e) = self.slots.borrow_mut().set_value(index, value) {
-            self.state.latch_error(e.to_string());
+            self.latch_error(e.to_string());
         }
     }
 
@@ -227,11 +239,12 @@ impl ComputeEncoder {
 
         self.stream.device.make_current().map_err(|e| e.to_string())?;
         let mut slots = self.slots.borrow_mut();
-        let mut params = slots
-            .build_kernel_params_checked(expected_sizes)
+        let mut params_buf = [core::ptr::null_mut(); MAX_SLOTS];
+        let param_count = slots
+            .build_kernel_params_checked_into(expected_sizes, &mut params_buf)
             .map_err(|e| e.to_string())?;
         let params_ptr =
-            if params.is_empty() { core::ptr::null_mut() } else { params.as_mut_ptr() };
+            if param_count == 0 { core::ptr::null_mut() } else { params_buf.as_mut_ptr() };
         // SAFETY: Context is current; `StreamGate` holds either an ordinary permit or the active
         // capture reservation; `bound.func` and `self.stream.stream` are live; `params` matches
         // `cuFuncGetParamInfo` exact widths and points into `slots`.
@@ -259,6 +272,11 @@ impl ComputeEncoder {
             "CUDA dispatch called after end_encoding",
             || self.launch_threadgroups_checked(groups, threads_per_group),
         );
+        if matches!(self.mode, CommandMode::Capture { .. })
+            && self.state.status() == CommandBufferStatus::Error
+        {
+            self.stream.latch_capture_failed();
+        }
     }
 
     pub fn dispatch_threadgroups_indirect(
@@ -304,6 +322,11 @@ impl ComputeEncoder {
                 )
             },
         );
+        if matches!(self.mode, CommandMode::Capture { .. })
+            && self.state.status() == CommandBufferStatus::Error
+        {
+            self.stream.latch_capture_failed();
+        }
     }
 
     /// No-op on a single in-order `CUstream` (dispatches are strictly serialized by CUDA).

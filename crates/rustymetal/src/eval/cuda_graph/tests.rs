@@ -445,3 +445,63 @@ fn lora_with_control_array_validates_shape_and_preserves_fixed_bucket_topology()
     let mut forced_exec = DecodeGraphExecutor::new_forced(7);
     assert!(matches!(forced_exec.plan_tick(&elig), Err(Error::Unsupported(_))));
 }
+
+#[test]
+fn stage_step_control_real_three_steps_updates_device_bytes_and_reuses_slot_zero() {
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut arena = DecodeArena::new(small_arena_cfg(2, 64), Device::Gpu).unwrap();
+    let d_scb_ptr = Arc::as_ptr(&arena.d_scb);
+
+    for step in 0..3u32 {
+        let mut scb = StepControlBlock::new(2, 63).unwrap();
+        scb.slots[0].token_id = 300 + step;
+        scb.slots[1].position = 400 + step;
+        let (slot_idx, wire) = arena.stage_step_control(&scb, 63).unwrap();
+        assert_eq!(slot_idx, (step as usize) % 2, "step {step} must alternate slots 0, 1, 0");
+        assert_eq!(Arc::as_ptr(&arena.d_scb), d_scb_ptr, "d_scb must stay at fixed address");
+
+        let dev_bytes = arena.d_scb.read_bytes(0, SCB_WIRE_BYTES).unwrap();
+        assert_eq!(dev_bytes.as_slice(), wire.as_slice());
+        let decoded = StepControlBlock::from_bytes(&dev_bytes.try_into().unwrap());
+        assert_eq!(decoded.slots[0].token_id, 300 + step);
+        assert_eq!(decoded.slots[1].position, 400 + step);
+
+        // `d_scb_array` view must remain bound to the same updated `d_scb` backing!
+        let arr_words = arena.d_scb_array.to_bits().unwrap();
+        let arr_bytes: Vec<u8> = arr_words.into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(arr_bytes.as_slice(), wire.as_slice());
+    }
+    assert!(arena.scb_two_slot_state().slot(0).in_flight);
+    assert!(arena.scb_two_slot_state().slot(1).in_flight);
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+#[ignore = "requires 1-GPU Linux CUDA runner"]
+fn cuda_stage_step_control_on_queue_three_steps_and_fault_quarantine() {
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = crate::context().unwrap();
+    let mut arena = DecodeArena::new(small_arena_cfg(2, 64), Device::Gpu).unwrap();
+
+    // 3 real steps on `ctx.queue` exercising real H2D DMA + copy_done event wait/record + slot-0 reuse.
+    for step in 0..3u32 {
+        let mut scb = StepControlBlock::new(2, 63).unwrap();
+        scb.slots[0].token_id = 700 + step;
+        scb.slots[1].position = 800 + step;
+        let (slot_idx, wire) = arena.stage_step_control_on_queue(&scb, 63, &ctx.queue).unwrap();
+        assert_eq!(slot_idx, (step as usize) % 2);
+        ctx.queue.synchronize().unwrap();
+        let dev_bytes = arena.d_scb.read_bytes(0, SCB_WIRE_BYTES).unwrap();
+        assert_eq!(dev_bytes.as_slice(), wire.as_slice());
+    }
+
+    // Fault quarantine around the exact same `stage_step_control_on_queue_inner` submission body.
+    let scb = StepControlBlock::new(2, 63).unwrap();
+    assert!(arena.stage_step_control_on_queue_inner(&scb, 63, &ctx.queue, true, false).is_err());
+    assert!(arena.scb_two_slot_state().slot(1).quarantined);
+    assert!(!arena.scb_two_slot_state().slot(0).quarantined);
+
+    assert!(arena.stage_step_control_on_queue_inner(&scb, 63, &ctx.queue, false, true).is_err());
+    assert!(arena.scb_two_slot_state().slot(0).quarantined);
+    assert!(arena.stage_step_control_on_queue(&scb, 63, &ctx.queue).is_err());
+}

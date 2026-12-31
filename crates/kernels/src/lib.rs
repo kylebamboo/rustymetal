@@ -306,6 +306,7 @@ impl Context {
             return Ok(p.clone());
         }
         drop(map);
+        metal::check_capture_no_alloc()?;
         let (lib, archive) = self.library_and_archive_for(name)?;
         let _serial = if archive.is_none() {
             let g = self.unarchived_compile.lock().unwrap_or_else(|e| e.into_inner());

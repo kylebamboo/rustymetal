@@ -147,10 +147,28 @@ impl CaptureGuard {
         let reservation = self.reservation.take().ok_or_else(|| {
             Error::Internal("CaptureGuard reservation already consumed".into())
         })?;
+        let capture_failed = self.stream.is_capture_failed();
         let retained = self.stream.take_capture_retained();
         let res = self.stream.end_capture_raw();
         match res {
             Ok((graph, verified_clean)) => {
+                if capture_failed {
+                    if !graph.is_null() && self.stream.device.make_current().is_ok() {
+                        // SAFETY: `graph` was just returned by `cuStreamEndCapture` and must be
+                        // destroyed because a capture-mode encoder/retention error was latched.
+                        let _ = unsafe { (self.stream.device.api.cu_graph_destroy)(graph) };
+                    }
+                    if verified_clean {
+                        reservation.release_verified();
+                    } else {
+                        reservation.mark_unusable();
+                        core::mem::forget(retained);
+                    }
+                    return Err(Error::Internal(
+                        "cuda_graph: stream capture failed due to a latched encoder or retention error"
+                            .into(),
+                    ));
+                }
                 if verified_clean {
                     reservation.release_verified();
                     Ok(CudaGraph::from_raw_with_retained(
@@ -326,18 +344,35 @@ impl Drop for CudaGraphExec {
         let drained = lc.drain_and_retire(
             Some(owners),
             || {
-                // SAFETY: `ev` was recorded on a verified launch and `ctx_ok` means context is current.
-                ctx_ok && !ev.is_null() && unsafe { (api.cu_event_synchronize)(ev) == CUDA_SUCCESS }
+                if super::capture_state::capture_no_alloc_active() || !ctx_ok || ev.is_null() {
+                    return false;
+                }
+                let Some(s) = stream.as_ref() else {
+                    return false;
+                };
+                let Ok(_permit) = s.gate.try_acquire_ordinary() else {
+                    return false;
+                };
+                // SAFETY: `ev` was recorded on `s.stream`, context is current, and `_permit`
+                // proves `s` is not actively capturing.
+                unsafe { (api.cu_event_synchronize)(ev) == CUDA_SUCCESS }
             },
             || {
-                // SAFETY: Fallback to synchronizing the last launch stream.
-                ctx_ok
-                    && stream.as_ref().is_some_and(|s| {
-                        unsafe { (api.cu_stream_synchronize)(s.stream) == CUDA_SUCCESS }
-                    })
+                if super::capture_state::capture_no_alloc_active() || !ctx_ok {
+                    return false;
+                }
+                let Some(s) = stream.as_ref() else {
+                    return false;
+                };
+                let Ok(_permit) = s.gate.try_acquire_ordinary() else {
+                    return false;
+                };
+                // SAFETY: `s.stream` is a live non-capturing `CUstream` under `_permit`.
+                unsafe { (api.cu_stream_synchronize)(s.stream) == CUDA_SUCCESS }
             },
             || {
-                // Final fallback to context-wide synchronize gated on ContextAdmission.
+                // Final fallback to context-wide synchronize gated on ContextAdmission
+                // (`_permit` from `sync_event` / `sync_stream` is already dropped).
                 self.inner.try_drop_ctx_synchronize()
             },
             || {

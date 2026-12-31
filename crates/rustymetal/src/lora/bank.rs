@@ -59,7 +59,8 @@ impl LoraMoeBank {
         Self::pack_slots(&heads.iter().copied().map(Some).collect::<Vec<_>>(), dtype, device)
     }
 
-    pub(crate) fn pack_slots(heads: &[Option<&LoraAdapter>], dtype: Dtype, device: Device) -> Result<Self> {
+    #[doc(hidden)]
+    pub fn pack_slots(heads: &[Option<&LoraAdapter>], dtype: Dtype, device: Device) -> Result<Self> {
         if heads.len() > MAX_LORA_BANK_HEADS {
             return Err(Error::InvalidArgument(TOO_MANY_HEADS.into()));
         }
@@ -107,7 +108,8 @@ impl LoraMoeBank {
 
     /// Stable hash of this bank's fixed dispatch topology (layer count, per-layer/module
     /// `present_head_mask`, `max_rank`, and weight dtypes) for `CaptureKey` invalidation.
-    pub(crate) fn topology_hash(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn topology_hash(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |v: u64| {
             h ^= v;
@@ -251,7 +253,8 @@ impl PackedProjection {
 }
 
 /// One immutable routing snapshot shared by every projection in the step.
-pub(crate) struct LoraBankStep {
+#[doc(hidden)]
+pub struct LoraBankStep {
     bank: Arc<LoraMoeBank>,
     block: StepControlBlock,
     control: Array,
@@ -264,7 +267,8 @@ pub(crate) struct LoraBankStep {
 }
 
 impl LoraBankStep {
-    pub(crate) fn new(bank: Arc<LoraMoeBank>, block: StepControlBlock, device: Device) -> Result<Self> {
+    #[doc(hidden)]
+    pub fn new(bank: Arc<LoraMoeBank>, block: StepControlBlock, device: Device) -> Result<Self> {
         let (active_head_mask, max_active_weights) = Self::validate_block(&bank, &block)?;
         let bytes = block.to_bytes();
         let mut storage = crate::alloc::Storage::alloc(bytes.len())?;
@@ -282,7 +286,7 @@ impl LoraBankStep {
 
     /// Construct a `LoraBankStep` bound to a pre-allocated persistent arena `d_scb` `Array`
     /// (zero allocations during `CAPTURE_NO_ALLOC` graph capture/replay, fixed bucket topology).
-    pub(crate) fn with_control_array(
+    pub fn with_control_array(
         bank: Arc<LoraMoeBank>,
         block: StepControlBlock,
         control: Array,

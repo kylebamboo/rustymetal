@@ -1,0 +1,356 @@
+//! CPU/GPU unit tests for `serve::graph_decode` live boundary derivation (`H5` growth, `H8`
+//! 64-token dyadic seal, `H10` paged CoW), `kv_address_changed` epoch bump, `sync_bank_gen`
+//! retirement, legacy-adapter & non-power-of-two packed-LoRA bypasses, and `B=1` `LoopGuard`
+//! policy alignment.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use crate::eval::cuda_graph::{
+    CaptureDecision, DecodeGraphExecutor, GraphBoundaryReason, KvMode,
+};
+use crate::json;
+use crate::kvcache::{DyadicSparseConfig, KvCacheConfig, KvQuant, PagedKvPool};
+use crate::lora::{LoraAdapter, LoraLayer, Module};
+use crate::nn::{Config, Weights};
+use crate::serve::chat::ChatRenderConfig;
+use crate::serve::lora_set::{LoadedLora, SlotLora};
+use crate::serve::paged::SlotKv;
+use crate::serve::radix::{RewindRingConfig, SlotRewindRing};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+fn tiny_fast_model() -> LlamaModel {
+    let config = Config::from_json(
+        &json::parse(
+            r#"{
+        "model_type":"llama","hidden_size":64,"num_hidden_layers":1,
+        "num_attention_heads":1,"num_key_value_heads":1,
+        "intermediate_size":64,"vocab_size":32,"rms_norm_eps":1e-6,
+        "rope_theta":10000.0,"tie_word_embeddings":false
+    }"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut weights = HashMap::new();
+    for name in [
+        "model.layers.0.self_attn.q_proj",
+        "model.layers.0.self_attn.k_proj",
+        "model.layers.0.self_attn.v_proj",
+        "model.layers.0.self_attn.o_proj",
+        "model.layers.0.mlp.gate_proj",
+        "model.layers.0.mlp.up_proj",
+        "model.layers.0.mlp.down_proj",
+    ] {
+        let mut data = vec![0.0f32; 64 * 64];
+        for i in 0..64 {
+            data[i * 65] = 1.0;
+        }
+        weights.insert(format!("{name}.weight"), Array::from_slice(&data, &[64, 64], Device::Gpu).unwrap());
+    }
+    let mut emb = vec![0.0f32; 32 * 64];
+    for i in 0..32 {
+        emb[i * 64 + i] = 1.0;
+    }
+    weights.insert("model.embed_tokens.weight".into(), Array::from_slice(&emb, &[32, 64], Device::Gpu).unwrap());
+    weights.insert("lm_head.weight".into(), Array::from_slice(&emb, &[32, 64], Device::Gpu).unwrap());
+    for name in ["model.norm", "model.layers.0.input_layernorm", "model.layers.0.post_attention_layernorm"] {
+        weights.insert(format!("{name}.weight"), Array::from_slice(&[1.0f32; 64], &[64], Device::Gpu).unwrap());
+    }
+    let mut model = LlamaModel::from_weights(config, &Weights::from_arrays(weights), Device::Gpu).unwrap();
+    model.exec_mode = ExecMode::Fast;
+    model
+}
+
+fn make_sched() -> Arc<SharedScheduler> {
+    let tok = crate::serve::loop_guard::tests::build_test_tokenizer(&["</s>"], &["a"]).unwrap();
+    let render = Arc::new(ChatRenderConfig::build(&tok, false, false, None, None).unwrap());
+    SharedScheduler::new(
+        "test".into(),
+        512,
+        4,
+        64,
+        false,
+        None,
+        false,
+        ExecMode::Fast,
+        render,
+    )
+}
+
+fn make_slot(id: usize, cache: SlotKv, lora: SlotLora) -> EngineSlot {
+    EngineSlot {
+        id,
+        cache,
+        mtp_state: None,
+        mtp_last_hc: None,
+        draft: None,
+        cached_tokens: Vec::new(),
+        system_anchor: None,
+        shared_anchor: None,
+        body_anchor: None,
+        prompt_anchor: None,
+        last_used: 0,
+        active: None,
+        shifted_keep: None,
+        lora,
+        ns: Default::default(),
+        cache_gen: 0,
+        rewind_ring: SlotRewindRing::new(id, RewindRingConfig::default()),
+    }
+}
+
+fn make_lora_adapter(model: &LlamaModel) -> Arc<LoraAdapter> {
+    let mut layer: [Option<LoraLayer>; Module::COUNT] = Default::default();
+    layer[Module::Q.index()] = Some(LoraLayer::new(
+        Array::from_slice(&[0.5f32; 64], &[1, 64], Device::Gpu).unwrap(),
+        Array::from_slice(&[0.25f32; 64], &[64, 1], Device::Gpu).unwrap(),
+        1.0,
+    ));
+    Arc::new(LoraAdapter::from_lowrank_layers(model, vec![layer]))
+}
+
+#[test]
+fn contiguous_live_h5_growth_h8_seal_kv_epoch_and_b1_loop_guard_align() {
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let model = tiny_fast_model();
+    let sched = make_sched();
+    let mut exec = DecodeGraphExecutor::new(1);
+
+    // 1. Fresh empty cache (capacity == 0) triggers H5 growth and blocks B=1 LoopGuard capture.
+    let mut c0 = model.new_cache();
+    let slot_empty = make_slot(0, c0.into(), SlotLora::default());
+    assert!(
+        !contiguous_loop_guard_capture_eligible_with(&model, &slot_empty, false, 4, false, false, true),
+        "empty cache needing allocation must not select capture LoopGuard policy"
+    );
+    let out = plan_contiguous_graph_step(
+        &model, &sched, &mut exec, &[slot_empty], &[0], &[&[1u32]], false, false, None, false,
+    )
+    .unwrap();
+    assert!(matches!(
+        out,
+        LiveGraphPlanOutcome::Eager(CaptureDecision::Uncaptured {
+            reason: GraphBoundaryReason::H5KvGrowth,
+            bump_kv_epoch: true,
+        })
+    ));
+
+    // 2. Primed cache at len=4, cap=256 is steady and capture-eligible (`StaticEncoderReady`),
+    //    and B=1 LoopGuard agrees (`true` for <=8 close, `false` for >8 close).
+    c0 = model.new_cache();
+    let p = model.forward(&[1, 2, 3, 4], &mut c0, false).unwrap();
+    let mut roots = c0.arrays();
+    roots.push(&p);
+    crate::eval(&roots).unwrap();
+    let cap = c0.capacity();
+    assert!(cap >= 256);
+
+    let slot_steady = make_slot(0, c0.into(), SlotLora::default());
+    assert!(contiguous_loop_guard_capture_eligible_with(&model, &slot_steady, false, 4, false, false, true));
+    assert!(!contiguous_loop_guard_capture_eligible_with(&model, &slot_steady, false, 9, false, false, true));
+    let epoch_before = exec.kv_epoch();
+    let res = plan_contiguous_graph_step(
+        &model, &sched, &mut exec, &[slot_steady], &[0], &[&[5u32]], false, false, None, false,
+    )
+    .unwrap();
+    assert!(matches!(
+        res,
+        LiveGraphPlanOutcome::StaticEncoderReady { key, .. } if key.bucket == 1 && key.kv_mode == KvMode::Contiguous
+    ));
+
+    // 3. Changing KV storage backing (fresh primed cache at different Storage address) sets
+    //    `kv_address_changed == true` and bumps `kv_epoch` automatically!
+    let mut c_new = model.new_cache();
+    let p2 = model.forward(&[1, 2, 3, 4], &mut c_new, false).unwrap();
+    let mut roots2 = c_new.arrays();
+    roots2.push(&p2);
+    crate::eval(&roots2).unwrap();
+    let slot_moved = make_slot(0, c_new.into(), SlotLora::default());
+    let _ = plan_contiguous_graph_step(
+        &model, &sched, &mut exec, &[slot_moved], &[0], &[&[5u32]], false, false, None, false,
+    )
+    .unwrap();
+    assert!(exec.kv_epoch() > epoch_before, "KV storage address change must bump kv_epoch");
+
+    // 4. Cache right at capacity (`len == cap`) triggers live H5 growth on next 1-token decode!
+    let mut c_full = model.new_cache();
+    let fill: Vec<u32> = (0..cap).map(|i| ((i % 30) + 1) as u32).collect();
+    let pf = model.forward(&fill, &mut c_full, false).unwrap();
+    let mut rf = c_full.arrays();
+    rf.push(&pf);
+    crate::eval(&rf).unwrap();
+    assert_eq!(c_full.len(), c_full.capacity());
+    let slot_full = make_slot(0, c_full.into(), SlotLora::default());
+    assert!(contiguous_kv_needs_growth(slot_full.cache.as_contiguous().unwrap(), 1));
+    assert!(!contiguous_loop_guard_capture_eligible_with(&model, &slot_full, false, 4, false, false, true));
+
+    // 5. Sealed/dyadic cache at offset = SINK_ROWS + 63 triggers live H8 dyadic seal!
+    let sealed_cfg = KvCacheConfig {
+        quant: Some(KvQuant::TqK4V2),
+        dyadic_sparse: Some(DyadicSparseConfig::new(4)),
+        ..Default::default()
+    };
+    let mut c_seal = model.new_cache_with(sealed_cfg).unwrap();
+    let pre_seal: Vec<u32> = (0..(SINK_ROWS + SEAL_ROWS - 1)).map(|i| ((i % 30) + 1) as u32).collect();
+    let ps = model.forward(&pre_seal, &mut c_seal, false).unwrap();
+    let mut rs = c_seal.arrays();
+    rs.push(&ps);
+    crate::eval(&rs).unwrap();
+    assert!(contiguous_kv_needs_dyadic_seal(&c_seal, 1));
+    let slot_seal = make_slot(0, c_seal.into(), SlotLora::default());
+    assert!(!contiguous_loop_guard_capture_eligible_with(&model, &slot_seal, false, 4, false, false, true));
+    let seal_out = plan_contiguous_graph_step(
+        &model, &sched, &mut exec, &[slot_seal], &[0], &[&[9u32]], false, false, None, false,
+    )
+    .unwrap();
+    assert!(matches!(
+        seal_out,
+        LiveGraphPlanOutcome::Eager(CaptureDecision::Uncaptured {
+            reason: GraphBoundaryReason::H8DyadicSeal,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn paged_live_h5_tail_block_h10_cow_sync_bank_gen_and_adapter_bypasses() {
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let model = tiny_fast_model();
+    let sched = make_sched();
+    let mut exec = DecodeGraphExecutor::new(2);
+
+    let mut pool = PagedKvPool::for_model(&model, 16, 4, &KvCacheConfig::default()).unwrap();
+    let mut seq0 = pool.new_seq();
+    let mut seq1 = pool.new_seq();
+    // Prime 3 tokens in block_size=4 -> 1 block, len=3 (1 free slot left in block -> steady!).
+    let _ = model
+        .forward_batch_tokens_paged(&mut pool, &mut [&mut seq0, &mut seq1], &[&[1, 2, 3], &[1, 2, 3]], &[false, false])
+        .unwrap();
+    assert!(!paged_kv_needs_growth(&pool, &seq0, 1));
+    assert!(!paged_kv_needs_cow_prologue(&pool, &seq0, 1));
+
+    // CoW detection: fork seq0 -> last block refcount becomes 2 -> live H10 CoW prologue!
+    let seq_cow = seq0.fork().unwrap();
+    assert!(paged_kv_needs_cow_prologue(&pool, &seq_cow, 1));
+    let cow_slot = make_slot(0, SlotKv::Paged(seq_cow), SlotLora::default());
+    assert!(!paged_loop_guard_capture_eligible_with(&model, &pool, &cow_slot, false, 4, false, true));
+    let cow_out = plan_paged_graph_step(
+        &model, &sched, &mut exec, &pool, &[cow_slot], &[0], &[&[4u32]], false, false, 0, None, false,
+    )
+    .unwrap();
+    assert!(matches!(
+        cow_out,
+        LiveGraphPlanOutcome::Eager(CaptureDecision::Uncaptured {
+            reason: GraphBoundaryReason::H10CowPrologue,
+            ..
+        })
+    ));
+
+    // Tail-block boundary (`seq.len() % block_size == 0`) triggers live H5 growth!
+    let _ = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq0], &[&[4]], &[false]).unwrap();
+    assert_eq!(seq0.len(), 4);
+    assert!(paged_kv_needs_growth(&pool, &seq0, 1));
+    let grow_slot = make_slot(0, SlotKv::Paged(seq0), SlotLora::default());
+    assert!(!paged_loop_guard_capture_eligible_with(&model, &pool, &grow_slot, false, 4, false, true));
+    let grow_out = plan_paged_graph_step(
+        &model, &sched, &mut exec, &pool, &[grow_slot], &[0], &[&[5u32]], false, false, 0, None, false,
+    )
+    .unwrap();
+    assert!(matches!(
+        grow_out,
+        LiveGraphPlanOutcome::Eager(CaptureDecision::Uncaptured {
+            reason: GraphBoundaryReason::H5KvGrowth,
+            bump_kv_epoch: true,
+        })
+    ));
+
+    // Legacy non-bank adapter bypasses capture (prevents adapter collision under one CaptureKey)
+    // AND disables B=1 LoopGuard capture policy.
+    let ad = make_lora_adapter(&model);
+    let legacy_lora = SlotLora { adapter: Some(Arc::clone(&ad)), ..Default::default() };
+    let legacy_slot = make_slot(0, SlotKv::Paged(seq1), legacy_lora);
+    assert!(!paged_loop_guard_capture_eligible_with(&model, &pool, &legacy_slot, false, 4, false, true));
+    let legacy_out = plan_paged_graph_step(
+        &model, &sched, &mut exec, &pool, &[legacy_slot], &[0], &[&[5u32]], false, false, 0, None, false,
+    )
+    .unwrap();
+    assert!(matches!(
+        legacy_out,
+        LiveGraphPlanOutcome::Eager(CaptureDecision::Uncaptured {
+            reason: GraphBoundaryReason::H11RaggedOrUnsupported,
+            ..
+        })
+    ));
+
+    // `sync_bank_gen` tracks `LoraBank::bank_generation()` and non-power-of-two packed LoRA
+    // (`B=3, bucket=4`) cleanly bypasses capture instead of failing row-count validation!
+    assert_eq!(exec.bank_gen(), 0);
+    sched.lora.install(vec![LoadedLora::new("a".into(), ad)], vec![1.0]).unwrap();
+    let mut s_a = pool.new_seq();
+    let mut s_b = pool.new_seq();
+    let mut s_c = pool.new_seq();
+    let _ = model
+        .forward_batch_tokens_paged(
+            &mut pool,
+            &mut [&mut s_a, &mut s_b, &mut s_c],
+            &[&[1, 2], &[1, 2], &[1, 2]],
+            &[false, false, false],
+        )
+        .unwrap();
+    let three_slots = [
+        make_slot(0, SlotKv::Paged(s_a), SlotLora::default()),
+        make_slot(1, SlotKv::Paged(s_b), SlotLora::default()),
+        make_slot(2, SlotKv::Paged(s_c), SlotLora::default()),
+    ];
+    let non_pow2 = plan_paged_graph_step(
+        &model,
+        &sched,
+        &mut exec,
+        &pool,
+        &three_slots,
+        &[0, 1, 2],
+        &[&[3u32], &[3u32], &[3u32]],
+        true,
+        false,
+        8,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(exec.bank_gen() >= 1, "sync_bank_gen must observe updated LoraBank generation");
+    assert!(matches!(
+        non_pow2,
+        LiveGraphPlanOutcome::Eager(CaptureDecision::Uncaptured {
+            reason: GraphBoundaryReason::H11RaggedOrUnsupported,
+            ..
+        })
+    ));
+
+    // Power-of-two (`B=2, bucket=2`) with `dyadic_top_k=8` succeeds with populated CaptureKey!
+    let pow2 = plan_paged_graph_step(
+        &model,
+        &sched,
+        &mut exec,
+        &pool,
+        &three_slots,
+        &[0, 1],
+        &[&[3u32], &[3u32]],
+        false,
+        false,
+        8,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        pow2,
+        LiveGraphPlanOutcome::StaticEncoderReady { key, arena_cfg }
+            if key.bucket == 2
+                && key.dyadic_cap == 8
+                && key.paged_cap == pool.num_blocks()
+                && arena_cfg.bucket == 2
+                && arena_cfg.total_kv_blocks == pool.num_blocks()
+    ));
+}

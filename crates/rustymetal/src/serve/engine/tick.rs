@@ -472,6 +472,7 @@ fn step_fallback_slot(ctx: &EngineCtx<'_>, st: &mut EngineState, slot_idx: usize
         &mut st.slots,
         slot_idx,
         &mut act,
+        &mut st.graph_exec,
     );
     let evaluated = act
         .prefill_pos

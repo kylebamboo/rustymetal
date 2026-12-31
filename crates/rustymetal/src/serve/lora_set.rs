@@ -191,6 +191,7 @@ pub(crate) struct LoraBank {
     selections: Mutex<Vec<HeadSelection>>,
     packed: OnceLock<Arc<LoraMoeBank>>,
     resolved: Mutex<Vec<(AdapterSetKey, Arc<LoraAdapter>)>>,
+    generation: std::sync::atomic::AtomicU64,
 }
 
 type HttpErr = (u16, &'static str, String);
@@ -226,6 +227,7 @@ impl LoraBank {
         let mut global = self.selections.lock().map_err(|_| Error::Internal("LoRA scales poisoned".into()))?;
         self.entries.set(entries).map_err(|_| Error::Internal("LoRA bank installed twice".into()))?;
         *global = selected;
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 
@@ -236,7 +238,14 @@ impl LoraBank {
         }
         self.lowrank_overlay
             .set((key, overlay))
-            .map_err(|_| Error::Internal("lowrank-edit overlay installed twice".into()))
+            .map_err(|_| Error::Internal("lowrank-edit overlay installed twice".into()))?;
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Monotonic generation bumped whenever bank entries or packed bank storage initialize/change.
+    pub(in crate::serve) fn bank_generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// A sidecar may coexist with both a read-only patch and additive request adapters.

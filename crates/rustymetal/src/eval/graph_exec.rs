@@ -45,12 +45,77 @@ pub struct CapturedDecodePlan {
     pub captured_dispatches: usize,
 }
 
+/// Pre-warm all pipelines needed by `pending_plan` strictly outside `CaptureGuard` /
+/// `CAPTURE_NO_ALLOC` so Phase B hits `ctx.pipelines` with zero compilation or map allocation.
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+fn prewarm_node_pipelines(
+    ctx: &kernels::Context,
+    prim: crate::array::Prim,
+    node: &Array,
+    inputs: &[Array],
+) -> Result<()> {
+    use crate::array::{Prim, ReduceOp};
+    match prim {
+        Prim::LoraMoeBankAdd => {
+            let (s_name, e_name) = match inputs[2].dtype() {
+                crate::Dtype::F32 => ("t1_lora_moe_shrink_f32", "t1_lora_moe_expand_add_f32"),
+                crate::Dtype::F16 => ("t1_lora_moe_shrink_f16", "t1_lora_moe_expand_add_f16"),
+                crate::Dtype::BF16 => ("t1_lora_moe_shrink_bf16", "t1_lora_moe_expand_add_bf16"),
+                other => {
+                    return Err(Error::Internal(format!(
+                        "LoRA bank: unsupported weight dtype {other:?}"
+                    )));
+                }
+            };
+            let _ = ctx.pipeline(s_name)?;
+            let _ = ctx.pipeline(e_name)?;
+        }
+        Prim::Binary(op) => {
+            let _ = ctx.pipeline(&super::params::binary_kernel(op, node.dtype()))?;
+        }
+        Prim::Unary(_) | Prim::Copy | Prim::Cast => {
+            let _ = ctx.pipeline(&super::params::unary_kernel(prim, inputs[0].dtype(), node.dtype())?)?;
+        }
+        Prim::Compare(op) => {
+            let name = format!("{op:?}").to_lowercase();
+            let _ = ctx.pipeline(&format!("{name}_strided_{}", inputs[0].dtype().name()))?;
+        }
+        Prim::Where => {
+            let _ = ctx.pipeline(&format!("where_strided_b{}", node.dtype().size() * 8))?;
+        }
+        Prim::TakeAlongLast => {
+            let _ = ctx.pipeline(&format!("take_along_last_b{}", node.dtype().size() * 8))?;
+        }
+        Prim::ScatterAlongLast { .. } => {
+            let _ = ctx.pipeline(&format!("scatter_along_last_b{}", node.dtype().size() * 8))?;
+        }
+        Prim::Concat { .. } | Prim::WriteSlice { .. } => {
+            let bits = node.dtype().size() * 8;
+            let _ = ctx.pipeline(&format!("copy_into_b{bits}"))?;
+        }
+        Prim::Reduce(_) | Prim::Softmax | Prim::RmsNorm { .. } | Prim::LayerNorm { .. } => {
+            let kernel = match prim {
+                Prim::Reduce(ReduceOp::Sum) => "sum_rows",
+                Prim::Reduce(ReduceOp::Mean) => "mean_rows",
+                Prim::Reduce(ReduceOp::Max) => "max_rows",
+                Prim::Reduce(ReduceOp::Argmax) => "argmax_rows",
+                Prim::Softmax => "softmax_rows",
+                Prim::RmsNorm { .. } => "rms_norm_rows",
+                _ => "layer_norm_rows",
+            };
+            let _ = ctx.pipeline(&format!("{kernel}_{}", inputs[0].dtype().name()))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Two-phase zero-allocation CUDA stream capture over an evaluated `Array` root slice.
 ///
 /// - Pre-allocates every pending node's output storage (marking each `non_recyclable`) and resolves
-///   pipelines strictly OUTSIDE `CaptureGuard` / `CAPTURE_NO_ALLOC`.
+///   all pipelines strictly OUTSIDE `CaptureGuard` / `CAPTURE_NO_ALLOC`.
 /// - Enrolls every arena backing and every indirect KV backing into `GraphRetained` via
-///   `arena.declare_retained_resources(&raw_enc)`.
+///   `open.pin_capture_resource(...)`.
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub fn eval_capture_graph(roots: &[&Array], arena: &DecodeArena) -> Result<CapturedDecodePlan> {
     use crate::array::{Prim, State};
@@ -68,7 +133,7 @@ pub fn eval_capture_graph(roots: &[&Array], arena: &DecodeArena) -> Result<Captu
     }
 
     // Phase A (outside CaptureGuard & CAPTURE_NO_ALLOC): pre-allocate non-recyclable node outputs
-    // and pre-warm any LoRA MoE pipelines so zero allocations happen under capture.
+    // and pre-warm ALL required pipelines so zero allocations happen under capture.
     let mut resolved: super::Resolved = HashMap::default();
     let mut pending_plan: Vec<(Array, Prim, Vec<Array>, Vec<Arc<Storage>>, Arc<Storage>)> =
         Vec::with_capacity(order.len());
@@ -96,20 +161,7 @@ pub fn eval_capture_graph(roots: &[&Array], arena: &DecodeArena) -> Result<Captu
         for s in &ins {
             s.mark_non_recyclable();
         }
-        if matches!(prim, Prim::LoraMoeBankAdd) {
-            let (s_name, e_name) = match inputs[2].dtype() {
-                crate::Dtype::F32 => ("t1_lora_moe_shrink_f32", "t1_lora_moe_expand_add_f32"),
-                crate::Dtype::F16 => ("t1_lora_moe_shrink_f16", "t1_lora_moe_expand_add_f16"),
-                crate::Dtype::BF16 => ("t1_lora_moe_shrink_bf16", "t1_lora_moe_expand_add_bf16"),
-                other => {
-                    return Err(Error::Internal(format!(
-                        "LoRA bank: unsupported weight dtype {other:?}"
-                    )));
-                }
-            };
-            let _ = ctx.pipeline(s_name)?;
-            let _ = ctx.pipeline(e_name)?;
-        }
+        prewarm_node_pipelines(ctx, prim, node, &inputs)?;
         let out_bytes = node.size().checked_mul(node.dtype().size()).ok_or(Error::Allocation {
             bytes: usize::MAX,
         })?;
@@ -138,7 +190,7 @@ pub fn eval_capture_graph(roots: &[&Array], arena: &DecodeArena) -> Result<Captu
     let mut captured_dispatches = 0usize;
     let mut actual_dispatches = 0usize;
     for (node, prim, inputs, ins, out) in &pending_plan {
-        let enc = open.node_encoder()?;
+        let enc = open.node_encoder_for_capture()?;
         let claimed = super::gpu::encode_gpu(
             (ctx, &enc),
             *prim,
@@ -155,7 +207,7 @@ pub fn eval_capture_graph(roots: &[&Array], arena: &DecodeArena) -> Result<Captu
         captured_dispatches += claimed;
         actual_dispatches += enc.dispatch_count();
     }
-    open.finish_capture();
+    open.finish_capture()?;
     if actual_dispatches == 0 || actual_dispatches != captured_dispatches {
         drop(guard);
         return Err(Error::Internal(format!(
@@ -185,6 +237,7 @@ pub struct DecodeGraphExecutor {
     cache: DecodeGraphCache<CapturedDecodePlan>,
     kv_epoch: u64,
     bank_gen: u64,
+    last_kv_fingerprint: Option<u64>,
     forced_capture: bool,
     total_launches: u64,
 }
@@ -199,6 +252,7 @@ impl DecodeGraphExecutor {
             cache: DecodeGraphCache::new(),
             kv_epoch: 0,
             bank_gen: 0,
+            last_kv_fingerprint: None,
             forced_capture: false,
             total_launches: 0,
         }
@@ -208,6 +262,10 @@ impl DecodeGraphExecutor {
     /// kernels are unavailable on a capture-eligible tick (used by forced-capture callers/tests).
     pub fn new_forced(model_id: u64) -> Self {
         Self { forced_capture: true, ..Self::new(model_id) }
+    }
+
+    pub fn is_forced_capture(&self) -> bool {
+        self.forced_capture
     }
 
     pub fn model_id(&self) -> u64 {
@@ -240,11 +298,39 @@ impl DecodeGraphExecutor {
         cuda_graph_decode_enabled()
     }
 
+    /// Compute a stable FNV-1a address fingerprint over live KV target storages.
+    pub fn kv_storages_fingerprint(targets: &[Arc<Storage>]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for s in targets {
+            let addr = s.checked_gpu_address().unwrap_or(0);
+            let id = if addr != 0 { addr } else { Arc::as_ptr(s) as u64 };
+            h ^= id;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            h ^= s.byte_len() as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Observe live KV storage fingerprint and return `true` iff addresses changed since the last
+    /// observed tick (first observation records the baseline and returns `false`).
+    pub fn observe_kv_fingerprint(&mut self, live_fp: u64) -> bool {
+        let changed = self.last_kv_fingerprint.is_some_and(|prev| prev != live_fp);
+        self.last_kv_fingerprint = Some(live_fp);
+        changed
+    }
+
     /// Classify one decode tick, applying `H5`–`H11` / `LoopGuard` / dynamic NTK boundaries,
     /// bumping `kv_epoch` and draining stale executables on address-changing boundaries, and
     /// enforcing real Fast/SCB CUDA kernel availability before permitting capture.
     pub fn plan_tick(&mut self, input: &DecodeEligibilityInput) -> Result<CaptureDecision> {
         let decision = classify_decode_step(input)?;
+        let should_bump = input.kv_address_changed
+            || matches!(decision, CaptureDecision::Uncaptured { bump_kv_epoch: true, .. });
+        if should_bump {
+            self.kv_epoch = self.kv_epoch.wrapping_add(1);
+            let _ = self.cache.retire_stale_kv_epoch(self.model_id, self.kv_epoch, drop);
+        }
         match decision {
             CaptureDecision::Captured { .. } => {
                 if !self.is_live_capture_available() {
@@ -259,12 +345,8 @@ impl DecodeGraphExecutor {
                 }
                 Ok(decision)
             }
-            CaptureDecision::Uncaptured { bump_kv_epoch, .. } => {
+            CaptureDecision::Uncaptured { .. } => {
                 self.cache.record_boundary();
-                if bump_kv_epoch {
-                    self.kv_epoch = self.kv_epoch.wrapping_add(1);
-                    let _ = self.cache.retire_stale_kv_epoch(self.model_id, self.kv_epoch, drop);
-                }
                 Ok(decision)
             }
         }
@@ -315,23 +397,28 @@ impl DecodeGraphExecutor {
         arrays.iter().filter_map(|a| a.storage()).collect()
     }
 
-    /// Execute one captured `[bucket, 1]` decode step on CUDA:
+    /// Launch one captured `[bucket, 1]` decode step asynchronously on CUDA (returning without
+    /// calling `ctx.queue.synchronize()` so pending early-`Drop` can be exercised directly):
     /// 1. Requires landed Fast/SCB CUDA kernels.
     /// 2. Ensures arena & enrolls indirect KV targets (draining old execs if addresses changed).
-    /// 3. Stages `scb` into pinned `h_scb[0..2]` -> `cuMemcpyHtoDAsync_v2(d_scb)` -> `copy_done[i]`.
+    /// 3. Stages `d_scb` (`stage_step_control_on_queue`) AND dynamic tables (`stage_tables`) on
+    ///    BOTH cache hit and cache miss.
     /// 4. On cache hit: launches cached `CudaGraphExec` inside `enter_capture_no_alloc()` (0 allocs).
     /// 5. On cache miss: builds roots under `ArenaLoraScratchGuard`, captures via
-    ///    `eval_capture_graph`, inserts into `DecodeGraphCache`, and launches.
+    ///    `eval_capture_graph`, launches, and inserts into `DecodeGraphCache`.
+    /// 6. Invokes `on_step_commit` **exactly once** after launch succeeds (never on error).
     #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
     #[allow(clippy::too_many_arguments)]
-    pub fn execute_captured_roots(
+    pub fn execute_captured_roots_async(
         &mut self,
         key: CaptureKey,
         scb: &StepControlBlock,
         scratch_sink_block: u32,
         arena_cfg: DecodeArenaConfig,
         kv_targets: Vec<Arc<Storage>>,
+        mut stage_tables: impl FnMut(&mut DecodeArena) -> Result<()>,
         build_roots: impl FnOnce(&DecodeArena) -> Result<Vec<Array>>,
+        on_step_commit: impl FnOnce() -> Result<()>,
     ) -> Result<Vec<Arc<Storage>>> {
         require_cuda_fast_graph_kernels()?;
         let _ = self.ensure_arena(arena_cfg, Device::Gpu)?;
@@ -343,14 +430,16 @@ impl DecodeGraphExecutor {
                 .as_mut()
                 .ok_or_else(|| Error::Internal("decode arena missing".into()))?;
             let _ = arena.stage_step_control_on_queue(scb, scratch_sink_block, &ctx.queue)?;
+            stage_tables(arena)?;
         }
         if let Some(plan) = self.cache.get_or_retire_stale(key, fp, drop) {
             let _no_alloc = kernels::metal::enter_capture_no_alloc();
             plan.exec.launch(&ctx.queue)?;
             drop(_no_alloc);
-            ctx.queue.synchronize()?;
             self.total_launches += 1;
-            return Ok(plan.output_storages.clone());
+            let outputs = plan.output_storages.clone();
+            on_step_commit()?;
+            return Ok(outputs);
         }
         let arena = self.arenas[idx]
             .as_ref()
@@ -363,13 +452,58 @@ impl DecodeGraphExecutor {
         let plan = eval_capture_graph(&root_refs, arena)?;
         let outputs = plan.output_storages.clone();
         plan.exec.launch(&ctx.queue)?;
-        ctx.queue.synchronize()?;
         self.total_launches += 1;
         self.cache.insert(key, fp, plan, drop);
+        on_step_commit()?;
         Ok(outputs)
     }
 
-    /// Non-CUDA stub failing closed with explicit `Error::Unsupported`.
+    /// Synchronous wrapper around [`Self::execute_captured_roots_async`] waiting on `ctx.queue`.
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_captured_roots(
+        &mut self,
+        key: CaptureKey,
+        scb: &StepControlBlock,
+        scratch_sink_block: u32,
+        arena_cfg: DecodeArenaConfig,
+        kv_targets: Vec<Arc<Storage>>,
+        stage_tables: impl FnMut(&mut DecodeArena) -> Result<()>,
+        build_roots: impl FnOnce(&DecodeArena) -> Result<Vec<Array>>,
+        on_step_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<Arc<Storage>>> {
+        let outputs = self.execute_captured_roots_async(
+            key,
+            scb,
+            scratch_sink_block,
+            arena_cfg,
+            kv_targets,
+            stage_tables,
+            build_roots,
+            on_step_commit,
+        )?;
+        crate::context()?.queue.synchronize()?;
+        Ok(outputs)
+    }
+
+    /// Non-CUDA async stub failing closed with explicit `Error::Unsupported`.
+    #[cfg(not(all(not(target_os = "macos"), feature = "cuda")))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_captured_roots_async(
+        &mut self,
+        _key: CaptureKey,
+        _scb: &StepControlBlock,
+        _scratch_sink_block: u32,
+        _arena_cfg: DecodeArenaConfig,
+        _kv_targets: Vec<Arc<Storage>>,
+        _stage_tables: impl FnMut(&mut DecodeArena) -> Result<()>,
+        _build_roots: impl FnOnce(&DecodeArena) -> Result<Vec<Array>>,
+        _on_step_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<Arc<Storage>>> {
+        require_cuda_fast_graph_kernels().map(|()| Vec::new())
+    }
+
+    /// Non-CUDA sync stub failing closed with explicit `Error::Unsupported`.
     #[cfg(not(all(not(target_os = "macos"), feature = "cuda")))]
     #[allow(clippy::too_many_arguments)]
     pub fn execute_captured_roots(
@@ -379,9 +513,10 @@ impl DecodeGraphExecutor {
         _scratch_sink_block: u32,
         _arena_cfg: DecodeArenaConfig,
         _kv_targets: Vec<Arc<Storage>>,
+        _stage_tables: impl FnMut(&mut DecodeArena) -> Result<()>,
         _build_roots: impl FnOnce(&DecodeArena) -> Result<Vec<Array>>,
+        _on_step_commit: impl FnOnce() -> Result<()>,
     ) -> Result<Vec<Arc<Storage>>> {
-        require_cuda_fast_graph_kernels()?;
-        unreachable!()
+        require_cuda_fast_graph_kernels().map(|()| Vec::new())
     }
 }

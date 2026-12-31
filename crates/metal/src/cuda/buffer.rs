@@ -104,9 +104,12 @@ impl core::fmt::Debug for Buffer {
     }
 }
 
-// SAFETY: Mirrors `metal::Buffer`: immutable device address, mutations take `&mut self`.
+// SAFETY: Mirrors `metal::Buffer`: immutable device address; CPU writes take `&mut self`, and
+// interior `copy_from_pinned_async_shared(&self)` is restricted to `BufferBacking::Device`
+// (device-only `CUdeviceptr`, never exposed as a Rust slice) serialized on `CommandQueue`.
 unsafe impl Send for Buffer {}
-// SAFETY: Same as `Send`; `&Buffer` only reads via bounds-checked copies.
+// SAFETY: Same as `Send`; `&Buffer` never exposes a Rust slice over device memory and only permits
+// bounds-checked reads or `BufferBacking::Device`-only queued async H2D staging.
 unsafe impl Sync for Buffer {}
 
 impl Buffer {
@@ -306,15 +309,31 @@ impl Buffer {
         bytes: usize,
         queue: &CommandQueue,
     ) -> Result<()> {
-        self.copy_from_pinned_async_shared(dst_byte_offset, src, src_byte_offset, bytes, queue)
+        self.copy_from_pinned_async_inner(dst_byte_offset, src, src_byte_offset, bytes, queue)
     }
 
     /// Interior-safe asynchronous H2D DMA copy from `src` (`PinnedHostBuf`) into a persistent
     /// fixed-address device buffer (such as `DecodeArena::d_scb`) serialized on `queue`.
     ///
-    /// Safe through `&self` because CUDA `Buffer` holds a `CUdeviceptr` (never a Rust slice) and
-    /// callers serialize H2D staging and graph launches on the same owning `CommandQueue`.
+    /// Strictly restricted to `BufferBacking::Device` (`CUdeviceptr` never exposed as a Rust
+    /// slice); registered host-backed buffers require `&mut self` via [`Self::copy_from_pinned_async`].
     pub fn copy_from_pinned_async_shared(
+        &self,
+        dst_byte_offset: usize,
+        src: &PinnedHostBuf,
+        src_byte_offset: usize,
+        bytes: usize,
+        queue: &CommandQueue,
+    ) -> Result<()> {
+        if !matches!(self.backing.as_ref(), BufferBacking::Device { .. }) {
+            return Err(Error::Unsupported(
+                "cuda_graph: shared async H2D staging requires a device-backed buffer".into(),
+            ));
+        }
+        self.copy_from_pinned_async_inner(dst_byte_offset, src, src_byte_offset, bytes, queue)
+    }
+
+    fn copy_from_pinned_async_inner(
         &self,
         dst_byte_offset: usize,
         src: &PinnedHostBuf,

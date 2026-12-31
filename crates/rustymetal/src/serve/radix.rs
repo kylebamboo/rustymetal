@@ -456,6 +456,7 @@ pub(super) fn step_slot(
     slots: &mut [EngineSlot],
     slot_idx: usize,
     act: &mut ActiveJob,
+    graph_exec: &mut crate::eval::cuda_graph::DecodeGraphExecutor,
 ) -> Result<bool> {
     let _subspace = act.job.cache.subspace.override_readout()?;
     let allow_mtp = allow_spec_lookup && act.job.allow_native_mtp();
@@ -588,14 +589,12 @@ pub(super) fn step_slot(
     } else {
         rem_budget
     };
-    let capture_active = super::graph_decode::loop_guard_capture_eligible(
+    let capture_active = super::graph_decode::contiguous_loop_guard_capture_eligible(
         model,
-        1,
-        false,
+        slot,
+        act,
         allow_mtp || allow_spec_lookup,
-        !slot.lora.is_additive_or_none() || slot.lora.key.lowrank().is_some(),
-        act.is_eager_close_latched(),
-        act.pending_forced_close_len(),
+        false,
     );
     let forced_run = act.forced_run_with_capture(vocab_trie, max_run, capture_active)?;
     if !forced_run.is_empty() {
@@ -673,7 +672,23 @@ pub(super) fn step_slot(
         }
     }
 
-    let next = super::loop_depth::forward(model, slot.cache.require_contiguous_mut()?, &[sampled], act.job.cache.loop_depth)?;
+    let single_tok = [sampled];
+    let next = if let Some(captured) = super::graph_decode::try_contiguous_graph_decode(
+        model,
+        sched,
+        graph_exec,
+        slots,
+        &[slot_idx],
+        &[single_tok.as_slice()],
+        false,
+        false,
+        Some(act),
+    )? {
+        captured
+    } else {
+        super::loop_depth::forward(model, slots[slot_idx].cache.require_contiguous_mut()?, &single_tok, act.job.cache.loop_depth)?
+    };
+    let slot = &mut slots[slot_idx];
     let single_lhc = if sidecar {
         super::spec_sidecar::last_hidden(slot.cache.require_contiguous_mut()?.take_mtp_hidden(), model.config.hidden_size, None)?
     } else {

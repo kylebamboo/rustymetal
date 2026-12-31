@@ -203,7 +203,8 @@ struct ActiveLoraBank {
 }
 
 /// Restores the nested bank scope on the thread that built the decode graph.
-pub(crate) struct LoraBankGuard<'model> {
+#[doc(hidden)]
+pub struct LoraBankGuard<'model> {
     previous: Option<ActiveLoraBank>,
     _model: PhantomData<&'model LlamaModel>,
 }
@@ -214,7 +215,8 @@ impl Drop for LoraBankGuard<'_> {
     }
 }
 
-pub(crate) fn override_lora_bank(model: &LlamaModel, step: super::LoraBankStep) -> LoraBankGuard<'_> {
+#[doc(hidden)]
+pub fn override_lora_bank(model: &LlamaModel, step: super::LoraBankStep) -> LoraBankGuard<'_> {
     let current = ActiveLoraBank { model, step: Rc::new(step) };
     let previous = ACTIVE_BANK.with(|active| active.replace(Some(current)));
     LoraBankGuard { previous, _model: PhantomData }

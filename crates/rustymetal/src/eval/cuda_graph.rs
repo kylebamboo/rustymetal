@@ -14,11 +14,22 @@ pub const DECODE_GRAPH_CACHE_CAP: usize = 8;
 /// step. Shared single source of truth between graph classification and `serve::loop_guard`.
 pub const MAX_CAPTURE_FORCED_CLOSE_LEN: usize = 8;
 
-/// Required CUDA Fast/SCB kernel entry points for production `[B, 1]` CUDA graph capture.
-pub const REQUIRED_CUDA_GRAPH_PIPELINES: [&str; 2] = [
+/// Full SCB-indexed Fast T1 CUDA decode kernel set required before live `[B, 1]` CUDA graph
+/// capture can activate (`cuda-s5a-t1-fast-kernels` dependency gate).
+pub const REQUIRED_CUDA_GRAPH_PIPELINES: [&str; 7] = [
+    "t1_scb_embed_f32",
+    "t1_scb_rope_f32",
+    "t1_scb_kv_append_f32",
+    "t1_scb_flash_decode_f32",
+    "t1_scb_paged_attend_f32",
     "t1_lora_moe_shrink_f32",
     "t1_lora_moe_expand_add_f32",
 ];
+
+/// Pinned fail-closed diagnostic when forced capture reaches the static SCB decode seam before
+/// `cuda-s5a` lands its SCB-indexed T1 decode kernels.
+pub const ERR_STATIC_SCB_DECODE_ENCODER_UNAVAILABLE: &str =
+    "cuda_graph: static SCB decode encoder requires landed CUDA T1 SCB kernels (cuda-s5a)";
 
 pub use super::graph_exec::{CapturedDecodePlan, DecodeGraphExecutor};
 

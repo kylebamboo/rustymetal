@@ -378,6 +378,14 @@ impl PagedKvPool {
     pub fn sealed_page_v_width_2b(&self, layer: usize, page_id: u32) -> bool { self.sealed.as_ref().is_some_and(|s| s.page_v_width_2b(layer, page_id)) }
     pub fn sealed_page_flags(&self) -> Option<(bool, bool)> { self.sealed.as_ref().map(|s| { let d = s.desc(); (d.is_keqv_shared, d.v_width_2b) }) }
 
+    /// Collect all live backing storages owned by this pool (Single, split TQ4, or Sealed).
+    pub(crate) fn storage_handles(&self) -> Vec<Arc<crate::alloc::Storage>> {
+        let mut arrays: Vec<&Array> = Vec::new();
+        if let Some(sealed) = &self.sealed { arrays.extend(sealed.arrays()); }
+        else { for (k, v) in self.k_pool.iter().zip(&self.v_pool) { k.push_arrays(&mut arrays); v.push_arrays(&mut arrays); } }
+        arrays.into_iter().filter_map(Array::storage).collect()
+    }
+
     pub fn used_blocks(&self) -> usize {
         lock_alloc(&self.alloc).used_blocks()
     }

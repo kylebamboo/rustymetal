@@ -19,13 +19,20 @@ use core::cell::{Cell, RefCell};
 /// Maximum indexed argument slots supported by [`SlotTable`] (matches Metal's 31 buffer slots + headroom).
 pub const MAX_SLOTS: usize = 32;
 
+/// Inline fixed-size small-payload capacity in 64-bit words (`256 B`, covering all standard kernel
+/// parameter structs including `Layout3` without heap allocation during `CAPTURE_NO_ALLOC`).
+pub const INLINE_SMALL_WORDS: usize = 32;
+pub const INLINE_SMALL_BYTES: usize = INLINE_SMALL_WORDS * size_of::<u64>();
+
 /// Encapsulated 8-byte-aligned inline constant payload (<= [`MAX_INLINE_BYTES`]).
 ///
-/// Private fields enforce the invariant `len <= MAX_INLINE_BYTES && len <= words.len() * 8` at
-/// construction time so [`InlineSlot::as_bytes`] is always memory-safe.
+/// Payloads up to [`INLINE_SMALL_BYTES`] (`256 B`) live inline with zero heap allocation so
+/// `CAPTURE_NO_ALLOC` encoding never touches the global allocator; larger payloads fall back to
+/// heap storage ONLY outside `CAPTURE_NO_ALLOC`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineSlot {
-    words: Vec<u64>,
+    small: [u64; INLINE_SMALL_WORDS],
+    heap: Vec<u64>,
     len: usize,
 }
 
@@ -38,15 +45,24 @@ impl InlineSlot {
                 bytes.len()
             )));
         }
-        let word_count = bytes.len().div_ceil(size_of::<u64>()).max(1);
-        let mut words = vec![0u64; word_count];
-        if !bytes.is_empty() {
-            let dst = words.as_mut_ptr().cast::<u8>();
-            // SAFETY: `dst` points to `word_count * 8 >= bytes.len()` writable zeroed bytes and
-            // cannot alias `bytes`.
-            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+        let mut small = [0u64; INLINE_SMALL_WORDS];
+        if bytes.len() <= INLINE_SMALL_BYTES {
+            if !bytes.is_empty() {
+                let dst = small.as_mut_ptr().cast::<u8>();
+                // SAFETY: `bytes.len() <= INLINE_SMALL_BYTES == size_of_val(&small)` and `dst`
+                // points to fresh stack storage that cannot alias `bytes`.
+                unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+            }
+            return Ok(Self { small, heap: Vec::new(), len: bytes.len() });
         }
-        Ok(Self { words, len: bytes.len() })
+        super::capture_state::check_capture_no_alloc()?;
+        let word_count = bytes.len().div_ceil(size_of::<u64>()).max(1);
+        let mut heap = vec![0u64; word_count];
+        let dst = heap.as_mut_ptr().cast::<u8>();
+        // SAFETY: `dst` points to `word_count * 8 >= bytes.len()` writable zeroed bytes and
+        // cannot alias `bytes`.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+        Ok(Self { small, heap, len: bytes.len() })
     }
 
     /// Byte length of the packed inline argument.
@@ -61,19 +77,31 @@ impl InlineSlot {
 
     /// Read back the exact byte payload stored in this inline slot.
     pub fn as_bytes(&self) -> &[u8] {
-        let p = self.words.as_ptr().cast::<u8>();
-        // SAFETY: `InlineSlot::new` guarantees `self.len <= self.words.len() * size_of::<u64>()`
-        // and zero-initializes all words before copying `self.len` bytes.
+        let p = if self.len <= INLINE_SMALL_BYTES {
+            self.small.as_ptr().cast::<u8>()
+        } else {
+            self.heap.as_ptr().cast::<u8>()
+        };
+        // SAFETY: `InlineSlot::new` guarantees `self.len` fits within the zero-initialized backing
+        // words for both inline (`<= INLINE_SMALL_BYTES`) and heap (`> INLINE_SMALL_BYTES`) paths.
         unsafe { core::slice::from_raw_parts(p, self.len) }
     }
 
     pub(crate) fn as_param_ptr(&mut self) -> *mut c_void {
-        self.words.as_mut_ptr().cast::<c_void>()
+        if self.len <= INLINE_SMALL_BYTES {
+            self.small.as_mut_ptr().cast::<c_void>()
+        } else {
+            self.heap.as_mut_ptr().cast::<c_void>()
+        }
     }
 }
 
 /// One staged kernel argument bound at an indexed slot (`set_buffer` / `set_bytes` / `set_value`).
+///
+/// `Inline(InlineSlot)` stays unboxed intentionally so `<= 256 B` kernel parameter structs incur
+/// zero heap allocation inside `CAPTURE_NO_ALLOC`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SlotArg {
     #[default]
     Empty,
@@ -191,19 +219,13 @@ impl SlotTable {
         Ok(ptrs)
     }
 
-    /// Validate bound slots against the kernel's expected ABI parameter widths (`expected_sizes`)
-    /// and assemble the `void*` parameter table for `cuLaunchKernel`.
-    ///
-    /// Enforces:
-    /// - `expected_sizes.len() <= MAX_SLOTS`
-    /// - exact parameter count (no missing trailing slots and no extra bound slots)
-    /// - zero interior holes (every slot in `0..expected_sizes.len()` is bound)
-    /// - exact byte-width match per slot (`Buffer` = `size_of::<CUdeviceptr>()`, `Inline` = `inline.len()`)
-    /// - returns an empty `Vec` (permitting a null `kernelParams` pointer) ONLY when `expected_sizes` is empty
-    pub fn build_kernel_params_checked(
+    /// Zero-allocation version of [`Self::build_kernel_params_checked`], writing validated `void*`
+    /// parameter pointers directly into `out[..expected_sizes.len()]` and returning the count.
+    pub fn build_kernel_params_checked_into(
         &mut self,
         expected_sizes: &[usize],
-    ) -> Result<Vec<*mut c_void>> {
+        out: &mut [*mut c_void; MAX_SLOTS],
+    ) -> Result<usize> {
         if expected_sizes.len() > MAX_SLOTS {
             return Err(Error::InvalidArgument(format!(
                 "kernel expects {} arguments exceeding {MAX_SLOTS}-slot limit",
@@ -218,7 +240,6 @@ impl SlotTable {
                 bound - 1
             )));
         }
-        let mut ptrs = Vec::with_capacity(expected_sizes.len());
         for (i, &expected_len) in expected_sizes.iter().enumerate() {
             let slot = &mut self.slots[i];
             let Some(actual_len) = slot.byte_len() else {
@@ -236,9 +257,20 @@ impl SlotTable {
                     "unbound CUDA kernel argument slot {i}"
                 )));
             };
-            ptrs.push(ptr);
+            out[i] = ptr;
         }
-        Ok(ptrs)
+        Ok(expected_sizes.len())
+    }
+
+    /// Validate bound slots against the kernel's expected ABI parameter widths (`expected_sizes`)
+    /// and assemble the `void*` parameter table for `cuLaunchKernel`.
+    pub fn build_kernel_params_checked(
+        &mut self,
+        expected_sizes: &[usize],
+    ) -> Result<Vec<*mut c_void>> {
+        let mut out = [core::ptr::null_mut(); MAX_SLOTS];
+        let count = self.build_kernel_params_checked_into(expected_sizes, &mut out)?;
+        Ok(out[..count].to_vec())
     }
 }
 
@@ -306,10 +338,10 @@ impl CommandState {
         was_open && !already_committed
     }
 
-    /// Gate a compute dispatch against encoder-ended and command-buffer-closed state.
+    /// Gate a compute dispatch against encoder-ended, command-buffer-closed, and already-errored
+    /// state.
     ///
-    /// Invokes `launch` ONLY when `!encoder_ended && self.encoding_open()`. Otherwise latches the
-    /// first error and returns without invoking `launch`.
+    /// Invokes `launch` ONLY when `!encoder_ended && self.encoding_open() && self.status() != Error`.
     pub(crate) fn guard_dispatch(
         &self,
         encoder_ended: bool,
@@ -322,6 +354,9 @@ impl CommandState {
         }
         if !self.encoding_open.get() {
             self.latch_error("CUDA dispatch called after command buffer closed".into());
+            return;
+        }
+        if self.status() == CommandBufferStatus::Error {
             return;
         }
         if let Err(msg) = launch() {

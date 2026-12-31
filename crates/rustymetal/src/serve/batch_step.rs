@@ -259,8 +259,8 @@ fn run_decode_chunk(
         &plan_indices,
         &token_slices,
         any_spec,
-        &all_rows_per_slot,
         has_prefill,
+        None,
     )? {
         captured
     } else {
@@ -589,14 +589,12 @@ pub(super) fn step_ready_decode_batch(
         // `LoopGuard` close drains 1 token per `[B, 1]` tick instead of forming a ragged chunk.
         let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
         let max_run = slots[idx].cache.config_chunk().map_or(rem_budget, |c| rem_budget.min(c.saturating_sub(1)));
-        let capture_active = super::graph_decode::loop_guard_capture_eligible(
+        let capture_active = super::graph_decode::contiguous_loop_guard_capture_eligible(
             model,
-            1,
+            &slots[idx],
+            &act,
             false,
-            false,
-            !slots[idx].lora.is_additive_or_none() || slots[idx].lora.key.lowrank().is_some(),
-            act.is_eager_close_latched(),
-            act.pending_forced_close_len(),
+            true,
         );
         let forced_run = match act.forced_run_with_capture(vocab_trie, max_run, capture_active) {
             Ok(run) => run,

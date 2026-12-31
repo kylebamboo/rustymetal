@@ -438,15 +438,12 @@ pub(in crate::serve) fn step_fallback_slot_paged(
     }
     let mut batch_in = vec![sampled];
     {
-        let capture_active = crate::serve::graph_decode::loop_guard_capture_eligible(
+        let capture_active = crate::serve::graph_decode::paged_loop_guard_capture_eligible(
             ctx.model,
-            1,
+            paged,
+            &st.slots[slot_idx],
+            &act,
             false,
-            false,
-            !st.slots[slot_idx].lora.is_additive_or_none()
-                || st.slots[slot_idx].lora.key.lowrank().is_some(),
-            act.is_eager_close_latched(),
-            act.pending_forced_close_len(),
         );
         match act.forced_run_with_capture(st.vocab_trie.as_ref(), rem_budget, capture_active) {
             Ok(forced_run) => {
@@ -536,19 +533,35 @@ pub(in crate::serve) fn step_fallback_slot_paged(
             return evaluated;
         }
     };
-    let next_res = {
-        let slot = &mut st.slots[slot_idx];
-        let _lora = slot.lora.override_guard();
-        match slot.cache.require_paged_mut() {
-            Ok(seq) => ctx.model.forward_batch_tokens_paged_with_opts(
-                &mut paged.pool,
-                &mut [seq],
-                &[batch_in.as_slice()],
-                &[false],
-                Some(&bypass),
-                spill_routes.as_deref(),
-            ),
-            Err(e) => Err(e),
+    let next_res = match crate::serve::graph_decode::try_paged_graph_decode(
+        ctx.model,
+        ctx.sched,
+        &mut st.graph_exec,
+        paged,
+        &st.slots,
+        &[slot_idx],
+        &[batch_in.as_slice()],
+        false,
+        false,
+        top_k,
+        Some(&act),
+    ) {
+        Ok(Some(captured)) => Ok(captured),
+        Err(e) => Err(e),
+        Ok(None) => {
+            let slot = &mut st.slots[slot_idx];
+            let _lora = slot.lora.override_guard();
+            match slot.cache.require_paged_mut() {
+                Ok(seq) => ctx.model.forward_batch_tokens_paged_with_opts(
+                    &mut paged.pool,
+                    &mut [seq],
+                    &[batch_in.as_slice()],
+                    &[false],
+                    Some(&bypass),
+                    spill_routes.as_deref(),
+                ),
+                Err(e) => Err(e),
+            }
         }
     };
     let next = match next_res {

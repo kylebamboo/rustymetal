@@ -55,6 +55,7 @@ pub(super) mod runtime {
     use core::cell::{Cell, RefCell};
     use core::ffi::c_int;
     use core::marker::PhantomData;
+    use core::sync::atomic::{AtomicBool, Ordering};
     use std::rc::Rc;
     use std::sync::{Arc, Mutex, PoisonError};
 
@@ -71,6 +72,7 @@ pub(super) mod runtime {
         pub device: Arc<DeviceInner>,
         pub gate: Arc<StreamGate>,
         capture_retained: Mutex<Option<GraphRetained>>,
+        capture_failed: AtomicBool,
     }
 
     impl StreamInner {
@@ -81,7 +83,22 @@ pub(super) mod runtime {
                 device,
                 gate,
                 capture_retained: Mutex::new(None),
+                capture_failed: AtomicBool::new(false),
             })
+        }
+
+        pub(crate) fn latch_capture_failed(&self) {
+            self.capture_failed.store(true, Ordering::Release);
+            self.gate.latch_capture_failed();
+        }
+
+        pub(crate) fn is_capture_failed(&self) -> bool {
+            self.capture_failed.load(Ordering::Acquire) || self.gate.is_capture_failed()
+        }
+
+        pub(crate) fn reset_capture_failed(&self) {
+            self.capture_failed.store(false, Ordering::Release);
+            self.gate.reset_capture_failed();
         }
 
         /// Query `CUstreamCaptureStatus` on this stream. Caller must have made `self.device` current.
@@ -330,6 +347,7 @@ pub(super) mod runtime {
 
             *self.stream.capture_retained.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some(prealloc_retained);
+            self.stream.reset_capture_failed();
 
             if let Err(e) = self.stream.device.make_current() {
                 let _ = self.stream.take_capture_retained();
@@ -567,6 +585,9 @@ pub(super) mod runtime {
                 CommandMode::Capture { token } => {
                     // Suppress external `end_ev` recording during capture; verify reservation token.
                     let res = self.stream.gate.verify_capture_token(token).map_err(|e| e.to_string());
+                    if res.is_err() || self.state.status() == CommandBufferStatus::Error {
+                        self.stream.latch_capture_failed();
+                    }
                     self.state.finish_commit(res);
                 }
                 CommandMode::Ordinary { generation } => {
@@ -595,6 +616,7 @@ pub(super) mod runtime {
         pub fn wait_until_completed(&self) {
             self.state.close_encoding();
             if matches!(self.mode, CommandMode::Capture { .. }) {
+                self.stream.latch_capture_failed();
                 self.state.latch_error(ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC.into());
                 return;
             }
