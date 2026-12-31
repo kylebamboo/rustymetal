@@ -83,6 +83,7 @@ pub mod stream;
 pub mod tokenize;
 pub mod tools;
 mod watcher;
+mod wire;
 pub mod wsp_mount;
 
 use crate::json::{self, Json};
@@ -643,7 +644,7 @@ fn handle_generation_request(stream: &mut TcpStream, req: &HttpRequest, sched: &
     if sched.embeddings_only() {
         match (req.method.as_str(), req.path.as_str()) {
             ("POST", "/v1/embeddings" | "/embeddings" | "/api/embed" | "/api/embeddings") => {}
-            ("POST", "/v1/messages" | "/messages") => {
+            ("POST", wire::MESSAGES_V1 | wire::MESSAGES_ALIAS) => {
                 anthropic::write_anthropic_error(stream, 400, "invalid_request_error", EMBEDDINGS_ONLY_REFUSAL);
                 return;
             }
@@ -672,7 +673,7 @@ fn handle_generation_request(stream: &mut TcpStream, req: &HttpRequest, sched: &
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
-        ("POST", "/v1/messages" | "/messages") => {
+        ("POST", wire::MESSAGES_V1 | wire::MESSAGES_ALIAS) => {
             if let Err((code, kind, msg)) = anthropic::handle_messages(stream, req, sched, tok) {
                 anthropic::write_anthropic_error(stream, code, kind, &msg);
             }

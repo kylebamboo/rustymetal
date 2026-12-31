@@ -16,6 +16,7 @@
 use super::anthropic::write_anthropic_error;
 use super::http::{HttpRequest, ReadRequestError, read_request_for_ingress, write_cors_preflight, write_error, write_read_error};
 use super::ollama::write_ollama_error;
+use super::wire::{MESSAGES_ALIAS, MESSAGES_V1};
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -52,8 +53,8 @@ pub fn classify_decoder_lane(method: &str, path: &str) -> Lane {
             | "/completion"
             | "/v1/responses"
             | "/responses"
-            | "/v1/messages"
-            | "/messages"
+            | MESSAGES_V1
+            | MESSAGES_ALIAS
             | "/v1/embeddings"
             | "/embeddings"
             | "/v1/rerank"
@@ -162,7 +163,7 @@ pub fn wake_listener(addr: SocketAddr) {
 pub(crate) fn write_lane_full_429(stream: &mut TcpStream, path: &str, msg: &str) {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     match path {
-        "/v1/messages" | "/messages" => write_anthropic_error(stream, 429, "rate_limit_error", msg),
+        MESSAGES_V1 | MESSAGES_ALIAS => write_anthropic_error(stream, 429, "rate_limit_error", msg),
         "/api/chat" | "/api/generate" | "/api/embed" | "/api/embeddings" => write_ollama_error(stream, 429, msg),
         _ => {
             let _ = write_error(stream, 429, "rate_limit_error", msg);
@@ -170,11 +171,11 @@ pub(crate) fn write_lane_full_429(stream: &mut TcpStream, path: &str, msg: &str)
     }
 }
 
-fn write_shutdown_503(stream: &mut TcpStream, path: &str) {
+pub(super) fn write_shutdown_503(stream: &mut TcpStream, path: &str) {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
     let msg = "server is shutting down";
     match path {
-        "/v1/messages" | "/messages" => write_anthropic_error(stream, 503, "server_error", msg),
+        MESSAGES_V1 | MESSAGES_ALIAS => write_anthropic_error(stream, 503, "server_error", msg),
         "/api/chat" | "/api/generate" | "/api/embed" | "/api/embeddings" => write_ollama_error(stream, 503, msg),
         _ => {
             let _ = write_error(stream, 503, "server_error", msg);

@@ -1,5 +1,6 @@
 //! Zero-dependency HTTP/1.1 parser and JSON / SSE response writer over [`std::net::TcpStream`].
 
+use super::wire::{MESSAGES_ALIAS, MESSAGES_V1};
 use crate::{Error, Result};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -245,9 +246,11 @@ fn read_request_inner<F: Fn() -> bool>(
         None => (raw_target.to_string(), String::new()),
     };
 
-    *anthropic = method == "POST" && matches!(
-        path.as_str(), "/v1/messages" | "/messages" | "/v1/messages/count_tokens" | "/messages/count_tokens"
-    );
+    *anthropic = method == "POST"
+        && matches!(
+            path.as_str(),
+            MESSAGES_V1 | MESSAGES_ALIAS | "/v1/messages/count_tokens" | "/messages/count_tokens"
+        );
 
     let mut headers = HashMap::new();
     let mut saw_blank_terminator = false;

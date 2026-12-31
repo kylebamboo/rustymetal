@@ -441,7 +441,7 @@ fn handle_router_generation(stream: &mut TcpStream, req: &HttpRequest, router: &
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
-        ("POST", "/v1/messages" | "/messages") => {
+        ("POST", wire::MESSAGES_V1 | wire::MESSAGES_ALIAS) => {
             let res = resolve_ready_without_video(router, req, true)
                 .and_then(|lh| anthropic::handle_messages(stream, req, &lh.sched, &lh.tok));
             if let Err((code, kind, msg)) = res {

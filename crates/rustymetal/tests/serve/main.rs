@@ -21,6 +21,7 @@ mod kv_spill_recall;
 mod logprobs;
 mod loop_guard;
 mod loop_guard_boundaries;
+mod messages_routes;
 mod mistral_think;
 mod muse15;
 mod nemotron_think;

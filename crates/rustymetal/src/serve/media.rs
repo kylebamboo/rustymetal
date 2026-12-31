@@ -7,6 +7,7 @@ pub(super) mod tags;
 pub use residency::{configure_vision, configure_vision_with_headroom};
 pub(super) use residency::{vision_error_type, vision_props, vision_snapshot, vision_worker_error};
 
+use super::wire::{MESSAGES_ALIAS, MESSAGES_V1};
 use crate::json::Json;
 use crate::vision::media::{MediaStore, NO_AUDIO_PROJECTOR, NO_PROJECTOR, PendingAudio, PendingImage};
 use crate::{Error, Result};
@@ -95,13 +96,13 @@ pub(super) fn refuse_video_outside_embeddings(stream: &mut std::net::TcpStream, 
     if req.method != "POST" || !matches!(path,
         "/v1/chat/completions" | "/chat/completions" | "/v1/completions" | "/completions" | "/completion"
         | "/v1/responses" | "/responses" | "/v1/responses/input_tokens" | "/responses/input_tokens"
-        | "/v1/messages" | "/messages" | "/v1/messages/count_tokens" | "/messages/count_tokens"
+        | MESSAGES_V1 | MESSAGES_ALIAS | "/v1/messages/count_tokens" | "/messages/count_tokens"
         | "/api/chat" | "/api/generate" | "/api/embed" | "/api/embeddings" | "/v1/rerank" | "/rerank"
     ) || !super::parse_json_body(req).is_ok_and(|root| has_encoded_video(&root)) {
         return false;
     }
     match path {
-        "/v1/messages" | "/messages" | "/v1/messages/count_tokens" | "/messages/count_tokens" => {
+        MESSAGES_V1 | MESSAGES_ALIAS | "/v1/messages/count_tokens" | "/messages/count_tokens" => {
             super::anthropic::write_anthropic_error(stream, 400, "invalid_request_error", VIDEO_SLOT_ERROR);
         }
         "/api/chat" | "/api/generate" | "/api/embed" | "/api/embeddings" => {
