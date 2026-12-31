@@ -751,3 +751,12 @@ fn check_bound_objective_probes() {
         assert_eq!(tr.dropout_step(), 0);
     }
 }
+
+mod vfdpo;
+
+#[test]
+fn vfdpo_exact_killer() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    vfdpo::run();
+}

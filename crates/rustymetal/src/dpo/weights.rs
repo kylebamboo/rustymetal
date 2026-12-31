@@ -167,8 +167,10 @@ impl PreferenceBatch {
         let mut chosen = Vec::with_capacity(pairs.len());
         let mut rejected = Vec::with_capacity(pairs.len());
         let singleton_prompt_len = (pairs.len() == 1).then(|| pairs[0].pair.prompt_len);
+        let mut prompt_lens = Vec::with_capacity(pairs.len());
         for p in pairs {
             let prompt = p.pair.prompt_len;
+            prompt_lens.push(prompt);
             chosen_seqs.push((p.pair.chosen_tokens, p.chosen.mask(prompt)));
             rejected_seqs.push((p.pair.rejected_tokens, p.rejected.mask(prompt)));
             chosen.push(WeightedSegment {
@@ -188,6 +190,7 @@ impl PreferenceBatch {
             chosen_counts: chosen.iter().map(|s| s.weights.len()).collect(),
             rejected_counts: rejected.iter().map(|s| s.weights.len()).collect(),
             singleton_prompt_len,
+            prompt_lens,
             weighted: Some(WeightedRows { chosen, rejected }),
         })
     }

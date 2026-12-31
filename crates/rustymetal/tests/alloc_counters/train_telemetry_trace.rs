@@ -364,6 +364,7 @@ fn observer_io_error_streaming_multistep_trace_and_forced_error_cleanup() {
         .unwrap();
     let step_trace = guard.finish();
     let opt_ev = OptStepEvent {
+        vfdpo: None,
         opt_step: 1,
         loss: f64::from(st.loss),
         lr: 1e-3,

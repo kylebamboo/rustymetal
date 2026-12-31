@@ -48,8 +48,8 @@ pub fn log1mexp_neg_f32(a: &Array) -> Result<Array> {
 
 /// RAII guard suspending `model.adapter`, any installed `modules_to_save` weights, and the
 /// checkpoint schedule for a zero-extra-RAM `no_grad` reference forward pass (`docs/FP_CONTRACT_DPO.md` §1).
-struct DetachedRefGuard<'a> {
-    model: &'a mut LlamaModel,
+pub(super) struct DetachedRefGuard<'a> {
+    pub(super) model: &'a mut LlamaModel,
     state: Option<SuspendedRef>,
     checkpoint_every: usize,
     checkpoint_mask: Option<Vec<bool>>,
@@ -57,7 +57,7 @@ struct DetachedRefGuard<'a> {
 }
 
 impl<'a> DetachedRefGuard<'a> {
-    fn enter(model: &'a mut LlamaModel) -> Result<Self> {
+    pub(super) fn enter(model: &'a mut LlamaModel) -> Result<Self> {
         let state = LoraAdapter::suspend_for_ref(model)?;
         let checkpoint_every = std::mem::take(&mut model.checkpoint_every);
         let checkpoint_mask = model.checkpoint_mask.take();
@@ -315,14 +315,15 @@ pub(super) fn check_loss_inputs(
 ) -> Result<()> {
     cfg.validate()?;
     check_batch_objective(batch, cfg.kind, refs.is_some())?;
-    if cfg.kind == PreferenceLossKind::ApoDown {
+    if cfg.kind == PreferenceLossKind::ApoDown || cfg.kind.requires_ref_cache() {
         let (w, l) = refs.ok_or_else(|| {
-            Error::InvalidArgument("APO-Down loss requires reference NLL sums".into())
+            Error::InvalidArgument(if cfg.kind.requires_ref_cache() { super::ref_eligibility::VFDPO_CACHE_REQUIRED } else { "APO-Down loss requires reference NLL sums" }.into())
         })?;
         let n = batch.len();
         if [w, l].iter().any(|a| a.dtype() != Dtype::F32 || a.shape() != [n] || a.device() != model.device) {
             return Err(Error::InvalidArgument(format!(
-                "APO-Down reference NLL sums must be F32 [{n}] on the model device"
+                "{} reference NLL sums must be F32 [{n}] on the model device",
+                if cfg.kind.requires_ref_cache() { "VfDPO" } else { "APO-Down" }
             )));
         }
     }
@@ -360,7 +361,7 @@ pub(crate) fn terms_from_scores(
     let (ell, r_w, r_l) = match cfg.kind {
         PreferenceLossKind::ApoDown => return apo_pair_terms(policy_w, policy_l, ref_nlls, &s(cfg.beta)?),
         PreferenceLossKind::TokenWeighted => return weighted_pair_terms(batch, policy_w, policy_l, ref_nlls, cfg, dev),
-        PreferenceLossKind::Dpo => {
+        PreferenceLossKind::Dpo | PreferenceLossKind::Cdpo | PreferenceLossKind::Vfdpo => {
             let (rw_ref, rl_ref) = ref_nlls.ok_or_else(|| Error::InvalidArgument("DPO loss requires reference NLL sums".into()))?;
             let dw = rw_ref.try_binary(policy_w, BinaryOp::Sub)?;
             let dl = rl_ref.try_binary(policy_l, BinaryOp::Sub)?;

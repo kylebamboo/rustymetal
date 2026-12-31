@@ -6,13 +6,15 @@ mod data;
 pub(super) mod objective_args;
 mod probe_runner;
 mod refs;
+pub(super) mod rollout_args;
+mod rollout_setup;
 mod setup;
 mod train_loop;
 
 use data::{PreferenceData, widths};
 use objective_args::{DpoObjectiveInput, objective_state_error};
 use probe_runner::run_dpo_autotune;
-use refs::{cache_paths, missing_init_cache, publish_attached_cache};
+use refs::{ReferenceSetup, cache_paths, missing_init_cache, saved_anchor};
 use setup::{
     check_loaded_sac_topology, install_fresh_adapter, phase_b_need_with_ema,
     run_fresh_ema_preflight_dpo,
@@ -27,12 +29,11 @@ use ckpt::{DpoCheckpointCtx, load_dpo_ref_meta};
 use rustymetal::dpo::ref_cache::{NONE_SHA256, model_and_tokenizer_sha256};
 use rustymetal::dpo::{
     DpoTrainer, InitAdapterSnapshot, PreferenceLossKind, RefCacheKey,
-    RefPolicyMode, check_apo_down_step0, check_cached_dynamic_ntk_schedule,
-    compute_ref_nlls_with_mode, load_ref_cache, save_ref_cache_atomic,
+    RefPolicyMode,
 };
 use rustymetal::lora::checkpoint::{
     ERR_PREFERENCE_OBJECTIVE_MISMATCH, PeriodicCheckpointConfig, PreferenceObjective,
-    PreferenceReferenceKind, ResumeExpectations, SaveReason, SavedTrainPlan,
+    ResumeExpectations, SaveReason, SavedTrainPlan,
 };
 use rustymetal::lora::telemetry::{
     RunStartEvent, TelemetryCliConfig, TrainingTelemetrySession, unix_time_ms,
@@ -51,6 +52,7 @@ use train_loop::{DpoLoopCtx, run_dpo_loop};
 pub(super) struct DpoArgs {
     pub(super) cfg: LoraConfig,
     pub(super) objective_input: DpoObjectiveInput,
+    pub(super) rollout_args: rollout_args::RolloutArgs,
     pub(super) delta_norm_clamp: Option<DeltaNormClamp>,
     pub(super) yield_cfg: yield_ctl::YieldConfig,
     pub(super) periodic_cfg: PeriodicCheckpointConfig,
@@ -100,6 +102,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     let DpoArgs {
         mut cfg,
         objective_input,
+        rollout_args,
         delta_norm_clamp,
         yield_cfg,
         periodic_cfg,
@@ -173,7 +176,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
                 )
                 .map_err(objective_state_error)?;
             let (dpo_cfg, saved_objective, no_ref_cache) =
-                objective.resolve(refs, Some(&st), init_adapter.is_some(), data.is_some())?;
+                objective.resolve(refs, Some((Path::new(resume_dir), &st)), init_adapter.is_some(), data.is_some())?;
             if st.uses_external_data && data.is_none() {
                 return Err(Error::InvalidArgument(format!(
                     "--resume: checkpoint in {resume_dir} requires --data <file>"
@@ -187,6 +190,12 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         _ => return Err(Error::Internal("dpo objective resolution state mismatch".into())),
     };
 
+    let saved_rollout = match &saved_objective {
+        Some(PreferenceObjective::Vfdpo { rollout, .. }) => Some(rollout),
+        _ => None,
+    };
+    let mut rollout = rollout_args.resolve(dpo_cfg.kind, saved_rollout, cpu)?;
+
     let resolved_ema_cfg = if let Some(ref st) = pre_resumed_state {
         ema_cli.resolve_for_resume("dpo-train", st, steps_opt)?
     } else {
@@ -198,15 +207,23 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     {
         validate_save_merged_ema_overlap("dpo-train", Path::new(&out), Path::new(merged_dir))?;
     }
-    let bound_init = match &saved_objective {
-        Some(PreferenceObjective::ApoDown { reference: PreferenceReferenceKind::InitCache, init_adapter_sha256, .. }) =>
-            Some(init_adapter_sha256),
-        _ => None,
-    };
+    let bound_init = saved_anchor(saved_objective.as_ref())
+        .filter(|(mode, _)| *mode == RefPolicyMode::AttachedInitAdapter)
+        .map(|(_, sha)| sha);
     let explicit_cache = cache_ref_logprobs.as_deref().map(Path::new);
     if bound_init.is_some() && let Some(cache) = explicit_cache && cache.symlink_metadata().is_err() {
         return Err(missing_init_cache(cache));
     }
+    let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
+    let rollout_header = if let Some(spec) = &mut rollout {
+        rollout_setup::resolve_fast_identity(spec, &facts, resume.is_some())?;
+        if let Some(dir) = resume.as_deref().or(init_adapter.as_deref()) {
+            rustymetal::lora::checkpoint::check_vfdpo_adapter_config(Path::new(dir))?;
+        }
+        Some(rollout_setup::inspect(path)?)
+    } else {
+        None
+    };
     // Stage 3: bounded header-only topology & init-adapter frozen-head pre-check (zero mmap).
     let sac_active = train_plan_cli.sac
         || matches!(pre_resumed_state.as_ref().and_then(|s| s.train_plan.as_ref()), Some(SavedTrainPlan::Sac));
@@ -217,10 +234,28 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     )?;
 
     let effective_raw = raw_mode || pre_resumed_state.as_ref().is_some_and(|s| s.raw_mode);
-    let prepared = if data.is_some() || resume.is_some() {
-        Some(PreferenceData::read(path, data.as_deref(), dpo_cfg.kind, effective_raw)?)
+    let prepared = if data.is_some() || resume.is_some() || rollout.is_some() {
+        Some(PreferenceData::read_with_rollout(path, data.as_deref(), dpo_cfg.kind, effective_raw, rollout_header.as_ref())?)
     } else {
         None
+    };
+    let rollout_prompt = if let (Some(spec), Some(header), Some(data)) = (&mut rollout, &rollout_header, &prepared) {
+        let prompt = rollout_setup::finish_rollout_admission(spec, header, data, resume.is_some())?;
+        if preflight_only {
+            let state = pre_resumed_state.as_ref();
+            let schedule = match state.and_then(|s| s.train_plan.as_ref()) {
+                Some(plan) => plan.to_schedule(),
+                None => resolve_detached_checkpoint_schedule(train_plan_cli.sac, train_plan_cli.checkpoint_layers, legacy_checkpoint_every, pre_topo.as_ref())?,
+            };
+            return rollout_setup::report_detached(
+                path, header, data, spec, prompt, state, init_adapter.as_deref().map(Path::new),
+                &cfg, layers_spec.as_deref(), targets_spec.as_deref(), &schedule,
+                state.map_or(batch_opt.unwrap_or(1), |s| s.batch), resolved_ema_cfg.is_some(), &facts, skip_preflight,
+            );
+        }
+        prompt
+    } else {
+        0
     };
     let weight_digest = prepared.as_ref().and_then(PreferenceData::weights_digest);
     if let Some(PreferenceObjective::TokenWeighted { weights_sha256, .. }) = &saved_objective
@@ -237,7 +272,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         };
         let key = RefCacheKey::from_parts(
             &data.pairs, &data.delim, effective_raw, st.tokenizer_sha256.clone(),
-            st.base_model_sha256.clone(), init_sha.clone(), data.pad(vocab_size),
+            st.base_model_sha256.clone(), init_sha.to_owned(), data.pad(vocab_size),
         )?.with_ref_mode(RefPolicyMode::AttachedInitAdapter)?;
         let (cache, _) = cache_paths(Path::new(&out), resume.as_deref().map(Path::new), None, false, &key);
         if cache.symlink_metadata().is_err() {
@@ -246,7 +281,6 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     }
 
     let planned_base = optimizer.planned_base_weight_bytes();
-    let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
     let detached_online_ref = dpo_cfg.kind.uses_reference_nlls() && no_ref_cache;
     if preflight_only && let Some(ref st) = pre_resumed_state {
         let widths = widths(&prepared.as_ref().ok_or_else(|| Error::Internal("missing pre-checked preference data".into()))?.pairs);
@@ -528,10 +562,15 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             (false, false) => "LoRA",
         }
     };
-    let need_b = phase_b_need_with_ema(
-        &model, &active_cfg, &active_schedule, chosen_width, rejected_width, batch, needs_online_ref, ema_footprint,
+    let mut need_b = phase_b_need_with_ema(
+        &model, &active_cfg, &active_schedule, chosen_width, rejected_width, batch,
+        needs_online_ref, rollout.is_some(), ema_footprint,
         rustymetal::lora::RiemannionMemory::for_optimizer(trainer.optimizer())?,
     )?;
+    if let Some(spec) = &rollout {
+        trainer = trainer.with_vfdpo_spec(&model, spec.clone())?;
+        rollout_setup::add_loaded_online_budget(&mut need_b, &model, spec, rollout_prompt)?;
+    }
     eprintln!(
         "loaded in {:.2?} ({} layers, {device:?}, {:?} + {mode_tag} on {} base, {:.2} GiB base weights)",
         t0.elapsed(),
@@ -541,97 +580,20 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         (model.base_weight_bytes() as u64) as f64 / (1u64 << 30) as f64
     );
     rustymetal::preflight::run_with_facts(&need_b, &facts, skip_preflight, false)?;
-    let mut step0_refs = None;
-    let mut ref_meta_to_save: Option<(String, String)> = None;
-    if use_ref_cache {
-        check_cached_dynamic_ntk_schedule(&model, &pairs, batch, accum, total_steps)?;
-        let (mode, init_sha) = if let Some(PreferenceObjective::ApoDown { reference, init_adapter_sha256, .. }) = &saved_objective {
-            let mode = if *reference == PreferenceReferenceKind::InitCache {
-                RefPolicyMode::AttachedInitAdapter
-            } else {
-                RefPolicyMode::BaseDetached
-            };
-            (mode, init_adapter_sha256.clone())
-        } else if let Some((rmode, rsha)) = resumed_ref_meta {
-            (rmode, rsha)
-        } else {
-            let mode = if ref_from_init_adapter { RefPolicyMode::AttachedInitAdapter } else { RefPolicyMode::BaseDetached };
-            let sha = init_snapshot.as_ref().map_or(NONE_SHA256, InitAdapterSnapshot::sha256).to_string();
-            (mode, sha)
-        };
-        let (base_sha, tok_sha) = match &digests {
-            Some((b, t, _)) => (b.clone(), t.clone()),
-            None => model_and_tokenizer_sha256(path)?,
-        };
-        let key = RefCacheKey::from_parts(&pairs, &delim, effective_raw, tok_sha, base_sha, init_sha.clone(), pad)?
-            .with_ref_mode(mode)?;
-        let (cache_path, out_auto_cache) = cache_paths(
-            Path::new(&out), resume.as_deref().map(Path::new), explicit_cache, rewrite_ref_logprobs, &key,
-        );
-        let is_auto = explicit_cache.is_none();
-        let cache_disp = cache_path.display().to_string();
-        let existed = cache_path.symlink_metadata().is_ok();
-        let (ref_w, ref_l) = if existed && !rewrite_ref_logprobs {
-            let (rw, rl) = load_ref_cache(&cache_path, &key, device)?;
-            eprintln!("ref logprobs: cache hit {cache_disp} ({} pairs, pi_ref = {}, key {}…)", pairs.len(), key.pi_ref, key.short_id());
-            (rw, rl)
-        } else {
-            if resume.is_some() && mode == RefPolicyMode::AttachedInitAdapter {
-                return Err(missing_init_cache(&cache_path));
-            }
-            if is_auto {
-                std::fs::create_dir_all(&out).map_err(|e| Error::Io(format!("{out}: {e}")))?;
-            }
-            let (rw, rl) = compute_ref_nlls_with_mode(&mut model, &pairs, pad, mode)?;
-            save_ref_cache_atomic(&cache_path, &rw, &rl, &key, device)?;
-            if rewrite_ref_logprobs && existed {
-                eprintln!("ref logprobs: recomputed {} pair(s), replaced {cache_disp} (pi_ref = {}, key {}…)", pairs.len(), key.pi_ref, key.short_id());
-            } else {
-                eprintln!("ref logprobs: computed {} pair(s) with pi_ref = {}, wrote {cache_disp} (key {}…)", pairs.len(), key.pi_ref, key.short_id());
-            }
-            (rw, rl)
-        };
-        let refs = (ref_w, ref_l);
-        let attached = mode == RefPolicyMode::AttachedInitAdapter;
-        if start_step == 0 && total_steps > 0 && attached {
-            if dpo_cfg.kind == PreferenceLossKind::ApoDown {
-                // The first update traverses the dataset cyclically in order. Cap at one
-                // full pass because repeated indices share the same singleton anchor.
-                let n = pairs.len();
-                let count = batch.saturating_mul(accum).min(n);
-                let indices = (0..n).cycle().skip(next % n).take(count);
-                check_apo_down_step0(&mut model, &pairs, indices, pad, dpo_cfg.beta, &refs)?;
-            } else if ref_from_init_adapter && active_cfg.dropout == 0.0 && dpo_cfg.label_smoothing == 0.0 {
-                step0_refs = Some(refs.clone());
-            }
-        }
-        if existed && !rewrite_ref_logprobs && save_trainer_state && attached && cache_path != out_auto_cache
-            && out_auto_cache.symlink_metadata().is_err()
-        {
-            publish_attached_cache(Path::new(&out), &out_auto_cache, &refs, &key, device)?;
-        }
-        ref_meta_to_save = Some((key.pi_ref.clone(), init_sha));
-        trainer = trainer.with_ref_cache(refs.0, refs.1)?;
-    }
-
-    let objective = match saved_objective {
-        Some(record) => Some(record),
-        None if dpo_cfg.kind == PreferenceLossKind::ApoDown => {
-            let (reference, sha) = match &ref_meta_to_save {
-                Some((mode, sha)) if mode == rustymetal::dpo::PI_REF_INIT_ADAPTER => (PreferenceReferenceKind::InitCache, sha.as_str()),
-                Some((_, sha)) => (PreferenceReferenceKind::BaseCache, sha.as_str()),
-                None => (PreferenceReferenceKind::BaseLive, NONE_SHA256),
-            };
-            Some(PreferenceObjective::ApoDown { beta_bits: dpo_cfg.beta.to_bits(), reference, init_adapter_sha256: sha.into() })
-        }
-        None if dpo_cfg.kind == PreferenceLossKind::TokenWeighted => {
-            let weights_sha256 = weight_digest.ok_or_else(|| Error::Internal("missing preference weights digest".into()))?;
-            Some(PreferenceObjective::TokenWeighted {
-                beta_bits: dpo_cfg.beta.to_bits(), gamma_bits: dpo_cfg.gamma.to_bits(), weights_sha256,
-            })
-        }
-        None => None,
+    let (ref_meta_to_save, mut step0_refs) = if use_ref_cache {
+        let outcome = ReferenceSetup {
+            path, out: Path::new(&out), resume: resume.as_deref().map(Path::new), explicit_cache,
+            rewrite_ref_logprobs, ref_from_init_adapter, init_snapshot: init_snapshot.as_ref(),
+            resumed_ref_meta, saved_objective: saved_objective.as_ref(), digests: digests.as_ref(),
+            pairs: &pairs, delim: &delim, effective_raw, pad, batch, accum, total_steps,
+            start_step, next, save_trainer_state, dpo_cfg, dropout: active_cfg.dropout,
+        }.load(&mut model)?;
+        trainer = trainer.with_ref_cache(outcome.refs.0, outcome.refs.1)?;
+        (Some(outcome.meta), outcome.step0_refs)
+    } else {
+        (None, None)
     };
+    let objective = refs::resolve_fresh_binding(saved_objective, dpo_cfg, weight_digest, ref_meta_to_save.as_ref(), rollout)?;
 
     let end_step = match max_steps_this_run {
         Some(k) => total_steps.min(start_step.saturating_add(k)),

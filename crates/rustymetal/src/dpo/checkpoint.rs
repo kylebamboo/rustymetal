@@ -59,11 +59,17 @@ impl DpoTrainer {
         objective: Option<&PreferenceObjective>,
     ) -> Result<()> {
         check_objective(self.config, objective)?;
-        if let Some(PreferenceObjective::ApoDown { reference, .. }) = objective
+        if let Some(reference) = objective.and_then(PreferenceObjective::reference_kind)
             && (reference.uses_cache() != self.has_ref_cache()
-                || self.restored_ref_route.is_some_and(|route| route != *reference))
+                || self.restored_ref_route.is_some_and(|route| route != reference))
         {
             return Err(Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into()));
+        }
+        if let Some(PreferenceObjective::Vfdpo { rollout, .. }) = objective {
+            if self.vfdpo_spec.as_ref() != Some(rollout) {
+                return Err(Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into()));
+            }
+            super::vfdpo::check_model(model, rollout)?;
         }
         self.ensure_no_pending()?;
         save_trainer_checkpoint_parts(
@@ -106,11 +112,11 @@ impl DpoTrainer {
         dpo_expect.require_frozen_lm_head_for_selective = true;
         let loaded = load_with_objective(dir.as_ref(), model, &dpo_expect, objective)?;
         let (opt, loraplus_lr_ratio, dropout_step, ema) = loaded.trainer.into_parts();
-        let route = match &loaded.state.preference_objective {
-            Some(PreferenceObjective::ApoDown { reference, .. }) => Some(*reference),
-            _ => None,
-        };
-        let trainer = DpoTrainer::from_restored(opt, config, loraplus_lr_ratio, dropout_step, ema, route);
+        let route = loaded.state.preference_objective.as_ref().and_then(PreferenceObjective::reference_kind);
+        let mut trainer = DpoTrainer::from_restored(opt, config, loraplus_lr_ratio, dropout_step, ema, route);
+        if let Some(PreferenceObjective::Vfdpo { rollout, .. }) = &loaded.state.preference_objective {
+            trainer.vfdpo_spec = Some(rollout.clone());
+        }
         Ok(LoadedDpoCheckpoint {
             trainer,
             schedule: loaded.schedule,
@@ -134,6 +140,9 @@ fn check_objective(config: DpoConfig, objective: Option<&PreferenceObjective>) -
             config.beta.to_bits() == *beta_bits,
         (PreferenceLossKind::TokenWeighted, Some(PreferenceObjective::TokenWeighted { beta_bits, gamma_bits, .. })) =>
             config.beta.to_bits() == *beta_bits && config.gamma.to_bits() == *gamma_bits,
+        (PreferenceLossKind::Cdpo, Some(PreferenceObjective::Cdpo { beta_bits, label_smoothing_bits, .. }))
+        | (PreferenceLossKind::Vfdpo, Some(PreferenceObjective::Vfdpo { beta_bits, label_smoothing_bits, .. })) =>
+            config.beta.to_bits() == *beta_bits && config.label_smoothing.to_bits() == *label_smoothing_bits,
         (PreferenceLossKind::Dpo | PreferenceLossKind::Simpo | PreferenceLossKind::Orpo, None) => true,
         _ => false,
     };

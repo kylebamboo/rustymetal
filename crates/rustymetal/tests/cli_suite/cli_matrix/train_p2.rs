@@ -54,11 +54,11 @@ fn preference_flags() {
         for (args, suffix) in [
             (
                 &["--loss", "no-such-loss"][..],
-                "unknown preference --loss \"no-such-loss\" (expected dpo, simpo, orpo, apo-down, or token-weighted)",
+                "unknown preference --loss \"no-such-loss\" (expected dpo, simpo, orpo, apo-down, token-weighted, cdpo, or vfdpo)",
             ),
             (
                 &["--loss=other"][..],
-                "unknown preference --loss \"other\" (expected dpo, simpo, orpo, apo-down, or token-weighted)",
+                "unknown preference --loss \"other\" (expected dpo, simpo, orpo, apo-down, token-weighted, cdpo, or vfdpo)",
             ),
             (
                 &["--loss", "token-weighted"][..],
@@ -160,7 +160,9 @@ fn preference_flags() {
     }
 }
 
-fn write_streamed_gguf(path: &Path, inkling: bool) {
+pub(super) fn write_streamed_gguf(
+    path: &Path, inkling: bool, extra: &[(String, rustymetal::gguf::Value)],
+) {
     use rustymetal::gguf::{ArrayValue, GgmlType, Value};
     use rustymetal::gguf_write::{GgufWriter, TensorSpec};
     let mut tokens = ["<unk>", "Ġ", "Ċ"].map(str::to_owned).to_vec();
@@ -189,6 +191,7 @@ fn write_streamed_gguf(path: &Path, inkling: bool) {
     if inkling {
         meta.push((format!("{arch}.vocab_size_unpadded"), Value::U32(bound as u32)));
     }
+    meta.extend_from_slice(extra);
     let spec = TensorSpec {
         name: "token_embd.weight".into(),
         dims: vec![32, vocab],
@@ -257,7 +260,7 @@ fn weighted_data() {
     let gguf = work.join("bad_weights.gguf");
     write_tiny_model(&hf);
     write_hf_projection_only(&hf, 64, false);
-    write_streamed_gguf(&gguf, false);
+    write_streamed_gguf(&gguf, false, &[]);
     let data = work.join("data.jsonl");
     let path = data.to_str().unwrap();
     let out = work.join("out");
@@ -350,7 +353,7 @@ fn weighted_data() {
     // A Phase A estimate can admit zero-weight rows with a valid header and missing decoder data.
     write_hf_projection_only(&ink_hf, 80, true);
     let ink_gguf = work.join("ink.gguf");
-    write_streamed_gguf(&ink_gguf, true);
+    write_streamed_gguf(&ink_gguf, true, &[]);
     let short_hf = work.join("short-hf");
     let short_specials = r#""added_tokens":[{"id":62,"content":"<|im_start|>","special":true},{"id":63,"content":"<|im_end|>","special":true}]"#;
     let short_tok = tok

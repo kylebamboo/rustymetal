@@ -197,16 +197,29 @@ pub fn check_apo_down_step0(
     beta: f32,
     refs: &(Array, Array),
 ) -> Result<()> {
-    DpoConfig::apo_down(beta).validate()?;
+    check_attached_step0(model, pairs, indices, pad, DpoConfig::apo_down(beta), refs)
+}
+
+/// Check the per-side singleton canary independently of the pair loss's smoothing.
+pub fn check_attached_step0(
+    model: &mut LlamaModel,
+    pairs: &[PreferencePair],
+    indices: impl IntoIterator<Item = usize>,
+    pad: u32,
+    cfg: DpoConfig,
+    refs: &(Array, Array),
+) -> Result<()> {
+    cfg.validate()?;
+    let label = if cfg.kind == super::PreferenceLossKind::Cdpo { "cDPO" } else { "APO-Down" };
     let mut seen = HashSet::new();
-    let beta = Array::scalar(beta, model.device)?;
+    let beta = Array::scalar(cfg.beta, model.device)?;
     for i in indices {
         if !seen.insert(i) {
             continue;
         }
         let pair = pairs
             .get(i)
-            .ok_or_else(|| Error::InvalidArgument(format!("invalid APO-Down pair index {i}")))?;
+            .ok_or_else(|| Error::InvalidArgument(format!("invalid {label} pair index {i}")))?;
         let batch = PreferenceBatch::new(vec![pair.clone()], pad)?;
         let cached =
             super::DpoTrainer::gather_cached_refs(&refs.0, &refs.1, &[i], 1, model.device)?;
@@ -215,7 +228,7 @@ pub fn check_apo_down_step0(
             let r = crate::lora::scalar_value(&apo_reward(reference, policy, &beta)?)?;
             if !r.is_finite() || r.abs() > 5e-3 {
                 return Err(Error::InvalidArgument(format!(
-                    "dpo-train: APO-Down step-0 {side} reward differs from zero for pair {} (tolerance 5e-3)",
+                    "dpo-train: {label} step-0 {side} reward differs from zero for pair {} (tolerance 5e-3)",
                     i + 1
                 )));
             }

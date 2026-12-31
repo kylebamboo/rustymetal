@@ -5,7 +5,8 @@ use crate::array::train_trace::{Head, HeadOp};
 use crate::grad::vjp;
 use crate::muse::HeadPost;
 use crate::nn::LlamaModel;
-use crate::{Array, BinaryOp, Error, Result};
+use crate::random::{Key, categorical};
+use crate::{Array, BinaryOp, Dtype, Error, MatmulImpl, Result};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ScoreTail {
@@ -33,9 +34,7 @@ impl ScoreTail {
                     .try_neg()?,
             ]);
         }
-        let m = logits.lse_shift(-1)?;
-        let y = logits.try_binary(&m, BinaryOp::Sub)?;
-        let l = y.try_exp()?.try_sum_axes(&[-1], true)?.try_log()?;
+        let (m, y, l) = shifted_partition(logits)?;
         let mut out = Vec::with_capacity(usize::from(primary) + usize::from(lse));
         if primary {
             out.push(y.try_binary(&l, BinaryOp::Sub)?.try_take_along_last(ids)?);
@@ -109,4 +108,87 @@ pub(super) fn replay_head_tail(
     grads
         .pop()
         .ok_or_else(|| Error::Internal("missing head replay gradient".into()))
+}
+
+fn shifted_partition(logits: &Array) -> Result<(Array, Array, Array)> {
+    let peak = logits.lse_shift(-1)?;
+    let shifted = logits.try_binary(&peak, BinaryOp::Sub)?;
+    let log_mass = shifted.try_exp()?.try_sum_axes(&[-1], true)?.try_log()?;
+    Ok((peak, shifted, log_mass))
+}
+
+fn tempered(logits: &Array, temperature: f32) -> Result<Array> {
+    if temperature == 1.0 {
+        return Ok(logits.clone());
+    }
+    logits.try_binary(&Array::scalar(temperature, logits.device())?, BinaryOp::Div)
+}
+
+/// Same norm, projection and postprocessing as the shifted packed scorer for one row.
+pub(crate) fn exact_head_row(model: &LlamaModel, hidden: &Array) -> Result<Array> {
+    let normalized = model.norm_hidden_for_logits(hidden)?;
+    let raw = model.try_head_linear()?.forward_with(&normalized, MatmulImpl::Exact)?;
+    model.head_post().apply(&raw)?.try_astype(Dtype::F32)
+}
+
+pub(crate) fn selected_logit(logits: &Array, token: u32) -> Result<Array> {
+    let ids = Array::from_indices(&[token], &[1], logits.device())?;
+    logits.try_take_along_last(&ids)?.try_reshape(&[])
+}
+
+pub(crate) struct OnlineRowScores {
+    pub(crate) selected: Array,
+    pub(crate) lse: Array,
+    pub(crate) logp: Array,
+    pub(crate) max_abs: Array,
+}
+
+pub(crate) fn score_online_row(
+    logits: &Array,
+    token: u32,
+    temperature: f32,
+) -> Result<OnlineRowScores> {
+    let (peak, shifted, log_mass) = shifted_partition(logits)?;
+    let scaled = tempered(logits, temperature)?;
+    let (scaled_shift, scaled_mass) = if temperature == 1.0 {
+        (shifted, log_mass.clone())
+    } else {
+        let (_, shifted, mass) = shifted_partition(&scaled)?;
+        (shifted, mass)
+    };
+    Ok(OnlineRowScores {
+        selected: selected_logit(logits, token)?,
+        max_abs: max_abs_logit(logits, &scaled, temperature)?,
+        lse: peak.try_binary(&log_mass, BinaryOp::Add)?.try_reshape(&[])?,
+        logp: selected_logit(&scaled_shift.try_binary(&scaled_mass, BinaryOp::Sub)?, token)?,
+    })
+}
+
+pub(crate) fn sample_shifted_row(
+    logits: &Array,
+    temperature: f32,
+    seed: u64,
+    completed_steps: u32,
+    slot: u32,
+    emission: u32,
+) -> Result<(u32, f32)> {
+    let logits = logits.try_astype(Dtype::F32)?;
+    let scaled = tempered(&logits, temperature)?;
+    let (_, shifted, log_mass) = shifted_partition(&scaled)?;
+    let key = Key::new(seed).fold_in(0x56464450).fold_in(completed_steps).fold_in(slot).fold_in(emission);
+    let ids = categorical(&shifted, key)?;
+    let logp = shifted.try_binary(&log_mass, BinaryOp::Sub)?.try_take_along_last(&ids)?;
+    let magnitude = max_abs_logit(&logits, &scaled, temperature)?;
+    crate::eval(&[&ids, &logp, &magnitude])?;
+    let logp = super::super::scalar_value(&logp)?;
+    let magnitude = super::super::scalar_value(&magnitude)?;
+    Ok((ids.to_bits()?[0], if magnitude.is_finite() { logp } else { f32::NAN }))
+}
+
+fn max_abs_logit(raw: &Array, scaled: &Array, temperature: f32) -> Result<Array> {
+    let max = raw.try_abs()?.try_max(-1)?;
+    if temperature == 1.0 {
+        return Ok(max);
+    }
+    max.try_maximum(&scaled.try_abs()?.try_max(-1)?)
 }

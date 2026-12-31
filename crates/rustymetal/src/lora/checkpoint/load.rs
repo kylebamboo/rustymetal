@@ -164,6 +164,10 @@ pub(super) fn load_trainer_checkpoint_inner(
         return Err(Error::InvalidArgument(ERR_LORA_PREFERENCE_RESUME.into()));
     }
 
+    if let Some(PreferenceObjective::Vfdpo { rollout, .. }) = &state.preference_objective {
+        crate::dpo::vfdpo::check_base_model(model, rollout)?;
+    }
+
     // 0. Recheck consumed `train_plan` / CLI settings at restore time (guards against manifest
     //    changes between pre-mapping peek and actual restore).
     match &state.train_plan {
@@ -381,6 +385,11 @@ pub(super) fn load_trainer_checkpoint_inner(
     let mut adapter = LoraAdapter::load_inner(dir, model, true)?;
     if let Some(basis) = basis {
         super::nb_state::restore(dir, &state, basis, model, &mut adapter)?;
+    }
+    if matches!(state.preference_objective, Some(PreferenceObjective::Vfdpo { .. }))
+        && !crate::dpo::vfdpo::plain_adapter(&adapter)
+    {
+        return Err(super::preference_objective::unsupported_rollout());
     }
     crate::lora::routed::check_training_mode(model, &adapter.config)?;
     if expect.reject_routed_experts && adapter.config.routed_experts.is_some() {

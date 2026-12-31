@@ -1,5 +1,8 @@
 # FP Contract — Checkpointed Target-Row Chunked Cross-Entropy
 
+See the [cDPO and VfDPO contract](FP_CONTRACT_RL.md) for their objective,
+head scoring and resume rules.
+
 Companion to [FP_CONTRACT.md](FP_CONTRACT.md) ("LoRA", training loss and batched loss),
 [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md), and
 [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md).

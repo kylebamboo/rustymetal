@@ -541,6 +541,7 @@ fn jsonl_schema_round_trips_and_encodes_nonfinite_as_null() {
     })
     .unwrap();
     w.write_opt_step(&OptStepEvent {
+        vfdpo: None,
         opt_step: 1,
         loss: f64::NAN,
         lr: 1e-4,

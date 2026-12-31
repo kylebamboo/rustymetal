@@ -1,5 +1,8 @@
 //! Optional v1 manifest record for Exact preference training.
 
+mod rollout;
+pub use rollout::{RolloutSchedule, VfdpoRolloutSpec};
+
 use crate::json::Json;
 use crate::sha256::Sha256;
 use crate::{Error, Result};
@@ -7,6 +10,9 @@ use crate::{Error, Result};
 const KIND: &str = "kind";
 const BETA_BITS: &str = "beta_bits";
 const GAMMA_BITS: &str = "gamma_bits";
+const LABEL_SMOOTHING_BITS: &str = "label_smoothing_bits";
+const CDPO: &str = "cdpo";
+const VFDPO: &str = "vfdpo";
 const REFERENCE: &str = "ref";
 const INIT_ADAPTER_SHA256: &str = "init_adapter_sha256";
 const WEIGHTS_SHA256: &str = "weights_sha256";
@@ -47,6 +53,18 @@ pub enum PreferenceObjective {
         reference: PreferenceReferenceKind,
         init_adapter_sha256: String,
     },
+    Cdpo {
+        beta_bits: u32,
+        label_smoothing_bits: u32,
+        reference: PreferenceReferenceKind,
+        init_adapter_sha256: String,
+    },
+    Vfdpo {
+        beta_bits: u32,
+        label_smoothing_bits: u32,
+        init_adapter_sha256: String,
+        rollout: VfdpoRolloutSpec,
+    },
     TokenWeighted {
         beta_bits: u32,
         gamma_bits: u32,
@@ -76,9 +94,18 @@ fn is_digest(s: &str) -> bool {
 }
 
 impl PreferenceObjective {
+    pub fn reference_kind(&self) -> Option<PreferenceReferenceKind> {
+        match self {
+            Self::ApoDown { reference, .. } | Self::Cdpo { reference, .. } => Some(*reference),
+            Self::Vfdpo { .. } => Some(PreferenceReferenceKind::BaseCache),
+            Self::TokenWeighted { .. } => None,
+        }
+    }
+
     pub fn beta_bits(&self) -> u32 {
         match *self {
-            Self::ApoDown { beta_bits, .. } | Self::TokenWeighted { beta_bits, .. } => beta_bits,
+            Self::ApoDown { beta_bits, .. } | Self::TokenWeighted { beta_bits, .. }
+            | Self::Cdpo { beta_bits, .. } | Self::Vfdpo { beta_bits, .. } => beta_bits,
         }
     }
 
@@ -91,13 +118,13 @@ impl PreferenceObjective {
                     reference,
                     init_adapter_sha256,
                     ..
-                } => match reference {
-                    PreferenceReferenceKind::BaseLive => init_adapter_sha256 == "none",
-                    PreferenceReferenceKind::BaseCache => {
-                        init_adapter_sha256 == "none" || is_digest(init_adapter_sha256)
-                    }
-                    PreferenceReferenceKind::InitCache => is_digest(init_adapter_sha256),
-                },
+                } => valid_reference(*reference, init_adapter_sha256),
+                Self::Cdpo { label_smoothing_bits, reference, init_adapter_sha256, .. } =>
+                    valid_smoothing(*label_smoothing_bits) && valid_reference(*reference, init_adapter_sha256),
+                Self::Vfdpo { label_smoothing_bits, init_adapter_sha256, rollout, .. } =>
+                    valid_smoothing(*label_smoothing_bits)
+                        && valid_reference(PreferenceReferenceKind::BaseCache, init_adapter_sha256)
+                        && rollout.validate().is_ok(),
                 Self::TokenWeighted {
                     gamma_bits,
                     weights_sha256,
@@ -113,7 +140,7 @@ impl PreferenceObjective {
 
     pub(super) fn from_json(value: &Json) -> Result<Self> {
         let string = |key| value.get(key).and_then(Json::as_str).ok_or_else(invalid);
-        let bits = |key| {
+        let bits = |key: &str| {
             value
                 .get(key)
                 .and_then(Json::as_u64)
@@ -123,31 +150,24 @@ impl PreferenceObjective {
         let beta_bits = bits(BETA_BITS)?;
         let parsed = match string(KIND)? {
             APO_DOWN if exact_keys(value, &[KIND, BETA_BITS, REFERENCE]) => {
-                let reference = value.get(REFERENCE).ok_or_else(invalid)?;
-                if !exact_keys(reference, &[KIND, INIT_ADAPTER_SHA256]) {
+                let (reference, init_adapter_sha256) = parse_reference(value)?;
+                Self::ApoDown { beta_bits, reference, init_adapter_sha256 }
+            }
+            CDPO if exact_keys(value, &[KIND, BETA_BITS, LABEL_SMOOTHING_BITS, REFERENCE]) => {
+                let (reference, init_adapter_sha256) = parse_reference(value)?;
+                Self::Cdpo { beta_bits, label_smoothing_bits: bits(LABEL_SMOOTHING_BITS)?, reference, init_adapter_sha256 }
+            }
+            VFDPO => {
+                let (reference, init_adapter_sha256) = parse_reference(value)?;
+                if reference == PreferenceReferenceKind::InitCache {
+                    return Err(Error::Format("trainer_state.json: VfDPO requires a detached base reference".into()));
+                }
+                if reference != PreferenceReferenceKind::BaseCache {
                     return Err(invalid());
                 }
-                let spelling = reference
-                    .get(KIND)
-                    .and_then(Json::as_str)
-                    .ok_or_else(invalid)?;
-                let kind = [
-                    PreferenceReferenceKind::BaseLive,
-                    PreferenceReferenceKind::BaseCache,
-                    PreferenceReferenceKind::InitCache,
-                ]
-                .into_iter()
-                .find(|route| route.as_str() == spelling)
-                .ok_or_else(invalid)?;
-                let init_adapter_sha256 = reference
-                    .get(INIT_ADAPTER_SHA256)
-                    .and_then(Json::as_str)
-                    .ok_or_else(invalid)?
-                    .to_string();
-                Self::ApoDown {
-                    beta_bits,
-                    reference: kind,
-                    init_adapter_sha256,
+                Self::Vfdpo {
+                    beta_bits, label_smoothing_bits: bits(LABEL_SMOOTHING_BITS)?,
+                    init_adapter_sha256, rollout: VfdpoRolloutSpec::from_json(value, bits)?,
                 }
             }
             TOKEN_WEIGHTED if exact_keys(value, &[KIND, BETA_BITS, GAMMA_BITS, WEIGHTS_SHA256]) => {
@@ -175,16 +195,15 @@ impl PreferenceObjective {
                 ..
             } => {
                 fields.push((KIND.into(), Json::String(APO_DOWN.into())));
-                fields.push((
-                    REFERENCE.into(),
-                    Json::Object(vec![
-                        (
-                            INIT_ADAPTER_SHA256.into(),
-                            Json::String(init_adapter_sha256.clone()),
-                        ),
-                        (KIND.into(), Json::String(reference.as_str().into())),
-                    ]),
-                ));
+                fields.push(reference_json(*reference, init_adapter_sha256));
+            }
+            Self::Cdpo { label_smoothing_bits, reference, init_adapter_sha256, .. } => {
+                add_smoothed_fields(&mut fields, CDPO, *label_smoothing_bits, *reference, init_adapter_sha256);
+            }
+            Self::Vfdpo { label_smoothing_bits, init_adapter_sha256, rollout, .. } => {
+                add_smoothed_fields(&mut fields, VFDPO, *label_smoothing_bits, PreferenceReferenceKind::BaseCache, init_adapter_sha256);
+                rollout.add_json_fields(&mut fields);
+                fields.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             }
             Self::TokenWeighted {
                 gamma_bits,
@@ -219,6 +238,13 @@ impl PreferenceObjective {
                 h.update_len_prefixed(reference.as_str().as_bytes());
                 h.update_len_prefixed(init_adapter_sha256.as_bytes());
             }
+            Self::Cdpo { beta_bits, label_smoothing_bits, reference, init_adapter_sha256 } => {
+                bind_smoothed(h, 2, *beta_bits, *label_smoothing_bits, *reference, init_adapter_sha256);
+            }
+            Self::Vfdpo { beta_bits, label_smoothing_bits, init_adapter_sha256, rollout } => {
+                bind_smoothed(h, 3, *beta_bits, *label_smoothing_bits, PreferenceReferenceKind::BaseCache, init_adapter_sha256);
+                rollout.bind(h);
+            }
             Self::TokenWeighted {
                 beta_bits,
                 gamma_bits,
@@ -231,4 +257,70 @@ impl PreferenceObjective {
             }
         }
     }
+}
+
+fn valid_reference(kind: PreferenceReferenceKind, digest: &str) -> bool {
+    match kind {
+        PreferenceReferenceKind::BaseLive => digest == "none",
+        PreferenceReferenceKind::BaseCache => digest == "none" || is_digest(digest),
+        PreferenceReferenceKind::InitCache => is_digest(digest),
+    }
+}
+
+fn valid_smoothing(bits: u32) -> bool {
+    let value = f32::from_bits(bits);
+    bits == 0 || (value.is_normal() && value > 0.0 && value < 0.5)
+}
+
+fn parse_reference(value: &Json) -> Result<(PreferenceReferenceKind, String)> {
+    let reference = value.get(REFERENCE).filter(|r| exact_keys(r, &[KIND, INIT_ADAPTER_SHA256]))
+        .ok_or_else(invalid)?;
+    let spelling = reference.get(KIND).and_then(Json::as_str).ok_or_else(invalid)?;
+    let kind = [PreferenceReferenceKind::BaseLive, PreferenceReferenceKind::BaseCache, PreferenceReferenceKind::InitCache]
+        .into_iter().find(|r| r.as_str() == spelling).ok_or_else(invalid)?;
+    let digest = reference.get(INIT_ADAPTER_SHA256).and_then(Json::as_str).ok_or_else(invalid)?;
+    Ok((kind, digest.to_owned()))
+}
+
+fn reference_json(kind: PreferenceReferenceKind, digest: &str) -> (String, Json) {
+    (REFERENCE.into(), Json::Object(vec![
+        (INIT_ADAPTER_SHA256.into(), Json::String(digest.into())),
+        (KIND.into(), Json::String(kind.as_str().into())),
+    ]))
+}
+
+fn add_smoothed_fields(
+    fields: &mut Vec<(String, Json)>,
+    kind: &str,
+    smoothing: u32,
+    reference: PreferenceReferenceKind,
+    digest: &str,
+) {
+    fields.extend([
+        (KIND.into(), Json::String(kind.into())),
+        (LABEL_SMOOTHING_BITS.into(), Json::from_u64(u64::from(smoothing))),
+        reference_json(reference, digest),
+    ]);
+}
+
+fn bind_smoothed(
+    hash: &mut Sha256, tag: u8, beta: u32, smoothing: u32,
+    reference: PreferenceReferenceKind, digest: &str,
+) {
+    hash.update(&[tag]);
+    hash.update_u32_le(beta);
+    hash.update_u32_le(smoothing);
+    hash.update_len_prefixed(reference.as_str().as_bytes());
+    hash.update_len_prefixed(digest.as_bytes());
+}
+
+pub(super) fn unsupported_rollout() -> Error {
+    Error::InvalidArgument("dpo-train: unsupported vfDPO rollout configuration".into())
+}
+
+pub(super) fn check_vfdpo_steps(steps: usize) -> Result<()> {
+    if steps == 0 || u32::try_from(steps).is_err() {
+        return Err(Error::InvalidArgument("dpo-train: --loss vfdpo requires --steps in 1..=4294967295".into()));
+    }
+    Ok(())
 }

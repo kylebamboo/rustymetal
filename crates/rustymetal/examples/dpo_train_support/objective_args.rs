@@ -39,6 +39,19 @@ pub(in super::super) fn cli_error(message: impl std::fmt::Display) -> Error {
     Error::InvalidArgument(format!("dpo-train: {message}"))
 }
 
+pub(in super::super) fn take_preference_value(
+    inline: Option<&str>,
+    args: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
+) -> String {
+    if let Some(value) = inline {
+        return value.to_owned();
+    }
+    if args.peek().is_some_and(|s| !s.starts_with("--")) {
+        return args.next().unwrap_or_default();
+    }
+    String::new()
+}
+
 fn mode_number(raw: &[String], flag: &str) -> Result<Option<f32>> {
     let invalid = || match flag {
         "--beta" => {
@@ -60,8 +73,11 @@ fn mode_number(raw: &[String], flag: &str) -> Result<Option<f32>> {
     Ok(last)
 }
 
-pub(super) fn objective_state_error(err: Error) -> Error {
+pub(in super::super) fn objective_state_error(err: Error) -> Error {
     match err {
+        Error::Format(s) if s == "trainer_state.json: VfDPO requires a detached base reference" => {
+            cli_error("VfDPO requires a detached base reference")
+        }
         Error::Format(s)
             if s.starts_with("trainer_state.json: invalid preference_objective")
                 || s.starts_with("trainer_state.json: preference_objective binding")
@@ -93,6 +109,9 @@ impl ReferenceArgs {
             return Ok(false);
         }
 
+        if kind.requires_ref_cache() && self.from_init {
+            return Err(cli_error("VfDPO requires a detached base reference"));
+        }
         if saved == Some(PreferenceReferenceKind::InitCache) {
             for (set, option) in [
                 (self.no_cache, "no-ref-cache"),
@@ -113,20 +132,23 @@ impl ReferenceArgs {
                 "--no-ref-cache cannot be combined with --cache-ref-logprobs",
             ));
         }
-        if kind == PreferenceLossKind::ApoDown && self.from_init && self.allow_base {
+        if kind.requires_ref_cache() && self.no_cache {
+            return Err(cli_error("--no-ref-cache is not supported with --loss vfdpo"));
+        }
+        if kind.supports_attached_init_ref() && kind != PreferenceLossKind::Dpo && self.from_init && self.allow_base {
             return Err(cli_error(
                 "--allow-base-ref and --ref-from-init-adapter are mutually exclusive",
             ));
         }
         if self.from_init {
-            if !kind.uses_reference_nlls() {
+            if !kind.supports_attached_init_ref() {
                 return Err(Error::InvalidArgument(
                     "--ref-from-init-adapter is only valid with --loss dpo".into(),
                 ));
             }
             if !init {
                 let suffix = "--ref-from-init-adapter requires --init-adapter <dir>";
-                return Err(if kind == PreferenceLossKind::ApoDown {
+                return Err(if kind != PreferenceLossKind::Dpo {
                     cli_error(suffix)
                 } else {
                     Error::InvalidArgument(suffix.into())
@@ -151,7 +173,7 @@ impl ReferenceArgs {
         }
         if self.rewrite && !self.explicit_cache {
             let suffix = "--rewrite-ref-logprobs requires --cache-ref-logprobs <file>";
-            return Err(if kind == PreferenceLossKind::ApoDown {
+            return Err(if kind != PreferenceLossKind::Dpo {
                 cli_error(suffix)
             } else {
                 Error::InvalidArgument(suffix.into())
@@ -174,49 +196,51 @@ impl ObjectiveArgs {
     pub(in super::super) fn resolve(
         self,
         refs: ReferenceArgs,
-        resume_state: Option<&TrainerState>,
+        resume: Option<(&std::path::Path, &TrainerState)>,
         init: bool,
         has_data: bool,
     ) -> Result<(DpoConfig, Option<PreferenceObjective>, bool)> {
-        if resume_state.is_some() && init {
+        if resume.is_some() && init {
             return Err(cli_error(
                 "--resume and --init-adapter are mutually exclusive",
             ));
         }
-        let saved = resume_state.and_then(|s| s.preference_objective.clone());
-        let (saved_kind, saved_beta, saved_gamma, route) = match &saved {
-            Some(PreferenceObjective::ApoDown {
-                beta_bits,
-                reference,
-                ..
-            }) => (
-                Some(PreferenceLossKind::ApoDown),
-                Some(*beta_bits),
-                None,
-                Some(*reference),
-            ),
-            Some(PreferenceObjective::TokenWeighted {
-                beta_bits,
-                gamma_bits,
-                ..
-            }) => (
-                Some(PreferenceLossKind::TokenWeighted),
-                Some(*beta_bits),
-                Some(*gamma_bits),
-                None,
-            ),
-            None => (None, None, None, None),
+        let saved = resume.and_then(|(_, state)| state.preference_objective.clone());
+        let (saved_kind, saved_smoothing, saved_gamma) = match &saved {
+            Some(PreferenceObjective::ApoDown { .. }) => (Some(PreferenceLossKind::ApoDown), None, None),
+            Some(PreferenceObjective::TokenWeighted { gamma_bits, .. }) =>
+                (Some(PreferenceLossKind::TokenWeighted), None, Some(*gamma_bits)),
+            Some(PreferenceObjective::Cdpo { label_smoothing_bits, .. }) =>
+                (Some(PreferenceLossKind::Cdpo), Some(*label_smoothing_bits), None),
+            Some(PreferenceObjective::Vfdpo { label_smoothing_bits, .. }) =>
+                (Some(PreferenceLossKind::Vfdpo), Some(*label_smoothing_bits), None),
+            None => (None, None, None),
         };
+        let saved_beta = saved.as_ref().map(PreferenceObjective::beta_bits);
+        let route = saved.as_ref().and_then(PreferenceObjective::reference_kind);
         let kind = self.kind.or(saved_kind).unwrap_or_default();
         let bound = matches!(
             kind,
-            PreferenceLossKind::ApoDown | PreferenceLossKind::TokenWeighted
+            PreferenceLossKind::ApoDown | PreferenceLossKind::TokenWeighted | PreferenceLossKind::Cdpo | PreferenceLossKind::Vfdpo
         );
         let mismatch = || Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into());
         if (saved_kind.is_some() && saved_kind != Some(kind))
-            || (resume_state.is_some() && bound && saved_kind.is_none())
+            || (resume.is_some() && bound && saved_kind.is_none())
         {
             return Err(mismatch());
+        }
+        if matches!(kind, PreferenceLossKind::Cdpo | PreferenceLossKind::Vfdpo)
+            && let Some((dir, _)) = resume
+            && let Some((mode, sha)) = super::ckpt::load_dpo_ref_meta(dir)?
+        {
+            if kind.requires_ref_cache() && mode == rustymetal::dpo::RefPolicyMode::AttachedInitAdapter {
+                return Err(cli_error("VfDPO requires a detached base reference"));
+            }
+            if route.is_some_and(|r| r != PreferenceReferenceKind::BaseLive)
+                && super::refs::saved_anchor(saved.as_ref()) != Some((mode, sha.as_str()))
+            {
+                return Err(mismatch());
+            }
         }
         let no_ref_cache = refs.validate(kind, init, route)?;
         let disallowed = |flag| {
@@ -237,6 +261,13 @@ impl ObjectiveArgs {
                 }
                 if kind == PreferenceLossKind::ApoDown && !self.gamma.is_empty() {
                     return Err(cli_error("--gamma is not valid with --loss apo-down"));
+                }
+            }
+            PreferenceLossKind::Cdpo | PreferenceLossKind::Vfdpo => {
+                for (flag, seen) in [("--gamma", !self.gamma.is_empty()), ("--lambda", self.lambda.is_some())] {
+                    if seen {
+                        return Err(cli_error(format!("{flag} is not valid with --loss {}", kind.as_str())));
+                    }
                 }
             }
             PreferenceLossKind::Dpo if !self.gamma.is_empty() || self.lambda.is_some() => {
@@ -271,6 +302,18 @@ impl ObjectiveArgs {
                 .map_or(default, |raw| super::super::parse_number(raw) as f32)
         };
         let cfg = match kind {
+            PreferenceLossKind::Cdpo | PreferenceLossKind::Vfdpo => {
+                let smoothing = self.smoothing.as_deref().map(smoothing_number).transpose()?;
+                if smoothing.zip(saved_smoothing).is_some_and(|(v, bits)| v.to_bits() != bits) {
+                    return Err(mismatch());
+                }
+                let smoothing = smoothing.or(saved_smoothing.map(f32::from_bits));
+                if kind == PreferenceLossKind::Cdpo {
+                    DpoConfig::cdpo(beta.unwrap_or(0.1), smoothing.unwrap_or(0.1))
+                } else {
+                    DpoConfig::vfdpo(beta.unwrap_or(0.02), smoothing.unwrap_or(0.0))
+                }
+            }
             PreferenceLossKind::ApoDown => DpoConfig::apo_down(beta.unwrap_or(0.1)),
             PreferenceLossKind::TokenWeighted => {
                 if !has_data {
@@ -291,4 +334,13 @@ impl ObjectiveArgs {
         cfg.validate()?;
         Ok((cfg, saved, no_ref_cache))
     }
+}
+
+fn smoothing_number(raw: &str) -> Result<f32> {
+    let invalid = || cli_error("--label-smoothing must be finite in [0, 0.5) after F32 conversion");
+    let v = reference::fp::flush(raw.parse::<f32>().map_err(|_| invalid())?);
+    if !(0.0..0.5).contains(&v) {
+        return Err(invalid());
+    }
+    Ok(if v == 0.0 { 0.0 } else { v })
 }

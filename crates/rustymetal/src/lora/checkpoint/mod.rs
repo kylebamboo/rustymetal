@@ -29,7 +29,7 @@ pub use fs::{
 };
 pub use load::load_trainer_checkpoint;
 pub(crate) use load::load_with_objective;
-pub use preference_objective::{ERR_LORA_PREFERENCE_RESUME, ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceObjective, PreferenceReferenceKind};
+pub use preference_objective::{ERR_LORA_PREFERENCE_RESUME, ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceObjective, PreferenceReferenceKind, RolloutSchedule, VfdpoRolloutSpec};
 pub use periodic::{
     CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, LATEST_CHECKPOINT_FORMAT, LATEST_CHECKPOINT_VERSION,
     LatestCheckpoint, PeriodicCheckpointConfig, PeriodicSaveResult, parse_canonical_step_dir,
@@ -47,7 +47,7 @@ pub use train_plan::{
 };
 
 use super::{
-    CONFIG_FILE, EMA_STATE_FILE, EmaState, LoraTrainer, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE,
+    CONFIG_FILE, EMA_STATE_FILE, EmaState, LoraConfig, LoraTrainer, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE,
     WEIGHTS_FILE, expected_ema_updates,
 };
 use crate::json;
@@ -233,6 +233,22 @@ impl TrainerState {
     }
 }
 
+/// Inspect PEFT configuration before mapping a VfDPO base or adapter.
+pub fn check_vfdpo_adapter_config(dir: &Path) -> Result<()> {
+    ensure_safe_existing_dir(dir)?;
+    let bytes = read_capped_regular_file(&dir.join(CONFIG_FILE), MAX_JSON_BYTES)?;
+    let config = json::parse_bytes(&bytes)?;
+    let unsupported = preference_objective::unsupported_rollout;
+    let lora = LoraConfig::from_json(&config).map_err(|_| unsupported())?;
+    if lora.use_dora || lora.dora_skip_normed || !lora.modules_to_save.is_empty()
+        || lora.routed_experts.is_some()
+        || matches!(&lora.target_modules, super::Targets::Modules(targets) if targets.iter().any(|t| t.to_ascii_lowercase().contains("expert")))
+    {
+        return Err(unsupported());
+    }
+    Ok(())
+}
+
 /// Read bounded, validated trainer metadata for memory estimates, including completed runs.
 /// Only `trainer_state.json` is required.
 pub fn peek_trainer_state_metadata(dir: &Path) -> Result<TrainerState> {
@@ -294,6 +310,9 @@ fn read_trainer_state_unbound(dir: &Path, allow_completed: bool) -> Result<(Trai
     let (state, wsp_patch_digest_present) = TrainerState::from_json_with_presence(&parsed)?;
     let step_done = state.completed_steps as usize;
     let total_steps = state.lr_schedule.total_steps;
+    if matches!(state.preference_objective, Some(PreferenceObjective::Vfdpo { .. })) {
+        preference_objective::check_vfdpo_steps(total_steps)?;
+    }
     if step_done > total_steps {
         return Err(Error::Format(format!(
             "--resume: corrupt trainer_state.json in {}: step_done ({step_done}) > total_steps ({total_steps})",
@@ -539,6 +558,9 @@ where
         wd_mults_bits,
     });
     let lr_sched_state = LrScheduleState::from_schedule(meta.schedule);
+    if matches!(objective, Some(PreferenceObjective::Vfdpo { .. })) {
+        preference_objective::check_vfdpo_steps(meta.schedule.total_steps)?;
+    }
     let peft_type = if ad.is_ia3() { "IA3".to_string() } else { "LORA".to_string() };
     let dropout_bits = ad.config.dropout.to_bits();
     let arch_fp = model_arch_fingerprint(model);

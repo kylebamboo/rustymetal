@@ -77,7 +77,7 @@ impl T1Thresholds {
     }
 
     /// Pack a validated threshold tuple into a single `u64` for tear-free atomic loads/stores.
-    const fn pack(self) -> u64 {
+    pub const fn pack(self) -> u64 {
         (self.t1_gemm_min_m as u64 & 0xff)
             | ((self.t1_gemm_mm64_min_m as u64 & 0xff) << 8)
             | ((self.t1_gguf_act_mm64_min_rows as u64 & 0xff) << 16)

@@ -105,19 +105,25 @@ impl DpoTrainer {
         } else {
             batch
         };
-        let refs = match (self.config.kind, use_ref_cache) {
-            (PreferenceLossKind::Dpo | PreferenceLossKind::ApoDown, true) => {
+        let kind = self.config.kind;
+        if kind.requires_ref_cache() {
+            return Err(Error::InvalidArgument(
+                "dpo-train: --autotune is not supported with --loss vfdpo".into(),
+            ));
+        }
+        let refs = match (kind.uses_reference_nlls(), use_ref_cache) {
+            (true, true) => {
                 // Synthetic finite F32[B] refs — never touches real ref_cache or ref files.
                 let rw = Array::from_slice(&vec![1.0_f32; batch_size], &[batch_size], model.device)?;
                 let rl = Array::from_slice(&vec![1.25_f32; batch_size], &[batch_size], model.device)?;
                 Some((rw, rl))
             }
-            (PreferenceLossKind::Dpo | PreferenceLossKind::ApoDown, false) => {
+            (true, false) => {
                 let r = ref_pair_nll_sums(model, &batch)?;
                 on_eval_boundary()?;
                 Some(r)
             }
-            (PreferenceLossKind::Simpo | PreferenceLossKind::Orpo | PreferenceLossKind::TokenWeighted, _) => None,
+            (false, _) => None,
         };
         let (loss_sum, grads, rw, rl) =
             self.eval_batch_grad_with_refs(model, &batch, &t, 0, refs, super::EvalHooks {

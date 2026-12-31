@@ -72,7 +72,7 @@ Models & Setup:
 
 Fine-Tune & Steering:
   lora-train    (lora_train)     Train a LoRA, QLoRA, DoRA, QDoRA, LoRA+, or IA3 adapter
-  dpo-train     (dpo_train, dpo) Preference optimization (DPO, SimPO, ORPO, APO-Down, token-weighted) over LoRA / QLoRA / DoRA
+  dpo-train     (dpo_train, dpo) Preference optimization (DPO, SimPO, ORPO, APO-Down, token-weighted, cDPO, VfDPO) over LoRA / QLoRA / DoRA
   lora-merge    (lora_merge)     Merge a LoRA / DoRA / IA3 adapter into a dense safetensors checkpoint
   draft-train   (draft_train)    Distill a speculative sidecar from a frozen target
   full-train    (full_train)     Full-parameter dense fine-tuning with f32 master weights

@@ -20,6 +20,7 @@ pub(super) struct PreferenceData {
     pub(super) weighted: Option<Vec<WeightedPreferencePair>>,
     pub(super) delim: ChatDelimiters,
     pub(super) pad_candidate: Option<u32>,
+    pub(super) stop_ids: Option<Vec<u32>>,
 }
 
 fn bad_data(source: &str, line: usize, reason: impl std::fmt::Display) -> Error {
@@ -107,6 +108,13 @@ impl PreferenceData {
         kind: PreferenceLossKind,
         raw: bool,
     ) -> Result<Self> {
+        Self::read_with_rollout(model, file, kind, raw, None)
+    }
+
+    pub(super) fn read_with_rollout(
+        model: &Path, file: Option<&str>, kind: PreferenceLossKind, raw: bool,
+        rollout_header: Option<&super::rollout_setup::RolloutHeader>,
+    ) -> Result<Self> {
         let rows = read_rows(file, kind)?;
         let needs_vocab = kind == PreferenceLossKind::TokenWeighted;
         let (tok, vocab) = if model
@@ -165,6 +173,9 @@ impl PreferenceData {
             weighted,
             delim,
             pad_candidate,
+            stop_ids: rollout_header.map(|header| rustymetal::dpo::resolve_vfdpo_stop_ids(
+                &tok, header.eos.iter().copied(), (!raw).then_some(delim.turn_close), header.vocab,
+            )),
         })
     }
 

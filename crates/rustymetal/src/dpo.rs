@@ -20,17 +20,19 @@ mod checkpoint;
 mod loss;
 mod objective;
 pub mod ref_cache;
+mod ref_eligibility;
 #[cfg(test)]
 mod tests;
 mod trainer;
 mod weights;
+pub(crate) mod vfdpo;
 
 pub use checkpoint::LoadedDpoCheckpoint;
 pub use loss::{
     PackedPreferenceScores, RefPolicyMode, log_sigmoid_f32, log1mexp_neg_f32,
     policy_pair_nll_sums, preference_batch_loss, ref_pair_nll_sums, score_preference_side,
 };
-pub use objective::check_apo_down_step0;
+pub use objective::{check_apo_down_step0, check_attached_step0};
 pub use ref_cache::{
     InitAdapterSnapshot, PI_REF_INIT_ADAPTER, RefCacheKey, auto_ref_cache_path,
     check_cached_dynamic_ntk_schedule, check_dpo_init_adapter_anchor, compute_ref_nlls,
@@ -42,6 +44,7 @@ pub use trainer::{
     requires_sequential_backward_for_active,
 };
 
+pub use vfdpo::{RolloutSchedule, VfdpoRolloutSpec, VfdpoStepMetrics, resolve_vfdpo_stop_ids};
 pub use weights::{WeightedPreferencePair, weights_sha256};
 
 /// Preference optimization objective (`docs/FP_CONTRACT_DPO.md` §3).
@@ -53,6 +56,8 @@ pub enum PreferenceLossKind {
     Orpo,
     ApoDown,
     TokenWeighted,
+    Cdpo,
+    Vfdpo,
 }
 
 impl PreferenceLossKind {
@@ -63,12 +68,12 @@ impl PreferenceLossKind {
             Self::Orpo => "orpo",
             Self::ApoDown => APO_DOWN,
             Self::TokenWeighted => TOKEN_WEIGHTED,
+            Self::Cdpo => "cdpo",
+            Self::Vfdpo => "vfdpo",
         }
     }
 
-    pub fn uses_reference_nlls(self) -> bool {
-        matches!(self, Self::Dpo | Self::ApoDown)
-    }
+
 }
 
 impl std::str::FromStr for PreferenceLossKind {
@@ -81,8 +86,10 @@ impl std::str::FromStr for PreferenceLossKind {
             "orpo" => Ok(Self::Orpo),
             APO_DOWN => Ok(Self::ApoDown),
             TOKEN_WEIGHTED => Ok(Self::TokenWeighted),
+            "cdpo" => Ok(Self::Cdpo),
+            "vfdpo" => Ok(Self::Vfdpo),
             _ => Err(Error::InvalidArgument(format!(
-                "unknown preference --loss {s:?} (expected dpo, simpo, orpo, apo-down, or token-weighted)"
+                "unknown preference --loss {s:?} (expected dpo, simpo, orpo, apo-down, token-weighted, cdpo, or vfdpo)"
             ))),
         }
     }
@@ -92,14 +99,14 @@ impl std::str::FromStr for PreferenceLossKind {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DpoConfig {
     pub kind: PreferenceLossKind,
-    /// Inverse temperature `beta > 0` for DPO and APO-Down (default `0.1`) and
-    /// SimPO and token-weighted (default `2.0`).
+    /// Inverse temperature `beta > 0` for DPO, APO-Down and cDPO (default `0.1`),
+    /// VfDPO (default `0.02`), and SimPO and token-weighted (default `2.0`).
     pub beta: f32,
     /// Target reward margin `gamma >= 0` for SimPO and token-weighted (default `0.5`).
     pub gamma: f32,
     /// Log-odds preference weight `lambda >= 0` for ORPO (default `0.1`).
     pub lambda: f32,
-    /// cDPO label smoothing `eps in [0.0, 0.5)` for DPO and SimPO (default `0.0`).
+    /// Offline label smoothing `eps in [0.0, 0.5)` (default `0.1` for cDPO, `0.0` otherwise).
     pub label_smoothing: f32,
 }
 
@@ -129,6 +136,14 @@ impl DpoConfig {
         Self { kind: PreferenceLossKind::ApoDown, ..Self::dpo(beta) }
     }
 
+    pub fn cdpo(beta: f32, label_smoothing: f32) -> Self {
+        Self { kind: PreferenceLossKind::Cdpo, label_smoothing, ..Self::dpo(beta) }
+    }
+
+    pub fn vfdpo(beta: f32, label_smoothing: f32) -> Self {
+        Self { kind: PreferenceLossKind::Vfdpo, label_smoothing, ..Self::dpo(beta) }
+    }
+
     pub fn token_weighted(beta: f32, gamma: f32) -> Self {
         Self { kind: PreferenceLossKind::TokenWeighted, ..Self::simpo(beta, gamma) }
     }
@@ -149,6 +164,23 @@ impl DpoConfig {
                 for (flag, value) in [("--lambda", self.lambda), ("--gamma", if self.kind == PreferenceLossKind::ApoDown { self.gamma } else { 0.0 })] {
                     if value != 0.0 {
                         return Err(Error::InvalidArgument(format!("dpo-train: {flag} is not valid with --loss {}", self.kind.as_str())));
+                    }
+                }
+            }
+            PreferenceLossKind::Cdpo | PreferenceLossKind::Vfdpo => {
+                if !(self.beta.is_normal() && self.beta > 0.0) {
+                    return Err(Error::InvalidArgument("dpo-train: --beta must be finite and > 0 after F32 conversion and denormal flushing".into()));
+                }
+                if !(0.0..0.5).contains(&self.label_smoothing) || self.label_smoothing.is_subnormal()
+                    || self.label_smoothing.is_sign_negative()
+                {
+                    return Err(Error::InvalidArgument("dpo-train: --label-smoothing must be finite in [0, 0.5) after F32 conversion".into()));
+                }
+                for (flag, value) in [("--gamma", self.gamma), ("--lambda", self.lambda)] {
+                    if value != 0.0 {
+                        return Err(Error::InvalidArgument(format!(
+                            "dpo-train: {flag} is not valid with --loss {}", self.kind.as_str()
+                        )));
                     }
                 }
             }
@@ -230,6 +262,7 @@ pub struct PreferenceBatch {
     pub(crate) chosen_counts: Vec<usize>,
     pub(crate) rejected_counts: Vec<usize>,
     singleton_prompt_len: Option<usize>,
+    prompt_lens: Vec<usize>,
     weighted: Option<weights::WeightedRows>,
 }
 
@@ -243,7 +276,9 @@ impl PreferenceBatch {
         let mut c_cnts = Vec::with_capacity(pairs.len());
         let mut r_cnts = Vec::with_capacity(pairs.len());
         let singleton_prompt_len = (pairs.len() == 1).then(|| pairs[0].prompt_len);
+        let mut prompt_lens = Vec::with_capacity(pairs.len());
         for p in pairs {
+            prompt_lens.push(p.prompt_len);
             let cm = completion_mask(p.prompt_len, p.chosen_tokens.len());
             let rm = completion_mask(p.prompt_len, p.rejected_tokens.len());
             c_cnts.push(cm.iter().skip(1).filter(|&&b| b).count());
@@ -257,12 +292,17 @@ impl PreferenceBatch {
             chosen_counts: c_cnts,
             rejected_counts: r_cnts,
             singleton_prompt_len,
+            prompt_lens,
             weighted: None,
         })
     }
 
     pub fn single(pair: PreferencePair) -> Result<Self> {
         Self::new(vec![pair], 0)
+    }
+
+    pub(crate) fn prompt_slice(&self, index: usize) -> &[u32] {
+        self.chosen.prompt_slice(index, self.prompt_lens[index])
     }
 
     /// Number of preference pairs in the batch.
@@ -294,6 +334,7 @@ impl PreferenceBatch {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DpoStepStats {
     pub loss: f32,
+    pub vfdpo: Option<VfdpoStepMetrics>,
     pub grad_norm: f32,
     pub chosen_reward: f32,
     pub rejected_reward: f32,

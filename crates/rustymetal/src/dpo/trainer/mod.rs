@@ -1,11 +1,13 @@
 //! `DpoTrainer`: deterministic AdamW (with optional LoRA+) over LoRA / QLoRA / DoRA / QDoRA / IA³
 //! adapters for Exact preference optimization (`docs/FP_CONTRACT_DPO.md`).
 
+mod accumulation;
 mod ema;
 mod prefixflow;
 mod probe;
 mod sequential;
 mod update;
+mod vfdpo_step;
 #[cfg(test)]
 mod tests;
 
@@ -14,10 +16,10 @@ pub use probe::{DpoProbeStepMetrics, build_synthetic_dpo_batch};
 
 use super::loss::{check_batch_objective, preference_loss_terms, ref_pair_nll_sums};
 use super::objective::TOKEN_REF_ERROR;
-use super::{DpoConfig, DpoStepStats, PreferenceBatch, PreferenceLossKind, PreferencePair};
+use super::{DpoConfig, DpoStepStats, PreferenceBatch, PreferenceLossKind, PreferencePair, VfdpoRolloutSpec};
 use crate::grad::value_and_grad;
 use crate::lora::{
-    DeltaNormClamp, EmaState, Trainable, UpdateFaultForTest, leaf_ids, widen_saved_grads,
+    DeltaNormClamp, EmaState, Trainable, UpdateFaultForTest, leaf_ids, trainable, widen_saved_grads,
 };
 use crate::lora::checkpoint::{ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceReferenceKind};
 use crate::nn::LlamaModel;
@@ -68,6 +70,7 @@ struct DpoAccum {
     pairs: usize,
     micro_batches: usize,
     params: crate::array::NodeIds,
+    prompts: Vec<Vec<u32>>,
 }
 
 /// Whether `DpoTrainer` must take the sequential chosen-then-rejected backward path so
@@ -127,6 +130,7 @@ pub struct DpoTrainer {
     ref_cache: Option<(Array, Array)>,
     ema: Option<EmaState>,
     fault_for_test: Option<UpdateFaultForTest>,
+    pub(in crate::dpo) vfdpo_spec: Option<VfdpoRolloutSpec>,
     pub(in crate::dpo) restored_ref_route: Option<PreferenceReferenceKind>,
 }
 
@@ -161,10 +165,10 @@ impl DpoTrainer {
         }
         let t = trainable(model)?;
         let opt = create_trainer_optimizer(model, &t.masters, lr, weight_decay, riemannion)?;
-        Ok(DpoTrainer { opt, config, loraplus_lr_ratio: 1.0, delta_norm_clamp: None, accum: None, dropout_step: 0, ref_cache: None, ema: None, fault_for_test: None, restored_ref_route: None })
+        Ok(DpoTrainer { opt, config, loraplus_lr_ratio: 1.0, delta_norm_clamp: None, accum: None, dropout_step: 0, ref_cache: None, ema: None, fault_for_test: None, vfdpo_spec: None, restored_ref_route: None })
     }
 
-    /// Attach precomputed reference NLL sums `(ref_w, ref_l)` (`F32 [N]` each) for DPO or APO-Down.
+    /// Attach precomputed reference NLL sums `(ref_w, ref_l)` (`F32 [N]` each) for the reference-based objectives.
     /// Once attached, stepping MUST use [`Self::step_batch_indexed`], [`Self::accumulate_indexed`],
     /// or [`Self::step_accum_indexed`]; legacy unindexed methods fail closed with `InvalidArgument`.
     pub fn with_ref_cache(mut self, ref_w: Array, ref_l: Array) -> Result<Self> {
@@ -176,7 +180,7 @@ impl DpoTrainer {
             return Err(Error::InvalidArgument(TOKEN_REF_ERROR.into()));
         }
         if !self.config.kind.uses_reference_nlls() {
-            return Err(Error::InvalidArgument("ref_cache is only valid with PreferenceLossKind::Dpo or PreferenceLossKind::ApoDown".into()));
+            return Err(Error::InvalidArgument("ref_cache is only valid with a reference-based preference objective".into()));
         }
         if ref_w.dtype() != Dtype::F32 || ref_l.dtype() != Dtype::F32 {
             return Err(Error::InvalidArgument(format!(
@@ -319,7 +323,7 @@ impl DpoTrainer {
     ) -> Self {
         DpoTrainer {
             opt, config, loraplus_lr_ratio, delta_norm_clamp: None, accum: None, dropout_step,
-            ref_cache: None, ema, fault_for_test: None, restored_ref_route,
+            ref_cache: None, ema, fault_for_test: None, vfdpo_spec: None, restored_ref_route,
         }
     }
 
@@ -378,16 +382,20 @@ impl DpoTrainer {
     ) -> Result<(Array, Vec<Array>, Array, Array)> {
         self.config.validate()?;
         check_batch_objective(batch, self.config.kind, self.ref_cache.is_some())?;
+        if self.ref_cache.is_none() && self.config.kind.requires_ref_cache() {
+            return Err(Error::InvalidArgument(super::ref_eligibility::VFDPO_CACHE_REQUIRED.into()));
+        }
         if self.ref_cache.is_none()
             && self.restored_ref_route.is_some_and(PreferenceReferenceKind::uses_cache)
         {
             return Err(Error::InvalidArgument(
-                "restored APO-Down reference route requires an installed ref_cache".into(),
+                format!("restored {} reference route requires an installed ref_cache",
+                    if self.config.kind == PreferenceLossKind::ApoDown { "APO-Down" } else { self.config.kind.as_str() }),
             ));
         }
         let refs = if let Some((ref_w, ref_l)) = &self.ref_cache {
             if !self.config.kind.uses_reference_nlls() {
-                return Err(Error::InvalidArgument("ref_cache is only valid with PreferenceLossKind::Dpo or PreferenceLossKind::ApoDown".into()));
+                return Err(Error::InvalidArgument("ref_cache is only valid with a reference-based preference objective".into()));
             }
             let indices = pair_indices.ok_or_else(|| {
                 Error::InvalidArgument(
@@ -435,7 +443,7 @@ impl DpoTrainer {
                 crate::nn::ERR_SELECTIVE_FROZEN_LM_HEAD.into(),
             ));
         }
-        if requires_sequential_backward(model) {
+        if self.config.kind == PreferenceLossKind::Vfdpo || requires_sequential_backward(model) {
             return self.eval_sequential(model, batch, t, mb_idx, refs, hooks);
         }
         let terms_slot = RefCell::new(None);
@@ -464,7 +472,18 @@ impl DpoTrainer {
         model: &mut LlamaModel,
         batch: &PreferenceBatch,
         pair_indices: Option<&[usize]>,
+        prefixflow: Option<&mut PrefixFlowProbe<'_>>,
+    ) -> Result<DpoStepStats> {
+        self.step_batch_with_rollout(model, batch, pair_indices, prefixflow, &mut |_, _| false)
+    }
+
+    fn step_batch_with_rollout(
+        &mut self,
+        model: &mut LlamaModel,
+        batch: &PreferenceBatch,
+        pair_indices: Option<&[usize]>,
         mut prefixflow: Option<&mut PrefixFlowProbe<'_>>,
+        should_cancel: &mut dyn FnMut(u32, u32) -> bool,
     ) -> Result<DpoStepStats> {
         self.no_pending()?;
         let t = trainable(model)?;
@@ -484,7 +503,8 @@ impl DpoTrainer {
         let rl_mean = (rl_v.iter().map(|&x| f64::from(x)).sum::<f64>() / b as f64) as f32;
         let wins = rw_v.iter().zip(&rl_v).filter(|(w, l)| **w > **l).count();
         let rs = RewardStats { rw_mean, rl_mean, reward_acc: wins as f32 / b as f32, pairs: b };
-        let stats = self.update(model, &t, &loss, &scaled_grads, rs)?;
+        let prompts = self.rollout_prompts(batch, 0);
+        let stats = self.update_with_rollout(model, &t, loss, scaled_grads, rs, &prompts, should_cancel)?;
         if let Some(probe) = prefixflow {
             (probe.observe)(DpoPrefixFlowEvent::UpdateDone);
         }
@@ -513,205 +533,4 @@ impl DpoTrainer {
         self.step_batch_inner(model, batch, Some(pair_indices), None)
     }
 
-    fn accumulate_inner(
-        &mut self,
-        model: &mut LlamaModel,
-        batch: &PreferenceBatch,
-        pair_indices: Option<&[usize]>,
-    ) -> Result<DpoMicroBatchMetrics> {
-        let t = trainable(model)?;
-        let ids = leaf_ids(&t);
-        if let Some(a) = &self.accum
-            && a.params != ids
-        {
-            return Err(Error::InvalidArgument(
-                "adapter parameters changed during preference gradient accumulation".into(),
-            ));
-        }
-        let new_pairs = self
-            .accum
-            .as_ref()
-            .map_or(Some(batch.len()), |a| a.pairs.checked_add(batch.len()))
-            .filter(|&p| p < (1 << 24))
-            .ok_or_else(|| Error::Unsupported("more than 2^24 preference pairs".into()))?;
-        let mb_idx = self.accum.as_ref().map_or(0, |a| a.micro_batches);
-        let mb_u32 = u32::try_from(mb_idx).map_err(|_| Error::Unsupported("more than 2^32 micro-batches".into()))?;
-        let (loss_sum, grads, rw, rl) = self.eval_batch_grad(model, batch, &t, mb_u32, pair_indices, None)?;
-        let next = match &self.accum {
-            None => DpoAccum {
-                grads,
-                loss_sum,
-                rw_sum: 0.0,
-                rl_sum: 0.0,
-                wins: 0,
-                pairs: new_pairs,
-                micro_batches: 1,
-                params: ids,
-            },
-            Some(a) => DpoAccum {
-                grads: a.grads.iter().zip(&grads).map(|(x, y)| x.try_binary(y, BinaryOp::Add)).collect::<Result<_>>()?,
-                loss_sum: a.loss_sum.try_binary(&loss_sum, BinaryOp::Add)?,
-                rw_sum: a.rw_sum,
-                rl_sum: a.rl_sum,
-                wins: a.wins,
-                pairs: new_pairs,
-                micro_batches: a.micro_batches + 1,
-                params: a.params.clone(),
-            },
-        };
-        // Reverse (deepest-layer-first) root order so each layer's checkpoint replay is
-        // evaluated and freed before the next (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
-        let mut to_eval: Vec<&Array> = next.grads.iter().rev().collect();
-        to_eval.extend([&next.loss_sum, &rw, &rl]);
-        crate::eval(&to_eval)?;
-        let (rw_v, rl_v) = (rw.to_vec()?, rl.to_vec()?);
-        let rw_sum_mb: f64 = rw_v.iter().map(|&x| f64::from(x)).sum();
-        let rl_sum_mb: f64 = rl_v.iter().map(|&x| f64::from(x)).sum();
-        let mut next = next;
-        next.rw_sum += rw_sum_mb;
-        next.rl_sum += rl_sum_mb;
-        next.wins += rw_v.iter().zip(&rl_v).filter(|(w, l)| **w > **l).count();
-        self.accum = Some(next);
-        let b_f64 = batch.len() as f64;
-        let rw_mean = (rw_sum_mb / b_f64) as f32;
-        let rl_mean = (rl_sum_mb / b_f64) as f32;
-        Ok(DpoMicroBatchMetrics {
-            chosen_logp_delta: rw_mean,
-            rejected_logp_delta: rl_mean,
-            margin: rw_mean - rl_mean,
-        })
-    }
-
-    /// Accumulate one preference micro-batch (`docs/FP_CONTRACT_DPO.md` §3).
-    pub fn accumulate(&mut self, model: &mut LlamaModel, batch: &PreferenceBatch) -> Result<()> {
-        self.require_unindexed()?;
-        let _ = self.accumulate_inner(model, batch, None)?;
-        Ok(())
-    }
-
-    /// Accumulate one preference micro-batch, indexing precomputed reference NLLs by `pair_indices`.
-    pub fn accumulate_indexed(
-        &mut self,
-        model: &mut LlamaModel,
-        batch: &PreferenceBatch,
-        pair_indices: &[usize],
-    ) -> Result<()> {
-        let _ = self.accumulate_inner(model, batch, Some(pair_indices))?;
-        Ok(())
-    }
-
-    /// The pending accumulation's final scaled gradients and loss (lazy graphs, in parameter order),
-    /// matching [`crate::lora::LoraTrainer::accumulated`] and what [`DpoTrainer::apply`] steps with.
-    pub fn accumulated(&self) -> Result<(Vec<Array>, Array, usize)> {
-        let a = self
-            .accum
-            .as_ref()
-            .ok_or_else(|| Error::InvalidArgument("no accumulated preference micro-batches".into()))?;
-        let dev = a.loss_sum.device();
-        let inv = Array::scalar(reference::ops::div(1.0, a.pairs as f32), dev)?;
-        let grads: Vec<Array> = a
-            .grads
-            .iter()
-            .map(|g| g.try_binary(&inv, BinaryOp::Mul))
-            .collect::<Result<_>>()?;
-        Ok((grads, a.loss_sum.try_binary(&inv, BinaryOp::Mul)?, a.pairs))
-    }
-
-    /// Apply accumulated preference micro-batches as one AdamW update.
-    pub fn apply(&mut self, model: &mut LlamaModel) -> Result<DpoStepStats> {
-        let Some(a) = self.accum.as_ref() else {
-            return Err(Error::InvalidArgument("no accumulated preference micro-batches to apply".into()));
-        };
-        let t = trainable(model)?;
-        if a.params != leaf_ids(&t) {
-            return Err(Error::InvalidArgument(
-                "adapter parameters changed since preference gradients were accumulated".into(),
-            ));
-        }
-        let pairs = a.pairs;
-        let inv = Array::scalar(reference::ops::div(1.0, pairs as f32), model.device)?;
-        let loss = a.loss_sum.try_binary(&inv, BinaryOp::Mul)?;
-        let grads: Vec<Array> = a.grads.iter().map(|g| g.try_binary(&inv, BinaryOp::Mul)).collect::<Result<_>>()?;
-        let rw_mean = (a.rw_sum / pairs as f64) as f32;
-        let rl_mean = (a.rl_sum / pairs as f64) as f32;
-        let reward_acc = a.wins as f32 / pairs as f32;
-        let rs = RewardStats { rw_mean, rl_mean, reward_acc, pairs };
-        let stats = self.update(model, &t, &loss, &grads, rs)?;
-        self.accum = None;
-        Ok(stats)
-    }
-
-    /// Accumulate `batches` in order and apply one AdamW update (discarding partial state on error).
-    pub fn step_accum(&mut self, model: &mut LlamaModel, batches: &[PreferenceBatch]) -> Result<DpoStepStats> {
-        self.step_accum_with_observer(model, batches, |_| {})
-    }
-
-    /// Run [`Self::step_accum`] with a per-micro-batch observer (zero extra `eval` calls; End
-    /// events fire strictly after successful evaluation; partial state is discarded on error).
-    pub fn step_accum_with_observer(
-        &mut self,
-        model: &mut LlamaModel,
-        batches: &[PreferenceBatch],
-        mut observe: impl FnMut(DpoAccumulationEvent),
-    ) -> Result<DpoStepStats> {
-        self.require_unindexed()?;
-        self.no_pending()?;
-        if batches.is_empty() {
-            return Err(Error::InvalidArgument("step_accum of no preference micro-batches".into()));
-        }
-        let res = (|| {
-            for (idx, b) in batches.iter().enumerate() {
-                observe(DpoAccumulationEvent::MicroBatchStart(idx));
-                let metrics = self.accumulate_inner(model, b, None)?;
-                observe(DpoAccumulationEvent::MicroBatchEnd(idx, metrics));
-            }
-            observe(DpoAccumulationEvent::OptimizerStart);
-            let stats = self.apply(model)?;
-            observe(DpoAccumulationEvent::OptimizerEnd);
-            Ok(stats)
-        })();
-        if res.is_err() {
-            self.accum = None;
-        }
-        res
-    }
-
-    /// Accumulate `(batch, pair_indices)` micro-batches in order and apply one AdamW update
-    /// (discarding partial state on error).
-    pub fn step_accum_indexed(
-        &mut self,
-        model: &mut LlamaModel,
-        items: &[(PreferenceBatch, Vec<usize>)],
-    ) -> Result<DpoStepStats> {
-        self.step_accum_indexed_with_observer(model, items, |_| {})
-    }
-
-    /// Run [`Self::step_accum_indexed`] with a per-micro-batch observer (zero extra `eval` calls;
-    /// End events fire strictly after successful evaluation; partial state is discarded on error).
-    pub fn step_accum_indexed_with_observer(
-        &mut self,
-        model: &mut LlamaModel,
-        items: &[(PreferenceBatch, Vec<usize>)],
-        mut observe: impl FnMut(DpoAccumulationEvent),
-    ) -> Result<DpoStepStats> {
-        self.no_pending()?;
-        if items.is_empty() {
-            return Err(Error::InvalidArgument("step_accum_indexed of no preference micro-batches".into()));
-        }
-        let res = (|| {
-            for (idx, (b, idxs)) in items.iter().enumerate() {
-                observe(DpoAccumulationEvent::MicroBatchStart(idx));
-                let metrics = self.accumulate_inner(model, b, Some(idxs))?;
-                observe(DpoAccumulationEvent::MicroBatchEnd(idx, metrics));
-            }
-            observe(DpoAccumulationEvent::OptimizerStart);
-            let stats = self.apply(model)?;
-            observe(DpoAccumulationEvent::OptimizerEnd);
-            Ok(stats)
-        })();
-        if res.is_err() {
-            self.accum = None;
-        }
-        res
-    }
 }

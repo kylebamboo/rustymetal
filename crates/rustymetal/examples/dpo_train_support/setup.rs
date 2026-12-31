@@ -43,10 +43,11 @@ pub(super) fn phase_b_need_with_ema(
     rejected_seq_len: usize,
     batch: usize,
     needs_online_ref: bool,
+    force_sequential: bool,
     ema_footprint: Option<EmaMemoryFootprint>,
     riemannion: Option<rustymetal::lora::RiemannionMemory>,
 ) -> Result<rustymetal::preflight::Need> {
-    let seq_bwd = requires_sequential_backward_for_active(model, schedule.is_active());
+    let seq_bwd = force_sequential || requires_sequential_backward_for_active(model, schedule.is_active());
     let dpo = if seq_bwd {
         DpoMemoryMode::Sequential {
             chosen_seq_len,

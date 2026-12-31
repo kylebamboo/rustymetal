@@ -181,6 +181,7 @@ impl MicroBatchEvent {
 #[derive(Clone, Debug)]
 pub struct OptStepEvent {
     pub opt_step: u64,
+    pub vfdpo: Option<crate::dpo::VfdpoStepMetrics>,
     pub loss: f64,
     pub lr: f64,
     pub grad_norm: f64,
@@ -193,7 +194,7 @@ pub struct OptStepEvent {
 
 impl OptStepEvent {
     pub fn to_json_value(&self) -> Json {
-        Json::Object(vec![
+        let mut fields = vec![
             ("event".into(), Json::String("opt_step".into())),
             ("opt_step".into(), Json::from_u64(self.opt_step)),
             ("loss".into(), json_f64(self.loss)),
@@ -204,7 +205,22 @@ impl OptStepEvent {
             ("supervised_tokens".into(), Json::from_u64(self.supervised_tokens)),
             ("metal_run_peak_bytes".into(), Json::from_u64(self.metal_run_peak_bytes)),
             ("kernel_trace_active".into(), Json::Bool(self.kernel_trace_active)),
-        ])
+        ];
+        if let Some(v) = self.vfdpo {
+            let drift_number = |value: f32| if value.to_bits() == 0 {
+                crate::json::parse("0.0").unwrap_or_else(|_| Json::from_u64(0))
+            } else {
+                json_f64(f64::from(value))
+            };
+            fields.extend([
+                ("kl_t1_t2_est".into(), drift_number(v.kl_t1_t2_est)),
+                ("p99_abs_logp_drift".into(), drift_number(v.p99_abs_logp_drift)),
+                ("N".into(), Json::from_u64(v.n as u64)),
+                ("T".into(), json_f64(f64::from(v.temperature))),
+                ("schedule".into(), Json::String(v.schedule.as_str().into())),
+            ]);
+        }
+        Json::Object(fields)
     }
 }
 

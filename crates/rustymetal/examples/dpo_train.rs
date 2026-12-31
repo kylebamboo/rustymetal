@@ -15,33 +15,50 @@ use rustymetal::{Error, Result};
 use rustymetal::lora::yield_ctl;
 #[path = "dpo_train_support/mod.rs"]
 mod dpo_support;
-use dpo_support::{DpoArgs, objective_args::{DpoObjectiveInput, ObjectiveArgs, ReferenceArgs, cli_error}};
+use dpo_support::{
+    DpoArgs, objective_args::{DpoObjectiveInput, ObjectiveArgs, ReferenceArgs, cli_error, take_preference_value},
+    rollout_args::{RolloutArgs, STEPS as VFDPO_STEPS, decimal},
+};
+use rustymetal::dpo::PreferenceLossKind;
+use rustymetal::lora::checkpoint::PreferenceObjective;
 use rustymetal::lora::train_probe::optimizer_cli as optimizer;
 
 const HELP: &str = "\
-rustymetal dpo-train — deterministic DPO, SimPO, ORPO, APO-Down & token-weighted preference optimization (LoRA / QLoRA / DoRA / QDoRA / LoRA+)
+rustymetal dpo-train — deterministic DPO, SimPO, ORPO, APO-Down, token-weighted, cDPO & VfDPO preference optimization (LoRA / QLoRA / DoRA / QDoRA / LoRA+)
 
 usage:
   rustymetal dpo-train [OPTIONS] --out <adapter-dir> <model-dir-or.gguf>
 
 preference loss options:
-  --loss dpo|simpo|orpo|apo-down|token-weighted            Preference objective (default: dpo)
-  --beta B                         Inverse temperature > 0 (default: 0.1 for dpo/apo-down, 2.0 for simpo/token-weighted)
+  --loss dpo|simpo|orpo|apo-down|token-weighted|cdpo|vfdpo            Preference objective (default: dpo)
+  --beta B                         Inverse temperature > 0 (default: 0.1 for dpo/apo-down/cdpo, 0.02 for vfdpo, 2.0 for simpo/token-weighted)
   --gamma G                        Target reward margin >= 0 for simpo/token-weighted (default: 0.5)
   --lambda L                       Preference log-odds weight >= 0 for orpo (default: 0.1)
-  --label-smoothing EPS            cDPO label smoothing in [0, 0.5) for dpo/simpo (default: 0.0)
+  --label-smoothing EPS            Label smoothing in [0, 0.5) for dpo/simpo/cdpo/vfdpo (0.1 for cdpo, otherwise 0.0)
   apo-down: --gamma, --lambda and --label-smoothing are disallowed.
   token-weighted: requires --data with chosen_weights and rejected_weights over encoded completion
                   tokens including chat turn-close (none added with --raw). Reference flags,
                   --lambda and --label-smoothing are disallowed.
-  --resume restores the bound apo-down or token-weighted objective. Explicit settings must match.
+  --resume restores the bound apo-down, token-weighted, cdpo or vfdpo objective. Explicit settings must match.
+  cdpo: uses the DPO reference routes with offline smoothing.
+  vfdpo: requires a detached base reference cache and resident plain LoRA on fixed-RoPE Llama/Qwen2/Qwen3.
+         --init-adapter requires --allow-base-ref. --gamma and --lambda are disallowed for cdpo and vfdpo.
+         VfDPO rejects --fast-train, --autotune, --recalibrate and offload options.
 
-  --init-adapter DIR               Optional SFT warm-start adapter (requires --ref-from-init-adapter or --allow-base-ref on --loss dpo or apo-down)
-  --ref-from-init-adapter          Score the frozen init adapter as pi_ref (requires dpo or apo-down and --init-adapter; uses auto or explicit ref cache)
-  --allow-base-ref                 Explicitly allow anchoring --init-adapter against the base model on dpo or apo-down (mutually exclusive with --ref-from-init-adapter)
-  --cache-ref-logprobs FILE        Explicit fail-closed F32 reference NLL cache (.safetensors, dpo or apo-down; default: auto <out>/ref_nlls_<data>_<ref>.safetensors)
+
+  --vfdpo-alpha A                  Positive finite online loss weight (vfdpo, default: 0.04)
+  --rollouts-per-step N            1 or 2 online rollouts per optimizer step (vfdpo, default: 1)
+  --rollout-max-tokens N           Positive u32 horizon that fits context with each prompt (vfdpo, default: 32)
+  --rollout-temp T                 Positive normal F32 categorical temperature (vfdpo, default: 1.0)
+  --exact-rollouts                 Exact unpadded cacheless prefix rollouts (vfdpo, implied by --cpu)
+  --rollout-seed N                 Independent u64 Philox seed (vfdpo, default: 0)
+
+  --init-adapter DIR               Optional SFT warm-start adapter (requires --ref-from-init-adapter or --allow-base-ref on dpo, apo-down or cdpo)
+  --ref-from-init-adapter          Score the frozen init adapter as pi_ref (requires dpo, apo-down or cdpo and --init-adapter; uses auto or explicit ref cache)
+  --allow-base-ref                 Explicitly allow anchoring --init-adapter against the base model on reference-based losses (mutually exclusive with --ref-from-init-adapter)
+  --cache-ref-logprobs FILE        Explicit fail-closed F32 reference NLL cache (.safetensors, reference-based losses; default: auto <out>/ref_nlls_<data>_<ref>.safetensors)
   --rewrite-ref-logprobs           Recompute and atomically replace --cache-ref-logprobs (requires --cache-ref-logprobs)
-  --no-ref-cache                   Disable auto content-addressed DPO reference NLL caching (dpo or apo-down)
+  --no-ref-cache                   Disable auto content-addressed DPO reference NLL caching (dpo, apo-down or cdpo)
   --raw                            Encode prompt/chosen/rejected without a chat template
 
 training, resume & optimiser options:
@@ -118,9 +135,7 @@ adapter rank, DoRA, IA3, targets & export options:
   -h, --help                       Print this help and exit";
 
 fn usage() -> ! {
-    eprintln!(
-        "usage: dpo_train [--loss dpo|simpo|orpo|apo-down|token-weighted] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--resume DIR | --init-adapter DIR] [--ref-from-init-adapter | --allow-base-ref] [--cache-ref-logprobs FILE | --no-ref-cache] [--rewrite-ref-logprobs] [--max-steps-this-run K] [--save-trainer-state] [--ema-decay D] [--ema-start-step N] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [--raw] [--dora] [--dora-skip-normed] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] [--telemetry-jsonl PATH] [--trace-kernels PATH] [--trace-kernels-steps SPEC] --out <dir> <model>"
-    );
+    eprintln!("{HELP}");
     std::process::exit(2)
 }
 
@@ -221,11 +236,15 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     let mut cfg = LoraConfig::default();
-    let (mut steps_opt, mut lr_opt) = (None::<usize>, None::<f32>);
+    let (mut steps_raw, mut lr_opt) = (None::<String>, None::<f32>);
     let (mut sched_kind_opt, mut warmup_opt, mut min_lr_opt) = (None::<LrScheduleKind>, None::<usize>, None::<f32>);
     let mut loraplus_opt = None::<f32>;
     let mut objective = ObjectiveArgs::default();
     let mut optimizer_kind = None;
+    let mut rollout = RolloutArgs::default();
+    let mut first_unknown = None;
+    let is_offload = |flag: &str| rustymetal::offload::cli::is_offload_flag(flag)
+        || rustymetal::offload::cli::is_offload_embed_flag(flag);
     let (mut resume, mut init_adapter, mut raw_mode) = (None::<String>, None::<String>, false);
     let (mut max_steps_this_run, mut save_trainer_state_flag) = (None::<usize>, false);
     let (mut cache_ref_logprobs, mut rewrite_ref_logprobs, mut no_ref_cache) = (None::<String>, false, false);
@@ -331,20 +350,23 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             }
             "--rslora" => cfg.use_rslora = true,
             "--peft-experts" => peft_experts = true,
-            "--loss" => objective.kind = Some(val("a preference objective").parse().map_err(|e| match e {
+            "--loss" => objective.kind = Some(take_preference_value(inline_val.take(), &mut args).parse().map_err(|e| match e {
                 Error::InvalidArgument(msg) => cli_error(msg),
                 other => other,
             })?),
-            "--beta" => objective.beta.push(val("a positive number")),
+            "--beta" => objective.beta.push(take_preference_value(inline_val.take(), &mut args)),
             "--gamma" => objective.gamma.push(val("a non-negative number")),
             "--lambda" => objective.lambda = Some(val("a non-negative number")),
-            "--label-smoothing" => objective.smoothing = Some(val("a number in [0, 0.5)")),
+            "--label-smoothing" => objective.smoothing = Some(take_preference_value(inline_val.take(), &mut args)),
+            "--vfdpo-alpha" | "--rollouts-per-step" | "--rollout-max-tokens" | "--rollout-temp"
+            | "--rollout-seed" => rollout.parse(flag_name, &take_preference_value(inline_val.take(), &mut args))?,
+            "--exact-rollouts" => rollout.exact(inline_val.take())?,
             "--init-adapter" => init_adapter = Some(val("an adapter directory")),
             "--ref-from-init-adapter" => ref_from_init_adapter = true,
             "--loraplus-lr-ratio" => loraplus_opt = Some(num(val("a positive ratio")) as f32),
             "--save-merged" => save_merged = Some(val("a directory")),
             "--merged-dtype" => merged_dtype = Some(parse_merge_dtype(&val("bf16, f16, or f32"))?),
-            "--steps" => steps_opt = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
+            "--steps" => steps_raw = Some(take_preference_value(inline_val.take(), &mut args)),
             "--lr" => lr_opt = Some(num(val("a number")) as f32),
             "--max-lora-frob" => {
                 max_lora_frob = Some(val("a finite positive number").parse::<f32>().map_err(|_| {
@@ -426,7 +448,14 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
                     Some(rustymetal::lora::telemetry::TelemetryCliConfig::parse_trace_steps("dpo-train", raw)?);
             }
             s if s.starts_with('-') => {
-                return Err(Error::InvalidArgument(format!("dpo-train: unknown flag {flag_name}")));
+                if s != "--fast-train" && !is_offload(s) {
+                    return Err(cli_error(format!("unknown flag {s}")));
+                }
+                first_unknown.get_or_insert_with(|| flag_name.to_owned());
+                if rustymetal::offload::cli::is_offload_flag(s) {
+                    take_preference_value(inline_val.take(), &mut args);
+                }
+                inline_val = None;
             }
             _ if model_path.is_none() => model_path = Some(a.clone()),
             _ => usage(),
@@ -439,13 +468,49 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     if resume.is_some() && init_adapter.is_some() {
         let message = "--resume and --init-adapter are mutually exclusive";
         return Err(match objective.kind {
-            Some(rustymetal::dpo::PreferenceLossKind::ApoDown | rustymetal::dpo::PreferenceLossKind::TokenWeighted) => cli_error(message),
+            Some(PreferenceLossKind::ApoDown | PreferenceLossKind::TokenWeighted | PreferenceLossKind::Cdpo | PreferenceLossKind::Vfdpo) => cli_error(message),
             _ => Error::InvalidArgument(message.into()),
         });
     }
-    if targets_spec.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("routed-experts")) {
-        return Err(Error::InvalidArgument("dpo-train: --targets routed-experts is not supported".into()));
+    // Use a verified preview only to select VfDPO-specific flag parsing. Report
+    // resume failures after the existing plan, adapter-source and telemetry checks.
+    let vfdpo = match objective.kind {
+        Some(kind) => kind == PreferenceLossKind::Vfdpo,
+        None => resume.as_deref().is_some_and(|dir| {
+            TrainPlanCliConfig::peek_resume_state("dpo-train", std::path::Path::new(dir), true)
+                .is_ok_and(|state| matches!(state.preference_objective, Some(PreferenceObjective::Vfdpo { .. })))
+        }),
+    };
+    if vfdpo {
+        for flag in ["--fast-train", "--autotune", "--recalibrate"] {
+            if seen_flags.iter().any(|s| s == flag) {
+                return Err(cli_error(format!("{flag} is not supported with --loss vfdpo")));
+            }
+        }
+        if cfg.use_dora || cfg.dora_skip_normed || use_ia3 || ia3_ffn_spec.is_some() || peft_experts
+            || train_norms || train_lm_head || !extra_saved.is_empty()
+            || first_unknown.as_ref().is_some_and(|flag| is_offload(flag.as_str()))
+            || targets_spec.as_ref().is_some_and(|s| s.split(',').any(|t| t.to_ascii_lowercase().contains("expert")))
+        {
+            return Err(cli_error(dpo_support::rollout_args::UNSUPPORTED));
+        }
+    } else if let Some(flag) = first_unknown {
+        return Err(cli_error(format!("unknown flag {flag}")));
     }
+    if targets_spec.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("routed-experts")) {
+        return Err(cli_error("--targets routed-experts is not supported"));
+    }
+    let steps_opt = if vfdpo {
+        steps_raw.as_deref().map(|raw| {
+            decimal(raw).filter(|n| (1..=u64::from(u32::MAX)).contains(n))
+                .map(|n| n as usize).ok_or_else(|| cli_error(VFDPO_STEPS))
+        }).transpose()?
+    } else {
+        steps_raw.as_deref().map(|raw| raw.parse::<usize>().unwrap_or_else(|_| {
+            eprintln!("expected a non-negative integer, got {raw:?}");
+            usage()
+        }))
+    };
     let Some(model_path) = model_path else { usage() };
     let out = match out {
         Some(o) => o,
@@ -530,7 +595,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             resume.as_deref().map(std::path::Path::new),
             steps_opt,
             max_steps_this_run,
-        )?;
+        ).map_err(dpo_support::objective_args::objective_state_error)?;
     }
     // These conflicts depend on whether the saved schedule is SAC.
     if let Some(dir) = resume.as_deref()
@@ -547,7 +612,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         loraplus_opt, max_lora_frob.is_some(), if cpu { rustymetal::Device::Cpu } else { rustymetal::Device::Gpu },
         |path, device| rustymetal::gguf::GgufHeaderPlan::read_resident_training(path, device, &Default::default()), use_ia3, cfg.use_dora,
         train_norms || train_lm_head || !extra_saved.is_empty(),
-    )?;
+    ).map_err(dpo_support::objective_args::objective_state_error)?;
     let ref_args = ReferenceArgs {
         explicit_cache: cache_ref_logprobs.is_some(),
         rewrite: rewrite_ref_logprobs,
@@ -600,6 +665,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     dpo_support::run(DpoArgs {
         cfg,
         objective_input,
+        rollout_args: rollout,
         delta_norm_clamp,
         yield_cfg,
         periodic_cfg,

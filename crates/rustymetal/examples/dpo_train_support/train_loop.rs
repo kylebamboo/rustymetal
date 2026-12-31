@@ -185,6 +185,7 @@ pub(super) fn run_dpo_loop(ctx: DpoLoopCtx<'_>) -> Result<DpoLoopOut> {
         let dt = ts.elapsed().as_secs_f64();
         let step_gpu_ms = (rustymetal::alloc::gpu_seconds() - step_gpu0).max(0.0) * 1e3;
         let opt_ev = OptStepEvent {
+            vfdpo: st.vfdpo,
             opt_step: opt_step as u64,
             loss: f64::from(st.loss),
             lr: f64::from(step_lr),

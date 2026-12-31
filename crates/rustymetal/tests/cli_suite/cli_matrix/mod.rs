@@ -787,3 +787,4 @@ fn nb_lora_resume_contract() {
 fn train_p2_4b_optimizer_contract() {
     train_p2_4b_optimizer::run_contract();
 }
+include!("vfdpo.rs");

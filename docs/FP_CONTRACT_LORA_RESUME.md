@@ -1,5 +1,8 @@
 # Floating-Point & Persistence Contract: LoRA Exact Resume (`--resume` & `--init-adapter`)
 
+See the [cDPO and VfDPO contract](FP_CONTRACT_RL.md) for their objective,
+head scoring and resume rules.
+
 This document specifies the bit-exact continuation (`1 x N == K x (N / K)` at **0 ULP**) and
 four-file (plus optional fifth Tail-EMA sidecar) checkpoint persistence and interrupted-write
 detection for `rustymetal::lora::checkpoint`, `DpoTrainer::{save_checkpoint, from_checkpoint}`,

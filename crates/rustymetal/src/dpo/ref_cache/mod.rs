@@ -54,25 +54,9 @@ pub fn check_dpo_init_adapter_anchor(
     ref_from_init_adapter: bool,
     allow_base_ref: bool,
 ) -> Result<()> {
-    if allow_base_ref && ref_from_init_adapter {
-        return Err(Error::InvalidArgument(
-            "dpo-train: --allow-base-ref and --ref-from-init-adapter are mutually exclusive".into(),
-        ));
-    }
-    if allow_base_ref && loss_kind == PreferenceLossKind::ApoDown && !has_init_adapter {
-        return Err(Error::InvalidArgument("dpo-train: --allow-base-ref requires --init-adapter <dir>".into()));
-    }
-    if allow_base_ref && (!loss_kind.uses_reference_nlls() || !has_init_adapter) {
-        return Err(Error::InvalidArgument(
-            "dpo-train: --allow-base-ref requires --loss dpo and --init-adapter <dir>".into(),
-        ));
-    }
-    if loss_kind.uses_reference_nlls() && has_init_adapter && !ref_from_init_adapter && !allow_base_ref {
-        return Err(Error::InvalidArgument(format!(
-            "dpo-train: --init-adapter with --loss {} requires --ref-from-init-adapter (recommended for SFT->DPO) or explicit --allow-base-ref", loss_kind.as_str(),
-        )));
-    }
-    Ok(())
+    super::ref_eligibility::check_init_adapter_anchor(
+        loss_kind, has_init_adapter, ref_from_init_adapter, allow_base_ref,
+    )
 }
 
 /// Reject scheduled padded batches whose Dynamic NTK RoPE differs from the singleton cache pass.

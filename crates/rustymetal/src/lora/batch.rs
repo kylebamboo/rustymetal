@@ -4,6 +4,7 @@ mod head_route;
 mod head_scores;
 
 pub use head_scores::target_log_probs;
+pub(crate) use head_scores::{exact_head_row, sample_shifted_row, score_online_row, selected_logit};
 
 use crate::array::train_trace::{self, Head, HeadOp, Phase, Role};
 use head_scores::{ScoreTail, replay_head_tail};
@@ -413,6 +414,10 @@ impl Batch {
             out.extend(std::iter::repeat_n(1u32, w - real));
         }
         Some(out)
+    }
+
+    pub(crate) fn prompt_slice(&self, index: usize, prompt_len: usize) -> &[u32] {
+        &self.seqs[index].0[..prompt_len]
     }
 
     pub(crate) fn singleton_sequence(&self) -> Option<(&[u32], &[bool])> {

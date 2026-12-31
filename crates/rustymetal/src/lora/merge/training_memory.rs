@@ -702,6 +702,22 @@ pub fn estimate_exact_activations_and_logits(
     (activation_bytes, logit_bytes)
 }
 
+/// Online peak above the shared state budget, while the offline gradients remain resident.
+/// Fast cache buffers are released before Exact prefix replay.
+pub fn estimate_vfdpo_online_bytes(
+    spec: &TrainingMemorySpec,
+    schedule: &TrainingCheckpointSchedule,
+    max_prefix: usize,
+    total_trainable: u64,
+    fast_kv_peak_bytes: u64,
+) -> u64 {
+    let one_row_head = sat_u64(spec.vocab_size).saturating_mul(32);
+    let replay = single_side_exact_activation_bytes(spec, schedule, 1, max_prefix)
+        .saturating_add(one_row_head);
+    let fast = fast_kv_peak_bytes.saturating_add(one_row_head);
+    fast.max(replay.saturating_add(total_trainable.saturating_mul(4)))
+}
+
 /// Resident shared bases and simultaneous fold/cotangent arrays in a live schedule.
 pub(super) fn live_null_basis_bytes(adapter: &LoraAdapter, schedule: &TrainingCheckpointSchedule) -> (u64, u64) {
     let mut bases = 0u64;
