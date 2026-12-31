@@ -7,7 +7,9 @@
 //!   `first_device_native` or `first_device_jit` directly with `-- --ignored --exact`.
 //!
 //! Paired Exact `--full` qualification command (run before and after Fast activation under the
-//! same `--cuda-image` mode, matching `RUSTYMETAL_CUDA_EXACT_IMAGE=embedded|ptx-jit|nvrtc`):
+//! same `--cuda-image` mode; `first_device_*` defaults to `Route::Default` and supports in-process
+//! `RUSTYMETAL_CUDA_EXACT_IMAGE=default|embedded|nvrtc`, while `ptx-jit` must run via standalone
+//! `fpcheck` so `CUDA_FORCE_PTX_JIT=1` / `CUDA_DISABLE_PTX_JIT=0` never affect native Fast CUBINs):
 //! `cargo run --release -p rustymetal-kernels --features cuda --bin fpcheck -- --cuda-image <embedded|ptx-jit|nvrtc> --full`
 
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
@@ -158,18 +160,19 @@ mod live {
         if let Ok(val) = std::env::var("RUSTYMETAL_CUDA_EXACT_IMAGE") {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
+                if trimmed == "ptx-jit" {
+                    panic!(
+                        "RUSTYMETAL_CUDA_EXACT_IMAGE=ptx-jit is not supported in-process because CUDA_FORCE_PTX_JIT=1 / CUDA_DISABLE_PTX_JIT=0 would perturb native Fast CUBIN loading; run standalone `cargo run --release -p rustymetal-kernels --features cuda --bin fpcheck -- --cuda-image ptx-jit --full` instead"
+                    );
+                }
                 assert!(
-                    matches!(trimmed, "embedded" | "ptx-jit" | "nvrtc"),
-                    "RUSTYMETAL_CUDA_EXACT_IMAGE must be embedded, ptx-jit, or nvrtc (got {trimmed:?})"
+                    matches!(trimmed, "default" | "embedded" | "nvrtc"),
+                    "RUSTYMETAL_CUDA_EXACT_IMAGE must be default, embedded, or nvrtc (got {trimmed:?})"
                 );
                 return trimmed.to_string();
             }
         }
-        if !kernels::cuda_embed::EMBEDDED_CUDA_DOMAINS.is_empty() {
-            "embedded".to_string()
-        } else {
-            "nvrtc".to_string()
-        }
+        "default".to_string()
     }
 
     fn run_exact_fpcheck_and_matmul(
@@ -182,9 +185,14 @@ mod live {
         a_oh: &[u16],
         b_oh: &[u16],
     ) -> (Vec<u16>, CudaSymbolProvenance) {
-        let ctx_exact = cuda_context(exact_image).unwrap_or_else(|e| {
-            panic!("{mode_label}/{phase}: cuda_context({exact_image:?}) failed: {e}")
-        });
+        let ctx_exact = if exact_image == "default" {
+            Context::new()
+                .unwrap_or_else(|e| panic!("{mode_label}/{phase}: Context::new() failed: {e}"))
+        } else {
+            cuda_context(exact_image).unwrap_or_else(|e| {
+                panic!("{mode_label}/{phase}: cuda_context({exact_image:?}) failed: {e}")
+            })
+        };
         let checks = cuda_fast(&ctx_exact)
             .unwrap_or_else(|e| panic!("{mode_label}/{phase}: probe::cuda_fast failed: {e}"));
         for check in &checks {
@@ -407,6 +415,11 @@ mod live {
     }
 
     pub fn run_first_device_native() {
+        assert_ne!(
+            std::env::var("CUDA_FORCE_PTX_JIT").ok().as_deref().map(str::trim),
+            Some("1"),
+            "first_device_native refuses CUDA_FORCE_PTX_JIT=1 so driver PTX-JIT overrides cannot perturb native Fast CUBIN loading"
+        );
         let ctx = Context::new().expect("CUDA Context::new");
         let caps = ctx.device.fast_context_caps().clone();
         let (maj, min) = (caps.sm_major.expect("sm_major"), caps.sm_minor.expect("sm_minor"));
