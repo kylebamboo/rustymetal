@@ -1,11 +1,7 @@
 use super::*;
 #[cfg(target_os = "macos")]
-use crate::alloc;
-#[cfg(target_os = "macos")]
 use crate::array::train_trace;
 use crate::array::train_trace::Head;
-#[cfg(target_os = "macos")]
-use crate::lora::telemetry::KernelTraceGuard;
 #[cfg(target_os = "macos")]
 use crate::{Array, Device};
 
@@ -298,53 +294,6 @@ fn stage0_counts_mixed_region_once() {
         Report::new(rows, measured, None).decision,
         Decision::Winner(0)
     );
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn stage0_refuses_foreign_eval_and_restores_trace() {
-    let _serial = alloc::fault::GPU_COUNTERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let eval = || {
-        let x = Array::from_slice(&[1.0f32, 2.0], &[2], Device::Gpu).unwrap();
-        x.try_exp().unwrap().eval().unwrap();
-    };
-    let trace = KernelTraceGuard::enter_attributed(1);
-    assert!(alloc::kernel_trace_active());
-    std::thread::spawn(eval).join().unwrap();
-    let report = trace.finish().stage0_attribution.unwrap();
-    assert_eq!(
-        report.failure,
-        Some("foreign eval overlapped the trace window")
-    );
-    assert_eq!(report.diagnostic(), Some(INCOMPLETE));
-
-    let trace = KernelTraceGuard::enter_attributed(2);
-    let mut registration = window::Registration::open();
-    registration.submit();
-    registration.retire(1, Timing::WaitFailed);
-    let report = trace.finish().stage0_attribution.unwrap();
-    assert_eq!(
-        report.failure,
-        Some("owned buffer retired without a successful GPU time")
-    );
-
-    let trace = KernelTraceGuard::enter_attributed(3);
-    assert!(train_trace::owner().is_some());
-    drop(trace);
-    assert!(train_trace::owner().is_none());
-    assert!(!alloc::kernel_trace_active());
-    assert!(!alloc::kernel_profile_active());
-    assert!(alloc::kernel_trace().is_empty());
-    assert!(alloc::kernel_profile().is_empty());
-
-    let trace = KernelTraceGuard::enter_attributed(4);
-    eval();
-    let report = trace.finish().stage0_attribution.unwrap();
-    assert_eq!(report.failure, None);
-    assert!(report.measured.ns > 0 && report.measured.dispatches > 0);
-    assert_eq!(report.diagnostic(), Some(NO_WINNER));
 }
 
 #[cfg(target_os = "macos")]

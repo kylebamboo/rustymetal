@@ -29,6 +29,11 @@ static LIFECYCLE: Mutex<Lifecycle> = Mutex::new(Lifecycle {
     active: None,
 });
 
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static DROPPED_ON_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn lock() -> MutexGuard<'static, Lifecycle> {
     LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -51,21 +56,7 @@ impl Window {
     pub(crate) fn enter(arm: impl FnOnce()) -> Result<Self, &'static str> {
         let swap_before = kernels::metal::host::swap_usage().map(|swap| swap.used_bytes);
         let mut state = lock();
-        if state.active.is_some() || state.outstanding != 0 {
-            return Err("eval work already open or in flight");
-        }
-        state.next_step = state
-            .next_step
-            .checked_add(1)
-            .ok_or("trace window identity exhausted")?;
-        let step = state.next_step;
-        state.active = Some(Active {
-            step,
-            start: counters(),
-            next_ordinal: 0,
-            records: Vec::new(),
-            failure: None,
-        });
+        let step = state.enter(counters)?;
         arm();
         Ok(Self {
             step,
@@ -143,10 +134,8 @@ pub(in crate::eval) struct Registration {
 
 impl Registration {
     pub(in crate::eval) fn open() -> Self {
-        let mut state = lock();
-        state.outstanding += 1;
         let owner = train_trace::owner();
-        state.observe(owner);
+        lock().open(owner);
         Self {
             owner,
             ordinal: None,
@@ -184,44 +173,82 @@ impl Registration {
     }
 
     pub(in crate::eval) fn submit(&mut self) {
-        if let Some(active) = lock().observe(self.owner) {
-            self.ordinal = Some(active.next_ordinal);
-            active.next_ordinal += 1;
-        }
+        self.ordinal = lock().submit(self.owner);
     }
 
     pub(in crate::eval) fn retire(mut self, dispatches: usize, timing: Timing) {
-        let mut state = lock();
-        let active = state.observe(self.owner);
-        if let (Some(ordinal), Some(active)) = (self.ordinal, active) {
-            if timing.ns().is_none() {
-                active
-                    .failure
-                    .get_or_insert("owned buffer retired without a successful GPU time");
-            }
-            active.records.push(Buffer {
-                ordinal,
-                dispatches,
-                timing,
-                members: std::mem::take(&mut self.members),
-            });
-        }
-        state.outstanding -= 1;
+        let record = self.ordinal.map(|ordinal| Buffer {
+            ordinal,
+            dispatches,
+            timing,
+            members: std::mem::take(&mut self.members),
+        });
+        lock().retire(self.owner, record);
         self.registered = false;
+        #[cfg(all(test, target_os = "macos"))]
+        if matches!(timing, Timing::Dropped) {
+            DROPPED_ON_THREAD.with(|count| count.set(count.get() + 1));
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(in crate::eval) fn dropped_on_thread() -> usize {
+        DROPPED_ON_THREAD.with(std::cell::Cell::get)
     }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
         if self.registered {
-            let mut state = lock();
-            state.observe(self.owner);
-            state.outstanding -= 1;
+            lock().retire(self.owner, None);
         }
     }
 }
 
 impl Lifecycle {
+    fn enter(&mut self, snapshot: impl FnOnce() -> Totals) -> Result<u64, &'static str> {
+        if self.active.is_some() || self.outstanding != 0 {
+            return Err("eval work already open or in flight");
+        }
+        let step = self
+            .next_step
+            .checked_add(1)
+            .ok_or("trace window identity exhausted")?;
+        self.next_step = step;
+        self.active = Some(Active {
+            step,
+            start: snapshot(),
+            next_ordinal: 0,
+            records: Vec::new(),
+            failure: None,
+        });
+        Ok(step)
+    }
+
+    fn open(&mut self, owner: Option<u64>) {
+        self.outstanding += 1;
+        self.observe(owner);
+    }
+
+    fn submit(&mut self, owner: Option<u64>) -> Option<usize> {
+        let active = self.observe(owner)?;
+        let ordinal = active.next_ordinal;
+        active.next_ordinal += 1;
+        Some(ordinal)
+    }
+
+    fn retire(&mut self, owner: Option<u64>, record: Option<Buffer>) {
+        if let (Some(active), Some(record)) = (self.observe(owner), record) {
+            if record.timing.ns().is_none() {
+                active
+                    .failure
+                    .get_or_insert("owned buffer retired without a successful GPU time");
+            }
+            active.records.push(record);
+        }
+        self.outstanding -= 1;
+    }
+
     fn observe(&mut self, owner: Option<u64>) -> Option<&mut Active> {
         let active = self.active.as_mut()?;
         if owner != Some(active.step) {
@@ -231,5 +258,79 @@ impl Lifecycle {
             return None;
         }
         Some(active)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage0_lifecycle_refuses_outstanding_work_and_recovers() {
+        let mut state = Lifecycle {
+            next_step: 0,
+            outstanding: 0,
+            active: None,
+        };
+        state.open(None);
+        assert_eq!(state.submit(None), None);
+        assert_eq!(
+            state.enter(|| panic!("refusal must not sample counters")),
+            Err("eval work already open or in flight")
+        );
+        assert!(state.active.is_none());
+        state.retire(None, None);
+        assert_eq!(state.enter(Totals::default), Ok(1));
+        assert_eq!(
+            state.enter(|| panic!("refusal must not sample counters")),
+            Err("eval work already open or in flight")
+        );
+    }
+
+    #[test]
+    fn stage0_lifecycle_records_wait_failure_and_foreign_overlap() {
+        let mut state = Lifecycle {
+            next_step: 0,
+            outstanding: 0,
+            active: None,
+        };
+        let owner = Some(state.enter(Totals::default).unwrap());
+        state.open(owner);
+        let ordinal = state.submit(owner).unwrap();
+        state.retire(
+            owner,
+            Some(Buffer {
+                ordinal,
+                dispatches: 1,
+                timing: Timing::WaitFailed,
+                members: Vec::new(),
+            }),
+        );
+        let active = state.active.take().unwrap();
+        assert_eq!(
+            active.failure,
+            Some("owned buffer retired without a successful GPU time")
+        );
+        assert!(matches!(
+            active.records.as_slice(),
+            [Buffer {
+                ordinal: 0,
+                timing: Timing::WaitFailed,
+                ..
+            }]
+        ));
+
+        assert_eq!(state.enter(Totals::default), Ok(2));
+        state.open(None);
+        assert_eq!(state.submit(None), None);
+        state.retire(None, None);
+        let active = state.active.take().unwrap();
+        assert_eq!(
+            active.failure,
+            Some("foreign eval overlapped the trace window")
+        );
+        assert!(active.records.is_empty());
+        assert_eq!(state.enter(Totals::default), Ok(3));
+        assert_eq!(state.active.as_ref().unwrap().failure, None);
     }
 }

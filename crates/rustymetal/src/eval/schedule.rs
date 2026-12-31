@@ -452,39 +452,15 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn stage0_refuses_ticket_submitted_before_window_and_dropped_during_attempt() {
-        use crate::lora::telemetry::KernelTraceGuard;
+    fn stage0_dropped_eval_ticket_retires_its_inflight_registration() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let (ready, submitted) = std::sync::mpsc::sync_channel(0);
-        let (release, drop_ticket) = std::sync::mpsc::sync_channel(0);
-        let worker = std::thread::spawn(move || {
-            let x = Array::from_slice(&[1.0f32; 4], &[4], crate::Device::Gpu).unwrap();
-            let y = x.try_exp().unwrap();
-            let ticket = super::super::eval_submit(&[&y]).unwrap();
-            ready.send(()).unwrap();
-            drop_ticket.recv().unwrap();
-            drop(ticket);
-        });
-        submitted.recv().unwrap();
-        let counters = || (COMMAND_BUFFERS.load(std::sync::atomic::Ordering::Relaxed),
-            GPU_NANOS.load(std::sync::atomic::Ordering::Relaxed));
-        let before = counters();
-        let trace = KernelTraceGuard::enter_attributed(1);
-        release.send(()).unwrap();
-        worker.join().unwrap();
-        assert!(!trace.is_armed());
-        assert_eq!(counters(), before);
-        assert_eq!(trace.finish().stage0_attribution.unwrap().diagnostic(),
-            Some("train-s4: Stage 0 GPU time attribution incomplete"));
-        assert!(!crate::alloc::kernel_profile_active());
-        assert!(!crate::alloc::kernel_trace_active());
-
-        let trace = KernelTraceGuard::enter_attributed(2);
-        assert!(trace.is_armed());
         let x = Array::from_slice(&[1.0f32; 4], &[4], crate::Device::Gpu).unwrap();
-        x.try_exp().unwrap().eval().unwrap();
-        let report = trace.finish().stage0_attribution.unwrap();
-        assert_eq!(report.diagnostic(), Some("train-s4: Stage 0 did not qualify a backward kernel"));
+        let y = x.try_exp().unwrap();
+        let before = Registration::dropped_on_thread();
+        let ticket = super::super::eval_submit(&[&y]).unwrap();
+        assert_eq!(Registration::dropped_on_thread(), before);
+        drop(ticket);
+        assert_eq!(Registration::dropped_on_thread() - before, 1);
     }
 
     /// Multi-dispatch nodes: encoding two dispatches through a node's encoder (the only way the

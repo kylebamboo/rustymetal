@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-fn tiny_model(dev: Device, seed: u64) -> LlamaModel {
+pub(super) fn tiny_model(dev: Device, seed: u64) -> LlamaModel {
     let (v, d, h, hkv, hd, f, l) = (32usize, 32usize, 2usize, 2usize, 16usize, 64usize, 1usize);
     let cfg_s = format!(
         r#"{{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":{l},"num_attention_heads":{h},"num_key_value_heads":{hkv},"head_dim":{hd},"intermediate_size":{f},"vocab_size":{v},"rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":false}}"#
