@@ -21,10 +21,12 @@
 mod disk;
 pub(crate) mod hf_files;
 pub(crate) mod keys;
+mod publish;
 mod sharded;
 mod writer;
 
 pub use disk::DiskSafeTensors;
+pub use kernels::metal::sys::fs::FileId;
 pub use sharded::{ShardedSafetensorsWriter, ShardedWriteOptions, ShardedWriteReport};
 pub use writer::{DEFAULT_MAX_SHARD_BYTES, MAX_SHARD_BYTES, MIN_SHARD_BYTES, RawTensorSpec};
 

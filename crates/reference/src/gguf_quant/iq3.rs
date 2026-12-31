@@ -3,7 +3,7 @@
 //! Pinned in `docs/FP_CONTRACT_GGUF_QUANT_IQ3.md`; mirrors Homebrew `llama.cpp` 1.2.0 / `ggml`
 //! 1.3.0 (`libggml-base.1.3.0.dylib`, AppleClang arm64) `quantize_iq3_xxs` and `quantize_iq3_s`.
 
-use super::{nearest_int, prepare, prepare_weights, scale16};
+use super::{OutBuf, nearest_int, prepare, prepare_weights, scale16};
 use crate::gguf::{GgufFormat, IQ3S_GRID, IQ3XXS_GRID};
 use crate::ops::ieee::{add, div, fma, mul, sqrt};
 use std::sync::OnceLock;
@@ -193,8 +193,14 @@ pub fn quantize_iq3_xxs(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>,
     let fmt = GgufFormat::IQ3XXS;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
+    let mut out = vec![0u8; x.len() / 256 * 98];
+    quantize_iq3_xxs_into(x, qw, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_iq3_xxs_into(x: &[f32], qw: Option<&[f32]>, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::IQ3XXS;
     let t = iq3_xxs_tables();
-    let mut out = Vec::with_capacity(x.len() / 256 * 98);
     for (b, blk) in x.as_chunks::<256>().0.iter().enumerate() {
         let sigma2 = block_sigma2(blk);
         let (mut qs, mut aux32, mut scales, mut max_scale) = ([0u8; 64], [0u32; 8], [0.0f32; 8], 0.0f32);
@@ -246,7 +252,7 @@ pub fn quantize_iq3_xxs(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>,
         out.extend(qs);
         aux32.iter().for_each(|w| out.extend(w.to_le_bytes()));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `IQ3_S` super-blocks of `row`: 110 bytes per 256 values (`f16 d`, `qs[64]`, `qh[8]`, `signs[32]`,
@@ -255,8 +261,14 @@ pub fn quantize_iq3_s(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
     let fmt = GgufFormat::IQ3S;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
+    let mut out = vec![0u8; x.len() / 256 * 110];
+    quantize_iq3_s_into(x, qw, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_iq3_s_into(x: &[f32], qw: Option<&[f32]>, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::IQ3S;
     let t = iq3_s_tables();
-    let mut out = Vec::with_capacity(x.len() / 256 * 110);
     for (b, blk) in x.as_chunks::<256>().0.iter().enumerate() {
         let sigma2 = block_sigma2(blk);
         let (mut qs, mut qh, mut signs_buf) = ([0u8; 64], [0u8; 8], [0u8; 32]);
@@ -307,5 +319,5 @@ pub fn quantize_iq3_s(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
         out.extend(signs_buf);
         out.extend(sc_bytes);
     }
-    Ok(out)
+    Ok(())
 }

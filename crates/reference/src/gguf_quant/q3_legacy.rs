@@ -2,7 +2,7 @@
 //! paths; `docs/FP_CONTRACT_GGUF_QUANT_EXT.md`).
 
 use super::weighted::make_qkx3;
-use super::{GROUP_MAX_EPS, make_qx, nearest_int, prepare, prepare_weights, scale16};
+use super::{GROUP_MAX_EPS, OutBuf, make_qx, nearest_int, prepare, prepare_weights, scale16};
 use crate::fp::f16_to_f32;
 use crate::gguf::GgufFormat;
 use crate::ops::ieee::{add, div, fma, mul, sqrt, sub};
@@ -235,7 +235,7 @@ fn unpack_q3_scale(sc: &[u8; 12], j: usize) -> i32 {
 }
 
 /// Final Q3_K quant recomputation and 110-byte super-block emission.
-fn q3_k_finish_and_pack(x: &[f32; 256], d: u16, sc: &[u8; 12], big_l: &mut [u8; 256], out: &mut Vec<u8>) {
+fn q3_k_finish_and_pack(x: &[f32; 256], d: u16, sc: &[u8; 12], big_l: &mut [u8; 256], out: &mut OutBuf<'_>) {
     for j in 0..16 {
         let dl = mul(f16_to_f32(d), unpack_q3_scale(sc, j) as f32);
         if dl == 0.0 {
@@ -268,7 +268,7 @@ fn q3_k_finish_and_pack(x: &[f32; 256], d: u16, sc: &[u8; 12], big_l: &mut [u8; 
     }
     out.extend(hmask);
     out.extend(qs);
-    out.extend(sc);
+    out.extend_from_slice(sc);
     out.extend(d.to_le_bytes());
 }
 
@@ -278,7 +278,13 @@ pub fn quantize_q3_k(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
     let fmt = GgufFormat::Q3K;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 256 * 110);
+    let mut out = vec![0u8; x.len() / 256 * 110];
+    quantize_q3_k_into(x, qw, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_q3_k_into(x: &[f32], qw: Option<&[f32]>, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::Q3K;
     if let Some(qw) = qw {
         for (b, (x, qw)) in x.as_chunks::<256>().0.iter().zip(qw.as_chunks::<256>().0).enumerate() {
             let mut big_l = [0u8; 256];
@@ -302,9 +308,9 @@ pub fn quantize_q3_k(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
             }
             let sc = pack_q3_scales(&codes);
             let d = scale16(fmt, d_block, b, "d")?;
-            q3_k_finish_and_pack(x, d, &sc, &mut big_l, &mut out);
+            q3_k_finish_and_pack(x, d, &sc, &mut big_l, out);
         }
-        return Ok(out);
+        return Ok(());
     }
 
     for (b, x) in x.as_chunks::<256>().0.iter().enumerate() {
@@ -329,7 +335,7 @@ pub fn quantize_q3_k(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
         } else {
             ([0u8; 12], 0u16)
         };
-        q3_k_finish_and_pack(x, d, &sc, &mut big_l, &mut out);
+        q3_k_finish_and_pack(x, d, &sc, &mut big_l, out);
     }
-    Ok(out)
+    Ok(())
 }

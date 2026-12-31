@@ -39,7 +39,7 @@ pub(super) enum NcSource {
         k_rows: usize,
         v_rows: usize,
     },
-    /// Stream per-expert 2-D slices `[E]` into 3-D `[E, rows, cols]` in bounded `<= 1.5 GiB` slabs.
+    /// Stream per-expert 2-D slices `[E]` into 3-D `[E, rows, cols]` in bounded `<= 64 MiB` slabs.
     ExpertSlabs { experts: Vec<ShardEntry>, rows: usize },
 }
 
@@ -113,22 +113,36 @@ fn decode_f32(raw: &[u8], dtype: &str, name: &str) -> Result<Vec<f32>> {
     }
 }
 
-fn encode_f32(x: &[f32], ty: GgmlType, name: &str) -> Result<Vec<u8>> {
-    Ok(match ty {
-        GgmlType::F32 => x.iter().flat_map(|v| v.to_le_bytes()).collect(),
+fn encode_f32_into(x: &[f32], ty: GgmlType, name: &str, dst: &mut [u8]) -> Result<()> {
+    match ty {
+        GgmlType::F32 => {
+            for (&v, slot) in x.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+                *slot = v.to_le_bytes();
+            }
+        }
         GgmlType::F16 => {
-            let mut out = Vec::with_capacity(x.len() * 2);
-            for (idx, &v) in x.iter().enumerate() {
+            for (idx, (&v, slot)) in x.iter().zip(dst.as_chunks_mut::<2>().0.iter_mut()).enumerate() {
                 let h = reference::fp::f32_to_f16(v);
                 if (h & 0x7c00) == 0x7c00 {
                     return Err(unsup(format!("tensor {name:?} element {idx} ({v:e}) overflows F16")));
                 }
-                out.extend_from_slice(&h.to_le_bytes());
+                *slot = h.to_le_bytes();
             }
-            out
         }
-        _ => x.iter().flat_map(|&v| reference::fp::f32_to_bf16(v).to_le_bytes()).collect(),
-    })
+        _ => {
+            for (&v, slot) in x.iter().zip(dst.as_chunks_mut::<2>().0.iter_mut()) {
+                *slot = reference::fp::f32_to_bf16(v).to_le_bytes();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_f32(x: &[f32], ty: GgmlType, name: &str) -> Result<Vec<u8>> {
+    let es = dst_elem_size(ty)?;
+    let mut out = vec![0u8; x.len() * es];
+    encode_f32_into(x, ty, name, &mut out)?;
+    Ok(out)
 }
 
 fn same_dtype(src: &str, ty: GgmlType) -> bool {
@@ -453,7 +467,6 @@ pub(super) fn visit_source(
             }
             let rows = slab_rows_for_budget(&pt.name, max_row_budget, 1, total_rows)?.min(slab_rows);
             let mut slab = vec![0; rows.min(total_rows) * out_row];
-            let mut raw = Vec::new();
             for first in (0..total_rows).step_by(rows) {
                 let end = first.saturating_add(rows).min(total_rows);
                 let mut reads = Vec::new();
@@ -466,12 +479,13 @@ pub(super) fn visit_source(
                         .ok_or_else(|| ferr("expert offset overflow"))?;
                     reads.push((entry.shard, pos, expert, src_row, start_row, end_row));
                 }
-                // Read in shard/offset order and place each span in logical expert order.
+                // Read in shard/offset order and place each span in logical expert order; drop raw
+                // before `visit(&slab)` and encode directly into `dst` (zero temporary `encoded`).
                 reads.sort_unstable();
                 for (shard, pos, expert, src_row, start, stop) in reads {
                     check_interrupt()?;
                     let entry = &experts[expert];
-                    raw.resize((stop - start) * src_row, 0);
+                    let mut raw = vec![0u8; (stop - start) * src_row];
                     kernels::metal::sys::fs::read_exact_at(&files[shard], &mut raw, pos)
                         .map_err(|err| Error::Io(format!("HF conversion: reading expert {expert} at {pos}: {err}")))?;
                     check_raw_finite_at(&raw, &entry.dtype, &pt.name, (start - expert * plane_rows) * cols)?;
@@ -479,8 +493,9 @@ pub(super) fn visit_source(
                     if same_dtype(&entry.dtype, pt.ty) {
                         dst.copy_from_slice(&raw);
                     } else {
-                        let encoded = encode_f32(&decode_f32(&raw, &entry.dtype, &pt.name)?, pt.ty, &pt.name)?;
-                        dst.copy_from_slice(&encoded);
+                        let decoded = decode_f32(&raw, &entry.dtype, &pt.name)?;
+                        drop(raw);
+                        encode_f32_into(&decoded, pt.ty, &pt.name, dst)?;
                     }
                 }
                 visit(&slab[..(end - first) * out_row])?;
@@ -632,6 +647,38 @@ mod tests {
         oracle_f32.extend(decode_f32(&rk, "BF16", "k")?);
         oracle_f32.extend(decode_f32(&rv, "BF16", "v")?);
         assert_eq!(got_cat, encode_f32(&oracle_f32, GgmlType::F32, "cat")?);
+
+        // 3. Oversized single row (> 64 MiB) is refused verbatim.
+        let over_cols = (SLAB_BUDGET_BYTES / 2) + 1; // > 64 MiB BF16 row
+        let pt_over = PlannedTensor {
+            hf_name: "k_proj.weight".into(),
+            name: "blk.0.attn_k.weight".into(),
+            dims: vec![over_cols, rows],
+            src_dtype: "BF16".into(),
+            ty: GgmlType::BF16,
+        };
+        let over_entry = ShardEntry {
+            shard: 0,
+            file_offset: 0,
+            nbytes: rows * over_cols * 2,
+            dtype: "BF16".into(),
+            shape: vec![rows, over_cols],
+        };
+        let err = visit_source(
+            std::slice::from_ref(&f),
+            &pt_over,
+            &NcSource::GdpReorderRows { entry: over_entry, heads },
+            1,
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            Error::Unsupported(format!(
+                "quantize: row of {} bytes exceeds 64 MiB slab budget for \"blk.0.attn_k.weight\"",
+                over_cols * 2
+            ))
+        );
         Ok(())
     }
 }

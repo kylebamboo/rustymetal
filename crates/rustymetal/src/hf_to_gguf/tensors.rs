@@ -180,7 +180,7 @@ impl Conversion {
             return 1;
         };
         let rows = pt.dims[1];
-        if h > 0 && rows.is_multiple_of(2 * h) {
+        if h > 0 && rows > 0 && rows.is_multiple_of(2 * h) {
             rows / h
         } else {
             1

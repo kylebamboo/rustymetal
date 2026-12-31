@@ -6,14 +6,15 @@
 //! `model.safetensors.index.json` last (for `N >= 2`) or `model.safetensors` (for `N == 1`).
 
 use super::hf_files::INDEX_FILE;
+use super::publish::publish_with_journal_rollback;
+#[cfg(test)]
+use super::publish::FailPublishAt;
 use super::writer::{
     DEFAULT_MAX_SHARD_BYTES, MAX_SHARD_BYTES, MAX_SHARDS, MIN_SHARD_BYTES, RawTensorSpec,
     SINGLE_SHARD_FILE, StagedFile, WRITE_BUF_BYTES, build_padded_header, check_interrupt,
-    collect_input_identities, create_staged_file, publish_with_journal_rollback, scan_output_dir,
-    validate_output_dir, validate_specs,
+    collect_input_identities, create_staged_file, scan_output_dir, validate_output_dir,
+    validate_specs,
 };
-#[cfg(test)]
-use super::writer::FailPublishAt;
 use crate::json::Json;
 use crate::{Error, Result};
 use kernels::metal::sys::fs::{self, FileId};
@@ -259,13 +260,17 @@ impl ShardedSafetensorsWriter {
         Ok(self.staged_index.as_ref().map(|s| s.tmp_path.clone()))
     }
 
-    fn check_ready(&self) -> Result<()> {
+    fn check_ready(&mut self) -> Result<()> {
         if self.poisoned {
             return Err(Error::InvalidArgument(
                 "safetensors write: writer is poisoned after a prior error".into(),
             ));
         }
-        check_interrupt()
+        if let Err(e) = check_interrupt() {
+            self.poisoned = true;
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn ensure_shard_open(&mut self, shard_idx: usize) -> Result<()> {
@@ -273,7 +278,13 @@ impl ShardedSafetensorsWriter {
             return Ok(());
         }
         let plan = &self.shards[shard_idx];
-        let (staged, file) = create_staged_file(&self.out_dir, &plan.final_name)?;
+        let (staged, file) = match create_staged_file(&self.out_dir, &plan.final_name) {
+            Ok(v) => v,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(e);
+            }
+        };
         let tmp_path = staged.tmp_path.clone();
         self.staged_shards.push(staged);
         let mut writer = BufWriter::with_capacity(WRITE_BUF_BYTES, file);
@@ -441,7 +452,13 @@ impl ShardedSafetensorsWriter {
             return Ok(());
         }
         let json_bytes = build_index_json(&self.specs, &self.shards, self.total_tensor_bytes);
-        let (mut staged, file) = create_staged_file(&self.out_dir, INDEX_FILE)?;
+        let (mut staged, file) = match create_staged_file(&self.out_dir, INDEX_FILE) {
+            Ok(v) => v,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(e);
+            }
+        };
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", staged.tmp_path.display()));
         let mut w = BufWriter::new(file);
         if let Err(e) = w

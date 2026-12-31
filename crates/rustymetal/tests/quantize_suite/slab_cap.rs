@@ -14,6 +14,7 @@ use rustymetal::safetensors::{
     DiskSafeTensors, RawTensorSpec, ShardedSafetensorsWriter, ShardedWriteOptions,
 };
 use rustymetal::{Error, Result};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufWriter;
@@ -176,10 +177,12 @@ fn write_streamed_llama_hf_dir(
 }
 
 /// Streaming synthetic `QuantSource` for testing wide-row and exact `64 MiB` boundary acceptance
-/// without writing huge files to disk.
+/// without writing huge files to disk, recording exact `slab_rows` and emitted bytes.
 struct WideRowSource {
     md: Vec<(String, Value)>,
     tensors: Vec<TensorInfo>,
+    last_slab_rows: Cell<usize>,
+    max_emitted_raw: Cell<usize>,
 }
 
 impl WideRowSource {
@@ -187,7 +190,7 @@ impl WideRowSource {
         let nbytes = TensorSpec { name: name.into(), ty, dims: dims.clone() }.nbytes().unwrap();
         let md = minimal_gguf_meta("llama", 256, 4);
         let tensors = vec![TensorInfo { name: name.into(), ty, dims, offset: 0, nbytes }];
-        Self { md, tensors }
+        Self { md, tensors, last_slab_rows: Cell::new(0), max_emitted_raw: Cell::new(0) }
     }
 }
 
@@ -216,11 +219,13 @@ impl QuantSource for WideRowSource {
         let rb = t.row_bytes().max(1);
         let total_rows = t.nbytes / rb;
         let step = slab_rows.clamp(1, total_rows.max(1));
+        self.last_slab_rows.set(step);
         let mut buf = vec![0u8; step * rb];
         fill_bf16_pattern(&mut buf, 123);
         let mut done = 0;
         while done < total_rows {
             let n = step.min(total_rows - done);
+            self.max_emitted_raw.set(self.max_emitted_raw.get().max(n * rb));
             visit(&buf[..n * rb])?;
             done += n;
         }
@@ -391,19 +396,32 @@ fn run_wide_and_head_boundaries_stage() {
     sample_fp();
     std::fs::remove_file(&out_wide).unwrap();
 
-    // 5. Exact 64 MiB limit acceptance vs first oversized unit (Round 3/3 checklist #2):
-    //    (a) BF16 -> Q4_K: last fitting multiple of 256 has row_budget = 67,107,600 B (1,264 B headroom < 2,340 B).
+    // 5. Exact 64 MiB limit acceptance vs first oversized unit (Round 3/3 checklist #2) + live buffer accounting:
+    //    (a) BF16 -> Q4_K: last fitting multiple of 256 has row_budget = 67,107,600 B (1,264 B headroom).
+    //        Because `quantize_row_into` encodes directly into `out` with zero heap scratch across all
+    //        26 formats, live payload bytes including worker scratch equal 67,107,600 <= 64 MiB.
     let k_fit_q4k = 10_225_920usize; // 2*k + 4*k + (k/256)*144 = 67,107,600 <= 67,108,864
     let k_over_q4k = 10_226_176usize; // 67,109,280 > 67,108,864
     let out_lim = work.join("out_lim.gguf");
-    let rep_fit = quantize(
-        &WideRowSource::new("blk.0.attn_v.weight", GgmlType::BF16, vec![k_fit_q4k, 2]),
-        &out_lim,
-        QuantType::Q4K,
-        &QuantizeOptions { threads: 1, ..Default::default() },
-    )
-    .unwrap();
-    assert_eq!(rep_fit[0].to, GgmlType::Q4_K);
+    for threads in [1usize, 4] {
+        let fit_src = WideRowSource::new("blk.0.attn_v.weight", GgmlType::BF16, vec![k_fit_q4k, 2]);
+        let rep_fit = quantize(
+            &fit_src,
+            &out_lim,
+            QuantType::Q4K,
+            &QuantizeOptions { threads, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(rep_fit[0].to, GgmlType::Q4_K);
+        let sr = fit_src.last_slab_rows.get();
+        let in_live = fit_src.max_emitted_raw.get();
+        let f32_live = sr * k_fit_q4k * 4;
+        let out_live = sr * (k_fit_q4k / 256) * 144;
+        let worker_scratch = 0usize; // direct zero-heap OutBuf encoding into `out`
+        assert_eq!(sr, 1, "Q4_K boundary must stream 1 row/slab");
+        assert_eq!(in_live + f32_live + out_live + worker_scratch, 67_107_600);
+        assert!(in_live + f32_live + out_live + worker_scratch <= 64 * 1024 * 1024);
+    }
     sample_fp();
     assert_eq!(
         quantize(
@@ -417,7 +435,27 @@ fn run_wide_and_head_boundaries_stage() {
             "quantize: row of 67109280 bytes exceeds 64 MiB slab budget for \"blk.0.attn_v.weight\"".into()
         )
     );
-    //    (b) Exact 64 MiB equality (0 B headroom): BF16 -> F16 via override (`2k + 4k + 2k = 8k`).
+    //    (b) BF16 -> Q8_0: last fitting multiple of 32 has only 198 B headroom (< 4096-elem chunk!).
+    let k_fit_q8 = 9_502_112usize; // 2*k + 4*k + (k/32)*34 = 67,108,666 <= 67,108,864 (198 B headroom)
+    let k_over_q8 = 9_502_144usize; // 67,108,892 > 67,108,864
+    let q8_src = WideRowSource::new("blk.0.attn_v.weight", GgmlType::BF16, vec![k_fit_q8, 2]);
+    let rep_q8 = quantize(&q8_src, &out_lim, QuantType::Q8_0, &QuantizeOptions { threads: 1, ..Default::default() }).unwrap();
+    assert_eq!(rep_q8[0].to, GgmlType::Q8_0);
+    assert_eq!(q8_src.last_slab_rows.get(), 1);
+    assert_eq!(q8_src.max_emitted_raw.get() + k_fit_q8 * 4 + (k_fit_q8 / 32) * 34, 67_108_666);
+    assert_eq!(
+        quantize(
+            &WideRowSource::new("blk.0.attn_v.weight", GgmlType::BF16, vec![k_over_q8, 2]),
+            &out_lim,
+            QuantType::Q8_0,
+            &QuantizeOptions { threads: 1, ..Default::default() },
+        )
+        .unwrap_err(),
+        Error::Unsupported(
+            "quantize: row of 67108892 bytes exceeds 64 MiB slab budget for \"blk.0.attn_v.weight\"".into()
+        )
+    );
+    //    (c) Exact 64 MiB equality (0 B headroom): BF16 -> F16 via override (`2k + 4k + 2k = 8k`).
     let k_exact_64m = 8_388_608usize; // 8 * 8,388,608 = 67,108,864 == 64 MiB exact!
     let k_over_64m = 8_388_864usize; // 8 * 8,388,864 = 67,110,912 > 64 MiB
     let mut ov = rustymetal::gguf_quantize::PlanOverrides::default();

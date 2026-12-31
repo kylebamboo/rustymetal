@@ -4,7 +4,7 @@
 //! 1.3.0 (`libggml-base.1.3.0.dylib`, AppleClang arm64) `quantize_iq1_s` and `quantize_iq1_m`.
 
 use super::iq2_tables::{find_best_neighbour_iq1, grid_key8, iq1_tables};
-use super::{nearest_int, prepare, prepare_weights, scale16};
+use super::{OutBuf, nearest_int, prepare, prepare_weights, scale16};
 use crate::gguf::GgufFormat;
 use crate::ops::ieee::{add, div, fma, mul, sqrt, sub};
 
@@ -189,11 +189,17 @@ pub fn quantize_iq1_s(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
     let fmt = GgufFormat::IQ1S;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
+    let mut out = vec![0u8; x.len() / 256 * 50];
+    quantize_iq1_s_into(x, qw, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_iq1_s_into(x: &[f32], qw: Option<&[f32]>, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::IQ1S;
     let Some(qw) = qw else {
         return Err(format!("{}: importance weights are required", fmt.name()));
     };
     let t = iq1_tables();
-    let mut out = Vec::with_capacity(x.len() / 256 * 50);
     for (b, blk) in x.as_chunks::<256>().0.iter().enumerate() {
         let sigma2 = block_sigma2(blk);
         let (mut qs, mut qh) = ([0u8; 32], [0u16; 8]);
@@ -343,7 +349,7 @@ pub fn quantize_iq1_s(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
         out.extend(qs);
         qh.iter().for_each(|h| out.extend(h.to_le_bytes()));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `IQ1_M` super-blocks of `row`: 56 bytes per 256 values (`qs[32]`, `qh[16]`, `scales[8]`).
@@ -352,8 +358,14 @@ pub fn quantize_iq1_m(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
     let fmt = GgufFormat::IQ1M;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
+    let mut out = vec![0u8; x.len() / 256 * 56];
+    quantize_iq1_m_into(x, qw, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_iq1_m_into(x: &[f32], qw: Option<&[f32]>, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::IQ1M;
     let t = iq1_tables();
-    let mut out = Vec::with_capacity(x.len() / 256 * 56);
     for (b, blk) in x.as_chunks::<256>().0.iter().enumerate() {
         let sigma2 = block_sigma2(blk);
         let (mut qs, mut qh, mut sc16) = ([0u8; 32], [0u8; 16], [0u16; 4]);
@@ -541,5 +553,5 @@ pub fn quantize_iq1_m(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
         out.extend(qh);
         sc16.iter().for_each(|s| out.extend(s.to_le_bytes()));
     }
-    Ok(out)
+    Ok(())
 }

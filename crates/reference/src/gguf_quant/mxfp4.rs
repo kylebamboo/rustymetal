@@ -7,7 +7,7 @@
 //! (a correctly rounded `log2f`), which rounds up to the next integer exactly where the
 //! reference's does (amax within 2^-25 relative of a power of two below it).
 
-use super::prepare;
+use super::{OutBuf, prepare};
 use crate::gguf::{e8m0_to_f32_half_bits, GgufFormat, KVALUES_MXFP4};
 use crate::ops::ieee::{mul, sub};
 
@@ -41,7 +41,12 @@ pub fn quantize_mxfp4(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
     let fmt = GgufFormat::MXFP4;
     let _ = super::prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 32 * 17);
+    let mut out = vec![0u8; x.len() / 32 * 17];
+    quantize_mxfp4_into(x, &mut OutBuf::new(&mut out));
+    Ok(out)
+}
+
+pub(super) fn quantize_mxfp4_into(x: &[f32], out: &mut OutBuf<'_>) {
     for blk in x.as_chunks::<32>().0 {
         let amax = blk.iter().fold(0.0f32, |m, &v| if m < v.abs() { v.abs() } else { m });
         let e = shared_exponent(amax);
@@ -49,5 +54,4 @@ pub fn quantize_mxfp4(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
         out.push(e);
         out.extend((0..16).map(|j| best_index_mxfp4(blk[j], d) | (best_index_mxfp4(blk[j + 16], d) << 4)));
     }
-    Ok(out)
 }

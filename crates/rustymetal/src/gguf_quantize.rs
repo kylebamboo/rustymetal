@@ -488,7 +488,18 @@ fn encode_rows(
     }
     let out_row_bytes = out_len / rows;
     let mut out = vec![0u8; out_len];
-    let per = rows.div_ceil(threads.max(1)).max(1);
+    if threads <= 1 || rows <= 1 {
+        for (r, (row, dst_row)) in x.chunks(k).zip(out.chunks_mut(out_row_bytes)).enumerate() {
+            let w_row = weights.map(|w| {
+                let m = (first_row + r) / rows_per_mat;
+                &w[m * k..(m + 1) * k]
+            });
+            reference::gguf_quant::quantize_row_into(fmt, row, w_row, dst_row)
+                .map_err(Error::InvalidArgument)?;
+        }
+        return Ok(out);
+    }
+    let per = rows.div_ceil(threads).max(1);
     let results: Vec<std::result::Result<(), String>> = std::thread::scope(|s| {
         let hs: Vec<_> = x
             .chunks(per * k)

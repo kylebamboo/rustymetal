@@ -4,7 +4,7 @@
 //! 1.2.0 (`1579b02`, AppleClang arm64) `quantize_q2_K`, `quantize_iq4_nl`, and `quantize_iq4_xs`.
 
 use super::weighted::{make_qkx3, make_qp};
-use super::{GROUP_MAX_EPS, make_qkx2, nearest_int, prepare, prepare_weights, scale16};
+use super::{GROUP_MAX_EPS, OutBuf, make_qkx2, nearest_int, prepare, prepare_weights, scale16};
 use crate::fp::f16_to_f32;
 use crate::gguf::{GgufFormat, KVALUES_IQ4NL};
 use crate::ops::ieee::{add, div, fma, mul, sqrt, sub};
@@ -17,7 +17,13 @@ pub fn quantize_q2_k(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
     let fmt = GgufFormat::Q2K;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 256 * 84);
+    let mut out = vec![0u8; x.len() / 256 * 84];
+    quantize_q2_k_into(x, qw, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_q2_k_into(x: &[f32], qw: Option<&[f32]>, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::Q2K;
     for (b, blk) in x.as_chunks::<256>().0.iter().enumerate() {
         let mut big_l = [0u8; 256];
         let mut sc_bytes = [0u8; 16];
@@ -85,12 +91,12 @@ pub fn quantize_q2_k(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
             };
             (d16, dmin16)
         };
-        q2_k_final_and_pack(blk, d16, dmin16, &sc_bytes, &mut big_l, &mut out);
+        q2_k_final_and_pack(blk, d16, dmin16, &sc_bytes, &mut big_l, out);
     }
-    Ok(out)
+    Ok(())
 }
 
-fn q2_k_final_and_pack(x: &[f32; 256], d16: u16, dmin16: u16, sc_bytes: &[u8; 16], big_l: &mut [u8; 256], out: &mut Vec<u8>) {
+fn q2_k_final_and_pack(x: &[f32; 256], d16: u16, dmin16: u16, sc_bytes: &[u8; 16], big_l: &mut [u8; 256], out: &mut OutBuf<'_>) {
     let d_f = f16_to_f32(d16);
     let dm_f = f16_to_f32(dmin16);
     for j in 0..16 {
@@ -112,7 +118,7 @@ fn q2_k_final_and_pack(x: &[f32; 256], d16: u16, dmin16: u16, sc_bytes: &[u8; 16
                 | (big_l[base + 96 + l] << 6);
         }
     }
-    out.extend(sc_bytes);
+    out.extend_from_slice(sc_bytes);
     out.extend(qs);
     out.extend(d16.to_le_bytes());
     out.extend(dmin16.to_le_bytes());
@@ -201,7 +207,13 @@ pub fn quantize_iq4_nl(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, 
     let fmt = GgufFormat::IQ4NL;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 32 * 18);
+    let mut out = vec![0u8; x.len() / 32 * 18];
+    quantize_iq4_nl_into(x, qw, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_iq4_nl_into(x: &[f32], qw: Option<&[f32]>, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::IQ4NL;
     for (b, blk) in x.as_chunks::<32>().0.iter().enumerate() {
         let (qw_sub, sigma2) = match &qw {
             Some(w) => {
@@ -221,7 +233,7 @@ pub fn quantize_iq4_nl(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, 
         out.extend(d16.to_le_bytes());
         out.extend((0..16).map(|j| l[j] | (l[j + 16] << 4)));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `IQ4_XS` super-blocks of `row`: 136 bytes per 256 values (`f16 d`, `u16 scales_h`, `scales_l[4]`, `qs[128]`).
@@ -230,7 +242,13 @@ pub fn quantize_iq4_xs(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, 
     let fmt = GgufFormat::IQ4XS;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 256 * 136);
+    let mut out = vec![0u8; x.len() / 256 * 136];
+    quantize_iq4_xs_into(x, qw, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_iq4_xs_into(x: &[f32], qw: Option<&[f32]>, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::IQ4XS;
     for (b, blk) in x.as_chunks::<256>().0.iter().enumerate() {
         let sigma2 = if qw.is_some() {
             let sum_x2 = blk.iter().fold(0.0f32, |s, &v| fma(v, v, s));
@@ -276,5 +294,5 @@ pub fn quantize_iq4_xs(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, 
             out.extend((0..16).map(|j| big_l[base + j] | (big_l[base + 16 + j] << 4)));
         }
     }
-    Ok(out)
+    Ok(())
 }

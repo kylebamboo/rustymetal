@@ -2,7 +2,7 @@
 //! `quantize_row_{nvfp4,q1_0,q2_0,ptq1_0,tq1_0,tq2_0}_ref` (the matching `quantize_*` entry points
 //! ignore importance weights, as here).
 
-use super::{mxfp4::best_index_mxfp4, prepare, prepare_weights, scale16};
+use super::{OutBuf, mxfp4::best_index_mxfp4, prepare, prepare_weights, scale16};
 use crate::gguf::{ue4m3_to_f32, GgufFormat};
 use crate::ops::ieee::{add, div, mul, round};
 
@@ -33,7 +33,12 @@ pub fn quantize_nvfp4(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
     let fmt = GgufFormat::NVFP4;
     let _ = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 64 * 36);
+    let mut out = vec![0u8; x.len() / 64 * 36];
+    quantize_nvfp4_into(x, &mut OutBuf::new(&mut out));
+    Ok(out)
+}
+
+pub(super) fn quantize_nvfp4_into(x: &[f32], out: &mut OutBuf<'_>) {
     for blk in x.as_chunks::<64>().0 {
         let mut qs = [0u8; 32];
         for (s, sub) in blk.as_chunks::<16>().0.iter().enumerate() {
@@ -47,7 +52,6 @@ pub fn quantize_nvfp4(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
         }
         out.extend_from_slice(&qs);
     }
-    Ok(out)
 }
 
 /// `Q1_0` blocks: 18 bytes per 128 values: `d` = mean |x| (f16), then one sign bit per value (set for x >= 0).
@@ -55,7 +59,13 @@ pub fn quantize_q1_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
     let fmt = GgufFormat::Q1_0;
     let _ = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 128 * 18);
+    let mut out = vec![0u8; x.len() / 128 * 18];
+    quantize_q1_0_into(x, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_q1_0_into(x: &[f32], out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::Q1_0;
     for (b, blk) in x.as_chunks::<128>().0.iter().enumerate() {
         let sum = blk.iter().fold(0.0f32, |s, &v| add(s, v.abs()));
         out.extend_from_slice(&scale16(fmt, div(sum, 128.0), b, "scale")?.to_le_bytes());
@@ -67,7 +77,7 @@ pub fn quantize_q1_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
         }
         out.extend_from_slice(&bits);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `Q2_0` blocks: 18 bytes per 64 values: `d` = max |x| (f16, the unrounded value drives the codes),
@@ -76,7 +86,13 @@ pub fn quantize_q2_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
     let fmt = GgufFormat::Q2_0;
     let _ = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 64 * 18);
+    let mut out = vec![0u8; x.len() / 64 * 18];
+    quantize_q2_0_into(x, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_q2_0_into(x: &[f32], out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::Q2_0;
     for (b, blk) in x.as_chunks::<64>().0.iter().enumerate() {
         let amax = blk.iter().fold(0.0f32, |m, &v| if v.abs() > m { v.abs() } else { m });
         let id = if amax > 0.0 { div(1.0, amax) } else { 0.0 };
@@ -88,7 +104,7 @@ pub fn quantize_q2_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
         }
         out.extend_from_slice(&qs);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `PTQ1_0` blocks: 28 bytes per 128 values: `qs[24]`, `qh[2]` (base-3 digits `round(x / d) + 1`, packed as
@@ -97,7 +113,13 @@ pub fn quantize_ptq1_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, 
     let fmt = GgufFormat::PTQ1_0;
     let _ = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 128 * 28);
+    let mut out = vec![0u8; x.len() / 128 * 28];
+    quantize_ptq1_0_into(x, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_ptq1_0_into(x: &[f32], out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::PTQ1_0;
     for (b, blk) in x.as_chunks::<128>().0.iter().enumerate() {
         let amax = blk.iter().fold(0.0f32, |m, &v| if v.abs() > m { v.abs() } else { m });
         let id = if amax != 0.0 { div(1.0, amax) } else { 0.0 };
@@ -116,7 +138,7 @@ pub fn quantize_ptq1_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, 
         }
         out.extend_from_slice(&scale16(fmt, amax, b, "scale")?.to_le_bytes());
     }
-    Ok(out)
+    Ok(())
 }
 
 #[inline]
@@ -131,7 +153,13 @@ pub fn quantize_tq1_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
     let fmt = GgufFormat::TQ1_0;
     let _ = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 256 * 54);
+    let mut out = vec![0u8; x.len() / 256 * 54];
+    quantize_tq1_0_into(x, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_tq1_0_into(x: &[f32], out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::TQ1_0;
     let ceil243 = |q: u32| (q * 256).div_ceil(243) as u8;
     for (b, blk) in x.as_chunks::<256>().0.iter().enumerate() {
         let amax = blk.iter().fold(0.0f32, |m, &v| if v.abs() > m { v.abs() } else { m });
@@ -149,7 +177,7 @@ pub fn quantize_tq1_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
         }
         out.extend_from_slice(&scale16(fmt, amax, b, "scale")?.to_le_bytes());
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `TQ2_0` blocks: 66 bytes per 256 values: `qs[64]` (2-bit codes `round(x / d) + 1` in `{0, 1, 2}`
@@ -158,7 +186,13 @@ pub fn quantize_tq2_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
     let fmt = GgufFormat::TQ2_0;
     let _ = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 256 * 66);
+    let mut out = vec![0u8; x.len() / 256 * 66];
+    quantize_tq2_0_into(x, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_tq2_0_into(x: &[f32], out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::TQ2_0;
     for (b, blk) in x.as_chunks::<256>().0.iter().enumerate() {
         let amax = blk.iter().fold(0.0f32, |m, &v| if v.abs() > m { v.abs() } else { m });
         let id = if amax != 0.0 { div(1.0, amax) } else { 0.0 };
@@ -174,5 +208,5 @@ pub fn quantize_tq2_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
         }
         out.extend_from_slice(&scale16(fmt, amax, b, "scale")?.to_le_bytes());
     }
-    Ok(out)
+    Ok(())
 }

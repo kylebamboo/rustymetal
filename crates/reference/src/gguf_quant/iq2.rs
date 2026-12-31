@@ -6,7 +6,7 @@
 
 use super::iq2_tables::{Iq2Tables, find_best_neighbour, grid_key8, iq2_s_tables, iq2_xs_tables, iq2_xxs_tables};
 use super::weighted::make_qp_or_zero;
-use super::{GROUP_MAX_EPS, TENTH, nearest_int, prepare, prepare_weights, scale16};
+use super::{GROUP_MAX_EPS, OutBuf, TENTH, nearest_int, prepare, prepare_weights, scale16};
 use crate::gguf::GgufFormat;
 use crate::ops::ieee::{add, div, fma, mul, sqrt};
 
@@ -159,9 +159,15 @@ pub fn quantize_iq2_xxs(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>,
     let fmt = GgufFormat::IQ2XXS;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
+    let mut out = vec![0u8; x.len() / 256 * 66];
+    quantize_iq2_xxs_into(x, qw, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_iq2_xxs_into(x: &[f32], qw: Option<&[f32]>, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::IQ2XXS;
     let Some(qw) = qw else { return Err(missing_weights_err(fmt)) };
     let t = iq2_xxs_tables();
-    let mut out = Vec::with_capacity(x.len() / 256 * 66);
     for (b, blk) in x.as_chunks::<256>().0.iter().enumerate() {
         let sigma2 = mul(block_sum_x2(blk), 1.0 / 256.0);
         let (mut aux32, mut scales, mut max_scale) = ([0u32; 16], [0.0f32; 8], 0.0f32);
@@ -248,7 +254,7 @@ pub fn quantize_iq2_xxs(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>,
         out.extend(d16.to_le_bytes());
         aux32.iter().for_each(|w| out.extend(w.to_le_bytes()));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `IQ2_XS` super-blocks of `row`: 74 bytes per 256 values (`f16 d`, `qs[32]` LE `u16`, `scales[8]`).
@@ -257,9 +263,15 @@ pub fn quantize_iq2_xs(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, 
     let fmt = GgufFormat::IQ2XS;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
+    let mut out = vec![0u8; x.len() / 256 * 74];
+    quantize_iq2_xs_into(x, qw, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_iq2_xs_into(x: &[f32], qw: Option<&[f32]>, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::IQ2XS;
     let Some(qw) = qw else { return Err(missing_weights_err(fmt)) };
     let t = iq2_xs_tables();
-    let mut out = Vec::with_capacity(x.len() / 256 * 74);
     for (b, blk) in x.as_chunks::<256>().0.iter().enumerate() {
         let sigma2 = mul(block_sum_x2(blk), 1.0 / 256.0);
         let (mut qs, mut scales, mut max_scale) = ([0u16; 32], [0.0f32; 16], 0.0f32);
@@ -308,7 +320,7 @@ pub fn quantize_iq2_xs(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, 
         qs.iter().for_each(|q| out.extend(q.to_le_bytes()));
         out.extend(sc_bytes);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `IQ2_S` super-blocks of `row`: 82 bytes per 256 values (`f16 d`, `qs[32]`, `signs[32]`, `qh[8]`,
@@ -317,8 +329,14 @@ pub fn quantize_iq2_s(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
     let fmt = GgufFormat::IQ2S;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
+    let mut out = vec![0u8; x.len() / 256 * 82];
+    quantize_iq2_s_into(x, qw, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+pub(super) fn quantize_iq2_s_into(x: &[f32], qw: Option<&[f32]>, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let fmt = GgufFormat::IQ2S;
     let t = iq2_s_tables();
-    let mut out = Vec::with_capacity(x.len() / 256 * 82);
     for (b, blk) in x.as_chunks::<256>().0.iter().enumerate() {
         let sum_x2 = block_sum_x2(blk);
         let sigma2 = mul(add(sum_x2, sum_x2), 1.0 / 256.0);
@@ -393,5 +411,5 @@ pub fn quantize_iq2_s(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, S
         out.extend(qh);
         out.extend(sc_bytes);
     }
-    Ok(out)
+    Ok(())
 }

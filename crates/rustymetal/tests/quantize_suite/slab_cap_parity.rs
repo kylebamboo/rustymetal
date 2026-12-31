@@ -5,7 +5,7 @@
 
 use crate::tmp_path::TmpPath;
 use reference::gguf::GgufFormat;
-use rustymetal::gguf::{GgmlType, parse_header_from_file};
+use rustymetal::gguf::{GgmlType, TensorInfo, Value, parse_header_from_file};
 use rustymetal::gguf_quantize::{
     HfSource, QuantImatrix, QuantSource, QuantType, QuantizeOptions, encode, quantize,
 };
@@ -15,8 +15,48 @@ use rustymetal::json::{self, Json};
 use rustymetal::safetensors::{
     RawTensorSpec, ShardedSafetensorsWriter, ShardedWriteOptions, encode_raw_safetensors,
 };
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// Wraps an [`HfSource`] to clamp `slab_rows` during `quantize()`, forcing multi-slab execution
+/// through real `Q4_K` and `NVFP4` quantization callbacks and recording slab counts per tensor.
+struct MaxSlabSource<'a> {
+    inner: &'a HfSource,
+    max_slab_rows: usize,
+    slab_counts: RefCell<BTreeMap<String, usize>>,
+}
+
+impl<'a> MaxSlabSource<'a> {
+    fn new(inner: &'a HfSource, max_slab_rows: usize) -> Self {
+        Self { inner, max_slab_rows, slab_counts: RefCell::new(BTreeMap::new()) }
+    }
+    fn count(&self, name: &str) -> usize {
+        self.slab_counts.borrow().get(name).copied().unwrap_or(0)
+    }
+}
+
+impl QuantSource for MaxSlabSource<'_> {
+    fn metadata(&self) -> &[(String, Value)] { self.inner.metadata() }
+    fn tensors(&self) -> &[TensorInfo] { self.inner.tensors() }
+    fn tensor_bytes(&self, i: usize) -> rustymetal::Result<Vec<u8>> { self.inner.tensor_bytes(i) }
+    fn min_slab_rows(&self, i: usize) -> usize { self.inner.min_slab_rows(i) }
+    fn visit_tensor_slabs(
+        &self,
+        i: usize,
+        slab_rows: usize,
+        visit: &mut dyn FnMut(&[u8]) -> rustymetal::Result<()>,
+    ) -> rustymetal::Result<()> {
+        let name = self.inner.tensors()[i].name.clone();
+        let cap = self.max_slab_rows.max(self.inner.min_slab_rows(i));
+        let eff = slab_rows.min(cap);
+        self.inner.visit_tensor_slabs(i, eff, &mut |slab| {
+            *self.slab_counts.borrow_mut().entry(name.clone()).or_insert(0) += 1;
+            visit(slab)
+        })
+    }
+    fn input_files(&self) -> Vec<PathBuf> { self.inner.input_files() }
+}
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -189,26 +229,38 @@ fn slab_cap_parity() {
         ..ConvertOptions::new(GgmlType::BF16)
     };
     let src = HfSource::open(&llama_dir, &llama_opts).unwrap();
-    // Forced multi-slab via visit_tensor_slabs (1 head per slab) must match independent permute oracle.
-    let q_idx = src.tensors().iter().position(|t| t.name == "blk.0.attn_q.weight").unwrap();
+    // Forced multi-slab via visit_tensor_slabs (1 head per slab) for BOTH Q (heads) AND K (kv_heads).
     let q_perm_f32 = oracle_permute_rows(&bf16_roundtrip(&q_vals), heads * hd, hidden, heads);
-    let mut streamed_q = Vec::new();
-    let mut slab_count = 0usize;
-    src.visit_tensor_slabs(q_idx, hd, &mut |slab| {
-        slab_count += 1;
-        streamed_q.extend_from_slice(slab);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(slab_count, heads, "must emit 1 head per slab when slab_rows == hd");
-    assert_eq!(streamed_q, bf16_bytes(&q_perm_f32));
+    let k_perm_f32 = oracle_permute_rows(&bf16_roundtrip(&k_vals), kv_heads * hd, hidden, kv_heads);
+    for (tname, want_heads, perm_f32) in [
+        ("blk.0.attn_q.weight", heads, &q_perm_f32),
+        ("blk.0.attn_k.weight", kv_heads, &k_perm_f32),
+    ] {
+        let tidx = src.tensors().iter().position(|t| t.name == tname).unwrap();
+        let mut streamed = Vec::new();
+        let mut slab_count = 0usize;
+        src.visit_tensor_slabs(tidx, hd, &mut |slab| {
+            slab_count += 1;
+            streamed.extend_from_slice(slab);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(slab_count, want_heads, "{tname}: must emit 1 head per slab when slab_rows == hd");
+        assert_eq!(streamed, bf16_bytes(perm_f32), "{tname}: streamed permute mismatch");
+    }
 
-    // Q4_K unweighted + weighted + NVFP4 vs independent reference::gguf_quant oracle.
+    // Force multiple head-aligned slabs THROUGH real Q4_K (unweighted + weighted) AND NVFP4
+    // quantization callbacks for BOTH Q and K!
     let q_im_w: Vec<f32> = (0..hidden).map(|i| 0.5 + (i % 13) as f32 * 0.1).collect();
+    let k_im_w: Vec<f32> = (0..hidden).map(|i| 0.4 + ((i * 7) % 11) as f32 * 0.15).collect();
     let mut im_entries = BTreeMap::new();
     im_entries.insert(
         "blk.0.attn_q.weight".to_string(),
         ImatrixEntry { in_sum2: q_im_w.clone(), counts: vec![1], in_sum: None },
+    );
+    im_entries.insert(
+        "blk.0.attn_k.weight".to_string(),
+        ImatrixEntry { in_sum2: k_im_w.clone(), counts: vec![1], in_sum: None },
     );
     let im = QuantImatrix {
         file_name: "llama.imatrix".into(),
@@ -221,37 +273,52 @@ fn slab_cap_parity() {
         },
     };
     for (weighted, im_opt) in [(false, None), (true, Some(im))] {
-        let mut oracle_q4k = Vec::new();
+        let mut oracle_q_q4k = Vec::new();
         for row in q_perm_f32.chunks(hidden) {
-            let w = weighted.then_some(q_im_w.as_slice());
-            oracle_q4k.extend(reference::gguf_quant::quantize(GgufFormat::Q4K, row, w).unwrap());
+            oracle_q_q4k.extend(reference::gguf_quant::quantize(GgufFormat::Q4K, row, weighted.then_some(q_im_w.as_slice())).unwrap());
+        }
+        let mut oracle_k_q4k = Vec::new();
+        for row in k_perm_f32.chunks(hidden) {
+            oracle_k_q4k.extend(reference::gguf_quant::quantize(GgufFormat::Q4K, row, weighted.then_some(k_im_w.as_slice())).unwrap());
         }
         for threads in [1usize, 4] {
+            let capped = MaxSlabSource::new(&src, hd);
             let out_p = work.join(format!("llama_q4k_{weighted}_{threads}.gguf"));
             quantize(
-                &src,
+                &capped,
                 &out_p,
                 QuantType::Q4K,
                 &QuantizeOptions { threads, imatrix: im_opt.clone(), ..Default::default() },
             )
             .unwrap();
-            assert_eq!(read_gguf_tensor_raw(&out_p, "blk.0.attn_q.weight"), oracle_q4k);
+            assert_eq!(capped.count("blk.0.attn_q.weight"), heads);
+            assert_eq!(capped.count("blk.0.attn_k.weight"), kv_heads);
+            assert_eq!(read_gguf_tensor_raw(&out_p, "blk.0.attn_q.weight"), oracle_q_q4k);
+            assert_eq!(read_gguf_tensor_raw(&out_p, "blk.0.attn_k.weight"), oracle_k_q4k);
         }
     }
+    let capped_nv = MaxSlabSource::new(&src, hd);
     let out_nv = work.join("llama_nvfp4.gguf");
-    quantize(&src, &out_nv, QuantType::NVFP4, &QuantizeOptions { threads: 4, ..Default::default() }).unwrap();
-    let mut amax = 0.0f32;
-    for &v in &q_perm_f32 {
-        assert!(v.is_finite());
-        amax = amax.max(v.abs());
+    quantize(&capped_nv, &out_nv, QuantType::NVFP4, &QuantizeOptions { threads: 4, ..Default::default() }).unwrap();
+    assert_eq!(capped_nv.count("blk.0.attn_q.weight"), 2 * heads, "NVFP4 two-pass must emit 2*heads slabs for Q");
+    assert_eq!(capped_nv.count("blk.0.attn_k.weight"), 2 * kv_heads, "NVFP4 two-pass must emit 2*kv_heads slabs for K");
+    for (base, nrows, perm_f32) in [
+        ("blk.0.attn_q", heads * hd, &q_perm_f32),
+        ("blk.0.attn_k", kv_heads * hd, &k_perm_f32),
+    ] {
+        let mut amax = 0.0f32;
+        for &v in perm_f32 {
+            assert!(v.is_finite());
+            amax = amax.max(v.abs());
+        }
+        let scale = reference::gguf_quant::nvfp4_slice_scale(amax);
+        let mut oracle_nv = vec![0u8; nrows * (hidden / 64) * 36];
+        for (row, dst) in perm_f32.chunks(hidden).zip(oracle_nv.chunks_mut((hidden / 64) * 36)) {
+            reference::gguf_quant::encode_nvfp4_scaled(row, scale, dst).unwrap();
+        }
+        assert_eq!(read_gguf_tensor_raw(&out_nv, &format!("{base}.scale")), scale.to_le_bytes());
+        assert_eq!(read_gguf_tensor_raw(&out_nv, &format!("{base}.weight")), oracle_nv);
     }
-    let scale = reference::gguf_quant::nvfp4_slice_scale(amax);
-    let mut oracle_nv = vec![0u8; heads * hd * (hidden / 64) * 36];
-    for (row, dst) in q_perm_f32.chunks(hidden).zip(oracle_nv.chunks_mut((hidden / 64) * 36)) {
-        reference::gguf_quant::encode_nvfp4_scaled(row, scale, dst).unwrap();
-    }
-    assert_eq!(read_gguf_tensor_raw(&out_nv, "blk.0.attn_q.scale"), scale.to_le_bytes());
-    assert_eq!(read_gguf_tensor_raw(&out_nv, "blk.0.attn_q.weight"), oracle_nv);
 
     // 4. Cross-expert 3-D MoE (ExpertStack2D + ExpertSlice3D) Q4_K weighted + NVFP4 parity.
     verify_moe_and_hybrid_transforms(&work);
@@ -286,7 +353,9 @@ fn verify_moe_and_hybrid_transforms(work: &Path) {
     let b_vals = synth_vals(hv * h, 43, 0.5);
     let a_vals = synth_vals(hv * h, 44, 0.5);
     let ssm_out_vals = synth_vals(h * v_dim, 45, 0.5);
-    let exp_gu_vals = synth_vals(n_exp * 2 * moe_i * h, 46, 0.6);
+    // Distinct per-expert magnitudes (0.35 vs 2.75) so NVFP4 companion scales differ sharply.
+    let mut exp_gu_vals = synth_vals(2 * moe_i * h, 46, 0.35);
+    exp_gu_vals.extend(synth_vals(2 * moe_i * h, 146, 2.75));
     let exp_dn_vals = synth_vals(n_exp * h * moe_i, 47, 0.6);
     let tensors: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
         ("model.embed_tokens.weight", vec![vocab, h], synth_vals(vocab * h, 50, 0.4)),
@@ -405,8 +474,11 @@ fn verify_moe_and_hybrid_transforms(work: &Path) {
             chunk_size: 0,
         },
     };
+    // Split inside every 64-row expert (19 rows/slab -> 4 slabs per expert) during real Q4_K + NVFP4 quantize!
+    let capped_moe_q4k = MaxSlabSource::new(&src, 19);
     let out_q4k = work.join("moe_q4k.gguf");
-    quantize(&src, &out_q4k, QuantType::Q4K, &QuantizeOptions { threads: 4, imatrix: Some(im), ..Default::default() }).unwrap();
+    quantize(&capped_moe_q4k, &out_q4k, QuantType::Q4K, &QuantizeOptions { threads: 4, imatrix: Some(im), ..Default::default() }).unwrap();
+    assert_eq!(capped_moe_q4k.count("blk.0.ffn_gate_exps.weight"), n_exp * moe_i.div_ceil(19));
     let gu_bf = bf16_roundtrip(&exp_gu_vals);
     let mut oracle_gate_q4k = Vec::new();
     for e in 0..n_exp {
@@ -420,8 +492,15 @@ fn verify_moe_and_hybrid_transforms(work: &Path) {
     }
     assert_eq!(read_gguf_tensor_raw(&out_q4k, "blk.0.ffn_gate_exps.weight"), oracle_gate_q4k);
 
+    let capped_moe_nv = MaxSlabSource::new(&src, 19);
     let out_nv = work.join("moe_nvfp4.gguf");
-    quantize(&src, &out_nv, QuantType::NVFP4, &QuantizeOptions { threads: 4, ..Default::default() }).unwrap();
+    quantize(&capped_moe_nv, &out_nv, QuantType::NVFP4, &QuantizeOptions { threads: 4, ..Default::default() }).unwrap();
+    assert_eq!(
+        capped_moe_nv.count("blk.0.ffn_gate_exps.weight"),
+        2 * n_exp * moe_i.div_ceil(19),
+        "NVFP4 two-pass must split inside every expert"
+    );
+    let mut want_scale_vals = Vec::new();
     let mut want_scales = Vec::new();
     let mut want_nv = Vec::new();
     for e in 0..n_exp {
@@ -433,6 +512,7 @@ fn verify_moe_and_hybrid_transforms(work: &Path) {
             amax = amax.max(v.abs());
         }
         let sc = reference::gguf_quant::nvfp4_slice_scale(amax);
+        want_scale_vals.push(sc);
         want_scales.extend_from_slice(&sc.to_le_bytes());
         let mut enc = vec![0u8; moe_i * (h / 64) * 36];
         for (row, dst) in slice.chunks(h).zip(enc.chunks_mut((h / 64) * 36)) {
@@ -440,6 +520,7 @@ fn verify_moe_and_hybrid_transforms(work: &Path) {
         }
         want_nv.extend_from_slice(&enc);
     }
+    assert_ne!(want_scale_vals[0], want_scale_vals[1], "experts must have distinct NVFP4 scales");
     assert_eq!(read_gguf_tensor_raw(&out_nv, "blk.0.ffn_gate_exps.scale"), want_scales);
     assert_eq!(read_gguf_tensor_raw(&out_nv, "blk.0.ffn_gate_exps.weight"), want_nv);
 }

@@ -659,7 +659,7 @@ fn run_safetensors_streaming_sharded_safety_child() {
             ShardedWriteOptions { max_shard_bytes: MIN_SHARD_BYTES, overwrite: true, ..Default::default() },
         )
         .unwrap();
-        w.set_fail_publish_at(writer::FailPublishAt::AfterBackupBeforePublish(
+        w.set_fail_publish_at(publish::FailPublishAt::AfterBackupBeforePublish(
             "model-00002-of-00002.safetensors",
         ));
         w.write_tensor("x", &vec![0xaa; 700_000]).unwrap();
@@ -683,6 +683,11 @@ fn run_safetensors_streaming_sharded_safety_child() {
             "zero .tmp or .bak leftovers after rollback"
         );
     }
+
+    // 7b. Public FileId re-export + injected metadata-EIO, index-sync-EIO, and 3->1 stale-index
+    //     unlink/replacement fault tests.
+    let _fid_reexport: super::FileId = fid;
+    publish::run_publish_fault_tests();
 
     // 8. 3 -> 1 overwrite with externally replaced stale shard 3 & non-model file preserved.
     let shrink_dir = crate::tmp_path::TmpPath::dir("rmx_st_sharded", "shrink_3_to_1");
@@ -721,7 +726,7 @@ fn run_safetensors_streaming_sharded_safety_child() {
         assert_eq!(single.raw_bytes("single").unwrap(), [0x55; 8]);
     }
 
-    // 9. Interrupt and panic unwind clean up all .tmp files.
+    // 9. Interrupt, staging-create error, and panic unwind poison writer & clean up all .tmp files.
     let abort_dir = crate::tmp_path::TmpPath::dir("rmx_st_sharded", "abort");
     {
         let _scope = crate::gguf_write::InterruptScope::enter();
@@ -729,8 +734,25 @@ fn run_safetensors_streaming_sharded_safety_child() {
         w.begin_tensor("a").unwrap();
         crate::gguf_write::request_interrupt();
         assert_eq!(w.write_chunk(&[1, 2, 3, 4]).err(), Some(Error::Interrupted));
+        crate::gguf_write::clear_interrupt();
+        let poisoned = Some(Error::InvalidArgument(
+            "safetensors write: writer is poisoned after a prior error".into(),
+        ));
+        assert_eq!(w.write_chunk(&[5, 6, 7, 8]).err(), poisoned);
+        assert_eq!(w.finish().err(), poisoned);
     }
     assert_eq!(std::fs::read_dir(&*abort_dir).unwrap().count(), 0);
+    {
+        let gone_dir = abort_dir.join("vanished");
+        let mut w = ShardedSafetensorsWriter::create(&gone_dir, vec![spec_ok("a")], Default::default()).unwrap();
+        std::fs::remove_dir(&gone_dir).unwrap();
+        assert!(matches!(w.begin_tensor("a"), Err(Error::Io(_))));
+        std::fs::create_dir(&gone_dir).unwrap();
+        assert!(matches!(w.begin_tensor("a"), Err(Error::InvalidArgument(_))));
+        assert!(matches!(w.finish(), Err(Error::InvalidArgument(_))));
+        assert_eq!(std::fs::read_dir(&gone_dir).unwrap().count(), 0);
+        std::fs::remove_dir(&gone_dir).unwrap();
+    }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut w = ShardedSafetensorsWriter::create(&*abort_dir, vec![spec_ok("a")], Default::default()).unwrap();
         w.begin_tensor("a").unwrap();

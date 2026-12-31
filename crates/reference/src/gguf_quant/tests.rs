@@ -737,13 +737,24 @@ fn iq3_encoders_round_trip_errors_and_determinism() {
             assert!(rms < rms_max, "{name} RMS {rms} >= {rms_max}");
         }
     }
-    // Exhaustive all-26 GgufFormat coverage: every format encodes and repacks cleanly.
+    // Exhaustive all-26 GgufFormat coverage: every format encodes directly into `&mut [u8]` cleanly.
     let one_row = rows(41, 1);
     let one_w = weights_for(&one_row, 13);
     assert_eq!(GgufFormat::ALL.len(), 26);
     for fmt in GgufFormat::ALL {
         let raw = quantize(fmt, &one_row, Some(&one_w)).unwrap();
         assert_eq!(raw.len(), fmt.raw_len(1, 256).unwrap(), "{fmt:?} raw_len");
+        let mut into_buf = vec![0xA5u8; raw.len()];
+        quantize_row_into(fmt, &one_row, Some(&one_w), &mut into_buf).unwrap();
+        assert_eq!(into_buf, raw, "{fmt:?} quantize_row_into weighted");
+        if matches!(fmt, GgufFormat::IQ2XXS | GgufFormat::IQ2XS | GgufFormat::IQ1S) {
+            assert!(quantize_row_into(fmt, &one_row, None, &mut into_buf).is_err(), "{fmt:?} requires weights");
+        } else {
+            let plain = quantize(fmt, &one_row, None).unwrap();
+            let mut plain_buf = vec![0x5Au8; plain.len()];
+            quantize_row_into(fmt, &one_row, None, &mut plain_buf).unwrap();
+            assert_eq!(plain_buf, plain, "{fmt:?} quantize_row_into plain");
+        }
         assert!(repack(fmt, &raw, 1, 256).is_ok(), "{fmt:?} repack");
     }
 }

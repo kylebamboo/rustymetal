@@ -93,8 +93,41 @@ pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result
     }
 }
 
-/// Quantise one tensor row `row` directly into pre-allocated `out`, preserving whole-row `sigma2`
-/// statistics for weighted `Q4_0`, `Q4_1`, `Q5_0`, and `Q5_1` while avoiding whole-row clones.
+/// Zero-allocation cursor writing encoded GGUF blocks directly into a pre-allocated output slice.
+pub(super) struct OutBuf<'a> {
+    dst: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> OutBuf<'a> {
+    #[inline]
+    pub(super) fn new(dst: &'a mut [u8]) -> Self {
+        Self { dst, pos: 0 }
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, b: u8) {
+        self.dst[self.pos] = b;
+        self.pos += 1;
+    }
+
+    #[inline]
+    pub(super) fn extend_from_slice(&mut self, s: &[u8]) {
+        let end = self.pos + s.len();
+        self.dst[self.pos..end].copy_from_slice(s);
+        self.pos = end;
+    }
+
+    #[inline]
+    pub(super) fn extend<I: IntoIterator<Item = u8>>(&mut self, iter: I) {
+        for b in iter {
+            self.push(b);
+        }
+    }
+}
+
+/// Quantise one tensor row `row` directly into pre-allocated `out` with zero heap allocations,
+/// preserving whole-row `sigma2` statistics for weighted `Q4_0`, `Q4_1`, `Q5_0`, and `Q5_1`.
 pub fn quantize_row_into(
     fmt: GgufFormat,
     row: &[f32],
@@ -123,6 +156,9 @@ pub fn quantize_row_into(
         prepare_weights(fmt, row, weights)?
     };
     let x = prepare(fmt, row)?;
+    if matches!(fmt, GgufFormat::IQ2XXS | GgufFormat::IQ2XS | GgufFormat::IQ1S) && qw.is_none() {
+        return Err(format!("{}: importance weights are required", fmt.name()));
+    }
     if x.is_empty() {
         return Ok(());
     }
@@ -130,31 +166,34 @@ pub fn quantize_row_into(
         GgufFormat::Q4_0 => q3_legacy::quantize_q4_0_into(x, qw, out),
         GgufFormat::Q5_0 => quantize_q5_0_into(x, qw, out),
         GgufFormat::Q4_1 | GgufFormat::Q5_1 => q3_legacy::quantize_x_1_into(fmt, x, qw, out),
-        _ => {
-            // Every remaining format is strictly per-block (`block_elems` divides 4096).
-            let chunk_elems = 4096usize.min(x.len());
-            let chunk_blocks = chunk_elems / qk;
-            let chunk_bytes = chunk_blocks * bb;
-            for (ci, (cx, dst)) in x.chunks(chunk_elems).zip(out.chunks_mut(chunk_bytes)).enumerate() {
-                let cw = qw.map(|w| &w[ci * chunk_elems..ci * chunk_elems + cx.len()]);
-                let enc = quantize(fmt, cx, cw).map_err(|e| rebase_block_err(e, ci * chunk_blocks))?;
-                dst.copy_from_slice(&enc);
-            }
+        GgufFormat::Q8_0 => quantize_q8_0_into(x, &mut OutBuf::new(out)),
+        GgufFormat::Q4K | GgufFormat::Q5K => quantize_q45_k_into(fmt, x, qw, &mut OutBuf::new(out)),
+        GgufFormat::Q6K => quantize_q6_k_into(x, qw, &mut OutBuf::new(out)),
+        GgufFormat::Q3K => q3_legacy::quantize_q3_k_into(x, qw, &mut OutBuf::new(out)),
+        GgufFormat::Q2K => q2_iq4::quantize_q2_k_into(x, qw, &mut OutBuf::new(out)),
+        GgufFormat::IQ4NL => q2_iq4::quantize_iq4_nl_into(x, qw, &mut OutBuf::new(out)),
+        GgufFormat::IQ4XS => q2_iq4::quantize_iq4_xs_into(x, qw, &mut OutBuf::new(out)),
+        GgufFormat::IQ3XXS => iq3::quantize_iq3_xxs_into(x, qw, &mut OutBuf::new(out)),
+        GgufFormat::IQ3S => iq3::quantize_iq3_s_into(x, qw, &mut OutBuf::new(out)),
+        GgufFormat::IQ2XXS => iq2::quantize_iq2_xxs_into(x, qw, &mut OutBuf::new(out)),
+        GgufFormat::IQ2XS => iq2::quantize_iq2_xs_into(x, qw, &mut OutBuf::new(out)),
+        GgufFormat::IQ2S => iq2::quantize_iq2_s_into(x, qw, &mut OutBuf::new(out)),
+        GgufFormat::IQ1S => iq1::quantize_iq1_s_into(x, qw, &mut OutBuf::new(out)),
+        GgufFormat::IQ1M => iq1::quantize_iq1_m_into(x, qw, &mut OutBuf::new(out)),
+        GgufFormat::MXFP4 => {
+            mxfp4::quantize_mxfp4_into(x, &mut OutBuf::new(out));
             Ok(())
         }
+        GgufFormat::NVFP4 => {
+            lowbit::quantize_nvfp4_into(x, &mut OutBuf::new(out));
+            Ok(())
+        }
+        GgufFormat::Q1_0 => lowbit::quantize_q1_0_into(x, &mut OutBuf::new(out)),
+        GgufFormat::Q2_0 => lowbit::quantize_q2_0_into(x, &mut OutBuf::new(out)),
+        GgufFormat::PTQ1_0 => lowbit::quantize_ptq1_0_into(x, &mut OutBuf::new(out)),
+        GgufFormat::TQ1_0 => lowbit::quantize_tq1_0_into(x, &mut OutBuf::new(out)),
+        GgufFormat::TQ2_0 => lowbit::quantize_tq2_0_into(x, &mut OutBuf::new(out)),
     }
-}
-
-fn rebase_block_err(err: String, block_offset: usize) -> String {
-    if block_offset == 0 {
-        return err;
-    }
-    const MARK: &str = ": block ";
-    let Some(pos) = err.find(MARK) else { return err };
-    let rest = &err[pos + MARK.len()..];
-    let Some(colon) = rest.find(':') else { return err };
-    let Ok(local_b) = rest[..colon].parse::<usize>() else { return err };
-    format!("{}{MARK}{}{}", &err[..pos], block_offset + local_b, &rest[colon..])
 }
 
 /// Validate optional importance weights: one finite, non-negative value per input value
@@ -232,7 +271,12 @@ pub fn quantize_q8_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
         return Err(format!("q8_0: {} weights for {} values", w.len(), row.len()));
     }
     let x = prepare(GgufFormat::Q8_0, row)?;
-    let mut out = Vec::with_capacity(x.len() / 32 * 34);
+    let mut out = vec![0u8; x.len() / 32 * 34];
+    quantize_q8_0_into(x, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+fn quantize_q8_0_into(x: &[f32], out: &mut OutBuf<'_>) -> Result<(), String> {
     for (b, blk) in x.as_chunks::<32>().0.iter().enumerate() {
         let amax = blk.iter().fold(0.0f32, |a, v| cmax(a, v.abs()));
         let d = div(amax, 127.0);
@@ -241,7 +285,7 @@ pub fn quantize_q8_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
         // |x * id| <= 127 (1 + 3 ulp) < 127.5, so the int8 never saturates
         out.extend(blk.iter().map(|&v| round(mul(v, id)) as i32 as u8));
     }
-    Ok(out)
+    Ok(())
 }
 
 // ---- Q5_0 -----------------------------------------------------------------------------------
@@ -399,12 +443,17 @@ pub fn quantize_q5_k(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
 fn quantize_q45_k(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, String> {
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
+    let mut out = vec![0u8; x.len() / 256 * fmt.block_bytes()];
+    quantize_q45_k_into(fmt, x, qw, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+fn quantize_q45_k_into(fmt: GgufFormat, x: &[f32], qw: Option<&[f32]>, out: &mut OutBuf<'_>) -> Result<(), String> {
     if let Some(qw) = qw {
-        return quantize_q45_k_weighted(fmt, x, qw);
+        return quantize_q45_k_weighted(fmt, x, qw, out);
     }
     // make_qkx2's (nmax, rmin, nstep): Q4_K (15, -1, 20), Q5_K (31, -0.5, 15)
     let (nmax, rmin, nstep) = if fmt == GgufFormat::Q5K { (31, -0.5, 15) } else { (15, -1.0, 20) };
-    let mut out = Vec::with_capacity(x.len() / 256 * fmt.block_bytes());
     for (b, x) in x.as_chunks::<256>().0.iter().enumerate() {
         let mut big_l = [0u8; 256];
         let (mut scales, mut mins) = ([0.0f32; 8], [0.0f32; 8]);
@@ -444,9 +493,9 @@ fn quantize_q45_k(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Resu
         let d = scale16(fmt, div(max_scale, 63.0), b, "d")?;
         let dmin = scale16(fmt, div(max_min, 63.0), b, "dmin")?;
         q45_k_final(x, d, dmin, &sc, nmax, &mut big_l); // a zero d*sc keeps make_qkx2's L
-        q45_k_pack(fmt, d, dmin, &sc, &big_l, &mut out);
+        q45_k_pack(fmt, d, dmin, &sc, &big_l, out);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The final Q4_K / Q5_K quants (0..=nmax) against the stored scales. A sub-block whose `d*sc`
@@ -467,10 +516,10 @@ fn q45_k_final(x: &[f32; 256], d: u16, dmin: u16, sc: &[u8; 12], nmax: i32, big_
 
 /// Append one block: d, dmin, the 12 scale bytes, then (Q5_K) `qh[32]` with the fifth bits,
 /// then 128 bytes of low nibbles.
-fn q45_k_pack(fmt: GgufFormat, d: u16, dmin: u16, sc: &[u8; 12], big_l: &[u8; 256], out: &mut Vec<u8>) {
+fn q45_k_pack(fmt: GgufFormat, d: u16, dmin: u16, sc: &[u8; 12], big_l: &[u8; 256], out: &mut OutBuf<'_>) {
     out.extend(d.to_le_bytes());
     out.extend(dmin.to_le_bytes());
-    out.extend(sc);
+    out.extend_from_slice(sc);
     if fmt == GgufFormat::Q5K {
         let mut qh = [0u8; 32];
         for c in 0..4 {
@@ -554,7 +603,16 @@ pub fn quantize_q6_k(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
     let fmt = GgufFormat::Q6K;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / Q6K_BLOCK_ELEMS * Q6K_BLOCK_BYTES);
+    let mut out = vec![0u8; x.len() / Q6K_BLOCK_ELEMS * Q6K_BLOCK_BYTES];
+    quantize_q6_k_into(x, qw, &mut OutBuf::new(&mut out))?;
+    Ok(out)
+}
+
+fn quantize_q6_k_into(x: &[f32], qw: Option<&[f32]>, out: &mut OutBuf<'_>) -> Result<(), String> {
+    const Q6K_BLOCK_ELEMS: usize = GgufFormat::Q6K.block_elems();
+    const Q6K_BLOCK_BYTES: usize = GgufFormat::Q6K.block_bytes();
+
+    let fmt = GgufFormat::Q6K;
     for (b, x) in x.as_chunks::<Q6K_BLOCK_ELEMS>().0.iter().enumerate() {
         let qw = qw.as_ref().map(|q| &q[Q6K_BLOCK_ELEMS * b..Q6K_BLOCK_ELEMS * (b + 1)]);
         let mut big_l = [0u8; Q6K_BLOCK_ELEMS];
@@ -602,5 +660,5 @@ pub fn quantize_q6_k(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
         out.extend(sc.map(|s| s as u8));
         out.extend(d.to_le_bytes());
     }
-    Ok(out)
+    Ok(())
 }

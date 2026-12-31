@@ -1,7 +1,7 @@
 //! The imatrix-weighted Q4_K / Q5_K encoders (`quantize_row_q{4,5}_K_impl`), split from
 //! `gguf_quant.rs`.
 
-use super::{GROUP_MAX_EPS, TENTH, cmax, nearest_int, q45_k_final, q45_k_pack, scale16};
+use super::{GROUP_MAX_EPS, OutBuf, TENTH, cmax, nearest_int, q45_k_final, q45_k_pack, scale16};
 use crate::gguf::GgufFormat;
 use crate::ops::ieee::{add, div, fma, mul, sqrt, sub};
 
@@ -189,9 +189,8 @@ pub(super) fn make_qp_or_zero<const N: usize>(v: &[f32; N], w: &[f32; N], nmax: 
 
 /// `quantize_row_q4_K_impl` / `quantize_row_q5_K_impl`: with importance weights `qw`, one per
 /// value of `x` (both already checked and flushed).
-pub(super) fn quantize_q45_k_weighted(fmt: GgufFormat, x: &[f32], qw: &[f32]) -> Result<Vec<u8>, String> {
+pub(super) fn quantize_q45_k_weighted(fmt: GgufFormat, x: &[f32], qw: &[f32], out: &mut OutBuf<'_>) -> Result<(), String> {
     let nmax = if fmt == GgufFormat::Q5K { 31 } else { 15 };
-    let mut out = Vec::with_capacity(x.len() / 256 * fmt.block_bytes());
     for (b, (x, qw)) in x.as_chunks::<256>().0.iter().zip(qw.as_chunks::<256>().0).enumerate() {
         let mut big_l = [0u8; 256];
         let (mut scales, mut mins, mut sw) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
@@ -230,7 +229,7 @@ pub(super) fn quantize_q45_k_weighted(fmt: GgufFormat, x: &[f32], qw: &[f32]) ->
         let d = scale16(fmt, d_block, b, "d")?;
         let dmin = scale16(fmt, m_block, b, "dmin")?;
         q45_k_final(x, d, dmin, &sc, nmax, &mut big_l); // a zero d*sc keeps make_qkx3's L
-        q45_k_pack(fmt, d, dmin, &sc, &big_l, &mut out);
+        q45_k_pack(fmt, d, dmin, &sc, &big_l, out);
     }
-    Ok(out)
+    Ok(())
 }

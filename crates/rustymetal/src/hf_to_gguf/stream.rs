@@ -163,8 +163,8 @@ fn read_rows_permuted(
     slab_rows: usize,
     visit: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    if heads == 0 || !rows.is_multiple_of(2 * heads) {
-        return Err(ferr(format!("cannot permute {rows} rows as {heads} heads")));
+    if heads == 0 || rows == 0 || cols == 0 || !rows.is_multiple_of(2 * heads) {
+        return Err(ferr(format!("cannot permute [{rows}, {cols}] as {heads} heads")));
     }
     let hd = rows / heads;
     let info = st.info(hf_name).ok_or_else(|| ferr(format!("missing tensor {hf_name:?}")))?;
@@ -233,7 +233,45 @@ fn inv_tiled_of(dst_h: usize, cfg: &LinearAttnConfig) -> usize {
     (dst_h % cfg.num_k_heads) * r + dst_h / cfg.num_k_heads
 }
 
-/// Stream `SsmOut` (`tile_cols_f32` is strictly row-independent) in bounded row slabs.
+/// Encode `f32` values directly into `dst` (matching [`encode_dense`] op-for-op, zero temp `Vec`).
+fn encode_dense_into(x: &[f32], ty: GgmlType, name: &str, base_idx: usize, dst: &mut [u8]) -> Result<()> {
+    match ty {
+        GgmlType::F32 => {
+            for (&v, slot) in x.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+                *slot = v.to_le_bytes();
+            }
+        }
+        GgmlType::F16 => {
+            for (i, (&v, slot)) in x.iter().zip(dst.as_chunks_mut::<2>().0.iter_mut()).enumerate() {
+                let h = reference::fp::f32_to_f16(v);
+                if (h & 0x7c00) == 0x7c00 {
+                    return Err(unsup(format!("tensor {name:?} element {} ({v:e}) overflows F16", base_idx + i)));
+                }
+                *slot = h.to_le_bytes();
+            }
+        }
+        _ => {
+            for (&v, slot) in x.iter().zip(dst.as_chunks_mut::<2>().0.iter_mut()) {
+                *slot = reference::fp::f32_to_bf16(v).to_le_bytes();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Simultaneous per-row live byte budget for `SsmOut` (zero `row_tmp`; scratch dropped before `visit`).
+fn ssm_out_row_budget(cols: usize, src_es: usize, dst_es: usize, same: bool, same_heads: bool) -> u128 {
+    let src_row = (cols as u128).saturating_mul(src_es as u128);
+    let dst_row = (cols as u128).saturating_mul(dst_es as u128);
+    if same {
+        if same_heads { src_row } else { src_row.saturating_add(dst_row) }
+    } else {
+        (cols as u128).saturating_mul(4).saturating_add(src_row.max(dst_row))
+    }
+}
+
+/// Stream `SsmOut` (`tile_cols_f32` is strictly row-independent) in bounded row slabs with zero
+/// `row_tmp` scratch and all intermediate buffers dropped before calling `visit`.
 fn visit_ssm_out(
     st: &DiskSafeTensors,
     hf_name: &str,
@@ -247,37 +285,63 @@ fn visit_ssm_out(
     let rows = pt.dims[1];
     let src_es = src_elem_size(&info.dtype, hf_name)?;
     let dst_es = dst_elem_size(pt.ty)?;
-    let src_row = cols * src_es;
-    let dst_row = cols * dst_es;
-    let prod_row_budget = (src_row as u128)
-        .saturating_add((cols as u128).saturating_mul(4))
-        .saturating_add(dst_row as u128);
-    let step = slab_rows_for_budget(&pt.name, prod_row_budget, 1, rows)?.min(slab_rows);
-    let hd = cfg.v_head_dim;
+    let src_row = cols.checked_mul(src_es).ok_or_else(|| ferr("row byte size overflow"))?;
+    let dst_row = cols.checked_mul(dst_es).ok_or_else(|| ferr("row byte size overflow"))?;
+    let same = same_dtype(&info.dtype, pt.ty);
     let same_heads = cfg.num_k_heads == cfg.num_v_heads;
+    let prod_row_budget = ssm_out_row_budget(cols, src_es, dst_es, same, same_heads);
+    let step = slab_rows_for_budget(&pt.name, prod_row_budget, 1, rows)?.min(slab_rows);
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    let hd = cfg.v_head_dim;
+    let hd_src = hd * src_es;
+    let hd_dst = hd * dst_es;
 
-    let mut row_tmp = vec![0.0f32; cols];
     for r0 in (0..rows).step_by(step) {
         check_interrupt()?;
         let n = step.min(rows - r0);
         let mut raw = vec![0u8; n * src_row];
         st.read_range_into(hf_name, r0 * src_row, &mut raw)?;
-        let mut vals = decode_finite_f32(&raw, &info.dtype, hf_name, r0 * cols)?;
-        drop(raw);
-        if !same_heads {
-            for r in 0..n {
-                let row_slice = &mut vals[r * cols..(r + 1) * cols];
-                for h in 0..cfg.num_v_heads {
-                    let dst_h = tiled_of(h, cfg);
-                    row_tmp[dst_h * hd..(dst_h + 1) * hd]
-                        .copy_from_slice(&row_slice[h * hd..(h + 1) * hd]);
+        if same {
+            check_raw_finite_at(&raw, &info.dtype, hf_name, r0 * cols)?;
+            if same_heads {
+                visit(&raw)?;
+            } else {
+                let mut out = vec![0u8; n * dst_row];
+                for r in 0..n {
+                    let row_in = &raw[r * src_row..(r + 1) * src_row];
+                    let row_out = &mut out[r * dst_row..(r + 1) * dst_row];
+                    for h in 0..cfg.num_v_heads {
+                        let dst_h = tiled_of(h, cfg);
+                        row_out[dst_h * hd_dst..(dst_h + 1) * hd_dst]
+                            .copy_from_slice(&row_in[h * hd_src..(h + 1) * hd_src]);
+                    }
                 }
-                row_slice.copy_from_slice(&row_tmp);
+                drop(raw);
+                visit(&out)?;
             }
+        } else {
+            let vals = decode_finite_f32(&raw, &info.dtype, hf_name, r0 * cols)?;
+            drop(raw);
+            let mut out = vec![0u8; n * dst_row];
+            for r in 0..n {
+                for h in 0..cfg.num_v_heads {
+                    let dst_h = if same_heads { h } else { tiled_of(h, cfg) };
+                    let src_off = r * cols + h * hd;
+                    let dst_off = r * cols + dst_h * hd;
+                    encode_dense_into(
+                        &vals[src_off..src_off + hd],
+                        pt.ty,
+                        hf_name,
+                        (r0 + r) * cols + dst_h * hd,
+                        &mut out[dst_off * dst_es..(dst_off + hd) * dst_es],
+                    )?;
+                }
+            }
+            drop(vals);
+            visit(&out)?;
         }
-        let out = encode_dense(&vals, pt.ty, hf_name)?;
-        drop(vals);
-        visit(&out)?;
     }
     Ok(())
 }
@@ -527,5 +591,144 @@ pub(super) fn visit_tensor_slabs(
         | TensorSource::SsmConv1d { .. } => {
             visit(&materialize_tensor(shards, arch, heads, kv_heads, linear, pt, source)?)
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::safetensors::encode_raw_safetensors;
+
+    #[test]
+    fn read_rows_permuted_rejects_zero_dims() {
+        let p = crate::tmp_path::TmpPath::new("rmx_stream_zero", "safetensors");
+        let bytes = encode_raw_safetensors(
+            &[
+                ("q_zero_rows", "BF16", &[0, 64], &[]),
+                ("q_zero_cols", "BF16", &[64, 0], &[]),
+            ],
+            &[],
+        )
+        .unwrap();
+        std::fs::write(&p, bytes).unwrap();
+        let st = DiskSafeTensors::open(&p).unwrap();
+
+        let err_r = read_rows_permuted(
+            &st, "q_zero_rows", "blk.0.attn_q.weight", 64, 0, 4, GgmlType::BF16, 64, &mut |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err_r, Error::Format(_)), "expected Format error, got {err_r:?}");
+
+        let err_c = read_rows_permuted(
+            &st, "q_zero_cols", "blk.0.attn_q.weight", 0, 64, 4, GgmlType::BF16, 64, &mut |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err_c, Error::Format(_)), "expected Format error, got {err_c:?}");
+    }
+
+    #[test]
+    fn ssm_out_unequal_heads_wide_single_row_budget_and_parity() {
+        // Unequal heads: num_k_heads = 2, num_v_heads = 4 -> tiled_of([0,1,2,3]) = [0,2,1,3].
+        // Wide single row: cols = 8_388_608 (16 MiB BF16 row). Previously raw + vals + row_tmp hit
+        // 80 MiB (> 64 MiB); now BF16->BF16 peaks at 32 MiB (16 MiB during visit) and BF16->F16
+        // peaks at 48 MiB (16 MiB during visit) with zero row_tmp!
+        let hd = 2_097_152usize;
+        let cols = 4 * hd; // 8_388_608
+        let cfg = LinearAttnConfig {
+            num_k_heads: 2,
+            k_head_dim: hd,
+            num_v_heads: 4,
+            v_head_dim: hd,
+            conv_kernel: 4,
+        };
+        assert_eq!(ssm_out_row_budget(cols, 2, 2, true, false), 32 * 1024 * 1024);
+        assert_eq!(ssm_out_row_budget(cols, 2, 2, false, false), 48 * 1024 * 1024);
+        assert!(ssm_out_row_budget(cols, 2, 2, true, false) <= SLAB_BUDGET_BYTES as u128);
+        assert!(ssm_out_row_budget(cols, 2, 2, false, false) <= SLAB_BUDGET_BYTES as u128);
+
+        // Build 16 MiB single-row BF16 fixture with distinct per-head patterns so any tiling bug fails.
+        let mut raw = vec![0u8; cols * 2];
+        let head_bf16: [u16; 4] = [
+            reference::fp::f32_to_bf16(0.5),
+            reference::fp::f32_to_bf16(-1.25),
+            reference::fp::f32_to_bf16(2.75),
+            reference::fp::f32_to_bf16(-3.5),
+        ];
+        for (h, &bf) in head_bf16.iter().enumerate() {
+            let lo = h * hd * 2;
+            let bytes = bf.to_le_bytes();
+            for chunk in raw[lo..lo + hd * 2].as_chunks_mut::<2>().0 {
+                *chunk = bytes;
+            }
+            // Unique edge elements at head start and end to verify exact head boundaries.
+            let first_tag = reference::fp::f32_to_bf16((h + 1) as f32 * 0.125).to_le_bytes();
+            let last_tag = reference::fp::f32_to_bf16(-((h + 1) as f32) * 0.25).to_le_bytes();
+            raw[lo..lo + 2].copy_from_slice(&first_tag);
+            raw[lo + hd * 2 - 2..lo + hd * 2].copy_from_slice(&last_tag);
+        }
+        let p = crate::tmp_path::TmpPath::new("rmx_ssm_out_wide", "safetensors");
+        let st_bytes = encode_raw_safetensors(&[("ssm_out", "BF16", &[1, cols], &raw)], &[]).unwrap();
+        std::fs::write(&p, st_bytes).unwrap();
+        let st = DiskSafeTensors::open(&p).unwrap();
+
+        // 1. BF16 -> BF16 (same_dtype, unequal heads): 32 MiB transform peak, 0-ULP head parity.
+        let pt_bf = PlannedTensor {
+            hf_name: "ssm_out".into(),
+            name: "blk.0.ssm_out.weight".into(),
+            dims: vec![cols, 1],
+            src_dtype: "BF16".into(),
+            ty: GgmlType::BF16,
+        };
+        let mut got_bf = Vec::new();
+        visit_ssm_out(&st, "ssm_out", &pt_bf, &cfg, 1, &mut |s| {
+            assert_eq!(s.len(), cols * 2);
+            got_bf.extend_from_slice(s);
+            Ok(())
+        })
+        .unwrap();
+        let mut want_bf = vec![0u8; cols * 2];
+        for h in 0..4 {
+            let dh = tiled_of(h, &cfg);
+            want_bf[dh * hd * 2..(dh + 1) * hd * 2]
+                .copy_from_slice(&raw[h * hd * 2..(h + 1) * hd * 2]);
+        }
+        assert_eq!(got_bf, want_bf, "BF16->BF16 wide SsmOut parity mismatch");
+        drop(got_bf);
+
+        // 2. BF16 -> F16 (!same_dtype, unequal heads): 48 MiB decode/encode peak, 0-ULP parity.
+        let pt_f16 = PlannedTensor { ty: GgmlType::F16, ..pt_bf.clone() };
+        let mut got_f16 = Vec::new();
+        visit_ssm_out(&st, "ssm_out", &pt_f16, &cfg, 1, &mut |s| {
+            assert_eq!(s.len(), cols * 2);
+            got_f16.extend_from_slice(s);
+            Ok(())
+        })
+        .unwrap();
+        // Check every tiled head's start, middle, and end against bf16->f32->f16 oracle.
+        for h in 0..4 {
+            let dh = tiled_of(h, &cfg);
+            for pos in [0usize, 1, hd / 2, hd - 2, hd - 1] {
+                let src_i = (h * hd + pos) * 2;
+                let dst_i = (dh * hd + pos) * 2;
+                let v = reference::fp::bf16_to_f32(u16::from_le_bytes([raw[src_i], raw[src_i + 1]]));
+                let want = reference::fp::f32_to_f16(v).to_le_bytes();
+                assert_eq!(&got_f16[dst_i..dst_i + 2], &want, "BF16->F16 mismatch head {h} pos {pos}");
+            }
+        }
+
+        // 3. Oversized BF16 -> BF16 unequal-head SsmOut (`cols = 16_777_220`, 67_108_880 B > 64 MiB) refused!
+        let over_cfg = LinearAttnConfig {
+            num_k_heads: 2,
+            k_head_dim: 4_194_305,
+            num_v_heads: 4,
+            v_head_dim: 4_194_305,
+            conv_kernel: 4,
+        };
+        let err = visit_ssm_out(&st, "ssm_out", &pt_bf, &over_cfg, 1, &mut |_| Ok(())).unwrap_err();
+        assert_eq!(
+            err,
+            Error::Unsupported("quantize: row of 67108880 bytes exceeds 64 MiB slab budget for \"blk.0.ssm_out.weight\"".into())
+        );
     }
 }
