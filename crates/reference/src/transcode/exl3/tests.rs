@@ -626,8 +626,8 @@ fn bounded_zero_copy_scales_and_late_poison() {
     // (a) Wide legacy carrier (K=128, N=65_536, W=16): decoder holds borrowed views only
     //     (zero O(K+N) scale heap expansion) and decodes absolute-indexed final tile (0, 65_408).
     assert!(
-        std::mem::size_of::<Exl3Decoder<'_>>() <= 128,
-        "Exl3Decoder must hold borrowed views, not owned scale buffers"
+        !std::mem::needs_drop::<Exl3Decoder<'_>>(),
+        "Exl3Decoder must hold borrowed views only (no owned heap buffers)"
     );
     let (k, n, w) = (128usize, 65_536usize, 16usize);
     let n_tiles = n / 16; // 4096
@@ -682,6 +682,15 @@ fn bounded_zero_copy_scales_and_late_poison() {
         Ok(d) => d,
         Err(e) => panic!("wide legacy decoder failed: {e:?}"),
     };
+    match (wide_dec.suh, wide_dec.svh) {
+        (AxisScaleView::LegacySign(su_view), AxisScaleView::LegacySign(sv_view)) => {
+            assert_eq!(su_view.as_ptr(), su_bytes.as_ptr(), "suh must borrow su_bytes in place");
+            assert_eq!(su_view.len(), su_bytes.len(), "suh borrowed length mismatch");
+            assert_eq!(sv_view.as_ptr(), sv_bytes.as_ptr(), "svh must borrow sv_bytes in place");
+            assert_eq!(sv_view.len(), sv_bytes.len(), "svh borrowed length mismatch");
+        }
+        other => panic!("expected borrowed LegacySign views, got {other:?}"),
+    }
     let single_dec = match build_wide(128, 128, w, &single_trellis, &su_bytes, &tail_sv_bytes) {
         Ok(d) => d,
         Err(e) => panic!("single tail decoder failed: {e:?}"),
@@ -741,6 +750,20 @@ fn bounded_zero_copy_scales_and_late_poison() {
             svh: Some(ScaleF16View { dtype: ScaleF16Dtype::F16, len: pn, bytes: svh_b }),
             sv: None,
         })
+    }
+
+    let ok_modern = match try_modern(pk, pn, w, &p_trellis, &ok_suh, &ok_svh) {
+        Ok(d) => d,
+        Err(e) => panic!("valid modern decoder failed: {e:?}"),
+    };
+    match (ok_modern.suh, ok_modern.svh) {
+        (AxisScaleView::ModernF16(suh_view), AxisScaleView::ModernF16(svh_view)) => {
+            assert_eq!(suh_view.as_ptr(), ok_suh.as_ptr(), "suh must borrow ok_suh in place");
+            assert_eq!(suh_view.len(), ok_suh.len(), "suh modern borrowed length mismatch");
+            assert_eq!(svh_view.as_ptr(), ok_svh.as_ptr(), "svh must borrow ok_svh in place");
+            assert_eq!(svh_view.len(), ok_svh.len(), "svh modern borrowed length mismatch");
+        }
+        other => panic!("expected borrowed ModernF16 views, got {other:?}"),
     }
 
     let mut late_svh = ok_svh.clone();
