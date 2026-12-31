@@ -54,22 +54,57 @@ weights, sum over channels and scale by `1 / sqrt(D)`. Compute the magnitude as
 `sqrt(max(abs(dot), 1e-6))` with sign positive for either zero. Apply sigmoid and add
 the gated value to the per-stream residual.
 
-GGUF DeepSeek-V4.1 requires baked `deepseek41.engram.token_map`. The Safetensors
-token-map contract accepts a validated `engram.token_map` or derives one from
-`tokenizer.json` before opening Engram tables. Both Safetensors paths require the
-configured raw and compressed vocabulary sizes and a live pad ID. The checked
-token-map API implements these checks for the downstream Safetensors loader.
+GGUF DeepSeek-V4.1 requires baked `deepseek41.engram.token_map` and
+`deepseek41.engram.pad_token_id` (`gguf/deepseek41/engram.rs`). The Safetensors
+token-map contract accepts a validated `engram.token_map`
+(`reference::engram_vocab::validate_prebaked_token_map`) or derives one from
+`tokenizer.json` (`rustymetal::tokenizer::engram_map::{build_engram_token_map_checked,
+build_engram_token_map_from_file}`) before opening Engram tables. Both Safetensors
+paths require the configured raw and compressed vocabulary sizes
+(`DEEPSEEK41_RAW_VOCAB_SIZE = 129_280`, `DEEPSEEK41_COMPRESSED_VOCAB_SIZE = 99_092`
+via `EngramTokenMapSpec::deepseek41`; raw size in `1..=MAX_VOCAB` with
+`MAX_VOCAB = 1 << 24`) and a live pad ID (`>= 0`, checked when supplied and
+mandatory when masking `dead_raw_ids`). The checked token-map API implements these
+checks for the downstream Safetensors loader.
 
-Derivation decodes each defined ID in isolation, then applies Unicode 15.1.0
-NFKC, NFD, removal of `Mn` marks, unconditional lowercase, ASCII space/tab/CR/LF
-run collapse to a space, replacement of a lone space by U+E000, Unicode
-`White_Space` trimming, and replacement of U+E000 by a space, in that order.
-Decoded text containing U+FFFD keys by its raw piece. Empty normalization keys
-by the decoded text. Assign compressed IDs by first occurrence in ascending raw
-ID order. Undefined IDs map to `-1`, while a defined empty piece stays live.
-Validation accepts `-1` or IDs in the configured compressed range and preserves
-the compressed size when entries are masked. These are exact integer and string
-contracts. Full checkpoint parity requires an independent fixture.
+Derivation (`reference::engram_vocab`, `reference::unicode_nfkc_tables` generated
+by `scripts/gen_engram_unicode_tables.py`, `tokenizer/engram_map{,/decoder}.rs`)
+reads `model.vocab` (object `piece -> id` or Unigram `[piece, score]` array) and
+optional `added_tokens` (`id`, `content`, optional boolean `special`), refusing
+conflicting pieces for the same raw ID (`added_tokens` may overlay an identical
+piece from `model.vocab` and marks it added). Each defined ID is decoded in
+isolation through the supported `tokenizer.json` decoder subset — `null`/absent,
+`ByteLevel`, `ByteFallback` (strict 6-byte `<0xHH>`: ASCII to char, `>= 0x80` to
+U+FFFD), `Fuse`, `Metaspace` (default `replacement = '▁'`, case-insensitive
+`prepend_scheme` `"always"|"first"` vs `"never"`, falling back to
+`add_prefix_space`, default `true`), `Replace` (literal `{"String": "<non-empty>"}`
+only; regex patterns fail closed as `Error::Unsupported`, empty patterns as
+`Error::Format`, and patterns longer than the current piece skip search while
+retaining the unchanged-stage budget charge), `Strip` (single-char `content`,
+non-negative `start`/`stop`), and nested `Sequence` (depth `< json::MAX_DEPTH`).
+Any other decoder type fails closed with `Error::Unsupported`. `ByteLevel` runs on
+all entries (non-byte-alphabet scalars pass verbatim; byte runs decode via UTF-8
+chunks with U+FFFD per invalid chunk), while `ByteFallback`, `Metaspace`, `Strip`,
+and `Replace` skip `added_tokens`. Default decoding and interning budgets cap
+parsed decoder nodes at `MAX_DECODER_STEPS = 64`, per-piece bytes at
+`MAX_DECODED_PIECE_BYTES = 64 KiB`, cumulative decoded bytes across initial pieces
+and every stage (including unchanged stages) at `MAX_TOTAL_DECODED_BYTES = 64 MiB`,
+and total unique interned key bytes at `DEFAULT_MAX_RETAINED_KEY_BYTES = 64 MiB`.
+
+After decoding, `normalize_engram_text` applies Unicode 15.1.0 NFKC, NFD (evaluated
+as canonically ordered NFKD), removal of `Mn` marks, unconditional lowercase
+(including `U+0130 -> "i\u{0307}"`), ASCII space/tab/CR/LF run collapse to a space,
+replacement of a lone space by `SPACE_SENTINEL` (U+E000), Unicode `White_Space`
+trimming, and replacement of U+E000 by a space, in that order. Decoded text
+containing U+FFFD keys by its raw piece. Empty normalization keys by the decoded
+text. Assign compressed IDs by first occurrence in ascending raw ID order, refusing
+tables with zero live entries. Undefined IDs map to `-1` (`DEAD_TOKEN_ID`), while a
+defined empty piece stays live. Validation accepts `-1` or IDs in
+`0..expected_compressed_vocab_size` (with `expected_compressed_vocab_size` in
+`1..=i32::MAX`), refuses masking `pad_token_id` or out-of-range raw IDs in
+`with_dead_token_ids`, and preserves `compressed_vocab_size` when entries are
+masked. These are exact integer and string contracts. Full checkpoint parity
+requires an independent fixture.
 
 ## Experts
 

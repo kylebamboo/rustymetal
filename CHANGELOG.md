@@ -7,6 +7,32 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Checked Unicode 15.1.0 Engram token-map normalizer & `tokenizer.json` builder
+  (`crates/reference/src/{engram_vocab,unicode_nfkc_tables}.rs`,
+  `crates/rustymetal/src/tokenizer/engram_map{,/decoder}.rs`,
+  `scripts/gen_engram_unicode_tables.py`, `THIRD_PARTY_NOTICES.md`):
+  - Adds zero-`unsafe` `reference::engram_vocab` with generated Unicode 15.1.0 NFKD / `Mn` /
+    unconditional-lowercase tables (`UNICODE_VERSION = "15.1.0"`, reproducible from CPython 3.13
+    stdlib or SHA-256-verified official `UnicodeData.txt` via `--check`), `normalize_engram_text`
+    (NFKC→NFD / NFKD, `Mn` removal, unconditional lowercase, ASCII `[ \t\r\n]+` collapse, `U+E000`
+    lone-space sentinel, Unicode `White_Space` trim, sentinel restore), `canonical_engram_key`
+    (`U+FFFD` raw-piece bypass and empty-normalization fallback), ascending raw-ID first-occurrence
+    interning (`CompressedTokenMap`, `DEEPSEEK41_RAW_VOCAB_SIZE = 129_280`,
+    `DEEPSEEK41_COMPRESSED_VOCAB_SIZE = 99_092`, `MAX_VOCAB = 1 << 24`), `validate_prebaked_token_map`,
+    and pad-latch-checked `with_dead_token_ids` masking that preserves `compressed_vocab_size`.
+  - Adds `rustymetal::tokenizer::engram_map` (`build_engram_token_map_from_json`,
+    `build_engram_token_map_checked`, `build_engram_token_map_from_file`,
+    `EngramTokenMapSpec::deepseek41`) parsing object and Unigram-array `model.vocab` plus
+    `added_tokens` overlays/protection across `ByteLevel`, `ByteFallback` (strict 6-byte `<0xHH>`),
+    `Fuse`, `Metaspace`, literal-`String` `Replace` (skipping search for patterns longer than the
+    current piece while keeping the unchanged-stage budget charge), `Strip`, and nested `Sequence`
+    decoders under default `64`-step / `64 KiB`-piece / `64 MiB`-cumulative-decode /
+    `64 MiB`-retained-key budgets, preparing checked derivation/validation for the downstream
+    DeepSeek-V4.1 Safetensors loader while keeping GGUF loaders on baked `deepseek41.engram.token_map`
+    / `engram.vocab_map`.
+    [DeepSeek V4.1 contract](docs/FP_CONTRACT_DEEPSEEK41.md#hyper-connections-and-engram) ·
+    [SSD offload contract](docs/FP_CONTRACT_SSD_OFFLOAD.md#3-ple--multi-head-hashed-n-gram-engram-addressing-t0-host-exact) ·
+    [Third-party notices](THIRD_PARTY_NOTICES.md#engram-unicode-tables-unicode-30)
 - Windows (`x86_64-pc-windows-msvc`) OS/FS portability and hardened `nvcuda.dll` / NVRTC loader
   (CUDA Slice S2b; `crates/metal/src/{win32_abi,sys_windows,sys_windows_fs,host_windows,fs_ops}.rs`,
   `crates/metal/src/cuda/{dynlib,ffi,cache,compile,buffer,command,device,slot,mod}.rs`,
