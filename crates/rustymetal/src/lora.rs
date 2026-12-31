@@ -36,6 +36,8 @@ pub const CONFIG_FILE: &str = "adapter_config.json";
 pub const OPTIMIZER_STATE_FILE: &str = "optimizer_state.safetensors";
 /// Optional 5th trainer sidecar holding detached `F32` Tail-EMA shadow tensors (`e.<canon>`).
 pub const EMA_STATE_FILE: &str = "ema_state.safetensors";
+/// Exact NB-LoRA A masters, alongside the folded PEFT adapter.
+pub const NB_LORA_STATE_FILE: &str = "nb_lora_state.safetensors";
 /// Child directory holding EMA PEFT exports (`<dir>/ema/{adapter_model.safetensors, adapter_config.json}`).
 pub const EMA_EXPORT_DIR: &str = "ema";
 /// Trainer sidecar holding strict RFC 8259 resume metadata & sibling SHA-256 digests.
@@ -59,6 +61,7 @@ mod gguf;
 mod ia3;
 mod io;
 mod merge;
+pub mod null_basis;
 mod probe;
 mod draft_train;
 pub use draft_train::train_draft_head;

@@ -173,6 +173,7 @@ pub struct LoraLayer {
     /// that address from being handed to a new `B` (an address key served a dropped `B`'s
     /// `-B` once the allocator reused it); it does not keep B's storage alive.
     neg_b_cache: Arc<Mutex<NegBCache>>,
+    pub(in crate::lora) null_basis: Option<Array>,
 }
 
 impl LoraLayer {
@@ -189,7 +190,19 @@ impl LoraLayer {
         dora: Option<DoraState>,
         ia3: Option<Ia3State>,
     ) -> LoraLayer {
-        LoraLayer { a, b, scale, slot, dora, ia3, neg_b_cache: Arc::new(Mutex::new(None)) }
+        LoraLayer { a, b, scale, slot, dora, ia3, null_basis: None, neg_b_cache: Arc::new(Mutex::new(None)) }
+    }
+
+    /// The frozen residual-input basis for a live NB-LoRA layer.
+    pub fn null_basis(&self) -> Option<&Array> {
+        self.null_basis.as_ref()
+    }
+
+    pub(in crate::lora) fn folded_a(&self, a: &Array) -> Result<Array> {
+        match &self.null_basis {
+            Some(ns) => a.try_matmul(&ns.try_t()?),
+            None => Ok(a.clone()),
+        }
     }
 
     pub(in crate::lora) fn cached_neg_b(&self) -> Option<Array> {
@@ -281,7 +294,8 @@ impl LoraLayer {
         if let Some(dora) = &self.dora {
             return dora::apply_dora_2d(x_in, &self.a, &nb, self.scale, dora, base);
         }
-        let h = x_in.try_matmul(&self.a.try_t()?)?;
+        let a_eff = self.folded_a(&self.a)?;
+        let h = x_in.try_matmul(&a_eff.try_t()?)?;
         let u = h.try_matmul(&nb.try_t()?)?;
         let d = u.try_binary(&Array::scalar(self.scale, u.device())?, BinaryOp::Mul)?;
         base.try_astype(Dtype::F32)?.try_binary(&d, BinaryOp::Sub)?.try_astype(base.dtype())
@@ -291,6 +305,9 @@ impl LoraLayer {
     /// idx, neg(B))) * s)` for routed input `x32` `[T, top_k, in]` (f32), expert indices `idx`
     /// `U32 [T, top_k]`, and base output `base` `[T, top_k, out]` (docs/FP_CONTRACT_MOE_LORA.md).
     pub fn apply_gathered(&self, x32: &Array, idx: &Array, base: &Array) -> Result<Array> {
+        if self.null_basis.is_some() {
+            return Err(Error::Unsupported("packed 3-D MoE expert targets are unsupported".into()));
+        }
         if let Some(ia3_st) = &self.ia3 {
             return ia3::apply_ia3_gathered(ia3_st, idx, base);
         }

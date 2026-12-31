@@ -1,0 +1,190 @@
+use super::*;
+use rustymetal::dpo::{DpoConfig, DpoTrainer};
+use rustymetal::lora::checkpoint::{
+    DPO_NB_RESUME, NB_RESUME_BANK_REQUIRED, SaveReason, peek_trainer_state_metadata,
+    save_peft_atomic_and_unlink_stale, save_periodic_checkpoint, verify_nb_checkpoint,
+};
+use rustymetal::lora::{NB_LORA_STATE_FILE, TRAINER_STATE_FILE};
+use rustymetal::{Array, sha256};
+use std::fs;
+
+#[test]
+fn sidecar_exact_roundtrip_and_torn_state() {
+    let _lock = crate::alloc_guard();
+    let case = Case::new(NullBasisMode::Direct);
+    let (mut model, trainer) = case.setup(Device::Cpu, TrainingCheckpointSchedule::Interval(0));
+    let mut params = model.adapter.as_ref().unwrap().params();
+    let mut a = params[0].to_vec().unwrap();
+    a[0] = -0.0;
+    a[1] = 0.75;
+    params[0] = Array::from_slice(&a, params[0].shape(), Device::Cpu).unwrap();
+    model.adapter.as_mut().unwrap().set_params(params).unwrap();
+    let m = meta(
+        &model,
+        0,
+        SavedTrainPlan::Interval {
+            checkpoint_every: 0,
+        },
+    );
+    let dir = case.root.join("first");
+    trainer.save_checkpoint(&dir, &model, &m).unwrap();
+    let st = peek_trainer_state_metadata(&dir).unwrap();
+    let basis = case.basis(&model, &config());
+    verify_nb_checkpoint(&dir, &st, Some(&basis)).unwrap();
+
+    let mut loaded = case.model(Device::Cpu, TrainingCheckpointSchedule::Interval(0));
+    assert!(
+        LoraTrainer::from_checkpoint(&dir, &mut loaded, &expect(&m))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains(NB_RESUME_BANK_REQUIRED)
+    );
+    assert!(
+        DpoTrainer::from_checkpoint(&dir, &mut loaded, DpoConfig::default(), &expect(&m))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains(DPO_NB_RESUME)
+    );
+    assert!(DpoTrainer::new(&model, DpoConfig::default(), 1e-3, 0.0).is_err());
+    let restored =
+        LoraTrainer::from_null_basis_checkpoint(&dir, &mut loaded, &expect(&m), &basis).unwrap();
+    let next = case.root.join("next");
+    restored
+        .trainer
+        .save_checkpoint(&next, &loaded, &m)
+        .unwrap();
+    for name in [TRAINER_STATE_FILE, NB_LORA_STATE_FILE] {
+        assert_eq!(
+            fs::read(dir.join(name)).unwrap(),
+            fs::read(next.join(name)).unwrap()
+        );
+    }
+    assert_eq!(
+        loaded.adapter.as_ref().unwrap().params()[0]
+            .to_bits()
+            .unwrap()[0],
+        (-0.0f32).to_bits()
+    );
+
+    let sidecar = dir.join(NB_LORA_STATE_FILE);
+    let original = fs::read(&sidecar).unwrap();
+    fs::remove_file(&sidecar).unwrap();
+    assert!(verify_nb_checkpoint(&dir, &st, None).is_err());
+    fs::write(&sidecar, &original[..original.len() - 1]).unwrap();
+    assert!(verify_nb_checkpoint(&dir, &st, None).is_err());
+
+    let mut altered = original;
+    let header = 8 + u64::from_le_bytes(altered[..8].try_into().unwrap()) as usize;
+    // The first A is a valid F32 after this one-bit sign flip. Renew the unbound sidecar
+    // SHA so loading must reach the independent fold-vs-PEFT bit check.
+    altered[header + 7] ^= 0x80;
+    fs::write(&sidecar, &altered).unwrap();
+    let mut tampered = st;
+    tampered.nb_lora.as_mut().unwrap().state_sha256 = sha256::sha256_hex(&altered);
+    fs::write(dir.join(TRAINER_STATE_FILE), tampered.to_json()).unwrap();
+    verify_nb_checkpoint(&dir, &tampered, Some(&basis)).unwrap();
+    let before = bits(&loaded);
+    let err = LoraTrainer::from_null_basis_checkpoint(&dir, &mut loaded, &expect(&m), &basis)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("folded A bit mismatch"), "{err}");
+    assert_eq!(bits(&loaded), before);
+
+    save_peft_atomic_and_unlink_stale(&next, model.adapter.as_ref().unwrap(), false).unwrap();
+    assert!(!next.join(NB_LORA_STATE_FILE).exists());
+    let folded = LoraAdapter::load(&next, &model).unwrap();
+    assert!(folded.nb_basis_sha256().is_none());
+}
+
+#[test]
+fn periodic_yield_final_resume() {
+    let _lock = crate::alloc_guard();
+    let case = Case::new(NullBasisMode::Complement);
+    let (mut model, mut trainer) = case.setup(Device::Cpu, TrainingCheckpointSchedule::Interval(1));
+    let examples = crate::make_examples(4);
+    let mut cursor = 0;
+    let plan = SavedTrainPlan::Interval {
+        checkpoint_every: 1,
+    };
+    let sched = meta(&model, 0, plan.clone()).schedule;
+    let mut stats = crate::run_steps(
+        &mut model,
+        &mut trainer,
+        sched,
+        &examples,
+        1,
+        2,
+        0,
+        0,
+        2,
+        &mut cursor,
+    );
+    let split = meta(&model, cursor, plan.clone());
+    let periodic = save_periodic_checkpoint(
+        &case.root.join("out"),
+        2,
+        4,
+        None,
+        &[NB_LORA_STATE_FILE],
+        |dir| {
+            trainer.save_checkpoint_with_reason(dir, &model, &split, Some(SaveReason::PeriodicStep))
+        },
+    )
+    .unwrap();
+    let y = case.root.join("yield");
+    trainer
+        .save_checkpoint_with_reason(&y, &model, &split, Some(SaveReason::CooperativeYield))
+        .unwrap();
+    stats.extend(crate::run_steps(
+        &mut model,
+        &mut trainer,
+        sched,
+        &examples,
+        1,
+        2,
+        0,
+        2,
+        4,
+        &mut cursor,
+    ));
+    let expected = crate::capture_result(&model, &trainer, stats[2..].to_vec());
+    let final_dir = case.root.join("final");
+    trainer
+        .save_checkpoint_with_reason(
+            &final_dir,
+            &model,
+            &meta(&model, cursor, plan),
+            Some(SaveReason::Completed),
+        )
+        .unwrap();
+    assert!(final_dir.join(NB_LORA_STATE_FILE).is_file());
+    for dir in [periodic.step_dir, y] {
+        let mut model = case.model(Device::Cpu, TrainingCheckpointSchedule::Interval(0));
+        let basis = case.basis(&model, &config());
+        let loaded =
+            LoraTrainer::from_null_basis_checkpoint(dir, &mut model, &expect(&split), &basis)
+                .unwrap();
+        let mut trainer = loaded.trainer;
+        let mut cursor = loaded.next_example_idx;
+        let stats = crate::run_steps(
+            &mut model,
+            &mut trainer,
+            sched,
+            &examples,
+            1,
+            2,
+            0,
+            2,
+            4,
+            &mut cursor,
+        );
+        assert_eq!(cursor, 8);
+        crate::assert_zero_ulp(
+            "periodic/yield to final",
+            &expected,
+            &crate::capture_result(&model, &trainer, stats),
+        );
+    }
+}

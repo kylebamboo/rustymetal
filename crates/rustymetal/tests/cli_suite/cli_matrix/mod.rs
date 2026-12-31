@@ -766,3 +766,20 @@ mod windows_launch;
 #[test] fn train_p2_preference_flags() { train_p2::flags(); }
 #[test] fn train_p2_weighted_data() { train_p2::data(); }
 #[test] fn train_p2_objective_resume() { train_p2::resume(); }
+
+mod nb_lora;
+
+#[test]
+fn nb_lora_flags() {
+    nb_lora::flags();
+}
+
+#[test]
+fn nb_lora_headers_and_preflight() {
+    nb_lora::headers_and_preflight();
+}
+
+#[test]
+fn nb_lora_resume_contract() {
+    nb_lora::resume_contract();
+}

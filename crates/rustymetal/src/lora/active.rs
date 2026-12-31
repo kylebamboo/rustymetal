@@ -89,7 +89,7 @@ impl MtpLoraOverlay {
                 let Some(l) = &slots[module.index()] else {
                     continue;
                 };
-                if l.ia3.is_some() || l.dora.is_some() {
+                if l.ia3.is_some() || l.dora.is_some() || l.null_basis.is_some() {
                     return Err(Error::Unsupported(format!(
                         "model.layers.{layer_num}.{}: only plain additive low-rank overlays are supported on GLM-5 MTP blocks",
                         module.path_suffix()
@@ -356,7 +356,10 @@ impl LoraAdapter {
     /// Whether this adapter is plain additive LoRA (no DoRA, no IA³, no `modules_to_save`), the
     /// only kind that can be mixed with other adapters or scaled per request.
     pub fn is_additive(&self) -> bool {
-        self.saved.is_empty() && self.layers.iter().flatten().flatten().all(|l| l.dora.is_none() && l.ia3.is_none())
+        self.saved.is_empty()
+            && self.layers.iter().flatten().flatten().all(|l| {
+                l.dora.is_none() && l.ia3.is_none() && l.null_basis.is_none()
+            })
     }
 
     /// The adapter computing `Σ_k scale_k · adapter_k` (see the module docs). Entries with scale 0
@@ -451,6 +454,10 @@ pub(crate) fn sidecar_adapter_digest(&self, saved_only: bool) -> Result<Option<S
         hash.update_len_prefixed(format!("{:?}", ad.config).as_bytes());
         for param in &params {
             hash_param(&mut hash, param)?;
+        }
+        if let Some(basis) = ad.nb_basis_sha256() {
+            hash.update_len_prefixed(b"nb_lora_basis_sha256");
+            hash.update_len_prefixed(basis.as_bytes());
         }
     }
     Ok(Some(hash.finalize_hex()))

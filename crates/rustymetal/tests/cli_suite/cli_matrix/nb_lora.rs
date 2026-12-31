@@ -1,0 +1,581 @@
+#![allow(clippy::unwrap_used)] // test code
+
+#[path = "../../support/nb_lora_fixture.rs"]
+mod fixture;
+
+use crate::{TmpPath, run_code};
+use fixture::{D, TARGETS, columns, w0, write_bank, write_model};
+use rustymetal::Dtype;
+use rustymetal::lora::checkpoint::peek_trainer_state_metadata;
+use rustymetal::lora::{NB_LORA_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
+use std::fs;
+use std::path::Path;
+
+fn s(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+fn refused(args: &[&str], command: &str, suffix: &str) {
+    let (code, _, stderr) = run_code(args);
+    assert_eq!(code, Some(2), "{args:?}: {stderr}");
+    assert_eq!(stderr, format!("{command}: {suffix}\n"), "{args:?}");
+}
+
+fn success(args: &[&str]) -> String {
+    let (code, _, stderr) = run_code(args);
+    assert_eq!(code, Some(0), "{args:?}: {stderr}");
+    stderr
+}
+
+pub(super) fn flags() {
+    let flags = [
+        (
+            "--null-basis",
+            "bank",
+            "--null-basis expects a bank file path",
+        ),
+        (
+            "--null-basis-id",
+            "0",
+            "--null-basis-id expects an unsigned decimal integer in 0..=4294967295",
+        ),
+        (
+            "--null-basis-mode",
+            "direct",
+            "--null-basis-mode must be direct or complement, got \"\"",
+        ),
+    ];
+    for (flag, value, empty) in flags {
+        for command in ["dpo-train", "dpo_train", "dpo"] {
+            for args in [
+                vec![command, flag, value],
+                vec![command, &format!("{flag}={value}")],
+            ] {
+                refused(
+                    &args,
+                    "dpo-train",
+                    &format!("{flag} is only supported by lora-train"),
+                );
+            }
+        }
+        for command in ["lora-train", "lora_train", "lora"] {
+            refused(&[command, flag], "lora-train", empty);
+            refused(&[command, &format!("{flag}=")], "lora-train", empty);
+            refused(
+                &[command, flag, value, &format!("{flag}=")],
+                "lora-train",
+                &format!("{flag} may be specified only once"),
+            );
+        }
+    }
+    for id in ["-1", "+1", "1.0", "1,2", "4294967296", "١"] {
+        refused(
+            &["lora-train", &format!("--null-basis-id={id}")],
+            "lora-train",
+            flags[1].2,
+        );
+    }
+    refused(
+        &["lora-train", "--null-basis-mode=Direct"],
+        "lora-train",
+        "--null-basis-mode must be direct or complement, got \"Direct\"",
+    );
+    for args in [
+        ["--null-basis-id=0", "--null-basis-mode=direct"],
+        ["--null-basis-id=4294967295", "--null-basis-mode=complement"],
+    ] {
+        refused(
+            &["lora-train", args[0], args[1]],
+            "lora-train",
+            "--null-basis-id and --null-basis-mode require --null-basis",
+        );
+    }
+    for (args, label) in [
+        (&["--dora"][..], "--dora"),
+        (&["--ia3"], "--ia3"),
+        (&["--init-adapter=x"], "--init-adapter"),
+        (&["--wsp-patch=x"], "--wsp-patch"),
+        (&["--max-lora-frob=1"], "--max-lora-frob"),
+        (&["--train-norms"], "--train-norms"),
+        (&["--train-lm-head"], "--train-lm-head"),
+        (&["--modules-to-save=lm_head"], "--modules-to-save"),
+        (&["--targets=Routed-Experts"], "--targets routed-experts"),
+        (&["--optimizer=riemannion"], "--optimizer riemannion"),
+        (&["--optimizer", "riemannion"], "--optimizer riemannion"),
+    ] {
+        let mut call = vec!["lora-train"];
+        call.extend(args);
+        call.push("--null-basis=missing");
+        refused(
+            &call,
+            "lora-train",
+            &format!("--null-basis cannot be combined with {label}"),
+        );
+    }
+    refused(
+        &["lora-train", "--null-basis", "missing"],
+        "lora-train",
+        "--null-basis requires explicit residual-input --targets on a fresh run",
+    );
+}
+
+fn make_bank(path: &Path, model: &Path, entries: &[(u32, &[usize])], p: usize, replacement: bool) {
+    write_bank(
+        path,
+        &w0(model),
+        entries,
+        p,
+        &columns(p, replacement),
+        Dtype::BF16,
+    );
+}
+
+pub(super) fn headers_and_preflight() {
+    let root = TmpPath::dir("cli_nb_headers", "fixture");
+    let model = root.join("headers");
+    let bank = root.join("basis.safetensors");
+    write_model(&model, false);
+    let admit = |target| {
+        [
+            "lora-train",
+            "--cpu",
+            "--raw",
+            "--preflight-only",
+            "--null-basis",
+            s(&bank),
+            "--targets",
+            target,
+            s(&model),
+        ]
+    };
+    make_bank(&bank, &model, &[(u32::MAX, &[0, 1])], 4, false);
+    success(&admit(TARGETS));
+    for (target, path) in [
+        ("o_proj", "self_attn.o_proj"),
+        ("down_proj", "mlp.down_proj"),
+    ] {
+        refused(
+            &admit(target),
+            "lora-train",
+            &format!(
+                "target model.layers.0.{path} has no matching null-basis entry (residual-input trunk layers only in Slice 1)"
+            ),
+        );
+    }
+    refused(
+        &admit("unmatched"),
+        "lora-train",
+        "no residual-input LoRA targets matched",
+    );
+    let mut args = admit("q_proj").to_vec();
+    args.push("--null-basis-id=0");
+    refused(
+        &args,
+        "lora-train",
+        "--null-basis-id 0 is not present in the bank",
+    );
+    make_bank(&bank, &model, &[(0, &[0]), (u32::MAX, &[0, 1])], 4, false);
+    refused(
+        &admit("q_proj"),
+        "lora-train",
+        "--null-basis-id is required when the bank has more than one entry",
+    );
+    args.pop();
+    args.push("--null-basis-id=4294967295");
+    success(&args);
+
+    make_bank(&bank, &model, &[(0, &[0])], 4, false);
+    let mut args = admit("model.layers.0.self_attn.q_proj").to_vec();
+    args.push("--layers=1");
+    success(&args);
+    args[7] = "q_proj";
+    refused(
+        &args,
+        "lora-train",
+        "target model.layers.1.self_attn.q_proj has no matching null-basis entry (residual-input trunk layers only in Slice 1)",
+    );
+    make_bank(&bank, &model, &[(0, &[])], 4, false);
+    refused(
+        &admit("q_proj"),
+        "lora-train",
+        "subspace bank hook_point must be trunk_layers",
+    );
+    make_bank(&bank, &model, &[(0, &[0, 1])], D, false);
+    refused(
+        &admit("q_proj"),
+        "lora-train",
+        "layer 0 protected rank 32 leaves empty or rank-deficient null-space (hidden_size=32)",
+    );
+    let mut args = admit("q_proj").to_vec();
+    args.push("--null-basis-mode=direct");
+    success(&args);
+
+    make_bank(&bank, &model, &[(0, &[0, 1])], 4, false);
+    let out = root.join("out");
+    fs::create_dir(&out).unwrap();
+    fs::hard_link(&bank, out.join(NB_LORA_STATE_FILE)).unwrap();
+    let mut args = admit("q_proj").to_vec();
+    args.extend(["--out", s(&out)]);
+    refused(
+        &args,
+        "lora-train",
+        "--null-basis bank aliases a training or merged output file",
+    );
+    fs::remove_file(out.join(NB_LORA_STATE_FILE)).unwrap();
+
+    #[cfg(unix)]
+    {
+        let symlink = out.join(WEIGHTS_FILE);
+        std::os::unix::fs::symlink(&bank, &symlink).unwrap();
+        refused(
+            &args,
+            "lora-train",
+            "--null-basis bank aliases a training or merged output file",
+        );
+        fs::remove_file(symlink).unwrap();
+
+        let fifo = root.join("bank.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut fifo_args = admit("q_proj");
+        fifo_args[5] = s(&fifo);
+        refused(
+            &fifo_args,
+            "lora-train",
+            &format!(
+                "invalid --null-basis bank: {}: expected a regular subspace bank file",
+                fifo.display()
+            ),
+        );
+    }
+
+    let gguf = root.join("headers.gguf");
+    write_gguf_header(&gguf);
+    let mut args = admit("q_proj");
+    args[8] = s(&gguf);
+    let gguf_data = root.join("gguf-data.jsonl");
+    fs::write(&gguf_data, "{\"prompt\":\"a\",\"response\":\"bcdef\"}\n").unwrap();
+    let mut args = args.to_vec();
+    args.extend(["--data", s(&gguf_data)]);
+    success(&args);
+    args.extend(["--save-merged", s(&out)]);
+    refused(
+        &args,
+        "lora-train",
+        "--save-merged requires a dense safetensors model directory",
+    );
+
+    let bad_bank = root.join("bad.safetensors");
+    write_bank(
+        &bad_bank,
+        &w0(&model),
+        &[(0, &[0, 1])],
+        4,
+        &[0.0; D * 4],
+        Dtype::F32,
+    );
+    refused(
+        &[
+            "lora-train",
+            "--cpu",
+            "--raw",
+            "--skip-preflight",
+            "--null-basis",
+            s(&bad_bank),
+            "--targets=q_proj",
+            "--out",
+            s(&out),
+            s(&model),
+        ],
+        "lora-train",
+        "layer 0 protected rank 4 leaves empty or rank-deficient null-space (hidden_size=32)",
+    );
+    let huge = root.join("overlarge.safetensors");
+    fs::File::create(&huge)
+        .unwrap()
+        .set_len((256 << 20) + 1)
+        .unwrap();
+    let mut args = admit("q_proj");
+    args[5] = s(&huge);
+    refused(
+        &args,
+        "lora-train",
+        "invalid --null-basis bank: subspace bank: file exceeds 256 MiB",
+    );
+
+    let packed =
+        rustymetal::Array::from_slice(&vec![0.0; 2 * D * D], &[2, D, D], rustymetal::Device::Cpu)
+            .unwrap();
+    rustymetal::safetensors::save(
+        model.join("model.safetensors"),
+        &[("model.layers.0.mlp.gate_proj.weight", &packed)],
+        &[],
+    )
+    .unwrap();
+    make_bank(&bank, &model, &[(0, &[1])], 4, false);
+    refused(
+        &admit("o_proj,gate_proj"),
+        "lora-train",
+        "packed 3-D MoE expert targets are unsupported",
+    );
+}
+
+fn write_gguf_header(path: &Path) {
+    use rustymetal::gguf::{ArrayValue, GgmlType, Value};
+    use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+    let mut metadata = vec![
+        ("general.architecture".into(), Value::String("llama".into())),
+        (
+            "llama.attention.layer_norm_rms_epsilon".into(),
+            Value::F32(1e-5),
+        ),
+        ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+        ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+        (
+            "tokenizer.ggml.tokens".into(),
+            Value::Array(ArrayValue::String(
+                (33u8..97)
+                    .map(|i| char::from(i).to_string())
+                    .enumerate()
+                    .map(|(i, tok)| {
+                        if i < 26 {
+                            char::from(b'a' + i as u8).to_string()
+                        } else {
+                            format!("tok{tok}")
+                        }
+                    })
+                    .collect(),
+            )),
+        ),
+        (
+            "tokenizer.ggml.merges".into(),
+            Value::Array(ArrayValue::String(Vec::new())),
+        ),
+    ];
+    for (k, v) in [
+        ("block_count", 2),
+        ("embedding_length", 32),
+        ("feed_forward_length", 32),
+        ("attention.head_count", 2),
+    ] {
+        metadata.push((format!("llama.{k}"), Value::U32(v)));
+    }
+    let specs: Vec<_> = (0..2)
+        .map(|i| TensorSpec {
+            name: format!("blk.{i}.attn_q.weight"),
+            ty: GgmlType::F32,
+            dims: vec![D, D],
+        })
+        .collect();
+    let mut writer = GgufWriter::new(fs::File::create(path).unwrap(), &metadata, specs).unwrap();
+    for _ in 0..2 {
+        writer.write_tensor(&vec![0; D * D * 4]).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+pub(super) fn resume_contract() {
+    let root = TmpPath::dir("cli_nb_resume", "fixture");
+    let model = root.join("model");
+    let bank = root.join("basis.safetensors");
+    let other = root.join("replacement.safetensors");
+    let out = root.join("checkpoint");
+    let second = root.join("resumed");
+    let data = root.join("data.jsonl");
+    fs::write(&data, "{\"prompt\":\"a\",\"response\":\"bcdef\"}\n").unwrap();
+    write_model(&model, true);
+    make_bank(&bank, &model, &[(0, &[0, 1])], 4, false);
+    make_bank(&other, &model, &[(0, &[0, 1])], 4, true);
+    let mut fresh = vec![
+        "lora-train",
+        "--cpu",
+        "--raw",
+        "--skip-preflight",
+        "--steps=4",
+        "--max-steps-this-run=2",
+        "--save-every=1",
+        "--targets",
+        TARGETS,
+        "--rank=4",
+        "--data",
+        s(&data),
+        "--out",
+        s(&out),
+        s(&model),
+    ];
+    fresh.extend(["--null-basis", s(&bank)]);
+    success(&fresh);
+    assert!(out.join(NB_LORA_STATE_FILE).is_file());
+    assert!(
+        out.join("checkpoints/step-000001")
+            .join(NB_LORA_STATE_FILE)
+            .is_file()
+    );
+    let yield_on = root.join("yield-on");
+    fs::write(&yield_on, b"yield").unwrap();
+    let yielded = root.join("yielded");
+    let (code, _, stderr) = run_code(&[
+        "lora-train",
+        "--cpu",
+        "--raw",
+        "--skip-preflight",
+        "--steps=4",
+        "--targets",
+        TARGETS,
+        "--data",
+        s(&data),
+        "--out",
+        s(&yielded),
+        "--yield-on-file",
+        s(&yield_on),
+        "--min-hold-secs=0",
+        "--null-basis",
+        s(&bank),
+        s(&model),
+    ]);
+    assert_eq!(code, Some(75), "{stderr}");
+    assert!(yielded.join(NB_LORA_STATE_FILE).is_file());
+    let st = peek_trainer_state_metadata(&out).unwrap();
+    let mut resume = vec![
+        "lora-train",
+        "--cpu",
+        "--skip-preflight",
+        "--resume",
+        s(&out),
+        "--data",
+        s(&data),
+        "--out",
+        s(&second),
+        s(&model),
+    ];
+    refused(
+        &resume,
+        "lora-train",
+        "NB-LoRA --resume requires --null-basis <bank>",
+    );
+    refused(
+        &[
+            "dpo-train",
+            "--cpu",
+            "--resume",
+            s(&out),
+            "--out",
+            s(&second),
+            "/nonexistent/model",
+        ],
+        "dpo-train",
+        "--resume does not support NB-LoRA checkpoints; use the folded adapter with --init-adapter",
+    );
+
+    // Missing unselected weights make mapping the replacement model useless; metadata-only
+    // validation can still resolve all selected projections and check the checkpoint sidecar.
+    write_model(&model, false);
+    make_bank(&other, &model, &[(0, &[0, 1])], 4, true);
+    success(&[
+        "lora-train",
+        "--cpu",
+        "--preflight-only",
+        "--skip-preflight",
+        "--data",
+        s(&data),
+        "--resume",
+        s(&out),
+        "--null-basis",
+        s(&other),
+        s(&model),
+    ]);
+    resume.extend(["--null-basis", s(&other)]);
+    let (code, _, err) = run_code(&resume);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.starts_with(&format!(
+            "lora-train: NB-LoRA basis mismatch (checkpoint {}, current ",
+            st.nb_lora.unwrap().basis_sha256
+        )),
+        "{err}"
+    );
+    assert!(
+        err.ends_with(
+            "); pass the matching --null-basis or use --init-adapter without --null-basis\n"
+        ),
+        "{err}"
+    );
+    assert!(!second.exists());
+
+    write_model(&model, true);
+    *resume.last_mut().unwrap() = s(&bank);
+    success(&resume);
+    assert!(second.join(NB_LORA_STATE_FILE).is_file());
+    assert_eq!(
+        peek_trainer_state_metadata(&second)
+            .unwrap()
+            .completed_steps,
+        4
+    );
+    let folded = root.join("folded");
+    fs::create_dir(&folded).unwrap();
+    for name in [WEIGHTS_FILE, "adapter_config.json"] {
+        fs::copy(out.join(name), folded.join(name)).unwrap();
+    }
+    let warm = root.join("warm");
+    success(&[
+        "lora-train",
+        "--cpu",
+        "--raw",
+        "--skip-preflight",
+        "--init-adapter",
+        s(&folded),
+        "--steps=1",
+        "--save-trainer-state",
+        "--data",
+        s(&data),
+        "--out",
+        s(&warm),
+        s(&model),
+    ]);
+    let pref_data = root.join("pref.jsonl");
+    fs::write(
+        &pref_data,
+        "{\"prompt\":\"a\",\"chosen\":\"bc\",\"rejected\":\"de\"}\n",
+    )
+    .unwrap();
+    let pref_out = root.join("pref");
+    success(&[
+        "dpo-train",
+        "--loss=simpo",
+        "--cpu",
+        "--raw",
+        "--skip-preflight",
+        "--init-adapter",
+        s(&folded),
+        "--steps=1",
+        "--data",
+        s(&pref_data),
+        "--out",
+        s(&pref_out),
+        s(&model),
+    ]);
+    assert!(!pref_out.join(NB_LORA_STATE_FILE).exists());
+    assert!(!warm.join(NB_LORA_STATE_FILE).exists());
+    assert!(warm.join(TRAINER_STATE_FILE).exists());
+    refused(
+        &[
+            "lora-train",
+            "--cpu",
+            "--resume",
+            s(&warm),
+            "--null-basis",
+            s(&bank),
+            "--out",
+            s(&second),
+            s(&model),
+        ],
+        "lora-train",
+        "--null-basis cannot be enabled when resuming a checkpoint saved without NB-LoRA",
+    );
+}

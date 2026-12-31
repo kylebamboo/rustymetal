@@ -17,7 +17,7 @@ use super::{DpoConfig, DpoStepStats, PreferenceBatch, PreferenceLossKind, Prefer
 use crate::grad::value_and_grad;
 use crate::lora::{
     DeltaNormClamp, DeltaNormSummary, EmaState, Trainable, UpdateFaultForTest, leaf_ids,
-    scalar_value, trainable, widen_saved_grads,
+    scalar_value, widen_saved_grads,
 };
 use crate::lora::checkpoint::{ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceReferenceKind};
 use crate::nn::LlamaModel;
@@ -99,6 +99,18 @@ pub struct DpoTrainer {
     ema: Option<EmaState>,
     fault_for_test: Option<UpdateFaultForTest>,
     pub(in crate::dpo) restored_ref_route: Option<PreferenceReferenceKind>,
+}
+
+pub(super) fn check_nb_adapter(model: &LlamaModel) -> Result<()> {
+    if model.adapter.as_ref().is_some_and(|a| a.nb_basis_sha256().is_some()) {
+        return Err(Error::Unsupported("DPO training does not support NB-LoRA adapters; use folded PEFT".into()));
+    }
+    Ok(())
+}
+
+fn trainable(model: &LlamaModel) -> Result<crate::lora::Trainable> {
+    check_nb_adapter(model)?;
+    crate::lora::trainable(model)
 }
 
 impl DpoTrainer {

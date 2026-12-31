@@ -9,10 +9,10 @@
 //!
 //! Never calls `update()` / `AdamW::step()`, never mutates `dropout_step` or adapter/optimizer state.
 
-use super::DpoTrainer;
+use super::{DpoTrainer, trainable};
 use crate::dpo::loss::ref_pair_nll_sums;
 use crate::dpo::{PreferenceBatch, PreferenceLossKind, PreferencePair};
-use crate::lora::{scalar_value, trainable};
+use crate::lora::scalar_value;
 use crate::nn::LlamaModel;
 use crate::{Array, Error, Result};
 

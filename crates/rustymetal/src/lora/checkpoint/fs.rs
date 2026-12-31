@@ -198,11 +198,13 @@ pub fn unlink_stale_sidecars(dir: &Path) -> Result<()> {
         crate::lora::TRAINER_STATE_FILE,
         crate::lora::OPTIMIZER_STATE_FILE,
         crate::lora::EMA_STATE_FILE,
+        crate::lora::NB_LORA_STATE_FILE,
     ];
     for name in sidecars {
         ensure_safe_target_file(&dir.join(name))?;
     }
     retirement.execute(&dir)?;
+    remove_nb_sidecar(&dir)?;
     for name in [crate::lora::TRAINER_STATE_FILE, crate::lora::OPTIMIZER_STATE_FILE] {
         let p = dir.join(name);
         match std::fs::symlink_metadata(&p) {
@@ -212,6 +214,16 @@ pub fn unlink_stale_sidecars(dir: &Path) -> Result<()> {
         }
     }
     sync_dir(&dir)
+}
+
+pub(super) fn remove_nb_sidecar(dir: &Path) -> Result<()> {
+    let path = dir.join(crate::lora::NB_LORA_STATE_FILE);
+    ensure_safe_target_file(&path)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_err(&path, e)),
+    }
 }
 
 fn tag8(name: &str) -> String {
@@ -448,7 +460,7 @@ pub fn save_peft_atomic_and_unlink_stale(
     let retirement = super::ema_export::PlannedEmaRetirement::plan(&prior_status, true, true);
     let check_stale_targets = || -> Result<()> {
         retirement.verify_ready(&dir)?;
-        for name in [TRAINER_STATE_FILE, OPTIMIZER_STATE_FILE, crate::lora::EMA_STATE_FILE] {
+        for name in [TRAINER_STATE_FILE, OPTIMIZER_STATE_FILE, crate::lora::EMA_STATE_FILE, crate::lora::NB_LORA_STATE_FILE] {
             ensure_safe_target_file(&dir.join(name))?;
         }
         Ok(())
@@ -472,6 +484,7 @@ pub fn save_peft_atomic_and_unlink_stale(
         rename_one_staged(s)?;
     }
     retirement.execute(&dir)?;
+    remove_nb_sidecar(&dir)?;
     for name in [TRAINER_STATE_FILE, OPTIMIZER_STATE_FILE] {
         let p = dir.join(name);
         ensure_safe_target_file(&p)?;

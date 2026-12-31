@@ -426,3 +426,24 @@ pub fn run_detached_fresh_ema_preflight(
     )?;
     run_with_facts(&need, facts, skip_preflight, true)
 }
+
+/// Header-only admission for NB-LoRA before deriving or allocating the basis.
+#[allow(clippy::too_many_arguments)]
+pub fn detached_null_basis_need(
+    model_path: &Path,
+    device: Device,
+    base_weight_override: Option<u64>,
+    offload_active: bool,
+    plan: &crate::lora::null_basis::NullBasisPlan,
+    ema: Option<EmaMemoryFootprint>,
+    schedule: &TrainingCheckpointSchedule,
+    batch: usize,
+    width: usize,
+    facts: &Facts,
+) -> Result<Need> {
+    let mut need = detached_phase_b_need(model_path, device, base_weight_override, offload_active,
+        plan.trainable_elements(), ema, schedule, batch, false, false, (width, width), Some(facts))?;
+    need.trainable_state_bytes = need.trainable_state_bytes.saturating_add(plan.basis_bytes());
+    need.activation_bytes = need.activation_bytes.saturating_add(plan.fold_scratch_bytes(schedule));
+    Ok(need)
+}

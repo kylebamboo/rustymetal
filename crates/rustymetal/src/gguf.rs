@@ -80,6 +80,7 @@ mod tensor_load;
 pub(crate) use arch_caps::HeaderArch;
 pub use config::{Arch, GgufLoadOptions, ModelConfig, RopeScaling};
 pub use model::{hf_name, hf_name_for, unpermute_rows};
+pub(crate) use names::projection_header_shapes;
 pub use sampling_arch::SamplingArch;
 pub(crate) use split::{open_split_files_unmapped, read_split_tensor_header, validate_split_headers};
 use parse::parse;

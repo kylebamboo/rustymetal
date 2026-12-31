@@ -147,6 +147,9 @@ impl LoraCheckpointCtx<'_> {
         if trainer.ema().is_some() {
             extra.push(EMA_STATE_FILE);
         }
+        if model.adapter.as_ref().is_some_and(|ad| ad.nb_basis_sha256().is_some()) {
+            extra.push(rustymetal::lora::NB_LORA_STATE_FILE);
+        }
         let ema_exported = trainer.ema().is_some_and(|e| e.updates() > 0);
         let res = save_periodic_checkpoint(
             self.out,

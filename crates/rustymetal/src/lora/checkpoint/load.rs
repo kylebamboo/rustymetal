@@ -8,7 +8,8 @@ use super::ema_io;
 use super::ema_schema::is_ema_schema_error;
 use super::{ERR_LORA_PREFERENCE_RESUME, ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceObjective};
 use super::fs::{MAX_JSON_BYTES, hash_safe_regular_file, read_capped_regular_file};
-use super::schema::{compute_checkpoint_id, dtype_str, short16, verify_resume_wsp_patch_digest};
+use super::identity::compute_checkpoint_id;
+use super::schema::{dtype_str, short16, verify_resume_wsp_patch_digest};
 use super::train_plan::{
     ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, ERR_RESUME_SAC_NEEDS_SAVED_PLAN,
     SavedTrainPlan,
@@ -42,13 +43,23 @@ pub fn load_trainer_checkpoint(
     model: &mut LlamaModel,
     expect: &ResumeExpectations,
 ) -> Result<LoadedTrainerCheckpoint> {
-    load_with_objective(dir, model, expect, None)
+    load_trainer_checkpoint_inner(dir, model, expect, None, None)
 }
 
 pub(crate) fn load_with_objective(
     dir: &Path,
     model: &mut LlamaModel,
     expect: &ResumeExpectations,
+    objective: Option<&PreferenceObjective>,
+) -> Result<LoadedTrainerCheckpoint> {
+    load_trainer_checkpoint_inner(dir, model, expect, None, Some(objective))
+}
+
+pub(super) fn load_trainer_checkpoint_inner(
+    dir: &Path,
+    model: &mut LlamaModel,
+    expect: &ResumeExpectations,
+    basis: Option<&crate::lora::null_basis::NullBasisSpec>,
     preference: Option<Option<&PreferenceObjective>>,
 ) -> Result<LoadedTrainerCheckpoint> {
     // Allow completed metadata through to the pinned generation/EMA checks so a completed
@@ -62,6 +73,16 @@ pub(crate) fn load_with_objective(
                 e
             }
         })?;
+
+    if preference.is_some() && state.nb_lora.is_some() {
+        return Err(Error::Unsupported(super::DPO_NB_RESUME.into()));
+    }
+    super::nb_state::check_basis(&state, basis)?;
+    if let Some(expected) = &expect.expected_nb_lora
+        && state.nb_lora.as_ref() != Some(expected)
+    {
+        return Err(Error::Format("invalid NB-LoRA checkpoint: sidecar binding changed since admission".into()));
+    }
 
     // 0a. Check pinned pre-mapping generation identity FIRST so concurrent checkpoint replacement
     //     between peek and restore always surfaces `<cmd>: --resume: invalid EMA state in <dir>`
@@ -351,6 +372,9 @@ pub(crate) fn load_with_objective(
 
     // 4. Load adapter read-only (does not mutate `model`), restore `seed`, and validate manifest.
     let mut adapter = LoraAdapter::load_inner(dir, model, true)?;
+    if let Some(basis) = basis {
+        super::nb_state::restore(dir, &state, basis, model, &mut adapter)?;
+    }
     crate::lora::routed::check_training_mode(model, &adapter.config)?;
     if expect.reject_routed_experts && adapter.config.routed_experts.is_some() {
         return Err(Error::Unsupported("DPO training does not support routed-experts adapters".into()));

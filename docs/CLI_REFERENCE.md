@@ -323,6 +323,39 @@ schedule. Cached training gathers rows by pair index and skips reference
 forwards during training.
 [Reference cache contract](FP_CONTRACT_DPO.md#4-reference-nll-cache---cache-ref-logprobs)
 
+#### NB-LoRA residual-input constraints
+
+`lora-train --null-basis BANK --targets q_proj,k_proj,v_proj,gate_proj,up_proj`
+trains LoRA with input weights constrained by a frozen subspace. BANK is a regular
+`rmx-subspace-bank-v1` safetensors file of at most 256 MiB with the `trunk_layers`
+hook and F32 or BF16 basis columns.
+
+- `--null-basis-id ID` selects an unsigned decimal u32 entry. A one-entry bank
+  needs no ID.
+- `--null-basis-mode complement` (default) derives the orthogonal complement
+  of the supplied protected directions. `--null-basis-mode direct` uses the
+  supplied orthonormal columns as the null basis.
+- A fresh run requires explicit `--targets`. Every resolved slot needs a basis
+  for its physical layer and must be a 2-D residual-input projection. Attention
+  output, FFN down, and packed expert slots are refused. Exact module paths keep
+  PEFT's existing precedence over `--layers`.
+- NB-LoRA refuses `--dora`, `--ia3`, `--init-adapter`, `--wsp-patch`,
+  `--max-lora-frob`, `--train-norms`, `--train-lm-head`, `--modules-to-save`,
+  `--targets routed-experts`, and `--optimizer riemannion`.
+
+`--preflight-only` checks headers, target coverage, and the projected host and
+training peaks without an output directory or complement derivation. On resume
+it verifies the saved binding and sidecar. Training resume also verifies the
+effective basis against the saved digest before weight mapping. `--skip-preflight`
+overrides RAM admission only.
+
+Each checkpoint saves conventional folded PEFT weights and exact masters in
+`nb_lora_state.safetensors`. Supply the matching bank and selector to resume
+the constrained trainer. The folded PEFT files also work with `--init-adapter`
+for ordinary LoRA and DPO. Preference training refuses NB flags and NB resume
+checkpoints. `--save-merged` accepts a dense safetensors model directory.
+[NB-LoRA floating-point and resume contract](FP_CONTRACT_LORA_RESUME.md#nb-lora-null-basis-reparameterization)
+
 ### 2.3 `rustymetal lora-merge` & Rust API
 
 Merge any saved `rustymetal`, HF PEFT, or Unsloth **LoRA, QLoRA, DoRA/QDoRA, or IA³** adapter into a dense (`bf16`/`f16`/`f32`) safetensors checkpoint (merge semantics above):

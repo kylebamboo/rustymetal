@@ -702,5 +702,26 @@ pub fn estimate_exact_activations_and_logits(
     (activation_bytes, logit_bytes)
 }
 
+/// Resident shared bases and simultaneous fold/cotangent arrays in a live schedule.
+pub(super) fn live_null_basis_bytes(adapter: &LoraAdapter, schedule: &TrainingCheckpointSchedule) -> (u64, u64) {
+    let mut bases = 0u64;
+    let mut max_vjp = 0u64;
+    let layers: Vec<_> = adapter.layers.iter().map(|slots| {
+        let mut per_layer = 0u64;
+        if let Some(ns) = slots.iter().flatten().find_map(|slot| slot.null_basis()) {
+            bases = bases.saturating_add((ns.size() as u64).saturating_mul(4));
+        }
+        for l in slots.iter().flatten() {
+            if let Some(ns) = l.null_basis() {
+                let fold = (l.rank() as u64).saturating_mul(ns.shape()[0] as u64).saturating_mul(4);
+                per_layer = per_layer.saturating_add(fold);
+                max_vjp = max_vjp.max(fold);
+            }
+        }
+        per_layer
+    }).collect();
+    (bases, crate::lora::null_basis::fold_tape_bytes(&layers, schedule).saturating_add(max_vjp))
+}
+
 #[cfg(test)]
 mod tests;

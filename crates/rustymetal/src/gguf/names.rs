@@ -98,6 +98,59 @@ pub fn hf_name_for(arch: Arch, gguf: &str, layers: usize) -> Option<String> {
     }
 }
 
+/// Loader-equivalent projection shapes from the GGUF directory, before views or weights exist.
+pub(crate) fn projection_header_shapes(
+    g: &super::Gguf,
+    arch: Arch,
+    c: &crate::nn::Config,
+) -> Result<std::collections::BTreeMap<String, Vec<usize>>> {
+    let mut shapes = std::collections::BTreeMap::new();
+    let folded = if arch == Arch::MiniCpm5Moe {
+        Some(g.folded_attention_gates("minicpm5_moe", c.num_layers)?)
+    } else {
+        None
+    };
+    for tensor in g.tensors() {
+        let (layer, part) = layer_part(&tensor.name);
+        let mut shape = tensor.shape();
+        if let Some(i) = layer.filter(|&i| i < c.num_layers) {
+            if let Some([(a, na), (b, nb)]) = c.hybrid.as_ref()
+                .and_then(|h| super::hybrid::stacked_parts(part, &h.linear))
+            {
+                let [rows, fin] = shape.as_slice() else {
+                    return Err(Error::Format(format!("{}: stacked projection must be 2-D", tensor.name)));
+                };
+                if na.checked_add(nb) != Some(*rows) {
+                    return Err(Error::Format(format!("{}: unexpected stacked projection rows", tensor.name)));
+                }
+                for (name, rows) in [(a, na), (b, nb)] {
+                    if let Some(path) = hf_name_for(arch, &format!("blk.{i}.{name}.weight"), c.num_layers) {
+                        shapes.insert(path, vec![rows, *fin]);
+                    }
+                }
+                continue;
+            }
+            if arch == Arch::MuseGlimmer && part == "attn_gate" && tensor.name.ends_with(".weight") {
+                shapes.insert(format!("model.layers.{i}.self_attn.gate_proj.weight"), shape);
+                continue;
+            }
+            if folded.as_ref().is_some_and(|f| !f[i]) && part == "attn_q" && tensor.name.ends_with(".weight") {
+                let gate = g.info(&format!("blk.{i}.attn_gate.weight"))
+                    .filter(|gate| gate.ty == tensor.ty && gate.shape() == shape);
+                if gate.is_none() || shape.len() != 2 {
+                    return Err(Error::Format(format!("{}: invalid paired query and gate projections", tensor.name)));
+                }
+                shape[0] = shape[0].checked_mul(2)
+                    .ok_or_else(|| Error::Format(format!("{}: paired query and gate width overflows", tensor.name)))?;
+            }
+        }
+        if let Some(name) = hf_name_for(arch, &tensor.name, c.num_layers) {
+            shapes.insert(name, shape);
+        }
+    }
+    Ok(shapes)
+}
+
 /// The Hugging Face name of a GGUF reference tensor name, for layers `0..layers`.
 pub fn hf_name(gguf: &str, layers: usize) -> Option<String> {
     let (base, suffix) = gguf.rsplit_once('.')?;

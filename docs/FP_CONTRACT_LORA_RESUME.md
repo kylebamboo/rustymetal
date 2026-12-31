@@ -561,3 +561,52 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
   split/resume/refusal/warm-start lifecycle, and sidecar lifecycle.
 - `crates/capi/tests/abi/sampling_lora.rs` (T8): C11 `rx_model_lora_load == RX_OK` on an
   adapter directory containing `optimizer_state.safetensors` and `trainer_state.json`.
+
+## NB-LoRA null-basis reparameterization
+
+For each selected residual-input trunk projection, the frozen F32 basis is
+`N_s[D,k]` and the trainable parameters are `A_nb[r,k]` and `B[fout,r]`.
+The initial A bound is `(1.0 / (k as f64).sqrt()) as f32` and B starts at +0.
+Exact forward first computes `a_eff = a.try_matmul(&ns.try_t()?)?`, then
+`h = x_in.try_matmul(&a_eff.try_t()?)?` and `u = h.try_matmul(&nb.try_t()?)?`.
+`x_in` retains the existing input dropout and `nb` is the existing negated B.
+The basis is an inactive operand in the fold VJP. The gradient is
+`dA_nb = dA_eff @ N_s`, with no basis gradient or optimizer state.
+Replay shares the same basis storage. PEFT export and weight merge use the
+same fold, so live and folded PEFT agree at 0 ULP. CPU/GPU, checkpoint
+interval 0/1, uninterrupted/split resume, and direct/PEFT merged weights
+also agree bit for bit in Exact mode.
+
+Complement mode derives `D-p` columns from an orthonormal protected input
+`U[D,p]` with `1 <= p < D`. Pin-6 F64 Householder QR factors U with
+separate operations and the reference `sqrt_f64`. Reject nonfinite values and
+`abs(R[j,j]) <= 1e-12`. Apply reflectors in reverse order to the
+packed coordinate columns `e_p, ..., e_(D-1)`, starting at packed column
+zero, and round once to F32, nearest even. Require finite results,
+`||U^T N_s||_F <= ortho_tol(max(k,p))`, and
+column norms within `max(1e-5, 4*sqrt(D)*f32::EPSILON)`. The full host
+orthonormality check also runs for `k <= 512`. Direct mode validates all
+supplied columns with the host check and accepts `1 <= k <= D`.
+Here `ortho_tol(k) = max(1e-5, 4*k*f32::EPSILON)`. With dropout off, leakage
+is bounded by `||A_nb||_F * (ortho_tol(max(k,p)) + 4*D*f32::EPSILON)`.
+
+The basis SHA-256 hashes the bytes `rustymetal.nb-lora-basis.v1\0`, the
+little-endian u64 slot count, and each slot in ascending physical layer and
+module index order. Each slot contributes four little-endian u64 values
+(layer, module index, input width, basis width), then the row-major basis
+bits as little-endian u32 values.
+
+An NB checkpoint adds `nb_lora_state.safetensors` and an optional v1
+`nb_lora` manifest member containing `basis_sha256` and `state_sha256`.
+Only the length-prefixed tag `nb_lora_basis_sha256` and basis digest bytes
+are appended to the checkpoint identity after the EMA binding. Omission
+preserves the legacy manifest and identity bytes. The state digest verifies
+the entire sidecar, whose five metadata keys are `format`
+(`rustymetal.nb-lora-state`), `version` (`1`), `checkpoint_id`,
+`basis_sha256` and `tensor_count`. It contains exact F32 A masters, including
+signed zero, under `nb.<canonical A parameter name>`. The sidecar is
+published before the manifest. Resume verifies its hash and compares every
+refolded A bit against the detached PEFT tensor before installation.
+Metadata-only preflight verifies the saved binding and sidecar without
+deriving a complement. Training resume checks the effective basis identity
+before weight mapping, including with `--skip-preflight`.

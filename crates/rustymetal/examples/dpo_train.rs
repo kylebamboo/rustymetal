@@ -45,6 +45,7 @@ preference loss options:
 
 training, resume & optimiser options:
   --out DIR                        Output PEFT adapter directory (required)
+  --null-basis, --null-basis-id, --null-basis-mode  Available in lora-train only
   --resume DIR                     Resume exact 0-ULP DPO training from DIR (adapter + optimizer_state.safetensors + trainer_state.json)
   --max-steps-this-run K           Run at most K optimiser steps in this invocation (K >= 1; auto-implies --save-trainer-state)
   --save-trainer-state             Persist optimizer_state.safetensors + trainer_state.json alongside PEFT files
@@ -266,6 +267,9 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         };
         let num = |s: String| parse_number(&s);
         match flag_name {
+            "--null-basis" | "--null-basis-id" | "--null-basis-mode" => {
+                return Err(Error::InvalidArgument(format!("dpo-train: {flag_name} is only supported by lora-train")));
+            }
             "--cpu" => cpu = true,
             "--low-mem" => low_mem = true,
             "--skip-preflight" => skip_preflight = true,

@@ -167,6 +167,6 @@ impl LoraAdapter {
             target_modules: Targets::Modules(targets),
             ..LoraConfig::default()
         };
-        Ok(LoraAdapter { config, ia3_cfg: None, layers, saved: Vec::new(), prefix: peft_prefix(model), id: next_adapter_id(), looped_phys: model.nanbeige.map(|nb| nb.phys_layers) })
+        Ok(LoraAdapter { config, ia3_cfg: None, layers, saved: Vec::new(), prefix: peft_prefix(model), id: next_adapter_id(), looped_phys: model.nanbeige.map(|nb| nb.phys_layers), nb_basis_sha256: None })
     }
 }

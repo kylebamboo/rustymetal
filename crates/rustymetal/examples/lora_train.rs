@@ -19,6 +19,8 @@ use rustymetal::{Error, Result};
 mod support;
 use support::Args;
 
+const WSP_PATCH_FLAG: &str = "--wsp-patch";
+
 fn usage() -> ! {
     eprintln!("usage: lora_train [OPTIONS] --out <dir> <model> (pass --help for full flag list)");
     std::process::exit(2)
@@ -32,6 +34,10 @@ usage:
 
 training, resume & optimiser options:
   --out DIR                        Output PEFT adapter directory (required unless --preflight-only)
+  --null-basis BANK                 Train in a trunk residual null basis (requires explicit --targets on fresh runs)
+  --null-basis-id ID                Decimal u32 entry ID (default: the sole bank entry)
+  --null-basis-mode direct|complement  Use supplied null columns or derive a complement (default: complement)
+                                      Incompatible with --optimizer riemannion
   --resume DIR                     Resume exact 0-ULP training from DIR (adapter + optimizer_state.safetensors + trainer_state.json)
                                    (mutually exclusive with --init-adapter and all adapter-creation flags; auto-implies --save-trainer-state)
   --init-adapter DIR               Warm-start from an existing PEFT adapter with fresh AdamW state (t=0, cursor=0)
@@ -150,12 +156,7 @@ pub(crate) fn phase_b_need(
     batch: usize,
 ) -> Result<rustymetal::preflight::Need> {
     let mem_est = estimate_memory_for(model, cfg, checkpoint_every, TrainShape { seq_len, batch, is_dpo: false })?;
-    Ok(rustymetal::preflight::Need {
-        base_weight_bytes: mem_est.resident_base_weight_bytes,
-        trainable_state_bytes: mem_est.master_and_optim_bytes.saturating_add(mem_est.grad_and_accum_bytes),
-        activation_bytes: mem_est.activation_bytes.saturating_add(mem_est.logit_bytes),
-        pool_bytes: mem_est.pool_bytes,
-    })
+    Ok(mem_est.to_preflight_need())
 }
 
 /// Schedule-aware Phase B preflight [`Need`](rustymetal::preflight::Need) (`is_dpo: false`).
@@ -173,12 +174,7 @@ pub(crate) fn phase_b_need_for_schedule(
         schedule,
         ScheduleTrainShape { seq_len, batch, dpo: DpoMemoryMode::None },
     )?;
-    Ok(rustymetal::preflight::Need {
-        base_weight_bytes: mem_est.resident_base_weight_bytes,
-        trainable_state_bytes: mem_est.master_and_optim_bytes.saturating_add(mem_est.grad_and_accum_bytes),
-        activation_bytes: mem_est.activation_bytes.saturating_add(mem_est.logit_bytes),
-        pool_bytes: mem_est.pool_bytes,
-    })
+    Ok(mem_est.to_preflight_need())
 }
 
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
@@ -217,6 +213,8 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut grad_checkpoint, mut checkpoint_every) = (false, None::<usize>);
     let mut train_plan_cli = TrainPlanCliConfig::default();
     let mut ema_cli = EmaCliConfig::default();
+    let mut nb = support::nb_args::NbArgs::default();
+    let mut riemannion = false;
     let (mut raw_mode, mut no_append_eos) = (false, false);
     let mut seen_flags = Vec::<String>::new();
     let (mut max_lora_frob, mut frob_mode) = (None, None);
@@ -270,6 +268,14 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             })
         };
         match flag_name {
+            "--null-basis" | "--null-basis-id" | "--null-basis-mode" => nb.parse(flag_name, inline_val.take(), || args.next())?,
+            "--optimizer" => {
+                let value = inline_val.take().map(str::to_owned).or_else(|| args.next());
+                if value.as_deref() != Some("riemannion") {
+                    return Err(support::nb_args::cli("unknown flag --optimizer"));
+                }
+                riemannion = true;
+            }
             "--cpu" => cpu = true,
             "--low-mem" => low_mem = true,
             "--skip-preflight" => skip_preflight = true,
@@ -345,7 +351,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--peft-experts" => peft_experts = true,
             "--save-merged" => save_merged = Some(val("a directory")),
             "--merged-dtype" => merged_dtype = Some(parse_merge_dtype(&val("bf16, f16, or f32"))?),
-            "--wsp-patch" => wsp_patch = Some(val("a WSP edits.json or session.json path")),
+            WSP_PATCH_FLAG => wsp_patch = Some(val("a WSP edits.json or session.json path")),
             "--allow-routed-experts" => allow_routed_experts = true,
             "--steps" => steps_opt = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--lr" => lr_opt = Some(num(val("a number")) as f32),
@@ -443,6 +449,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             usage();
         }
     }
+    nb.validate(&seen_flags, targets_spec.as_deref(), resume.is_some(), riemannion)?;
     let Some(model_path) = model_path else { usage() };
     let out = match out {
         Some(o) => o,
@@ -629,6 +636,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         checkpoint_every,
         train_plan_cli,
         ema_cli,
+        nb,
         raw_mode,
         no_append_eos,
     })

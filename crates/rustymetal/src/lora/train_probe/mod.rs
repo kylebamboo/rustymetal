@@ -25,7 +25,8 @@ pub use budget::{
 };
 pub use cli::{
     ERR_SAC_CONFLICT, ERR_SAC_NO_VALUE, TrainPlanCliConfig, adapter_dir_trains_lm_head,
-    detached_fresh_ema_need, detached_resume_need, format_adapter_kernel_flags,
+    detached_fresh_ema_need, detached_null_basis_need, detached_resume_need,
+    format_adapter_kernel_flags,
     resolve_detached_checkpoint_schedule, run_detached_fresh_ema_preflight,
     run_detached_fresh_plan_preflight, run_detached_resume_preflight,
     run_detached_resume_preflight_with_base_weights,

@@ -298,6 +298,9 @@ impl LoraTrainer {
         grads: &[Array],
         targets: usize,
     ) -> Result<StepStats> {
+        if self.delta_norm_clamp.is_some() && model.adapter.as_ref().is_some_and(|ad| ad.nb_basis_sha256().is_some()) {
+            return Err(Error::Unsupported("--null-basis cannot be combined with --max-lora-frob".into()));
+        }
         let _optimizer = crate::array::train_trace::phase(crate::array::train_trace::Phase::Optimizer);
         let next_step = self.dropout_step.checked_add(1).ok_or_else(|| Error::Unsupported("more than 2^32 optimizer steps".into()))?;
         let mask = if let Some(ad) = &model.adapter {

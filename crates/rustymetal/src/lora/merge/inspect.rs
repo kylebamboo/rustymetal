@@ -30,6 +30,8 @@ pub struct LoraMemoryEstimate {
     pub master_and_optim_bytes: u64,
     /// `f32` gradients + accumulation buffers (`8 * total_trainable_elements`).
     pub grad_and_accum_bytes: u64,
+    /// Frozen F32 NB-LoRA basis storage, counted once per covered physical layer.
+    pub null_basis_bytes: u64,
     /// Backward-aware activation footprint for the training shape and checkpoint interval.
     pub activation_bytes: u64,
     /// Chunked-logit footprint: `5 * LOSS_CHUNK_ROWS * vocab_size * 4` (logits, log-softmax,
@@ -58,6 +60,7 @@ impl LoraMemoryEstimate {
         [
             self.resident_base_weight_bytes,
             self.master_and_optim_bytes,
+            self.null_basis_bytes,
             peak_transient,
             self.pool_bytes,
         ]
@@ -79,7 +82,8 @@ impl LoraMemoryEstimate {
             base_weight_bytes: self.resident_base_weight_bytes,
             trainable_state_bytes: self
                 .master_and_optim_bytes
-                .saturating_add(self.grad_and_accum_bytes),
+                .saturating_add(self.grad_and_accum_bytes)
+                .saturating_add(self.null_basis_bytes),
             activation_bytes: extra_transient,
             pool_bytes: self.pool_bytes,
         }
@@ -373,6 +377,9 @@ pub fn estimate_memory_for_schedule_with_ema(
         };
         (act, chunked_logit_bytes(c.vocab_size))
     };
+    let (null_basis_bytes, fold_scratch) = model.adapter.as_ref()
+        .filter(|ad| ad.nb_basis_sha256().is_some() && &ad.config == config)
+        .map_or((0, 0), |ad| super::training_memory::live_null_basis_bytes(ad, schedule));
     let weight_multiplier = crate::preflight::weight_multiplier();
     let ema_persistent = ema_footprint.map_or(0, |fp| fp.persistent_shadow_bytes);
     let estimate = LoraMemoryEstimate {
@@ -384,7 +391,8 @@ pub fn estimate_memory_for_schedule_with_ema(
         total_trainable_elements: total,
         master_and_optim_bytes: n.saturating_mul(12).saturating_add(ema_persistent),
         grad_and_accum_bytes: n.saturating_mul(8),
-        activation_bytes,
+        null_basis_bytes,
+        activation_bytes: activation_bytes.saturating_add(fold_scratch),
         logit_bytes,
         pool_bytes: s(crate::alloc::max_cached_bytes()),
         weight_multiplier,

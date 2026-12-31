@@ -9,6 +9,7 @@ mod ema_schema;
 mod fs;
 mod identity;
 mod load;
+mod nb_state;
 mod optim_io;
 mod periodic;
 mod preference_objective;
@@ -16,6 +17,7 @@ mod schema;
 mod train_plan;
 
 pub use ema_export::verify_ema_export_dir_present;
+pub use nb_state::{DPO_NB_RESUME, NB_RESUME_BANK_REQUIRED, NB_RESUME_LEGACY, NbCheckpointState, read_nb_peft_headers, verify_nb_checkpoint};
 pub use ema_schema::{EMA_PAYLOAD_DOMAIN, EMA_STATE_FORMAT, EMA_STATE_VERSION, EmaCheckpointState};
 pub(crate) use ema_io::verify_ema_state_file;
 pub(crate) use ema_schema::is_ema_schema_error;
@@ -61,8 +63,8 @@ use fs::{
     read_capped_regular_file, rename_one_staged, sync_dir, verify_staged_files_ready,
 };
 pub(crate) use preference_objective::{APO_DOWN, TOKEN_WEIGHTED};
-use identity::{verify_checkpoint_id, verify_cli_checkpoint_id};
-use schema::{compute_checkpoint_id, dtype_str, model_wsp_patch_digest, short16};
+use identity::{compute_checkpoint_id, verify_checkpoint_id, verify_cli_checkpoint_id};
+use schema::{dtype_str, model_wsp_patch_digest, short16};
 use std::path::Path;
 
 /// Metadata supplied when saving a full 4-file LoRA trainer checkpoint.
@@ -130,6 +132,8 @@ pub struct ResumeExpectations {
     /// Optional pre-mapping peeked `checkpoint_id` pinned across peek -> restore to refuse
     /// concurrent generation replacement before mutating `model`.
     pub expected_checkpoint_id: Option<String>,
+    /// NB sidecar binding pinned across header admission and detached restore.
+    pub expected_nb_lora: Option<NbCheckpointState>,
     /// Optional pre-mapping resolved EMA selection (`Some(None)` = EMA absent,
     /// `Some(Some((decay_bits, start_step)))` = EMA active) pinned across peek -> restore.
     pub expected_ema: Option<Option<(u32, u64)>>,
@@ -168,6 +172,7 @@ impl ResumeExpectations {
             ema_decay_bits: None,
             ema_start_step: None,
             expected_checkpoint_id: None,
+            expected_nb_lora: None,
             expected_ema: None,
         }
     }
@@ -551,6 +556,11 @@ where
         train_plan: meta.train_plan.clone(),
         ema: ema_ckpt_state,
         preference_objective: objective.cloned(),
+        nb_lora: ad.nb_basis_sha256().map(|basis| NbCheckpointState {
+            basis_sha256: basis.to_owned(),
+            // The sidecar stores checkpoint_id, which binds only the basis digest.
+            state_sha256: String::new(),
+        }),
         adamw: adamw_state,
         params: manifest,
     };
@@ -615,6 +625,15 @@ where
         }
     }
 
+    let staged_nb = if let Some(nb) = &mut state.nb_lora {
+        let (stage, digest) =
+            nb_state::stage(dir, &state.checkpoint_id, &nb.basis_sha256, &param_names, &params)?;
+        nb.state_sha256 = digest;
+        Some(stage)
+    } else {
+        None
+    };
+
     // Stage 4: trainer_state.json (barrier)
     let state_text = state.to_json();
     let mut staged_state = StagedGuard::create(dir, TRAINER_STATE_FILE)?;
@@ -629,6 +648,7 @@ where
         if let Some(ref se) = staged_ema_opt {
             paths.push(se.partial_path());
         }
+        if let Some(ref nb) = staged_nb { paths.push(nb.partial_path()); }
         paths.push(staged_state.partial_path());
         if let Some(ref exp) = staged_ema_export {
             paths.extend(exp.staged_paths());
@@ -642,12 +662,16 @@ where
     if let Some(se) = staged_ema_opt {
         staged_top.push(se);
     }
+    staged_top.extend(staged_nb);
     staged_top.push(staged_state);
     verify_staged_files_ready(dir, &mut staged_top)?;
     if let Some(ref mut ema_export) = staged_ema_export {
         ema_export.verify_ready()?;
     }
     planned_retirement.verify_ready(dir)?;
+    if state.nb_lora.is_none() {
+        fs::ensure_safe_target_file(&dir.join(crate::lora::NB_LORA_STATE_FILE))?;
+    }
 
     // Commit in order:
     // adapter_model -> adapter_config -> optimizer_state -> [ema_state -> <dir>/ema/ | retirement] -> trainer_state (barrier) -> dir.sync_all().
@@ -659,6 +683,9 @@ where
         ema_export.commit()?;
     }
     planned_retirement.execute(dir)?;
+    if state.nb_lora.is_none() {
+        fs::remove_nb_sidecar(dir)?;
+    }
     rename_one_staged(&mut staged_top[last_idx])?;
     sync_dir(dir)?;
     Ok(())
@@ -693,5 +720,15 @@ impl LoraTrainer {
         expect: &ResumeExpectations,
     ) -> Result<LoadedTrainerCheckpoint> {
         load_trainer_checkpoint(dir.as_ref(), model, expect)
+    }
+
+    /// Restore the exact masters and frozen basis of an NB-LoRA checkpoint.
+    pub fn from_null_basis_checkpoint(
+        dir: impl AsRef<Path>,
+        model: &mut LlamaModel,
+        expect: &ResumeExpectations,
+        basis: &crate::lora::null_basis::NullBasisSpec,
+    ) -> Result<LoadedTrainerCheckpoint> {
+        load::load_trainer_checkpoint_inner(dir.as_ref(), model, expect, Some(basis), None)
     }
 }

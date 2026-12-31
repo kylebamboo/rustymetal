@@ -68,6 +68,15 @@ pub(super) fn run_lora_autotune(
         } => Some(max_position_embeddings.max(0.0) as usize),
         _ => None,
     };
+    let mut adapter_flags = format_adapter_kernel_flags(
+            active_cfg,
+            is_ia3,
+            low_mem,
+            trainer.loop_aux_exit_weight() > 0.0,
+        );
+    if let Some(basis) = model.adapter.as_ref().and_then(|ad| ad.nb_basis_sha256()) {
+        adapter_flags.push_str(&format!(";nb_lora_basis_sha256={basis}"));
+    }
     let key_inputs_base = TrainProfileKeyInputs {
         rustymetal_git_sha: id.rustymetal_git_sha,
         trainer: "lora-train".into(),
@@ -84,12 +93,7 @@ pub(super) fn run_lora_autotune(
             .map(|d| rustymetal::sha256::format_hex(&d)),
         offload_mode: offload_mode.to_string(),
         map_weight_files: rustymetal::preflight::weight_multiplier() == 1,
-        adapter_and_kernel_flags: format_adapter_kernel_flags(
-            active_cfg,
-            is_ia3,
-            low_mem,
-            trainer.loop_aux_exit_weight() > 0.0,
-        ),
+        adapter_and_kernel_flags: adapter_flags,
         max_seq_len: max_width,
         dpo_seq_widths: None,
         dynamic_ntk_cap,

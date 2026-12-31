@@ -29,6 +29,7 @@ mod ema_security;
 mod ema_toctou;
 mod ema_yield_cli;
 mod inkling2_and_quant;
+mod nb_lora;
 mod parity;
 mod periodic;
 mod periodic_boundaries;

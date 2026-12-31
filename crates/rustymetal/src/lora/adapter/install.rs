@@ -212,6 +212,9 @@ impl LoraAdapter {
         for (i, l) in self.layers.iter().enumerate() {
             for m in Module::ALL {
                 if let Some(x) = &l[m.index()] {
+                    if x.null_basis.is_some() != self.nb_basis_sha256.is_some() {
+                        return Err(Error::InvalidArgument(format!("{}: missing or unexpected null-basis binding", m.path_at(c, i))));
+                    }
                     if model.glm5.is_some() {
                         if x.dora.is_some() {
                             return Err(Error::Unsupported(format!(
@@ -254,11 +257,23 @@ impl LoraAdapter {
                     }
                     let (fin, fout) = m.dims_for_model(model, i);
                     let r = x.rank();
+                    let a_width = if let Some(ns) = &x.null_basis {
+                        if !super::super::null_basis::residual_input(m) || m.is_moe_expert(c, i)
+                            || fin != c.hidden_size || ns.device() != model.device || ns.dtype() != Dtype::F32
+                            || ns.ndim() != 2 || ns.shape()[0] != fin || !(1..=fin).contains(&ns.shape()[1])
+                            || x.a.dtype() != Dtype::F32 || x.b.dtype() != Dtype::F32
+                        {
+                            return Err(Error::InvalidArgument(format!("{}: invalid null-basis shape, device or target", m.path_at(c, i))));
+                        }
+                        ns.shape()[1]
+                    } else {
+                        fin
+                    };
                     let (want_a, want_b): (Vec<usize>, Vec<usize>) = if m.is_moe_expert(c, i) {
                         let e = c.moe.as_ref().map_or(0, |mc| mc.num_experts);
                         (vec![e, r, fin], vec![e, fout, r])
                     } else {
-                        (vec![r, fin], vec![fout, r])
+                        (vec![r, a_width], vec![fout, r])
                     };
                     if x.a.shape() != want_a.as_slice() || x.b.shape() != want_b.as_slice() || x.a.device() != model.device || x.b.device() != model.device {
                         return Err(Error::InvalidArgument(format!(

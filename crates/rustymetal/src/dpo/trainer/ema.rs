@@ -1,7 +1,7 @@
 //! Tail-EMA configuration for the DPO trainer.
 
-use super::DpoTrainer;
-use crate::lora::{EmaConfig, EmaState, UpdateFaultForTest, trainable};
+use super::{DpoTrainer, trainable};
+use crate::lora::{EmaConfig, EmaState, UpdateFaultForTest};
 use crate::nn::LlamaModel;
 use crate::{Error, Result};
 

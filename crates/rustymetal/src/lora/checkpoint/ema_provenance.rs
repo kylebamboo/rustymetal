@@ -3,7 +3,7 @@
 
 use super::ema_io::{VERIFY_CHUNK_BYTES, begin_payload_hash, hash_tensor_frame_header};
 use super::ema_schema::EmaCheckpointState;
-use super::schema::compute_checkpoint_id;
+use super::identity::compute_checkpoint_id;
 use super::fs::{
     MAX_JSON_BYTES, hash_file_from_start, io_err, open_safe_regular_file, read_capped_regular_file,
     unsafe_dir,

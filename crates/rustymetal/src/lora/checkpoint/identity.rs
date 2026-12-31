@@ -1,15 +1,15 @@
 //! Checkpoint ID framing shared by staged saves and manifest verification.
 
-use super::SavedTrainPlan;
+use super::{EmaCheckpointState, PreferenceObjective, SavedTrainPlan};
 use super::ema_io::verify_ema_state_file;
-use super::schema::{TrainerState, compute_checkpoint_id, short16};
+use super::schema::{TrainerState, short16};
 use crate::lora::{EMA_STATE_FILE, err_resume_invalid_ema};
 use crate::sha256::Sha256;
 use crate::{Error, Result};
 use std::path::Path;
 
 /// Hash the fixed v1 fields and the pre-EMA extensions.
-pub(super) fn checkpoint_id_prefix(state: &TrainerState) -> Sha256 {
+fn checkpoint_id_prefix(state: &TrainerState) -> Sha256 {
     let TrainerState {
         adapter_model_sha256,
         adapter_config_sha256,
@@ -98,6 +98,18 @@ pub(super) fn checkpoint_id_prefix(state: &TrainerState) -> Sha256 {
     }
     SavedTrainPlan::update_checkpoint_id(train_plan.as_ref(), &mut h);
     h
+}
+
+/// Bind the v1 manifest, preserving the identity bytes when optional records are absent.
+pub(super) fn compute_checkpoint_id(state: &TrainerState) -> String {
+    let mut h = checkpoint_id_prefix(state);
+    EmaCheckpointState::update_checkpoint_id(state.ema.as_ref(), &mut h);
+    PreferenceObjective::update_checkpoint_id(state.preference_objective.as_ref(), &mut h);
+    if let Some(nb) = &state.nb_lora {
+        h.update_len_prefixed(b"nb_lora_basis_sha256");
+        h.update_len_prefixed(nb.basis_sha256.as_bytes());
+    }
+    h.finalize_hex()
 }
 
 pub(super) fn verify_checkpoint_id(state: &TrainerState) -> Result<()> {

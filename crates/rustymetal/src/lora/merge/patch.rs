@@ -18,7 +18,7 @@ pub(super) fn merge_weight(w: &Array, lora: Option<&LoraLayer>, target_dt: Optio
         if let Some(dora) = &l.dora {
             return Ok(Some(dora::merge_dora_weight(w, &l.a, &l.b, l.scale, &dora.m, dt_out)?));
         }
-        let ba = l.b.try_matmul(&l.a)?;
+        let ba = l.b.try_matmul(&l.folded_a(&l.a)?)?;
         let delta = ba.try_binary(&Array::scalar(l.scale, w.device())?, BinaryOp::Mul)?;
         let w32 = w.try_astype(Dtype::F32)?.try_binary(&delta, BinaryOp::Add)?;
         Ok(Some(w32.try_astype(dt_out)?.try_contiguous()?))

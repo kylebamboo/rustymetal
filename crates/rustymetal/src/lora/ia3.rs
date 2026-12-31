@@ -472,7 +472,7 @@ impl LoraAdapter {
             .collect();
         crate::eval(&all_eval)?;
         let lora_cfg = config.as_lora_selector();
-        Ok(LoraAdapter { config: lora_cfg, ia3_cfg: Some(config), layers, saved, prefix: peft_prefix(model), id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers) })
+        Ok(LoraAdapter { config: lora_cfg, ia3_cfg: Some(config), layers, saved, prefix: peft_prefix(model), id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers), nb_basis_sha256: None })
     }
 }
 
@@ -731,5 +731,5 @@ pub(super) fn load_ia3(dir: &Path, j: &Json, model: &LlamaModel, allow_saved: bo
     for s in &saved {
         validate_finite_f32(&s.master, &format!("{WEIGHTS_FILE}: {}", s.kind.peft_name(&prefix)))?;
     }
-    Ok(LoraAdapter { config: ia3_cfg.as_lora_selector(), ia3_cfg: Some(ia3_cfg), layers, saved, prefix, id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers) })
+    Ok(LoraAdapter { config: ia3_cfg.as_lora_selector(), ia3_cfg: Some(ia3_cfg), layers, saved, prefix, id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers), nb_basis_sha256: None })
 }

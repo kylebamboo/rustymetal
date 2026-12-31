@@ -78,7 +78,11 @@ impl LoraAdapter {
         for (i, l) in self.layers.iter().enumerate() {
             for m in Module::ALL {
                 if let Some(x) = &l[m.index()] {
-                    let xa = next_param(&x.a)?;
+                    let xa = x.folded_a(&next_param(&x.a)?)?;
+                    if x.null_basis.is_some() {
+                        crate::eval(&[&xa])?;
+                        validate_finite_f32(&xa, &format!("{WEIGHTS_FILE}: folded {}", m.path(i)))?;
+                    }
                     let xb = next_param(&x.b)?;
                     let xm = x.dora.as_ref().map(|d| next_param(&d.m)).transpose()?;
                     if let Some(ne) = x.num_experts()
@@ -469,7 +473,7 @@ impl LoraAdapter {
         }
         super::routed::validate_and_mask(model, &config)?;
         super::routed::check_slots(c, &config, &layers, saved.is_empty())?;
-        Ok(LoraAdapter { config, ia3_cfg: None, layers, saved, prefix, id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers) })
+        Ok(LoraAdapter { config, ia3_cfg: None, layers, saved, prefix, id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers), nb_basis_sha256: None })
     }
 }
 

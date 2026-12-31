@@ -98,12 +98,13 @@ impl DpoTrainer {
         expect: &ResumeExpectations,
         objective: Option<&PreferenceObjective>,
     ) -> Result<LoadedDpoCheckpoint> {
+        super::trainer::check_nb_adapter(model)?;
         check_objective(config, objective)?;
         config.validate()?;
         let mut dpo_expect = expect.clone();
         dpo_expect.reject_routed_experts = true;
         dpo_expect.require_frozen_lm_head_for_selective = true;
-        let loaded = load_with_objective(dir.as_ref(), model, &dpo_expect, Some(objective))?;
+        let loaded = load_with_objective(dir.as_ref(), model, &dpo_expect, objective)?;
         let (opt, loraplus_lr_ratio, dropout_step, ema) = loaded.trainer.into_parts();
         let route = match &loaded.state.preference_objective {
             Some(PreferenceObjective::ApoDown { reference, .. }) => Some(*reference),

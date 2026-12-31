@@ -13,6 +13,7 @@ pub(super) use layer::DropoutSlot;
 use super::dora::{self, DoraBase, DoraState};
 use super::ia3::Ia3Config;
 use super::io::peft_prefix;
+use super::null_basis::NullBasisSpec;
 use super::saved::{self, SavedKind, SavedModule};
 use super::{LoraConfig, Module, PEFT_PREFIX};
 use crate::nn::LlamaModel;
@@ -42,6 +43,7 @@ pub struct LoraAdapter {
     /// Physical block count for looped weight-tied architectures (Nanbeige), so `ActiveAdapter::get`
     /// wraps logical layer indices `i % phys` across passes.
     pub(super) looped_phys: Option<usize>,
+    pub(super) nb_basis_sha256: Option<String>,
 }
 
 /// A clone is a new adapter (its own dropout scope) that is installed nowhere: its
@@ -66,7 +68,7 @@ impl Clone for LoraAdapter {
             })
             .collect();
         let saved = self.saved.iter().map(|s| SavedModule { installed: None, inherited: s.installed.clone().or_else(|| s.inherited.clone()), ..s.clone() }).collect();
-        LoraAdapter { config: self.config.clone(), ia3_cfg: self.ia3_cfg.clone(), layers, saved, prefix: self.prefix.clone(), id, looped_phys: self.looped_phys }
+        LoraAdapter { config: self.config.clone(), ia3_cfg: self.ia3_cfg.clone(), layers, saved, prefix: self.prefix.clone(), id, looped_phys: self.looped_phys, nb_basis_sha256: self.nb_basis_sha256.clone() }
     }
 }
 
@@ -106,6 +108,21 @@ impl LoraAdapter {
     /// uniform in (-1/sqrt(in), 1/sqrt(in)) from `Key::new(seed).fold_in(layer).fold_in(m)`.
     /// The model's logits are unchanged until B moves. Evaluated on the model's device.
     pub fn new(model: &LlamaModel, config: LoraConfig) -> Result<LoraAdapter> {
+        Self::new_with_basis(model, config, None)
+    }
+
+    /// Initialize a residual-input adapter in the supplied frozen basis.
+    pub fn new_null_basis(model: &LlamaModel, config: LoraConfig, basis: &NullBasisSpec) -> Result<Self> {
+        Self::new_with_basis(model, config, Some(basis))
+    }
+
+    /// Canonical identity of a live NB-LoRA basis.
+    pub fn nb_basis_sha256(&self) -> Option<&str> {
+        self.nb_basis_sha256.as_deref()
+    }
+
+    fn new_with_basis(model: &LlamaModel, config: LoraConfig, basis: Option<&NullBasisSpec>) -> Result<Self> {
+        let bases = basis.map(|spec| spec.materialize(model, &config)).transpose()?;
         model.check_adapters_supported()?;
         if model.is_f32_residual() {
             return Err(Error::Unsupported("LoRA is not supported on --f32-residual models (inference-only; reload without --f32-residual)".into()));
@@ -149,20 +166,24 @@ impl LoraAdapter {
                 let (r, alpha) = config.rank_alpha_at(c, i, m);
                 let scale = LoraConfig::scale(r, alpha, config.use_rslora)?;
                 let (fin, fout) = m.dims_for_model(model, i);
-                let bound = (1.0 / (fin as f64).sqrt()) as f32;
+                let ns = bases.as_ref().and_then(|bases| bases.get(&i));
+                let a_width = ns.map_or(fin, |ns| ns.shape()[1]);
+                let bound = (1.0 / (a_width as f64).sqrt()) as f32;
                 let s = |v: f32| Array::scalar(v, dev);
                 let (a_shape, b_shape): (Vec<usize>, Vec<usize>) = if m.is_moe_expert(c, i) {
                     let e = c.moe.as_ref().map_or(0, |mc| mc.num_experts);
                     (vec![e, r, fin], vec![e, fout, r])
                 } else {
-                    (vec![r, fin], vec![fout, r])
+                    (vec![r, a_width], vec![fout, r])
                 };
                 let u = crate::random::uniform(key.fold_in(li).fold_in(m.index() as u32), &a_shape, dev)?;
                 let a = u.try_binary(&s(2.0)?, BinaryOp::Mul)?.try_binary(&s(1.0)?, BinaryOp::Sub)?.try_binary(&s(bound)?, BinaryOp::Mul)?;
                 let a = super::routed::mask_array(mask.as_ref(), &a)?;
                 let b = s(0.0)?.try_broadcast_to(&b_shape)?.try_contiguous()?;
                 let slot = Some(DropoutSlot { adapter_id: id, layer: li, module: m.index() as u32 });
-                slots[m.index()] = Some(LoraLayer::build(a, b, scale, slot, None, None));
+                let mut layer = LoraLayer::build(a, b, scale, slot, None, None);
+                layer.null_basis = ns.cloned();
+                slots[m.index()] = Some(layer);
             }
             layers.push(slots);
         }
@@ -206,7 +227,7 @@ impl LoraAdapter {
                 }
             }
         }
-        Ok(LoraAdapter { config, ia3_cfg: None, layers, saved, prefix: peft_prefix(model), id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers) })
+        Ok(LoraAdapter { config, ia3_cfg: None, layers, saved, prefix: peft_prefix(model), id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers), nb_basis_sha256: basis.map(|s| s.digest().to_owned()) })
     }
 
     /// Build a read-only additive [`LoraAdapter`] from pre-validated trunk `(A, B, scale)` slots
@@ -236,6 +257,7 @@ impl LoraAdapter {
             prefix: peft_prefix(model),
             id: next_adapter_id(),
             looped_phys: model.nanbeige.map(|nb| nb.phys_layers),
+            nb_basis_sha256: None,
         }
     }
 
@@ -400,7 +422,11 @@ impl LoraAdapter {
             .iter()
             .map(|slots| {
                 slots.clone().map(|opt| {
-                    opt.map(|l| LoraLayer::build(l.a.clone(), l.b.clone(), l.scale, l.slot, l.dora.clone(), l.ia3.clone()))
+                    opt.map(|l| {
+                        let mut snapshot = LoraLayer::build(l.a, l.b, l.scale, l.slot, l.dora, l.ia3);
+                        snapshot.null_basis = l.null_basis;
+                        snapshot
+                    })
                 })
             })
             .collect();
@@ -412,6 +438,7 @@ impl LoraAdapter {
             prefix: self.prefix.clone(),
             id: self.id,
             looped_phys: self.looped_phys,
+            nb_basis_sha256: self.nb_basis_sha256.clone(),
         }
     }
 
@@ -423,6 +450,7 @@ impl LoraAdapter {
             if let Some(d) = &l.dora {
                 out.push(d.norm.clone());
             }
+            out.extend(l.null_basis.iter().cloned());
             if let Some(nb) = l.cached_neg_b() {
                 out.push(nb);
             }

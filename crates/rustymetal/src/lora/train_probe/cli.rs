@@ -19,7 +19,8 @@ use super::headers::{TrainHeaderTopology, inspect_train_header};
 use crate::preflight::autotune::parse_byte_size;
 use crate::{Error, Result};
 pub use super::detached::{
-    detached_fresh_ema_need, detached_resume_need, resolve_detached_checkpoint_schedule,
+    detached_fresh_ema_need, detached_null_basis_need, detached_resume_need,
+    resolve_detached_checkpoint_schedule,
     run_detached_fresh_ema_preflight, run_detached_fresh_plan_preflight,
     run_detached_resume_preflight, run_detached_resume_preflight_with_base_weights,
 };
