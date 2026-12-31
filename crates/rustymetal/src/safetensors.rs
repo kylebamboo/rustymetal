@@ -289,16 +289,34 @@ pub(crate) fn parse_header_from_fd_with_len(
     f: &mut std::fs::File,
     path: &Path,
 ) -> Result<(Header, u64)> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::io::{Seek as _, SeekFrom};
+    let total = header_file_len(f, path)?;
+    f.seek(SeekFrom::Start(0))
+        .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    let bytes = read_header_bytes(f, path, total)?;
+    let header =
+        parse_header(&bytes, total).map_err(|m| Error::Format(format!("{}: {m}", path.display())))?;
+    Ok((header, total as u64))
+}
+
+pub(crate) fn read_encoded_header(f: &mut std::fs::File, path: &Path) -> Result<(Vec<u8>, usize)> {
+    let total = header_file_len(f, path)?;
+    Ok((read_header_bytes(f, path, total)?, total))
+}
+
+fn header_file_len(f: &std::fs::File, path: &Path) -> Result<usize> {
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let meta = f.metadata().map_err(io)?;
     if !meta.is_file() {
         return Err(Error::Format(format!("{}: expected a regular safetensors file", path.display())));
     }
-    let len_u64 = meta.len();
-    let total = usize::try_from(len_u64)
-        .map_err(|_| Error::Format(format!("{}: file length overflows usize", path.display())))?;
-    f.seek(SeekFrom::Start(0)).map_err(io)?;
+    usize::try_from(meta.len())
+        .map_err(|_| Error::Format(format!("{}: file length overflows usize", path.display())))
+}
+
+fn read_header_bytes(f: &mut std::fs::File, path: &Path, total: usize) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let mut n8 = [0u8; 8];
     f.read_exact(&mut n8).map_err(|e| {
         if e.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -322,9 +340,7 @@ pub(crate) fn parse_header_from_fd_with_len(
     let mut buf = vec![0u8; data_start];
     buf[..8].copy_from_slice(&n8);
     f.read_exact(&mut buf[8..]).map_err(io)?;
-    let header =
-        parse_header(&buf, total).map_err(|m| Error::Format(format!("{}: {m}", path.display())))?;
-    Ok((header, len_u64))
+    Ok(buf)
 }
 
 /// Parse and validate the header of a file image (or prefix of length `<= total`). Returns (data

@@ -49,6 +49,7 @@ pub(crate) const PEFT_PREFIX: &str = "base_model.model.";
 mod active;
 mod adapter;
 mod bank;
+pub(crate) use bank::{ROLES, SequenceBank};
 mod batch;
 pub mod checkpoint;
 mod config;
@@ -60,6 +61,7 @@ mod ffn;
 mod gguf;
 mod ia3;
 mod io;
+pub(crate) use io::VerifiedPeft;
 mod merge;
 pub mod null_basis;
 mod probe;
@@ -83,7 +85,7 @@ pub use bank::{LoraModality, LoraMoeBank};
 #[doc(hidden)]
 pub use bank::LoraBankStep;
 pub(crate) use bank::TOO_MANY_HEADS;
-pub(crate) use batch::{exact_head_row, sample_shifted_row, sample_shifted_row_with_key, score_online_row, selected_logit, target_nlls, tempered_target_nlls};
+pub(crate) use batch::{detached_logps, exact_head_row, sample_shifted_row, sample_shifted_row_with_key, score_online_row, selected_logit, target_nlls, tempered_target_nlls};
 pub use batch::{
     Batch, LOSS_CHUNK_ROWS, LOSS_CHUNK_ROWS_FORCE, LossChunkRowsForce, batch_loss,
     batch_loss_with_aux, batch_nll_sum, batch_nll_sum_with_aux, completion_mask, loss,

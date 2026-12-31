@@ -339,7 +339,7 @@ fn select_dir_weight_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     let index_path = dir.join("model.safetensors.index.json");
     let mut from_index = None;
     if index_path.exists() {
-        let text = std::fs::read(&index_path).map_err(|e| Error::Io(format!("{}: {e}", index_path.display())))?;
+        let text = crate::filemap::read_model_input(&index_path).map_err(|e| Error::Io(format!("{}: {e}", index_path.display())))?;
         let j = json::parse_bytes(&text)?;
         let map = j
             .get("weight_map")
@@ -406,21 +406,33 @@ fn stream_framed_file(h: &mut Sha256, rel_name: &str, path: &Path) -> Result<()>
     Ok(())
 }
 
-fn stream_framed_file_dual(h1: &mut Sha256, h2: &mut Sha256, rel_name: &str, path: &Path) -> Result<()> {
-    let expected = file_len(path)?;
-    for h in [&mut *h1, &mut *h2] {
+fn stream_model_file(
+    hashes: &mut [&mut Sha256],
+    rel_name: &str,
+    path: &Path,
+    open: &impl Fn(&Path) -> Result<std::fs::File>,
+) -> Result<()> {
+    let mut file = open(path)?;
+    let io = |err| Error::Io(format!("{}: {err}", path.display()));
+    let meta = file.metadata().map_err(io)?;
+    if !meta.is_file() {
+        return Err(Error::Io(format!("{}: expected a regular file", path.display())));
+    }
+    let expected = meta.len();
+    for h in hashes.iter_mut() {
         h.update_len_prefixed(rel_name.as_bytes());
         h.update_u64_le(expected);
     }
-    let mut file = std::fs::File::open(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    let mut reader = (&mut file).take(expected.saturating_add(1));
     let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
     let mut total = 0u64;
     loop {
-        match file.read(&mut chunk) {
+        match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                h1.update(&chunk[..n]);
-                h2.update(&chunk[..n]);
+                for hash in hashes.iter_mut() {
+                    hash.update(&chunk[..n]);
+                }
                 total = total.wrapping_add(n as u64);
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -449,17 +461,36 @@ pub fn model_and_tokenizer_sha256(model_path: &Path) -> Result<(String, String)>
                 model_path.display()
             )));
         }
-        let file_digest = fh.finalize();
-        let mut bm = Sha256::new();
-        bm.update_len_prefixed(b"rustymetal.dpo-ref-nll.base-model.gguf.v1");
-        bm.update_u64_le(expected);
-        bm.update(&file_digest);
-        let mut tk = Sha256::new();
-        tk.update_len_prefixed(b"rustymetal.dpo-ref-nll.tokenizer.gguf.v1");
-        tk.update_u64_le(expected);
-        tk.update(&file_digest);
-        return Ok((bm.finalize_hex(), tk.finalize_hex()));
+        return Ok(single_gguf_model_digests(expected, &fh.finalize()));
     }
+    hf_model_digests(model_path, |path| {
+        file_len(path)?;
+        std::fs::File::open(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))
+    })
+}
+
+pub(crate) fn single_gguf_model_digests(len: u64, digest: &[u8; 32]) -> (String, String) {
+    let mut bm = Sha256::new();
+    bm.update_len_prefixed(b"rustymetal.dpo-ref-nll.base-model.gguf.v1");
+    bm.update_u64_le(len);
+    bm.update(digest);
+    let mut tk = Sha256::new();
+    tk.update_len_prefixed(b"rustymetal.dpo-ref-nll.tokenizer.gguf.v1");
+    tk.update_u64_le(len);
+    tk.update(digest);
+    (bm.finalize_hex(), tk.finalize_hex())
+}
+
+pub(crate) fn strict_model_and_tokenizer_sha256(path: &Path) -> Result<(String, String)> {
+    hf_model_digests(path, |path| {
+        crate::filemap::open_model_input(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))
+    })
+}
+
+fn hf_model_digests(
+    model_path: &Path,
+    open: impl Fn(&Path) -> Result<std::fs::File>,
+) -> Result<(String, String)> {
     if !model_path.is_dir() {
         return Err(Error::Io(format!("{}: expected a model directory or .gguf file", model_path.display())));
     }
@@ -467,14 +498,13 @@ pub fn model_and_tokenizer_sha256(model_path: &Path) -> Result<(String, String)>
     let mut bm = Sha256::new();
     bm.update_len_prefixed(b"rustymetal.dpo-ref-nll.base-model.dir.v1");
     bm.update_u64_le((2 + weights.len()) as u64);
-    stream_framed_file(&mut bm, "config.json", &model_path.join("config.json"))?;
+    stream_model_file(&mut [&mut bm], "config.json", &model_path.join("config.json"), &open)?;
 
     let mut tk = Sha256::new();
     tk.update_len_prefixed(b"rustymetal.dpo-ref-nll.tokenizer.v1");
-    stream_framed_file_dual(&mut bm, &mut tk, "tokenizer.json", &model_path.join("tokenizer.json"))?;
-
+    stream_model_file(&mut [&mut bm, &mut tk], "tokenizer.json", &model_path.join("tokenizer.json"), &open)?;
     for (rel_name, p) in &weights {
-        stream_framed_file(&mut bm, rel_name, p)?;
+        stream_model_file(&mut [&mut bm], rel_name, p, &open)?;
     }
     Ok((bm.finalize_hex(), tk.finalize_hex()))
 }

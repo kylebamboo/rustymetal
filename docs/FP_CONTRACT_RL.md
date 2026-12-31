@@ -272,3 +272,35 @@ also requires the same reward function. `lora-train` and `dpo-train` refuse
 checkpoints with `rl_objective`, and `rl-train` refuses checkpoints without it.
 Legacy states omit the RL objective with zero manifest and hash bytes
 contributed by that field.
+
+## PRIME implicit PRM
+
+Score the frozen PRM and the detached base on each accepted completion at unit
+temperature, with dropout and tracing disabled and the cacheless Exact trunk's
+fast branches explicitly disabled. Use positions starting at zero. Select only
+the causal predecessor of each retained action, including sampled EOS and pad
+IDs. Apply final norm and the stock Exact head and HeadPost before the F32
+shifted log-softmax. Evaluate and release the head graph in chunks of at most
+128 selected rows. Behavior rollout settings do not control this score path.
+
+Each active projection uses the stock [Exact LoRA operation order](fp-contract/lora.md#lora-rustymetallora)
+at its true rank. An absent target or a zero route preserves the original base
+bits, including signed zero and NaN payload. An active zero-scale projection
+still runs the stock arithmetic. A batched route must preserve every checked
+intermediate and selected score bit relative to independent Exact passes.
+
+After DAPO admission, GDPO normalization, length shaping and span additions,
+compose each retained token's advantage with three separate F32 operations.
+
+```text
+d = sub(logp_prm, logp_base)
+r_phi = mul(prm_beta, d)
+A_prime = add(A_after_spans, r_phi)
+```
+
+Use T2 RNE, signed DAZ/FTZ and canonical arithmetic NaN with no contraction or
+reassociation. Reject non-finite scores, differences, rewards and composed
+advantages before updating. Use `A_prime` before applying the detached sequence
+weight. Freeze it across the entire cohort without renormalizing. Exact
+comparisons use 0 ULP. The optional v1 `rl_objective.prm` binds the config and
+tensor digests, exact beta bits and `prime-token-v1` contract to the checkpoint.

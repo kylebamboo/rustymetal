@@ -3,6 +3,9 @@
 //! per-expert `mlp.experts.{0..E}.*` MoE adapter layouts (docs/LORA_INTEROP.md,
 //! docs/FP_CONTRACT_LORA_MERGE.md §4.3).
 
+mod verified;
+pub(crate) use verified::VerifiedPeft;
+
 use super::adapter::{DropoutSlot, LoraAdapter, LoraLayer, next_adapter_id};
 use super::config::{Targets, canonical_path};
 use super::dora::{self, DoraBase, DoraState};
@@ -251,6 +254,19 @@ impl LoraAdapter {
             return super::ia3::load_ia3(dir, &parsed_json, model, allow_saved);
         }
         let config = LoraConfig::from_json(&parsed_json)?;
+        Self::load_factors(config, model, allow_saved, || {
+            let st = SafeTensors::open(dir.join(WEIGHTS_FILE), model.device)?;
+            let names = st.names().map(str::to_owned).collect();
+            Ok((names, move |name: &str| st.get(name)))
+        })
+    }
+
+    fn load_factors<F: FnMut(&str) -> Result<Array>>(
+        config: LoraConfig,
+        model: &LlamaModel,
+        allow_saved: bool,
+        open: impl FnOnce() -> Result<(Vec<String>, F)>,
+    ) -> Result<LoraAdapter> {
         let c = model.adapter_config();
         let c = &*c;
         super::config::refuse_gemma4_expert_targets(model, &config.target_modules)?;
@@ -259,20 +275,20 @@ impl LoraAdapter {
         if !allow_saved && !saved_kinds.is_empty() {
             return Err(Error::InvalidArgument("this adapter has modules_to_save: use LoraAdapter::load_into(dir, &mut model) to install them".into()));
         }
-        let st = SafeTensors::open(dir.join(WEIGHTS_FILE), model.device)?;
+        let (names, mut get) = open()?;
         let fmt = |m: String| Error::Format(format!("{WEIGHTS_FILE}: {m}"));
         let num_experts = c.moe.as_ref().map_or(0, |mc| mc.num_experts);
         let mut a_b: Vec<[[Option<Array>; 3]; Module::COUNT]> = (0..c.num_layers).map(|_| Default::default()).collect();
         let mut per_exp: HashMap<(usize, Module, usize), Vec<Option<Array>>> = HashMap::new();
         let mut saved_loaded: HashMap<SavedKind, Array> = HashMap::new();
 
-        for name in st.names() {
+        for name in &names {
             if let Some(kind) = saved::parse_saved_name(name, c.num_layers) {
                 if !saved_kinds.contains(&kind) {
                     return Err(fmt(format!("tensor {name:?} is for a module not in modules_to_save")));
                 }
                 let want = kind.model_weight(model)?;
-                let t = st.get(name)?;
+                let t = get(name)?;
                 if t.shape() != want.shape() {
                     return Err(fmt(format!("tensor {name:?} has shape {:?}, expected {:?}", t.shape(), want.shape())));
                 }
@@ -311,7 +327,7 @@ impl LoraAdapter {
                     1 => vec![fout, r],
                     _ => vec![fout],
                 };
-                let t = st.get(name)?;
+                let t = get(name)?;
                 if t.shape() != want.as_slice() {
                     return Err(fmt(format!("tensor {name:?} has shape {:?}, expected {want:?} (r = {r})", t.shape())));
                 }
@@ -360,7 +376,7 @@ impl LoraAdapter {
                 (false, 1) => dense_factor_shapes(r, (fin, fout))[1].to_vec(),
                 (false, _) => vec![fout],
             };
-            let t = st.get(name)?;
+            let t = get(name)?;
             if t.shape() != want.as_slice() {
                 return Err(fmt(format!("tensor {name:?} has shape {:?}, expected {want:?} (r = {r})", t.shape())));
             }

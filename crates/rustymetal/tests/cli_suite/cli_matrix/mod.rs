@@ -794,3 +794,6 @@ mod rl_train;
 #[test] fn rl_train_reward_protocol() { rl_train::rl_train_reward_protocol(); }
 #[cfg(unix)]
 #[test] fn rl_train_resume() { rl_train::rl_train_resume(); }
+#[test] fn prime_reward_flags() { rl_train::prime::reward_flags(); }
+#[test] fn prime_pre_mapping_identity() { rl_train::prime::pre_mapping_identity(); }
+#[test] fn prime_resume_contract() { rl_train::prime::resume_contract(); }

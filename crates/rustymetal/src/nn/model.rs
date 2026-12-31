@@ -158,7 +158,7 @@ impl LlamaModel {
 
     fn load_from_dir(dir: &Path, borrowed: Option<&Weights>, device: Device) -> Result<LlamaModel> {
         let cfg_path = dir.join(CONFIG_FILE);
-        let text = std::fs::read(&cfg_path).map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
+        let text = crate::filemap::read_model_input(&cfg_path).map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
         let root = json::parse_bytes(&text)?;
         let sampling_arch = crate::gguf::SamplingArch::from_hf_config(&root);
         let max_pos = root

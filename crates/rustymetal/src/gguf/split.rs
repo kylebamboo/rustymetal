@@ -512,6 +512,19 @@ pub(crate) fn validate_primary_header(path: &Path, h: &Header) -> Result<()> {
     Ok(())
 }
 
+/// Classify both explicit split members and the loader's inferred zero-tensor primary.
+pub(crate) fn is_split_model(path: &Path, header: &Header) -> Result<bool> {
+    let no = header_usize(header, "split.no")?.unwrap_or(0);
+    let count = header_usize(header, "split.count")?;
+    if no > 0 || count.is_some_and(|n| n > 1) {
+        return Ok(true);
+    }
+    if count == Some(0) {
+        primary_split_meta(path, header)?;
+    }
+    Ok(count.is_none() && header.tensors.is_empty() && infer_zero_tensor_split_count(path).is_some())
+}
+
 pub(super) fn primary_split_meta(path: &Path, header: &Header) -> Result<(Option<usize>, Option<usize>)> {
     let split_no = header_usize(header, "split.no")?;
     let mut split_count = header_usize(header, "split.count")?;

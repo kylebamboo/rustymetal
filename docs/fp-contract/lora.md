@@ -2,6 +2,8 @@
 
 Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 
+See [PRIME implicit PRM](../FP_CONTRACT_RL.md#prime-implicit-prm) for detached Exact scoring and the F32 token advantage add.
+
 ## LoRA (`rustymetal::lora`)
 LoRA is a graph of the ops above, so an adapted forward, its loss and its gradients are bit-identical
 on both streams by construction. These definitions pin the graph.

@@ -47,6 +47,9 @@ impl RlTrainer {
         if objective.config() != &self.config || meta.next_example_idx != self.next_example_idx {
             return Err(invalid(ERR_RL_OBJECTIVE_MISMATCH));
         }
+        if self.prm_identity.as_ref() != objective.prm() {
+            return Err(super::prime::PrimeError::ResumeIdentity.into());
+        }
         rollout::check_model(model, &self.config)?;
         save_trainer_checkpoint_parts(
             dir,
@@ -83,6 +86,8 @@ impl RlTrainer {
                 config: objective.config().clone(),
                 next_example_idx: state.next_example_idx,
                 loraplus_ratio,
+                prm: None,
+                prm_identity: objective.prm().cloned(),
             },
             schedule: state.schedule,
             state: state.state,

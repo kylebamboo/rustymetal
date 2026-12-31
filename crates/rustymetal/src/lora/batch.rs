@@ -4,7 +4,7 @@ mod head_route;
 mod head_scores;
 
 pub use head_scores::target_log_probs;
-pub(crate) use head_scores::{exact_head_row, sample_shifted_row, sample_shifted_row_with_key, score_online_row, selected_logit};
+pub(crate) use head_scores::{detached_logps, exact_head_row, sample_shifted_row, sample_shifted_row_with_key, score_online_row, selected_logit};
 
 use crate::array::train_trace::{self, Head, HeadOp, Phase, Role};
 use head_scores::{ScoreTail, replay_head_tail};

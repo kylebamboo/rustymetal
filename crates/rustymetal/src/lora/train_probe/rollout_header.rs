@@ -217,16 +217,33 @@ pub fn online_bytes(
     ))
 }
 
+pub(crate) fn single_gguf_checkpoint_digests(len: u64, digest: &[u8; 32]) -> (String, String) {
+    let (mut base, mut tokenizer) = gguf_digest_prefix(1);
+    bind_gguf_shard(&mut base, len, digest);
+    bind_gguf_shard(&mut tokenizer, len, digest);
+    (base.finalize_hex(), tokenizer.finalize_hex())
+}
+
+fn gguf_digest_prefix(count: u64) -> (crate::sha256::Sha256, crate::sha256::Sha256) {
+    let mut base = crate::sha256::Sha256::new();
+    base.update_len_prefixed(b"rustymetal.rl-trainer.model.gguf.v1");
+    base.update_u64_le(count);
+    let mut tokenizer = crate::sha256::Sha256::new();
+    tokenizer.update_len_prefixed(b"rustymetal.rl-trainer.tokenizer.gguf.v1");
+    (base, tokenizer)
+}
+
+fn bind_gguf_shard(hash: &mut crate::sha256::Sha256, len: u64, digest: &[u8; 32]) {
+    hash.update_u64_le(len);
+    hash.update(digest);
+}
+
 pub(crate) fn gguf_checkpoint_digests(path: &Path) -> Result<(String, String)> {
     use crate::sha256::Sha256;
     use std::io::{Seek, SeekFrom};
 
     let unpacked = crate::gguf::open_split_files_unmapped(path)?;
-    let mut base = Sha256::new();
-    base.update_len_prefixed(b"rustymetal.rl-trainer.model.gguf.v1");
-    base.update_u64_le(unpacked.files.len() as u64);
-    let mut tokenizer = Sha256::new();
-    tokenizer.update_len_prefixed(b"rustymetal.rl-trainer.tokenizer.gguf.v1");
+    let (mut base, mut tokenizer) = gguf_digest_prefix(unpacked.files.len() as u64);
     for (index, (path, mut file)) in unpacked.files.into_iter().enumerate() {
         let io = |err| Error::Io(format!("{}: {err}", path.display()));
         let len = file.metadata().map_err(io)?.len();
@@ -240,11 +257,9 @@ pub(crate) fn gguf_checkpoint_digests(path: &Path) -> Result<(String, String)> {
             )));
         }
         let digest = shard.finalize();
-        base.update_u64_le(len);
-        base.update(&digest);
+        bind_gguf_shard(&mut base, len, &digest);
         if index == 0 {
-            tokenizer.update_u64_le(len);
-            tokenizer.update(&digest);
+            bind_gguf_shard(&mut tokenizer, len, &digest);
         }
     }
     Ok((base.finalize_hex(), tokenizer.finalize_hex()))

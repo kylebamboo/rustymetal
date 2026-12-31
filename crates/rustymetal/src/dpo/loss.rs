@@ -52,6 +52,7 @@ pub(crate) struct DetachedRefGuard<'a> {
     pub(crate) model: &'a mut LlamaModel,
     state: Option<SuspendedRef>,
     mode: Option<crate::ExecMode>,
+    exact_impls: Option<(crate::MatmulImpl, crate::AttnImpl)>,
     checkpoint_every: usize,
     checkpoint_mask: Option<Vec<bool>>,
     sac_enabled: bool,
@@ -66,7 +67,7 @@ impl<'a> DetachedRefGuard<'a> {
         let checkpoint_every = std::mem::take(&mut model.checkpoint_every);
         let checkpoint_mask = model.checkpoint_mask.take();
         let sac_enabled = std::mem::take(&mut model.sac_enabled);
-        Ok(DetachedRefGuard { model, state, mode: None, checkpoint_every, checkpoint_mask, sac_enabled })
+        Ok(DetachedRefGuard { model, state, mode: None, exact_impls: None, checkpoint_every, checkpoint_mask, sac_enabled })
     }
 
     /// Online reference evaluation requires an installed adapter and Exact execution.
@@ -78,6 +79,15 @@ impl<'a> DetachedRefGuard<'a> {
         guard.mode = Some(std::mem::replace(&mut guard.model.exec_mode, crate::ExecMode::Exact));
         Ok(guard)
     }
+
+    pub(crate) fn enter_prime(model: &'a mut LlamaModel) -> Result<Self> {
+        let mut guard = Self::enter_online(model)?;
+        guard.exact_impls = Some((
+            std::mem::replace(&mut guard.model.matmul_impl, crate::MatmulImpl::Exact),
+            std::mem::replace(&mut guard.model.attn_impl, crate::AttnImpl::Exact),
+        ));
+        Ok(guard)
+    }
 }
 
 impl Drop for DetachedRefGuard<'_> {
@@ -87,6 +97,10 @@ impl Drop for DetachedRefGuard<'_> {
         self.model.sac_enabled = self.sac_enabled;
         if let Some(mode) = self.mode {
             self.model.exec_mode = mode;
+        }
+        if let Some((matmul, attention)) = self.exact_impls {
+            self.model.matmul_impl = matmul;
+            self.model.attn_impl = attention;
         }
         let st = self.state.take();
         LoraAdapter::resume_from_ref(self.model, st);

@@ -13,6 +13,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod verified_inputs;
+pub(crate) use verified_inputs::{INPUT_CHANGED, InputStamps, open_model_input, read_model_input, with_verified_inputs};
 mod windows;
 pub(crate) use windows::MIN_OS_PAGE_BYTES;
 use windows::{merge_ranges, plan_windows_with_barriers};
@@ -63,7 +65,7 @@ pub fn map_weight_files() -> bool {
 
 /// Open `path` read-only without blocking on writer-less FIFOs (`O_NONBLOCK` on Unix, zero `unsafe`).
 pub(crate) fn open_file_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
-    kernels::metal::sys::fs::open_read_nonblock(path)
+    verified_inputs::open_if_verified(path, kernels::metal::sys::fs::open_read_nonblock)
 }
 
 /// `path`'s identity for the fingerprint: canonical path, byte size and modification time of
@@ -208,7 +210,7 @@ impl FileImage {
         parse: impl Fn(&[u8], usize) -> std::result::Result<(usize, T, Vec<(usize, usize)>, Vec<OpenBarrier>), String>,
     ) -> Result<(FileImage, T)> {
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-        let mut file = std::fs::File::open(path).map_err(io)?;
+        let mut file = verified_inputs::open_model_input(path).map_err(io)?;
         if !map_weight_files() && !lazy {
             return Self::open_unmapped(path, &mut file, max, false, &parse);
         }

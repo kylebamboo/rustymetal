@@ -84,6 +84,10 @@ impl Slot {
         })
     }
 
+    pub(super) fn score_input(&self) -> (&[u32], usize, &[u32]) {
+        (&self.tokens[..self.tokens.len() - 1], self.prompt_len - 1, &self.tokens[self.prompt_len..])
+    }
+
     pub(super) fn len(&self) -> usize {
         self.logps.len()
     }

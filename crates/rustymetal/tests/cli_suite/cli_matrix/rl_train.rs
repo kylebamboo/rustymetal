@@ -1,4 +1,5 @@
 mod flags;
+pub(super) mod prime;
 #[cfg(unix)]
 mod reward_limits;
 

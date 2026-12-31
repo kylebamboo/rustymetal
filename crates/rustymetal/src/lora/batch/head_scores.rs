@@ -88,6 +88,21 @@ pub fn target_log_probs(
     Ok((scores.remove(0), lse))
 }
 
+/// Evaluate one Exact packed head chunk without a replay tape.
+pub(crate) fn detached_logps(model: &LlamaModel, hidden: &Array, ids: &[u32]) -> Result<Vec<f32>> {
+    let vocab = model.head_post().vocab_slice.unwrap_or(model.config.vocab_size);
+    if ids.is_empty() || ids.len() > super::LOSS_CHUNK_ROWS
+        || hidden.shape() != [ids.len(), model.config.hidden_size]
+        || ids.iter().any(|&id| id as usize >= vocab)
+    {
+        return Err(Error::InvalidArgument("invalid packed Exact score rows".into()));
+    }
+    let logits = exact_head_row(model, hidden)?;
+    let targets = Array::from_indices(ids, &[ids.len()], model.device)?;
+    let (_, shifted, log_mass) = shifted_partition(&logits)?;
+    shifted.try_binary(&log_mass, BinaryOp::Sub)?.try_take_along_last(&targets)?.to_vec()
+}
+
 pub(super) fn replay_head_tail(
     tail: ScoreTail,
     route: Head,

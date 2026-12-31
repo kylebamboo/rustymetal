@@ -14,6 +14,7 @@ mod optim_io;
 mod periodic;
 mod preference_objective;
 mod rl_objective;
+pub use rl_objective::PrmIdentity;
 mod riemannion_schema;
 mod schema;
 pub use riemannion_schema::RiemannionState;

@@ -34,6 +34,8 @@ pub struct RlTrainer {
     pub(super) config: RlConfig,
     pub(super) next_example_idx: usize,
     pub(super) loraplus_ratio: f32,
+    pub(super) prm: Option<super::prime::FrozenPrm>,
+    pub(super) prm_identity: Option<crate::lora::checkpoint::PrmIdentity>,
 }
 
 impl RlTrainer {
@@ -61,7 +63,21 @@ impl RlTrainer {
             config,
             next_example_idx: 0,
             loraplus_ratio,
+            prm: None,
+            prm_identity: None,
         })
+    }
+
+    /// Attach a verified frozen PRM before the first cohort or after loading a PRIME checkpoint.
+    pub fn set_prm(&mut self, prm: super::prime::FrozenPrm) -> Result<()> {
+        if self.prm_identity.as_ref().is_some_and(|identity| identity != prm.identity())
+            || (self.completed_steps() > 0 && self.prm_identity.is_none())
+        {
+            return Err(super::prime::PrimeError::ResumeIdentity.into());
+        }
+        self.prm_identity = Some(prm.identity().clone());
+        self.prm = Some(prm);
+        Ok(())
     }
 
     pub fn config(&self) -> &RlConfig {
@@ -87,6 +103,12 @@ impl RlTrainer {
         schedule: &LrSchedule,
     ) -> Result<RlStepStats> {
         let context = rollout::check_model(model, &self.config)?;
+        if self.prm.is_some() && (model.wsp_mutated() || model.wsp_patch_digest().is_some()) {
+            return Err(unsupported());
+        }
+        if self.prm.is_none() && self.prm_identity.is_some() {
+            return Err(super::prime::PrimeError::ResumeAdapter.into());
+        }
         if prompts.is_empty() {
             return Err(invalid("empty prompt dataset"));
         }
@@ -173,7 +195,7 @@ impl RlTrainer {
         &self,
         model: &mut LlamaModel,
         emitted: EmittedGroup,
-        advantage: Vec<f32>,
+        mut advantage: Vec<f32>,
         schedule: &LrSchedule,
     ) -> Result<PreparedCohort> {
         let t = self.config.rollout_temp;
@@ -187,6 +209,9 @@ impl RlTrainer {
         let n = behavior.len();
         if n == 0 || n >= 1 << 24 || lengths.contains(&0) || advantage.len() != n {
             return Err(unsupported());
+        }
+        if let Some(prm) = &self.prm {
+            prm.add_rewards(model, slots, &mut advantage)?;
         }
         let mut policy = rollout::score(model, slots, t)?;
         let (kl, p99) = drift(self.config.schedule, &behavior, &policy)?;

@@ -1,6 +1,7 @@
 use super::error;
 use rustymetal::dpo::rl::{
-    DEFAULT_REWARD_TIMEOUT_MS, RewardCommand, RlConfig, validate_reward_timeout_ms,
+    DEFAULT_REWARD_TIMEOUT_MS, RewardCommand, RlConfig, prime::PrimeError,
+    validate_reward_timeout_ms,
 };
 use rustymetal::lora::LoraConfig;
 use rustymetal::lora::checkpoint::{
@@ -60,6 +61,15 @@ impl Args {
                 }
                 String::new()
             };
+            match flag {
+                "--prm-adapter" if value.is_empty() => {
+                    return Err(PrimeError::AdapterDirectory.into());
+                }
+                "--prm-beta" => {
+                    super::prime::parse_beta(&value)?;
+                }
+                _ => {}
+            }
             if value.is_empty() && matches!(flag, "--out" | "--yield-on-file") {
                 return Err(error(format_args!("{flag} requires a nonempty path")));
             }
@@ -371,6 +381,8 @@ fn takes_value(flag: &str) -> Option<bool> {
         | "--overlong-buffer"
         | "--overlong-penalty"
         | "--component-weight"
+        | "--prm-adapter"
+        | "--prm-beta"
         | "--reward-cmd"
         | "--reward-arg"
         | "--reward-timeout-ms"
@@ -410,6 +422,12 @@ fn takes_value(flag: &str) -> Option<bool> {
 }
 
 fn missing(flag: &str) -> Error {
+    if flag == "--prm-adapter" {
+        return PrimeError::AdapterDirectory.into();
+    }
+    if flag == "--prm-beta" {
+        return PrimeError::InvalidBeta.into();
+    }
     if flag == "--telemetry-jsonl" {
         return error("--telemetry-jsonl requires a nonempty path");
     }

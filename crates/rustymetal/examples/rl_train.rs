@@ -24,6 +24,8 @@ Objective:
   --overlong-penalty N        Ramp magnitude (default 1 with positive buffer)
   --cispo-eps-high            Refused with GS-CISPO
   --component-weight KEY=W    GDPO component weight, repeatable
+  --prm-adapter DIR           Frozen PEFT PRM with native trainer_state.json provenance
+  --prm-beta B                Positive normal F32 token reward scale (default 0.1, inherited on resume)
 
 Data and local judge:
   --data FILE                 Prompt JSONL with optional prompt_id

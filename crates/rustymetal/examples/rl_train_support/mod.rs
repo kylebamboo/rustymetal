@@ -2,12 +2,15 @@ mod args;
 mod observer;
 mod paths;
 mod preflight;
+mod prime;
 mod run;
 
 use args::Args;
 use rustymetal::dpo::RolloutSchedule;
-use rustymetal::dpo::rl::{JsonlDaemonRewardProvider, peek_rl_checkpoint, rollout_schedule};
-use rustymetal::lora::checkpoint::{ERR_RL_OBJECTIVE_MISMATCH, RlObjective};
+use rustymetal::dpo::rl::{
+    JsonlDaemonRewardProvider, peek_rl_checkpoint, prime::PrmInput, rollout_schedule,
+};
+use rustymetal::lora::checkpoint::{ERR_RL_OBJECTIVE_MISMATCH, ResumeExpectations, RlObjective};
 use rustymetal::lora::telemetry::TelemetryCliConfig;
 use rustymetal::lora::yield_ctl::YieldConfig;
 use rustymetal::{Device, Error, Result};
@@ -28,6 +31,7 @@ pub(super) fn run(raw: Vec<String>) -> Result<i32> {
     args.check_adapter_flags()?;
     let preflight_only = args.flag("--preflight-only");
     let periodic = args.periodic()?;
+    prime::validate_output_root(args.path("--prm-adapter"), args.path("--out"))?;
     let output = args
         .path("--out")
         .map(|out| paths::ManagedOutputs::inspect(out, periodic.is_enabled()))
@@ -38,13 +42,14 @@ pub(super) fn run(raw: Vec<String>) -> Result<i32> {
         out.validate_resume(dir)?;
     }
     let state = resume
-        .map(|path| peek_rl_checkpoint(path, preflight_only))
+        .map(|path| peek_rl_checkpoint(path, true))
         .transpose()?;
     if args.flag("--raw") && state.as_ref().is_some_and(|state| !state.raw_mode) {
         return Err(error(ERR_RL_OBJECTIVE_MISMATCH));
     }
     let saved = state.as_ref().and_then(|state| state.rl_objective.as_ref());
     let mut config = args.objective(saved.map(RlObjective::config))?;
+    let prime = prime::settings(&args, saved)?;
     let device = if args.flag("--cpu") {
         Device::Cpu
     } else {
@@ -110,6 +115,15 @@ pub(super) fn run(raw: Vec<String>) -> Result<i32> {
     reserved.extend(args.path("--resume"));
     reserved.extend(args.path("--init-adapter"));
     reserved.extend(yield_cfg.yield_on_file.as_deref());
+    if let Some((dir, _, _)) = &prime {
+        PrmInput::refuse_split_model(model_path)?;
+        prime::validate_outputs(
+            dir,
+            out,
+            periodic.is_enabled(),
+            telemetry.telemetry_jsonl.as_deref(),
+        )?;
+    }
     telemetry.validate_paths(CMD, &reserved)?;
     if let Some(output) = output {
         output.validate_path("--data", input_data)?;
@@ -122,20 +136,51 @@ pub(super) fn run(raw: Vec<String>) -> Result<i32> {
         output.validate_model(model_path)?;
     }
 
+    let prm = prime
+        .map(|(dir, beta, identity)| PrmInput::open(dir, model_path, beta, identity))
+        .transpose()?;
+    if let Some((prm, saved)) = prm.as_ref().zip(state.as_ref()) {
+        let (base, tokenizer) = prm.model_digests();
+        ResumeExpectations::new(
+            base.clone(),
+            tokenizer.clone(),
+            saved.dataset_sha256.clone(),
+            saved.dataset_len,
+        )
+        .check_model_digests(saved)?;
+    }
+    if !preflight_only && let Some(dir) = resume {
+        let verified = peek_rl_checkpoint(dir, false)?;
+        if state
+            .as_ref()
+            .is_none_or(|state| state.checkpoint_id != verified.checkpoint_id)
+        {
+            return Err(error(ERR_RL_OBJECTIVE_MISMATCH));
+        }
+    }
     let mut lora = args.lora()?;
-    let data = preflight::admit(
-        &args,
-        model_path,
-        &mut config,
-        &mut lora,
-        state.as_ref(),
-        device,
-    )?;
+    let mut admit = || {
+        preflight::admit(
+            &args,
+            model_path,
+            &mut config,
+            &mut lora,
+            state.as_ref(),
+            device,
+            prm.as_ref(),
+        )
+    };
+    let data = if let Some(prm) = &prm {
+        prm.with_model_inputs(admit)?
+    } else {
+        admit()?
+    };
     if preflight_only {
         return Ok(0);
     }
     let out = out.ok_or_else(|| error("--out is required"))?;
-    let objective = RlObjective::new(config, argv_sha)?;
+    let objective = RlObjective::new(config, argv_sha)?
+        .with_prm(prm.as_ref().map(|input| input.identity().clone()));
     let judge = JsonlDaemonRewardProvider::new(reward_command, timeout)?;
     run::train(run::Invocation {
         args: &args,
@@ -146,6 +191,7 @@ pub(super) fn run(raw: Vec<String>) -> Result<i32> {
         lora,
         state,
         objective,
+        prm,
         judge,
         schedule,
         cap,

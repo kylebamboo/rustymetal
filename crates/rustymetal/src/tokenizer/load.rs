@@ -71,7 +71,7 @@ fn is_hf_gemma4_decoder(dec: &Json) -> bool {
 impl Tokenizer {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Tokenizer> {
         let path = path.as_ref();
-        let bytes = std::fs::read(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+        let bytes = crate::filemap::read_model_input(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
         let mut tok = Tokenizer::from_json(&json::parse_bytes(&bytes)?)?;
         if let Some(dir) = path.parent() {
             load_hf_dir_chat_meta(dir, &mut tok);
@@ -360,7 +360,7 @@ fn extract_hf_tok_str(val: Option<&Json>) -> Option<String> {
 fn load_hf_dir_chat_meta(dir: &Path, tok: &mut Tokenizer) {
     let mut meta = ChatTemplateMeta::default();
     let tc_path = dir.join("tokenizer_config.json");
-    if let Ok(bytes) = std::fs::read(&tc_path)
+    if let Ok(bytes) = crate::filemap::read_model_input(&tc_path)
         && let Ok(tc) = json::parse_bytes(&bytes)
     {
         if let Some(ct) = tc.get("chat_template") {
@@ -373,14 +373,15 @@ fn load_hf_dir_chat_meta(dir: &Path, tok: &mut Tokenizer) {
         meta.pad_token = extract_hf_tok_str(tc.get("pad_token"));
     }
     let ct_json_path = dir.join("chat_template.json");
-    if let Ok(bytes) = std::fs::read(&ct_json_path)
+    if let Ok(bytes) = crate::filemap::read_model_input(&ct_json_path)
         && let Ok(ctj) = json::parse_bytes(&bytes)
         && let Some(ct) = ctj.get("chat_template")
     {
         apply_json_chat_template(ct, &mut meta);
     }
     let jinja_path = dir.join("chat_template.jinja");
-    if let Ok(s) = std::fs::read_to_string(&jinja_path)
+    if let Ok(s) = crate::filemap::read_model_input(&jinja_path)
+        && let Ok(s) = String::from_utf8(s)
         && !s.is_empty()
     {
         meta.chat_template = Some(s);

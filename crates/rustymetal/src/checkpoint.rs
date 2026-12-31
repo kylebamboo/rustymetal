@@ -9,6 +9,9 @@ use crate::lora::LoraAdapter;
 use crate::moe::Experts;
 use crate::nn::{LlamaModel, Mixer, RmsNorm};
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, Result};
+mod score_only;
+pub(crate) use score_only::{hidden_exact_for_scoring, hidden_exact_triplet};
+
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -368,6 +371,7 @@ pub(crate) enum GenericKv<'a> {
     Stock,
     Capture(&'a mut Vec<(Array, Array)>),
     Append(&'a (Array, Array)),
+    Sequence(&'a crate::lora::SequenceBank<'a>),
 }
 
 /// One generic attention decoder layer (no KV cache: the uncached / checkpointed training path),
@@ -386,6 +390,10 @@ pub(crate) fn generic_layer_with_kv(
     allow_fast: bool,
     kv: GenericKv<'_>,
 ) -> Result<Array> {
+    let sequence = match &kv {
+        GenericKv::Sequence(route) => Some(*route),
+        _ => None,
+    };
     let c = &model.config;
     let dev = model.device;
     let phys_i = i % model.layers.len();
@@ -426,11 +434,12 @@ pub(crate) fn generic_layer_with_kv(
             return crate::steer::hook(&model.steer, i, x, env.offset, env.end);
         }
     };
-    let qkv = crate::lora::adapt_all(
-        a.qkv.forward_with(&h, model.effective_matmul())?,
-        &h,
-        &[lora(M::Q), lora(M::K), lora(M::V)],
-    )?;
+    let qkv = a.qkv.forward_with(&h, model.effective_matmul())?;
+    let qkv = if let Some(route) = sequence {
+        score_only::adapt_projections(route, phys_i, &h, [M::Q, M::K, M::V], qkv)?
+    } else {
+        crate::lora::adapt_all(qkv, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?
+    };
     let [yq, yk, yv] = qkv.as_slice() else {
         return Err(Error::Internal("qkv yields three outputs".into()));
     };
@@ -470,7 +479,7 @@ pub(crate) fn generic_layer_with_kv(
         (q, k, v)
     };
     let (k, v) = match kv {
-        GenericKv::Stock => (k, v),
+        GenericKv::Stock | GenericKv::Sequence(_) => (k, v),
         GenericKv::Capture(layers) => {
             // Exact RoPE allocates its own contiguous K. V may still be a projection view.
             layers.push((k.clone(), v.try_copy()?));
@@ -490,7 +499,11 @@ pub(crate) fn generic_layer_with_kv(
         )?,
         None => o,
     };
-    let (x_next, hn) = if norm_fast_ok(x, &layer.post_attn_norm) {
+    let (x_next, hn) = if let Some(route) = sequence {
+        let base = a.o.forward_with(&o, crate::MatmulImpl::Exact)?;
+        let yo = route.adapt(phys_i, M::O, &o, base)?;
+        fast_or_unfused(x, &yo, &layer.post_attn_norm)?
+    } else if norm_fast_ok(x, &layer.post_attn_norm) {
         let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), model.effective_matmul())?;
         fast_or_unfused(x, &yo, &layer.post_attn_norm)?
     } else if allow_fast {
@@ -503,7 +516,10 @@ pub(crate) fn generic_layer_with_kv(
         let h = layer.post_attn_norm.forward(&s)?;
         (s, h)
     };
-    let x = if allow_fast {
+    let x = if let Some(route) = sequence {
+        let yd = score_only::feed_forward(route, phys_i, layer, &hn)?;
+        x_next.try_binary(&yd, BinaryOp::Add)?
+    } else if allow_fast {
         crate::lora::feed_forward_add(model, phys_i, layer, &hn, &x_next)?
     } else {
         let yd = crate::lora::feed_forward(model, phys_i, layer, &hn)?;
@@ -516,7 +532,11 @@ pub(crate) fn generic_layer_with_kv(
 /// residual dispatches (outside reverse-mode tracing), routes looped Nanbeige passes with
 /// `dropout_pass_guard(pass)` and pass-clamped checkpointing when enabled, and applies Nanbeige's
 /// inter-pass norm on attention mixers only.
-pub(crate) fn hidden_uncached(model: &LlamaModel, mut x: Array, env: &GenericEnv, n: usize) -> Result<Array> {
+pub(crate) fn hidden_uncached(model: &LlamaModel, x: Array, env: &GenericEnv, n: usize) -> Result<Array> {
+    hidden_uncached_with_fast(model, x, env, n, !crate::grad::is_tracing())
+}
+
+fn hidden_uncached_with_fast(model: &LlamaModel, mut x: Array, env: &GenericEnv, n: usize, allow_fast: bool) -> Result<Array> {
     if let Some(nb) = model.nanbeige {
         let phys = nb.phys_layers;
         if phys != model.layers.len() || n != nb.logical_layers() {
@@ -525,7 +545,6 @@ pub(crate) fn hidden_uncached(model: &LlamaModel, mut x: Array, env: &GenericEnv
         if enabled(model) {
             return hidden_nanbeige_checkpointed(model, x, env, phys, nb.loops);
         }
-        let allow_fast = !crate::grad::is_tracing();
         for pass in 0..nb.loops {
             let pass32 = u32::try_from(pass).map_err(|_| Error::Unsupported("loop pass exceeds u32".into()))?;
             let _pass_guard = crate::lora::dropout_pass_guard(pass32);
@@ -539,7 +558,6 @@ pub(crate) fn hidden_uncached(model: &LlamaModel, mut x: Array, env: &GenericEnv
         }
         return x.try_reshape(&[env.b * env.t, model.config.hidden_size]);
     }
-    let allow_fast = !crate::grad::is_tracing();
     for i in 0..n {
         x = generic_layer(model, env, &x, i, allow_fast)?;
     }

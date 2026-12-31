@@ -1,5 +1,8 @@
 //! Strict optional GS-CISPO record and its v1 identity contribution.
 
+mod prime;
+pub use prime::PrmIdentity;
+
 use super::{RolloutSchedule, TrainerState};
 use crate::dpo::rl::{RlConfig, RlLossKind};
 use crate::json::Json;
@@ -15,6 +18,7 @@ pub(super) const RL_OBJECTIVE: &str = "rl_objective";
 pub struct RlObjective {
     config: RlConfig,
     argv_sha256: String,
+    prm: Option<PrmIdentity>,
 }
 
 // Construction permits only finite canonical floats, so equality is reflexive and bit-exact.
@@ -25,6 +29,7 @@ impl RlObjective {
         let record = Self {
             config,
             argv_sha256,
+            prm: None,
         };
         record.validate()?;
         Ok(record)
@@ -36,6 +41,15 @@ impl RlObjective {
 
     pub fn argv_sha256(&self) -> &str {
         &self.argv_sha256
+    }
+
+    pub fn prm(&self) -> Option<&PrmIdentity> {
+        self.prm.as_ref()
+    }
+
+    pub fn with_prm(mut self, prm: Option<PrmIdentity>) -> Self {
+        self.prm = prm;
+        self
     }
 
     fn validate(&self) -> Result<()> {
@@ -117,6 +131,9 @@ impl RlObjective {
         if let Some(id) = &c.fast_schedule_id {
             fields.push(("fast_schedule_id".into(), s(id)));
         }
+        if let Some(prm) = &self.prm {
+            fields.push(("prm".into(), prm.to_json()));
+        }
         Json::Object(fields)
     }
 
@@ -179,12 +196,13 @@ impl RlObjective {
                 .collect::<Result<_>>()?,
         };
         let record = Self::new(config, s("reward_argv_sha256")?.into()).map_err(|_| invalid())?;
-        if object.len() != 18 + usize::from(schedule == RolloutSchedule::Fast)
+        let prm = value.get("prm").map(PrmIdentity::from_json).transpose()?;
+        if object.len() != 18 + usize::from(schedule == RolloutSchedule::Fast) + usize::from(prm.is_some())
             || s("reward_mode")? != record.reward_mode()
         {
             return Err(invalid());
         }
-        Ok(record)
+        Ok(record.with_prm(prm))
     }
 
     pub(super) fn bind(&self, h: &mut Sha256) {
@@ -220,6 +238,9 @@ impl RlObjective {
             h.update_u32_le(weight.to_bits());
         }
         h.update_len_prefixed(self.argv_sha256.as_bytes());
+        if let Some(prm) = &self.prm {
+            prm.bind(h);
+        }
     }
 
     pub(crate) fn check_cursor(&self, steps: u32, total: usize, cursor: usize) -> Result<()> {

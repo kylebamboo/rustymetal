@@ -16,6 +16,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 mod key;
+pub(crate) use key::{single_gguf_model_digests, strict_model_and_tokenizer_sha256};
 
 use key::{validate_pi_ref, words_to_hex};
 pub use key::{

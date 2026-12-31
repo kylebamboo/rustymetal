@@ -2,6 +2,7 @@ use super::args::Args;
 use super::observer::Observers;
 use super::preflight::{Data, load_model};
 use super::{CMD, error};
+use rustymetal::dpo::rl::prime::PrmInput;
 use rustymetal::dpo::rl::{JsonlDaemonRewardProvider, RlTrainer, rl_model_and_tokenizer_sha256};
 use rustymetal::lora::checkpoint::{
     LatestCheckpoint, PeriodicCheckpointConfig, ResumeExpectations, RlObjective, SaveReason,
@@ -24,6 +25,7 @@ pub(super) struct Invocation<'a> {
     pub lora: LoraConfig,
     pub state: Option<TrainerState>,
     pub objective: RlObjective,
+    pub prm: Option<PrmInput>,
     pub judge: JsonlDaemonRewardProvider,
     pub schedule: LrSchedule,
     pub cap: Option<usize>,
@@ -40,9 +42,13 @@ pub(super) fn train(mut run: Invocation<'_>) -> Result<i32> {
         || run.cap.is_some()
         || run.periodic.is_enabled()
         || run.yield_cfg.is_enabled();
-    let digests = resumable
-        .then(|| rl_model_and_tokenizer_sha256(run.model_path))
-        .transpose()?;
+    let digests = if let Some(prm) = &run.prm {
+        resumable.then(|| prm.model_digests().clone())
+    } else {
+        resumable
+            .then(|| rl_model_and_tokenizer_sha256(run.model_path))
+            .transpose()?
+    };
     let expectations = if resume.is_some() {
         let saved = run
             .state
@@ -66,13 +72,23 @@ pub(super) fn train(mut run: Invocation<'_>) -> Result<i32> {
     } else {
         None
     };
-    let mut model = load_model(run.model_path, run.device)?;
+    let load = || load_model(run.model_path, run.device);
+    let mut model = if let Some(prm) = &run.prm {
+        prm.with_model_inputs(load)?
+    } else {
+        load()?
+    };
+    let prm = run
+        .prm
+        .take()
+        .map(|input| input.load(&model, run.args.flag("--skip-preflight")))
+        .transpose()?;
     let mut trainer = if let Some((dir, expect)) = resume.zip(expectations) {
         RlTrainer::from_checkpoint(dir, &mut model, &expect, &run.objective)?.trainer
     } else {
         let adapter = match run.args.path("--init-adapter") {
             Some(dir) => LoraAdapter::load(dir, &model)?,
-            None => LoraAdapter::new(&model, run.lora)?,
+            None => LoraAdapter::new(&model, run.lora.clone())?,
         };
         adapter.install_into(&mut model)?;
         RlTrainer::new(
@@ -83,6 +99,10 @@ pub(super) fn train(mut run: Invocation<'_>) -> Result<i32> {
         )?
     };
 
+    if let Some(prm) = prm {
+        trainer.set_prm(prm)?;
+    }
+    check_prime_outputs(&run)?;
     let mut meta = digests.map(
         |(base_model_sha256, tokenizer_sha256)| TrainerCheckpointMeta {
             base_model_sha256,
@@ -112,7 +132,7 @@ pub(super) fn train(mut run: Invocation<'_>) -> Result<i32> {
         .map(|path| TelemetryJsonlWriter::open_append_file(CMD, path))
         .transpose()?;
     kernels::metal::sys::install_interrupt_handler();
-    let yield_ctl = YieldController::new(run.yield_cfg, run.schedule.total_steps);
+    let yield_ctl = YieldController::new(run.yield_cfg.clone(), run.schedule.total_steps);
     let start = trainer.completed_steps() as usize;
     let end = run.cap.map_or(run.schedule.total_steps, |cap| {
         run.schedule.total_steps.min(start.saturating_add(cap))
@@ -138,6 +158,7 @@ pub(super) fn train(mut run: Invocation<'_>) -> Result<i32> {
             meta.next_example_idx = stats.next_example_idx;
             if completed < end && yield_ctl.poll_step_boundary(completed) {
                 run.judge.shutdown()?;
+                check_prime_outputs(&run)?;
                 save_final(
                     run.out,
                     &trainer,
@@ -156,6 +177,7 @@ pub(super) fn train(mut run: Invocation<'_>) -> Result<i32> {
                 return Ok(EXIT_TEMPFAIL);
             }
             if run.periodic.should_save(completed, end) {
+                check_prime_outputs(&run)?;
                 save_periodic_checkpoint(
                     run.out,
                     completed as u64,
@@ -176,6 +198,7 @@ pub(super) fn train(mut run: Invocation<'_>) -> Result<i32> {
         }
     }
     run.judge.shutdown()?;
+    check_prime_outputs(&run)?;
     if let Some(meta) = &meta {
         save_final(
             run.out,
@@ -194,6 +217,18 @@ pub(super) fn train(mut run: Invocation<'_>) -> Result<i32> {
         rustymetal::lora::checkpoint::save_peft_atomic_and_unlink_stale(run.out, adapter, false)?;
     }
     Ok(0)
+}
+
+fn check_prime_outputs(run: &Invocation<'_>) -> Result<()> {
+    if let Some(dir) = run.args.path("--prm-adapter") {
+        super::prime::validate_outputs(
+            dir,
+            Some(run.out),
+            run.periodic.is_enabled(),
+            run.telemetry.telemetry_jsonl.as_deref(),
+        )?;
+    }
+    Ok(())
 }
 
 fn save_final(

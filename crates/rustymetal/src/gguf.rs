@@ -478,7 +478,7 @@ pub fn parse_header_from_file(path: &Path) -> Result<Header> {
 pub(crate) use split::{
     MAX_GGUF_HEADER_BYTES, MAX_PRECHECK_SPLIT_SHARDS, SplitSiblingsOutcome,
     parse_header_from_file_bounded, split_sibling_paths, split_sibling_paths_bounded,
-    validate_primary_header,
+    is_split_model, validate_primary_header,
 };
 
 pub(crate) fn header_usize(h: &Header, key: &str) -> Result<Option<usize>> {

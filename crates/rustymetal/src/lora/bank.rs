@@ -1,5 +1,8 @@
 //! Packed dense LoRA projections and sparse per-slot decode routing.
 
+mod sequence;
+pub(crate) use sequence::{ROLES, SequenceBank};
+
 use super::{LoraAdapter, LoraLayer, Module};
 use crate::array::Prim;
 use crate::{Array, Device, Dtype, Error, Result};

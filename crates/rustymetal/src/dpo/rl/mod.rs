@@ -6,6 +6,7 @@ mod config;
 mod data;
 mod objective;
 mod protocol;
+pub mod prime;
 mod reward;
 mod rollout;
 mod trainer;
