@@ -7,13 +7,13 @@ Companion to [FP_CONTRACT.md](FP_CONTRACT.md) and [fp-contract/quant.md](fp-cont
   - Codebooks: `exllamav3/exllamav3_ext/quant/codebook.cuh:69-102`
   - Ring unpack & lane bijection: `exllamav3/exllamav3_ext/quant/pack.cu:28-56,121-135`, `exl3_dq.cuh:15-29,267-319`
   - Dense `128 × 128` scalar Hadamard reconstruction: `exllamav3/exllamav3_ext/quant/reconstruct.cu:622-752` (`reconstruct_had_tile` **scalar fallback branch**), `hadamard_inner.cuh:164-174`
-- **Oracle scope:** This contract pins the **scalar fallback** branch of `reconstruct_had_tile`, NOT SM80+ tensor-core/WMMA fused paths or Python `get_weight_tensor` (which use different rounding schedules and carry a `< 2e-3` relative error tolerance upstream). Native GPU EXL3 kernels (`convert-s6`) and STQ (`convert-s3b`) are governed by separate slices/contracts. Under the 2026-12-31 Design Lock Amendment, Gate #1 parity on Apple Silicon (no local CUDA GPU) is certified by the checked-in reproducible dual-oracle harnesses (ARMv8.2-A `FEAT_FP16` C + Python 3 exact `fractions.Fraction`) against these pinned equations, with live NVIDIA CUDA cross-verification explicitly deferred to the `v0.6.0` CUDA CI track.
+- **Oracle scope:** This contract pins the **scalar fallback** branch of `reconstruct_had_tile`, NOT SM80+ tensor-core/WMMA fused paths or Python `get_weight_tensor` (which use different rounding schedules and carry a `< 2e-3` relative error tolerance upstream). Native GPU EXL3 kernels (`convert-s6`) are governed by a separate slice/contract, and Sushi STQ (`convert-s3b`) is pinned in [FP_CONTRACT_STQ.md](FP_CONTRACT_STQ.md). Under the 2026-12-31 Design Lock Amendment, Gate #1 parity on Apple Silicon (no local CUDA GPU) is certified by the checked-in reproducible dual-oracle harnesses (ARMv8.2-A `FEAT_FP16` C + Python 3 exact `fractions.Fraction`) against these pinned equations, with live NVIDIA CUDA cross-verification explicitly deferred to the `v0.6.0` CUDA CI track.
 
 ---
 
 ## 1. Exact Software Binary16 Arithmetic (`reference::ops::half`)
 
-All binary16 operations in `reference::transcode::{exl3, exl2}` execute through exact signed `i128` dyadic accumulation in `crates/reference/src/ops/half.rs`, rounded **once** to IEEE-754 binary16 round-to-nearest-even (RNE) with gradual underflow (subnormals preserved) and overflow to signed infinity.
+All binary16 operations in `reference::transcode::{exl3, exl2, stq}` execute through exact signed `i128` dyadic accumulation in `crates/reference/src/ops/half.rs`, rounded **once** to IEEE-754 binary16 round-to-nearest-even (RNE) with gradual underflow (subnormals preserved) and overflow to signed infinity.
 
 - **Finite decoding (`n(h) = h * 2^24`):**
   - Sign `s = (h >> 15) != 0`, exponent field `e = (h >> 10) & 0x1f`, fraction `f = h & 0x3ff`.

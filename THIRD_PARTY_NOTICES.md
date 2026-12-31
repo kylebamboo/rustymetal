@@ -93,8 +93,9 @@ authorization of the copyright holder.
   `src/trellis_spec.zig`, `src/trellis/sources/expert_trellis.zig`, `src/trellis/linear.zig`,
   `src/trellis/layout.zig`, `src/bento/codecs/stq_tensor.zig`).
 - Where: `crates/reference/src/transcode/stq.rs`, `crates/reference/src/transcode/stq/tables.rs`,
-  `crates/reference/src/transcode/stq/unpack.rs`, `crates/reference/src/transcode/stq/unpack/names.rs`,
-  `crates/reference/src/transcode/stq/tests.rs`, and `crates/reference/tests/fixtures/transcode/stq/**`.
+  `crates/reference/src/transcode/stq/tables/data.rs`, `crates/reference/src/transcode/stq/unpack.rs`,
+  `crates/reference/src/transcode/stq/unpack/names.rs`, `crates/reference/src/transcode/stq/tests.rs`,
+  `crates/reference/src/transcode/stq/tests/**`, and `crates/reference/tests/fixtures/transcode/stq/**`.
 
 ```
 MIT License

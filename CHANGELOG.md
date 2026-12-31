@@ -7,6 +7,31 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Pure-Rust `C0` Sushi STQ reference decoder and stock Bento `0-ULP` fixtures (`convert-s3b`;
+  `crates/reference/src/transcode.rs`,
+  `crates/reference/src/transcode/stq{,.rs,/{tables{,.rs,/data.rs},unpack{,.rs,/names.rs},tests{,.rs,/{digest,layout}/tests.rs}}}`,
+  `crates/reference/tests/fixtures/transcode/stq/`):
+  - Adds `reference::transcode::stq` (`StqDecoder`, `#![deny(unsafe_code)]`, zero external crates,
+    zero runtime file I/O, zero GPU): strict five-table codebook admission (`spec1-w15`,
+    `spec1-w16`, `pair1-w16-v1`, `pair1-w18-v3` with mandatory Pack-scope dual config/shard table
+    and digest verification, and Standalone-only `pair1-v2` with `W16`/`W18`/`16+18` window rules
+    and canonical SHA-256-8 digests), direct zero-copy `Pack` (`.trellis`) and `PairMajor`
+    (`.trellis_pm`, including off-16KiB-page `Backed` views) addressing, `0 B`-LUT circular
+    bit-ring unpack + exact `i128` dyadic binary16 `D(T)` decode (`reference::ops::half`), ordered
+    F32 `H128` (`ops::ieee::{add, mul}`, input axis then output axis) with folded
+    `suh[i] * svh[o]` scaling applied last, bounded `<= 72 KiB` per-tile scratch (`67,072 B`) and
+    atomic `<= 64 MiB` `try_decode_out_strip` streaming, strict `__pad__.*` / routed MoE stem-identity
+    / Mistral-5 `pair1_meta` / standalone `orig_shape` metadata helpers, and 5 pinned
+    `TranscodeError` STQ variants (`UnsupportedStqCodebook`, `StqCodebookTableMismatch`,
+    `InvalidStqTensorLayout`, `UnsupportedSeparateStqGlobalScale`,
+    `NonFiniteDecodedWeightOrScale`).
+  - Verified at `0-ULP` raw F32 bit equality (including `-0.0`) against frozen stock
+    `beamivalice/sushi@0a692570` (`bento dequant --dtype f32`, MIT; attributed in
+    [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) golden captures and `195` exhaustive `2^W`
+    codebook state sweeps (`exact_killer` and `layout_killer`).
+    [STQ contract](docs/FP_CONTRACT_STQ.md) ·
+    [Quantisation transcode contract](docs/fp-contract/quant.md#quantisation-transcode-codecs-and-fidelity-proofs-referencetranscode) ·
+    [FP contract](docs/FP_CONTRACT.md)
 - Exact cDPO (`--loss cdpo`) and the online VfDPO bridge (`--loss vfdpo`) with SAC & Riemannion
   integration and case-variant ref-cache destination guards
   (`crates/rustymetal/src/dpo/{ref_eligibility,vfdpo/{mod,rollout,bellman},trainer/{accumulation,vfdpo_step,mod},objective,loss,ref_cache/mod}.rs`,
