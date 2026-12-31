@@ -371,6 +371,32 @@ fn curl_symlink_and_nofollow_refusals() {
 
 #[test]
 fn curl_part_sha256_mismatch_unlinks_and_match_renames_atomically() {
+    const CHILD: &str = "RMX_CLI_HOSTMEM_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        check_curl_part_sha256_mismatch_unlinks_and_match_renames_atomically();
+    } else {
+        // HOSTMEM_LIVE is process-wide and other bin/cli unit tests may allocate or drop HostMem.
+        let exe = std::env::current_exe()
+            .unwrap_or_else(|e| panic!("resolve current test executable: {e}"));
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "cli::s1_tests::curl_part_sha256_mismatch_unlinks_and_match_renames_atomically",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap_or_else(|e| panic!("spawn isolated child test: {e}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
+    }
+}
+
+fn check_curl_part_sha256_mismatch_unlinks_and_match_renames_atomically() {
     let td = TempDir::new("sha256");
     let filename = "streaming-test.gguf";
     let final_path = td.0.join(filename);
@@ -378,6 +404,7 @@ fn curl_part_sha256_mismatch_unlinks_and_match_renames_atomically() {
 
     // Multi-MiB payload exercises streaming Sha256::update_file (1 MiB chunks) with zero HostMem allocs.
     let live_before = kernels::metal::HOSTMEM_LIVE.load(Ordering::SeqCst);
+    assert_eq!(live_before, 0, "isolated child must start with zero live HostMem");
     let payload: Vec<u8> = (0..(2 * STREAM_CHUNK_BYTES + 4099))
         .map(|i| (i.wrapping_mul(73) & 0xff) as u8)
         .collect();
