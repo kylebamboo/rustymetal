@@ -267,6 +267,29 @@ local single-node collectives to `1..=8` GPUs and refuse multi-node RDMA/Mooncak
 memory (never Metal wired/VRAM), and `preflight::check_vram_and_staging_budget` enforces single-copy discrete VRAM and
 conditional host-staging limits.
 
+`TransportCapabilities::detect` probes `io_uring_available` live via `metal::sys::scatter::io_uring_available()`
+(`false` on macOS/Windows), and `transport::outward_align_direct_window` (re-exporting `DirectReadWindow`) preserves an
+unclamped block-multiple `direct_read_len` alongside EOF-clamped `valid_bytes` for `O_DIRECT` /
+`FILE_FLAG_NO_BUFFERING` reads at non-4 KiB file ends. Below `transport`, `crates/metal/src/host_scatter/`
+(`metal::sys::scatter`, zero external crates) provides the cross-OS random-access scatter I/O substrate
+(`ScatterReadBackend`, `AlignedDiskRead`, `DIRECT_ALIGN = 4096`, `BOUNCE_SLOT_STRIDE = 8192`, `DEFAULT_WAVE_SLOTS = 256`,
+`validate_aligned_reads`, `build_coalesced_4k_reads`, `AlignedBounceSlab`, `RegisteredSlab` / `RegisteredSlabHandle` /
+`SlabConsumerLease`, `WaveGate`, `drain_or_leak_resources`):
+
+- **Linux (`IoUringScatter` / `LinuxPreadPool`):** raw `SYS_io_uring_{setup,enter,register}` syscalls with
+  `IoUringFixed` (`IORING_OP_READ_FIXED`) → `IoUringRead` (`IORING_OP_READ`) → `LinuxPreadPool` fallback, `O_NOFOLLOW` /
+  `O_DIRECT` shard opening, and slab quarantine on unconfirmed drain.
+- **Windows (`x86_64-pc-windows-msvc`):** `WinIocpUnbuffered` → `WinIocpBuffered` (`FILE_FLAG_OVERLAPPED`,
+  `FILE_FLAG_OPEN_REPARSE_POINT` + `FILE_TYPE_DISK` no-follow checks, `GetQueuedCompletionStatusEx` batches up to `64`,
+  non-short-circuiting completion accounting, and bounded cleanup drains with `5 s` poll timeout / `3` timeouts / `4`
+  errors before poison-and-leak).
+- **macOS (`open_darwin_scatter_backend`):** `DarwinCachePolicy::{Disabled, Preferred, Required}` over
+  `DarwinNocachePool` / `DarwinBufferedPool` using `set_file_nocache` (`F_NOCACHE = 48`) and opt-in `set_file_rdahead`
+  (`F_RDAHEAD = 45`, strictly separate so sequential streamers retain read-ahead), `QOS_CLASS_USER_INITIATED` (`0x19`)
+  worker threads, and `preadv` span coalescing (up to `MAX_SPAN_IOVS = 32`). Separately, `serve` calls opt-in
+  `metal::sys::raise_nofile_soft_limit(DARWIN_OPEN_MAX)` (`10_240`, clamped to `rlim_max` without lowering a higher
+  limit) at CLI startup.
+
 ## Measurements
 
 M3 Ultra 96 GB, shared machine (load average 8 to 13, other agents running), release builds of the commit before and after,

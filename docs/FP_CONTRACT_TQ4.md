@@ -5,6 +5,7 @@ Covers Stage-1 Block-H64 TurboQuant (no Stage-2 QJL residual) for `D in {64, 128
 
 - **Reference:** `crates/reference/src/tq4.rs` (`reference::tq4`)
 - **T2 Exact MSL:** `crates/kernels/src/msl/kv_tq4.metal` and `crates/kernels/src/msl/kv_sealed_tq4.metal` (`Domain::Tq4Kv`)
+- **T2 Exact CUDA:** `crates/kernels/src/cuda/kv_tq4.cu` and `crates/kernels/src/cuda/kv_tq4_codec.cuh` ([CUDA Exact quantization](fp-contract/quant.md#cuda-exact-quantization))
 - **T1 Fast MSL:** `crates/kernels/src/msl/fast/flash_decode_tq4_t1.metal` (`Domain::FastTq4`), plus `crates/kernels/src/msl/fast/flash_decode_sealed_tq4_t1.metal`, `crates/kernels/src/msl/fast/flash_prefill_tq4_t1.metal`, `crates/kernels/src/msl/fast/flash_decode_dyadic_tq4_t1.metal`, `crates/kernels/src/msl/fast/paged_dyadic_route_t1.metal`, and `crates/kernels/src/msl/fast/flash_decode_paged_sealed_tq4_t1.metal` (`Domain::SealedTq4Fast`)
 
 ---

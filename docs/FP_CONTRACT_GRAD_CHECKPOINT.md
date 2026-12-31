@@ -283,6 +283,24 @@ the actual `ATTN_BWD_CHUNK_ROWS = 256` tile geometry from `grad_attention::key_r
   Forward widths use padded batch token width (`max_tokens - 1`, DPO chosen/rejected independently).
   Specialized architectures (Inkling 2, Qwen4 with PLE residency and 84 GiB cap) keep their
   documented accounting untouched.
+- **In-RAM FP32 Tail-EMA billing (`EmaMemoryFootprint`, `src/lora/merge/training_memory.rs`, `estimate_memory_for_schedule_with_ema`):**
+  When `--ema-decay` is active, adds `persistent_shadow_bytes = 4 * n` to `master_and_optim_bytes`
+  from trainer setup (even when unseeded) and combines baseline transient memory with disjoint EMA
+  update (`4 * n + 2 * max_param_bytes`) and save (`max(writer + max_param_bytes, unstacked_expert_bytes + writer + max_param_bytes)`,
+  where `EMA_SAVE_WRITER_SCRATCH_BYTES = 4 MiB + 256 KiB`) scratch via
+  `effective_peak_transient = max(grad_and_accum + activations_and_logits, grad_and_accum + update_scratch, save_scratch)`.
+  For fresh and `--init-adapter` `--preflight-only` runs, `detached_fresh_ema_need`
+  (`src/lora/train_probe/detached.rs`) and `HeaderArchHints` compute a bounded-header estimate
+  without mapping weights (`EmaMemoryFootprint::from_header_config`,
+  `lora/merge/training_memory.rs:209-264`). On gated MiniCPM5-MoE GGUF checkpoints
+  (`gguf/minicpm5.rs:32-63,77-81`), the header estimate counts `H * head_dim` output rows for
+  `q_proj` while the loaded adapter joins query and output gate to `2 * H * head_dim`,
+  undercounting persistent EMA bytes by `4 * r * H * head_dim` per gated `q_proj` for plain LoRA.
+  On `--resume` `--preflight-only`, `resume_state_parts` (called via
+  `run_detached_resume_preflight_with_base_weights`, `lora/train_probe/detached.rs:181-199,234-247`)
+  derives `EmaMemoryFootprint` directly from the verified `trainer_state.json` parameter manifest
+  (`EmaMemoryFootprint::from_manifest`), and `TrainProfileKeyInputs::ema_footprint` separates
+  Mode-A auto-probe cache keys for EMA runs.
 
 ## 2. Query-Row Chunked `Prim::Attention` VJP
 

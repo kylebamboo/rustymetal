@@ -7,6 +7,60 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Cross-OS zero-dependency host scatter I/O substrate (`metal::sys::scatter`), `O_DIRECT`-safe
+  window alignment (`transport::outward_align_direct_window`), live `io_uring_available()` probe,
+  Darwin `F_RDAHEAD` toggle, and `serve` macOS `RLIMIT_NOFILE` raise
+  (`crates/metal/src/host_scatter/{mod,darwin_nocache,linux_abi,linux_uring,windows_iocp,pread_pool,slab_lease}.rs`,
+  `crates/metal/src/{file_lock,file_nocache,posix_consts,sys,sys_linux,sys_windows,win32_abi}.rs`,
+  `crates/rustymetal/src/transport.rs`, `crates/rustymetal/examples/serve/{cli,main}.rs`):
+  - Adds `ScatterReadBackend` / `ScatterBackendKind`, `AlignedDiskRead`, `DirectReadWindow`,
+    `validate_aligned_reads`, `build_coalesced_4k_reads`, `AlignedBounceSlab`, `RegisteredSlab` /
+    `RegisteredSlabHandle` / `SlabConsumerLease`, `WaveGate`, and `drain_or_leak_resources` across
+    Linux (`IoUringScatter` `IORING_OP_READ_FIXED` / `IORING_OP_READ` / `LinuxPreadPool` with raw
+    syscalls, `O_NOFOLLOW`/`O_DIRECT`, and slab quarantine), Windows (`WinIocpUnbuffered` /
+    `WinIocpBuffered` with `FILE_FLAG_OVERLAPPED`, `GetQueuedCompletionStatusEx`, non-short-circuiting
+    completion accounting, and bounded cleanup drains), and macOS (`open_darwin_scatter_backend`
+    with `DarwinCachePolicy::{Disabled, Preferred, Required}`, `set_file_nocache` `F_NOCACHE=48` +
+    opt-in `set_file_rdahead` `F_RDAHEAD=45`, `QOS_CLASS_USER_INITIATED` workers, and `preadv` span
+    coalescing up to `32` IOVs).
+  - Wires `TransportCapabilities::io_uring_available` live via `sys::scatter::io_uring_available()`,
+    exposes `transport::outward_align_direct_window` for unclamped block-multiple `O_DIRECT` reads
+    at non-4 KiB EOFs, and calls `metal::sys::raise_nofile_soft_limit(DARWIN_OPEN_MAX)` (`10_240`,
+    clamped to `rlim_max` without lowering a higher limit) at `serve` startup on macOS.
+    [Mapped weights & transport](docs/MAPPED_WEIGHTS.md#weight-transport-substrate-rustymetaltransport) ·
+    [Developer setup](docs/developing.md#crates)
+- In-RAM FP32 Tail-EMA with v1 checkpoint binding and `<dir>/ema/` PEFT export (`--ema-decay D`,
+  `--ema-start-step N`) for `rustymetal lora-train` and `rustymetal dpo-train`
+  (`crates/rustymetal/src/lora/{ema,ema_cli,train,io,ia3,merge,merge/inspect,merge/training_memory}.rs`,
+  `crates/rustymetal/src/lora/checkpoint/{ema_schema,ema_io,ema_export,ema_provenance,fs,load,mod,periodic,schema}.rs`,
+  `crates/rustymetal/src/lora/train_probe/{cli,detached,mod,profile_key}.rs`,
+  `crates/rustymetal/src/dpo/{checkpoint,trainer/mod}.rs`,
+  `crates/rustymetal/src/{gguf/open_plan,preflight,wsp/patch}.rs`,
+  `crates/rustymetal/examples/{lora_train,dpo_train}.rs`,
+  `crates/rustymetal/examples/{lora_train_support,dpo_train_support}/*`):
+  - Adds detached owned `F32` shadow buffers (`EmaConfig`, `EmaState`, `ema_recurrence_exact_f32`,
+    `LoraTrainer`/`DpoTrainer::{enable_ema, with_ema, ema}`) covering all post-clamp trainable
+    masters (`LoraAdapter::params()`: LoRA A/B, DoRA `m`, IA³ `ia3_l`, `modules_to_save`) with
+    `0-ULP` live training invariance, separately rounded RNE `reference::ops` updates (zero FMA,
+    Exact DAZ/FTZ, `-0.0` preservation), pre-commit finiteness checks, and atomic failed-step
+    rollback.
+  - Persists optional 5th streaming sidecar `ema_state.safetensors` (`e.<canon_name>`, zero mmap,
+    `O_NOFOLLOW | O_NONBLOCK`) and `trainer_state.json["ema"]` (bound via non-circular
+    `ema_payload_sha256` into `checkpoint_id` while keeping EMA-off legacy checkpoints byte-identical),
+    exports EMA shadow weights strictly as standard PEFT files under `<dir>/ema/` once
+    `completed_steps >= start_step` (omitted when `updates == 0`, verifying prior provenance on
+    in-place overwrite/retirement, preserving unowned `<dir>/ema/` directories, and keeping
+    `--save-merged` live-only with bidirectional path-overlap refusal), and auto-implies
+    `--save-trainer-state`.
+  - Adds `EmaMemoryFootprint` (`+4 * n` persistent shadow bytes + disjoint update/save scratch in
+    Phase B via `estimate_memory_for_schedule_with_ema`), zero-mmap header-only EMA `--preflight-only`
+    (`detached_fresh_ema_need` / `HeaderArchHints`, including GGUF/Qwen4 and `--resume`), and
+    `ema_footprint` separation in Mode-A `TrainProfileKeyInputs`.
+    [LoRA resume contract](docs/FP_CONTRACT_LORA_RESUME.md) ·
+    [Grad checkpoint contract](docs/FP_CONTRACT_GRAD_CHECKPOINT.md#15-mask-aware-phase-b-preflight--256-row-vjp-scratch-billing) ·
+    [DPO contract](docs/FP_CONTRACT_DPO.md) ·
+    [CLI reference](docs/CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags) ·
+    [Training guide](docs/lora.md#resume-a-training-run)
 - Opt-in forward-only Exact DPO shared-prefix policy scoring diagnostic (`#[doc(hidden)]`
   `DpoTrainer::step_batch_prefixflow_probe`, `DpoPrefixFlowMode`, `DpoPrefixFlowEvent`;
   `crates/rustymetal/src/dpo/trainer/{prefixflow,sequential,mod}.rs`,

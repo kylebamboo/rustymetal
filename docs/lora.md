@@ -100,7 +100,11 @@ safetensors checkpoint after training on a dense base, [FP_CONTRACT_LORA_MERGE.m
 `--init-adapter DIR` (warm-start from PEFT weights with fresh AdamW, ignoring sidecars),
 `--max-steps-this-run K` (cap one slice at `K >= 1` steps while keeping `--steps N` as the global
 schedule horizon; auto-implies `--save-trainer-state`), `--save-trainer-state` (persist trainer
-sidecars on single-shot runs), `--save-every N` / `--keep-last-checkpoints K` (save crash-safe
+sidecars on single-shot runs), `--ema-decay D` / `--ema-start-step N` (enable detached In-RAM FP32
+Tail-EMA with finite normal decay `D in (0, 1)` and global 1-based seed step `N in 1..=--steps`,
+default `1`; auto-implies `--save-trainer-state`, persists `ema_state.safetensors` + `"ema"` JSON,
+exports EMA PEFT shadows strictly to `<dir>/ema/` once `completed_steps >= start_step` without
+touching live weights, and keeps `--save-merged` live-only), `--save-every N` / `--keep-last-checkpoints K` (save crash-safe
 periodic checkpoints into `<out>/checkpoints/step-DDDDDD/` every `N >= 1` steps without reloading
 the base model, update `<out>/checkpoints/latest.json`, auto-imply `--save-trainer-state`, and
 optionally retain the last `K >= 1` snapshots), `--yield-on-file PATH` / `--min-hold-secs N` (cooperative
@@ -188,8 +192,12 @@ rustymetal lora-train --resume adapter --data train.jsonl --out adapter model.gg
 ```
 
 The second invocation continues at step 40 of the original 100-step schedule (`0-ULP` bit-identical
-to an uninterrupted run, including `--loop-aux-exit-weight > 0` and DPO auto ref-cache with zero
-recomputed reference forwards). For long runs without process restarts, pass `--save-every N`
+to an uninterrupted run, including `--loop-aux-exit-weight > 0`, detached Tail-EMA shadows in
+`ema_state.safetensors` + `<dir>/ema/` PEFT exports when `--ema-decay` was enabled, and DPO auto
+ref-cache with zero recomputed reference forwards). On `--resume`, omitted EMA flags inherit the
+saved checkpoint's settings while explicit `--ema-decay` / `--ema-start-step` must match the saved
+bits/step (`exit 2`; resuming a non-EMA checkpoint with `--ema-decay` is refused). For long runs
+without process restarts, pass `--save-every N`
 (optionally with `--keep-last-checkpoints K`) on `lora-train` or `dpo-train` to save crash-safe
 periodic snapshots under `<out>/checkpoints/step-DDDDDD/` and update `<out>/checkpoints/latest.json`
 in-process (`0-ULP` resumable with `--resume <out>/checkpoints/step-DDDDDD`; `lora-train` also
@@ -385,14 +393,18 @@ save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtyp
 - **Phase A** (before weights load): `preflight::estimate_weight_bytes(path)` ×
   `preflight::weight_multiplier()` (`1` when weights are file-mapped on a supported VM page size of
   `4 KiB`, `16 KiB`, or `64 KiB`; else `2`)
-  + `alloc::max_cached_bytes()`. With `--preflight-only` on a fresh run, the report prints and the
-  run exits without loading the model (`--out` may be omitted); with `--preflight-only --resume DIR`,
-  both trainers compute detached mask-aware Phase B memory need strictly from bounded
-  `trainer_state.json` and bounded model headers (`MAX_TRAIN_HEADER_LAYERS = 4096`) without mapping
-  weights or opening `optimizer_state.safetensors` / `dpo_ref_meta.json`.
-- **Phase B** (after the model loads, `lora::estimate_memory_for_schedule` / `lora::estimate_memory_for`):
+  + `alloc::max_cached_bytes()`. With `--preflight-only` on a fresh non-EMA run, the report prints
+  and the run exits without loading the model (`--out` may be omitted); with `--preflight-only` and
+  `--ema-decay` (or `--preflight-only --resume DIR`), both trainers compute detached mask-aware
+  Phase B memory need strictly from bounded headers (and `trainer_state.json` + verified
+  `ema_state.safetensors` on `--resume`, `MAX_TRAIN_HEADER_LAYERS = 4096`) without mapping weights
+  or opening `optimizer_state.safetensors` / `dpo_ref_meta.json`.
+- **Phase B** (after the model loads, `lora::estimate_memory_for_schedule_with_ema` /
+  `lora::estimate_memory_for_schedule` / `lora::estimate_memory_for`):
   resident base weights × multiplier, trainable state (`master_and_optim_bytes` 12 B/elem +
-  `grad_and_accum_bytes` 8 B/elem, i.e. `20 × trainable_params`), backward-aware activations,
+  `grad_and_accum_bytes` 8 B/elem, i.e. `20 × trainable_params`, plus `+4 B/elem` persistent
+  detached shadows and disjoint update/save scratch `EmaMemoryFootprint` when `--ema-decay` is
+  enabled), backward-aware activations,
   chunked logits (`LOSS_CHUNK_ROWS 128 × vocab × 20` bytes), and the pool cap.
   On proven-Exact stacks (`llama`/`qwen2`/`qwen3` dense and resident Gemma 4 text without PLE/shared
   KV), `TrainingMemorySpec` replaces the legacy `O(L * B * T^2)` square mask term with O(1)
@@ -412,7 +424,8 @@ save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtyp
   against Phase B `!= Refuse` and `<= 94%` projected peak) followed by up to 3 full-width Phase C
   finalists (`1` warmup + `2` timed read-only synthetic fwd+bwd steps under `94%` projected / `95%`
   live / `256 MiB` swap-growth ceilings; zero optimizer updates or ref-cache writes), caches
-  validated plans atomically in `$XDG_CACHE_HOME/rustymetal/profiles/train-<sha256>.json`, and
+  validated plans atomically in `$XDG_CACHE_HOME/rustymetal/profiles/train-<sha256>.json` (keyed
+  with `ema_footprint` when Tail-EMA is enabled), and
   revalidates cached hits against live headroom ([CLI_REFERENCE.md §2.2](CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags)).
 - **Verdicts** (`preflight::assess`): **Refuse** (exit 1, `Error::Unsupported`) when the peak
   exceeds the effective Metal wired limit (`iogpu.wired_limit_mb << 20` when set > 0, else

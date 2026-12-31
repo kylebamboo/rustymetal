@@ -8,9 +8,12 @@ The bar is **forward-pass agreement**: a frozen base model plus an adapter gives
 logits as PyTorch + PEFT within `LOGIT_TOL` (see [Tolerance](#tolerance)). Identical
 training curves are not a goal.
 
-A directory saved by `lora-train --save-trainer-state` also carries
-`optimizer_state.safetensors` and `trainer_state.json`. The PEFT adapter remains in
-`adapter_model.safetensors` and `adapter_config.json`. For the rustymetal trainer state and
+A directory saved by `lora-train --save-trainer-state` (or `dpo-train --save-trainer-state`) also
+carries `optimizer_state.safetensors` and `trainer_state.json`, plus `ema_state.safetensors` when
+In-RAM FP32 Tail-EMA (`--ema-decay`) is enabled. The live PEFT adapter remains in
+`adapter_model.safetensors` and `adapter_config.json`; once Tail-EMA is seeded (`updates > 0`),
+the EMA shadow weights are exported as a standalone standard PEFT pair under `<dir>/ema/` without
+overwriting live weights. For the rustymetal trainer state and
 its validation rules, see the [LoRA resume contract](FP_CONTRACT_LORA_RESUME.md).
 
 ## Sources (pinned)

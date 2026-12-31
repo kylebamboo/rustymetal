@@ -259,7 +259,11 @@ init adapter and its saved modules. Both modes include any edits already applied
    returns `Error::Io`.
 
    Resumable DPO checkpoints (`DpoTrainer::{save_checkpoint, save_checkpoint_with_reason, from_checkpoint}`
-   in `crates/rustymetal/src/dpo/checkpoint.rs`, reusing the 4-file `lora::checkpoint` layout)
+   in `crates/rustymetal/src/dpo/checkpoint.rs`, reusing the 4-file `lora::checkpoint` layout plus,
+   when `DpoTrainer::{enable_ema, with_ema}` / `--ema-decay` is active, the optional 5th Tail-EMA
+   sidecar `ema_state.safetensors` — staged whenever EMA is enabled — and the managed `<dir>/ema/`
+   PEFT export — staged only once `updates > 0` and omitted when `updates == 0`; see
+   [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md))
    persist adapter and trainer state; when ref-caching is active, `dpo-train` also atomically
    writes `dpo_ref_meta.json` (`{"pi_ref": ..., "init_adapter_sha256": ...}`) via
    `save_dpo_ref_meta_atomic` (`examples/dpo_train_support/ckpt.rs`) alongside root and periodic
@@ -305,11 +309,11 @@ Tests (`crates/rustymetal/tests/train_suite/dpo.rs`, `crates/rustymetal/src/dpo/
 `crates/rustymetal/src/dpo/trainer/prefixflow/tests.rs`,
 `crates/rustymetal/tests/train_suite/dpo_ref_cache_and_export_boundaries.rs`,
 `crates/rustymetal/tests/train_suite/dpo_telemetry_trace.rs`,
-`crates/rustymetal/tests/lora_resume/{yield_and_loop_guards,periodic,periodic_forks,train_plan}.rs`,
+`crates/rustymetal/tests/lora_resume/{yield_and_loop_guards,periodic,periodic_forks,train_plan,ema,ema_security,ema_toctou,ema_yield_cli}.rs`,
 `crates/rustymetal/tests/alloc_counters/{train_s3_selective_and_probe,dpo_prefixflow}.rs`, and
-`crates/rustymetal/tests/cli_suite/{refusals.rs,cli_matrix/{train_s2,train_s3}.rs}`) cover the 0-ULP round trip and CPU/GPU load,
+`crates/rustymetal/tests/cli_suite/{refusals.rs,cli_matrix/{train_s2,train_s3,train_p2_4a_ema,train_p2_4a_ema_mem}.rs}`) cover the 0-ULP round trip and CPU/GPU load,
 training parity, opt-in forward-only shared-prefix policy scoring (`DpoTrainer::step_batch_prefixflow_probe`; see
-[sequential DPO backward](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward)), auto ref-cache, SFT->DPO anchor guards, 4-file DPO resume/yield, telemetry/kernel-trace
+[sequential DPO backward](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward)), auto ref-cache, SFT->DPO anchor guards, atomic DPO resume/yield/Tail-EMA, telemetry/kernel-trace
 0-ULP invariance, cache validation, and CLI create/hit/rewrite/corrupt cases.
 
 ---

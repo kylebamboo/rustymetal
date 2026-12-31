@@ -9,7 +9,9 @@
   pipelines, encoders, sysctl queries, and `host` (`swap_usage`, `self_vm_footprint` /
   `self_phys_footprint`, `pid_rusage`, `signal_term_verified`). Across platforms it exposes safe
   `metal::sys::fs` filesystem helpers (`open_nofollow`, positional `read_at`/`write_at`,
-  `FileId`/`FileStamp`, `sync_dir`, `FileLock`) and `metal::cuda` — the zero-dependency CUDA Driver
+  `FileId`/`FileStamp`, `sync_dir`, `FileLock`), `metal::sys::scatter` (cross-OS zero-dep host
+  scatter I/O: Linux `io_uring`, Windows IOCP, Darwin `F_NOCACHE`/`F_RDAHEAD` `preadv` pool, plus
+  macOS `raise_nofile_soft_limit` clamped to `DARWIN_OPEN_MAX = 10_240`), and `metal::cuda` — the zero-dependency CUDA Driver
   API (`libcuda.so.1` / `nvcuda.dll`) and NVRTC (`libnvrtc.so.{13,12}` / `nvrtc64_{130,120}_0.dll`) FFI/HAL scaffold,
   `[SlotArg; 32]` parameter validator, and content-addressed `PtxCache` (`RXCU` v1) enabled on glibc
   Linux (`x86_64` / `aarch64`) and Windows (`x86_64-pc-windows-msvc`) via `--features cuda`

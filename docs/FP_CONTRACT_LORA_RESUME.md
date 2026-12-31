@@ -1,12 +1,14 @@
 # Floating-Point & Persistence Contract: LoRA Exact Resume (`--resume` & `--init-adapter`)
 
 This document specifies the bit-exact continuation (`1 x N == K x (N / K)` at **0 ULP**) and
-four-file checkpoint persistence and interrupted-write detection for `rustymetal::lora::checkpoint`,
-`DpoTrainer::{save_checkpoint, from_checkpoint}`, `rustymetal::lora::yield_ctl`, and
-`rustymetal lora-train` / `dpo-train` `--resume` / `--init-adapter` / `--max-steps-this-run` /
-`--save-trainer-state` / `--save-every` / `--keep-last-checkpoints` / `--yield-on-file`
-(`crates/rustymetal/src/lora/checkpoint/`, `src/dpo/checkpoint.rs`, `src/lora/yield_ctl.rs`,
-`src/lora/telemetry/`, `src/optim.rs`, `examples/lora_train.rs`, `examples/dpo_train.rs`).
+four-file (plus optional fifth Tail-EMA sidecar) checkpoint persistence and interrupted-write
+detection for `rustymetal::lora::checkpoint`, `DpoTrainer::{save_checkpoint, from_checkpoint}`,
+`rustymetal::lora::yield_ctl`, and `rustymetal lora-train` / `dpo-train` `--resume` /
+`--init-adapter` / `--max-steps-this-run` / `--save-trainer-state` / `--ema-decay` /
+`--ema-start-step` / `--save-every` / `--keep-last-checkpoints` / `--yield-on-file`
+(`crates/rustymetal/src/lora/checkpoint/`, `src/lora/{ema,ema_cli}.rs`, `src/dpo/checkpoint.rs`,
+`src/lora/yield_ctl.rs`, `src/lora/telemetry/`, `src/optim.rs`, `examples/lora_train.rs`,
+`examples/dpo_train.rs`).
 
 ## 1. Exact Continuation Invariant (0 ULP, No Tolerance Band)
 
@@ -21,8 +23,12 @@ Inkling 2 Loop (`num_passes > 1` core-layer `1 / num_passes` scaling):
 - Every step's scalar `loss.to_bits()` and `grad_norm.to_bits()` are **0-ULP identical**.
 - Every final trainable parameter tensor (`LoraAdapter::params()`) is **0-ULP identical** (`to_bits()`).
 - Every AdamW moment tensor (`m`, `v`, preserving `-0.0`) and step counter `t` are **0-ULP identical**.
-- `save -> load -> save` produces **byte-for-byte identical** `optimizer_state.safetensors` and
-  `trainer_state.json`.
+- When Tail-EMA (`--ema-decay`) is active, every detached shadow tensor (`EmaState::shadows()`,
+  preserving `-0.0`), `updates`, and exported `<dir>/ema/` PEFT weights are **0-ULP identical**, and
+  live losses, gradients, parameters, and AdamW moments remain **0-ULP identical** to an EMA-off run.
+- `save -> load -> save` produces **byte-for-byte identical** `optimizer_state.safetensors`,
+  `trainer_state.json`, and (when EMA is active) `ema_state.safetensors` (while EMA-off checkpoints
+  remain byte-for-byte identical to legacy v1 checkpoints).
 - No bounded tolerance band is permitted: any ULP difference between split and contiguous runs is a bug.
 
 When a run uses `lora-train --wsp-patch FILE` (or an in-memory clean-base `WeightEditSession`),
