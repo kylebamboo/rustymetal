@@ -615,7 +615,7 @@ pub(crate) fn planned_gguf_weight_split(
 ) -> (u64, u64) {
     let owned_host = if map_files { 0 } else {
         plan.header().tensors.iter()
-            .filter(|t| (placement.offload_embed && t.name == "token_embd.weight")
+            .filter(|t| (placement.offload_embed && t.name == crate::gguf::keys::EMBED_NAME)
                 || is_host_only_gguf_ple_tensor(&t.name))
             .fold(0u64, |total, t| total.saturating_add(t.nbytes as u64))
     };

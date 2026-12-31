@@ -6,6 +6,7 @@ use super::hybrid_moe::{
 use super::tokenizer::tokenizer_metadata;
 use super::{ConvertOptions, HfArch, PlannedTensor, ferr, hparams, metadata, read_json, read_json_opt};
 use super::{sampling_metadata, shard_paths, tensor_type, unsup};
+use crate::gguf::keys::{ARCHITECTURE, EMBED_NAME};
 use crate::gguf::{GgmlType, Value};
 use crate::gguf_write::{PleExportMode, is_ple_table_tensor};
 use crate::json::Json;
@@ -84,7 +85,7 @@ impl Conversion {
         if let Some(dup) = tensors.iter().enumerate().find(|(i, t)| tensors[..*i].iter().any(|u| u.name == t.name)) {
             return Err(ferr(format!("tensor {:?} appears twice", dup.1.hf_name)));
         }
-        for req in ["token_embd.weight", "output_norm.weight"] {
+        for req in [EMBED_NAME, "output_norm.weight"] {
             if !tensors.iter().any(|t| t.name == req) {
                 return Err(ferr(format!("no tensor maps to {req}")));
             }
@@ -94,7 +95,7 @@ impl Conversion {
         let k = |s: &str| format!("{a}.{s}");
         let total: u64 = tensors.iter().map(|t| t.dims.iter().product::<usize>() as u64).sum();
         let mut md: Vec<(String, Value)> = vec![
-            ("general.architecture".into(), Value::String(a.into())),
+            (ARCHITECTURE.into(), Value::String(a.into())),
             ("general.type".into(), Value::String("model".into())),
         ];
         md.extend(sampling_metadata(dir)?);
@@ -280,7 +281,7 @@ fn plan_ple_only(dir: &Path, opts: &ConvertOptions, raw_cfg: &Json) -> Result<Co
         _ => 32,
     };
     let mut md = vec![
-        ("general.architecture".into(), Value::String(arch_str.into())),
+        (ARCHITECTURE.into(), Value::String(arch_str.into())),
         ("general.type".into(), Value::String("model".into())),
         ("general.file_type".into(), Value::U32(ftype)),
         ("general.quantization_version".into(), Value::U32(2)),

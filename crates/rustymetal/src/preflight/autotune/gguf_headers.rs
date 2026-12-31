@@ -14,6 +14,7 @@ use super::caps::{
 };
 use super::{ArchTuneCaps, ModelByteInventory, RegionWeightBytes, model_kv_quant_cap};
 use crate::gguf::HeaderArch;
+use crate::gguf::keys::{ARCHITECTURE, EMBED_NAME};
 use crate::gguf::{
     Arch, ArrayValue, GgmlType, GgufPrimaryHeader, Header as GgufHeader, Value as GgufValue,
 };
@@ -27,7 +28,7 @@ const MAX_GGUF_SPLIT_SHARDS: usize = 1024;
 
 pub(super) fn detect_gguf_arch(path: &Path) -> Option<String> {
     let h = crate::gguf::parse_header_from_file(path).ok()?;
-    gguf_str(&h.metadata, "general.architecture").map(str::to_string)
+    gguf_str(&h.metadata, ARCHITECTURE).map(str::to_string)
 }
 
 pub(super) fn inventory_from_gguf(path: &Path) -> Result<ModelByteInventory> {
@@ -118,7 +119,7 @@ pub(super) fn inventory_from_gguf_plan(plan: &crate::gguf::GgufHeaderPlan) -> Re
         let nbytes = tensor_repacked_bytes(t);
         inv.resident_weight_bytes = inv.resident_weight_bytes.saturating_add(nbytes);
 
-        if t.name == "token_embd.weight" {
+        if t.name == EMBED_NAME {
             inv.embed_bytes = inv.embed_bytes.saturating_add(nbytes);
         } else if t.name == "output.weight" {
             saw_output = true;
@@ -265,7 +266,7 @@ pub(crate) fn parse_gguf_split_shard1_parts(path: &Path, count: usize) -> Result
 }
 
 fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
-    let arch = gguf_str(&h.metadata, "general.architecture")
+    let arch = gguf_str(&h.metadata, ARCHITECTURE)
         .unwrap_or("unknown")
         .to_string();
     let get = |k: &str| {

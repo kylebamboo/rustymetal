@@ -67,7 +67,7 @@ impl Gguf {
     pub fn prefetch_weights(&self) {
         let excluded = |name: &str| {
             is_ple_tensor_name(name)
-                || (self.embed_barrier_active && name == super::open_plan::EMBED_NAME)
+                || (self.embed_barrier_active && name == super::keys::EMBED_NAME)
                 || (self.mtp_skipped && super::is_mtp_tensor(name, self.physical_layers, self.block_count))
         };
         if !self.header.tensors.iter().any(|t| excluded(&t.name)) {

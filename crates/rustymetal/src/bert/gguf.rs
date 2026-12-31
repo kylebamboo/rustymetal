@@ -1,6 +1,7 @@
 //! GGUF loader for [`BertModel`] (`bert`, `roberta` / `xlm-roberta`, `nomic-bert`, `jina-bert-v2`, `eurobert`).
 
 use super::{BertArch, BertConfig, BertModel, GeluKind, Pooling};
+use crate::gguf::keys::{ARCHITECTURE, EMBED_NAME};
 use crate::gguf::{Gguf, SUPPORTED_QUANT, Value};
 use crate::nn::Weights;
 use crate::{Array, Dtype, Error, GgufFormat, GgufWeight, Result};
@@ -54,7 +55,7 @@ impl BertModel {
             ));
         }
         let arch_name = g
-            .get("general.architecture")
+            .get(ARCHITECTURE)
             .and_then(Value::as_str)
             .ok_or_else(|| md_err("missing general.architecture"))?;
         let arch = match arch_name {
@@ -116,7 +117,7 @@ impl BertModel {
         }
 
         let emb_info = g
-            .info("token_embd.weight")
+            .info(EMBED_NAME)
             .ok_or_else(|| Error::Format("GGUF encoder: missing token_embd.weight".into()))?;
         let vocab_size = usize_k("vocab_size")?
             .or_else(|| emb_info.dims.get(1).copied())

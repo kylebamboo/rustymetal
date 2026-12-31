@@ -1,5 +1,6 @@
 use super::HostEmbedTable;
-use super::open_plan::{EMBED_NAME, UNAVAILABLE, supported_embed};
+use super::keys::EMBED_NAME;
+use super::open_plan::{UNAVAILABLE, supported_embed};
 use super::{GgmlType, Gguf};
 use crate::nn::{Embedding, Linear};
 use crate::offload::OffloadWeightFormat;

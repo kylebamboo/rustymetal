@@ -1,5 +1,6 @@
 //! A validated split tensor directory and the placement used before binding weights.
 
+use super::keys::{ARCHITECTURE, EMBED_NAME};
 use super::{Arch, Gguf, GgufLoadOptions, Header, TensorInfo, Value, header_usize, parse, split};
 use crate::filemap::{FileImage, OpenBarrier, format_err, open_file_nonblocking};
 use crate::moe_store::gguf_load::{PlanningFacts, gguf_open_placement, planning_facts, resident_tensor_bytes};
@@ -11,7 +12,6 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(crate) const EMBED_NAME: &str = "token_embd.weight";
 pub(super) const TIED: &str =
     "--offload-embed requires untied GGUF embeddings (separate output.weight)";
 pub(crate) const UNAVAILABLE: &str =
@@ -145,7 +145,7 @@ fn embed_eligibility(primary: &Header, shards: &[(Header, FileStamp, PathBuf)]) 
         return EmbedEligibility::Tied;
     }
     let arch = primary
-        .get("general.architecture")
+        .get(ARCHITECTURE)
         .and_then(Value::as_str)
         .unwrap_or_default();
     if Arch::check_supported(arch).is_err()
@@ -287,7 +287,7 @@ impl GgufHeaderPlan {
         let (arch, block_count, mtp_count) = {
             let primary = &headers[0].0;
             let arch = primary
-                .get("general.architecture")
+                .get(ARCHITECTURE)
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             (
@@ -371,7 +371,7 @@ impl GgufHeaderPlan {
         };
         let arch = self
             .header()
-            .get("general.architecture")
+            .get(ARCHITECTURE)
             .and_then(Value::as_str)
             .unwrap_or_default();
         if Arch::check_supported(arch).is_ok()

@@ -301,7 +301,7 @@ impl Gguf {
         // may mix quantised and float ssm_out tensors, and a float one is un-tiled)
         let mut out_tiled = std::collections::HashSet::new();
         for t in self.tensors() {
-            if (host_embed.is_some() && t.name == super::open_plan::EMBED_NAME)
+            if (host_embed.is_some() && t.name == super::keys::EMBED_NAME)
                 || (opts.skip_mtp && super::is_mtp_tensor(&t.name, c.num_layers, c.num_layers.saturating_add(mc.mtp_layers)))
             {
                 continue;

@@ -3,6 +3,7 @@
 use super::linear_attn::plan_linear_attn_tensor;
 use super::{ExtraConfig, TensorSource};
 use crate::gguf::GgmlType;
+use crate::gguf::keys::EMBED_NAME;
 use crate::hf_to_gguf::{HfArch, PlannedTensor, ferr, gguf_tensor_name, tensor_type, unsup};
 use crate::linear::LayerKind;
 use crate::prune::strip_vision;
@@ -92,7 +93,7 @@ pub(in crate::hf_to_gguf) fn plan_all_tensors(
                     return Err(unsup(format!("tensor {:?} of shape {:?}", t.name, t.shape)));
                 }
                 let gg_name = match norm_hf.as_str() {
-                    "model.embed_tokens.weight" => "token_embd.weight",
+                    "model.embed_tokens.weight" => EMBED_NAME,
                     "model.norm.weight" => "output_norm.weight",
                     _ => "output.weight",
                 };
