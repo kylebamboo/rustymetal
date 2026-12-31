@@ -30,6 +30,26 @@ pub fn cuda_context(image: &str) -> Result<Context> {
     Context::new_cuda(route, 0, "")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaSymbolProvenance {
+    pub compiler: String,
+    pub flags: String,
+    pub image_digest: String,
+    pub source_digest: String,
+    pub native_sms: &'static [&'static str],
+}
+
+pub fn cuda_symbol_provenance(ctx: &Context, symbol: &str) -> Result<CudaSymbolProvenance> {
+    let p = ctx.cuda.provenance(&ctx.device, symbol)?;
+    Ok(CudaSymbolProvenance {
+        compiler: p.compiler.clone(),
+        flags: p.flags.clone(),
+        image_digest: p.image_digest.clone(),
+        source_digest: p.source_digest.clone(),
+        native_sms: p.native_sms,
+    })
+}
+
 pub fn cuda_provenance(ctx: &Context, image: &str) -> Result<CudaEnvironment> {
     let props = ctx.device.props();
     let (major, minor) = ctx.device.compute_capability();

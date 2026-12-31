@@ -432,6 +432,7 @@ fn flatten_ptx_body<'a>(
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum BlockAction {
     UnpredProxyFence,
+    SharedStore,
     TargetMma,
 }
 
@@ -526,6 +527,17 @@ fn classify_ptx_stmt<'a>(
 
     if !is_predicated && op == "fence.proxy.async.shared::cta" && operands.is_empty() {
         return Ok((Some(BlockAction::UnpredProxyFence), StmtTerm::None));
+    }
+
+    // Any generic shared-memory or generic-space store (including predicated writes) invalidates
+    // prior async-proxy ordering until a subsequent unpredicated `fence.proxy.async.shared::cta;`.
+    let is_generic_shared_store = op.starts_with("st.")
+        && !op.starts_with("st.async")
+        && !op.contains(".global")
+        && !op.contains(".local")
+        && !op.contains(".param");
+    if is_generic_shared_store {
+        return Ok((Some(BlockAction::SharedStore), StmtTerm::None));
     }
 
     let has_brace_operands = operands.contains(&PtxToken::LBrace)
@@ -641,10 +653,11 @@ pub(super) fn verify_ptx_entry_body(
         for &act in &blocks[b_idx].actions {
             match act {
                 BlockAction::UnpredProxyFence => fenced = true,
+                BlockAction::SharedStore => fenced = false,
                 BlockAction::TargetMma => {
                     if need_fence && !fenced {
                         return Err(CorePtxError::AbiMismatch(format!(
-                            "entry {entry_symbol} has reachable {target_suffix} async MMA not dominated by unpredicated fence.proxy.async.shared::cta"
+                            "entry {entry_symbol} has reachable {target_suffix} async MMA not dominated by unpredicated fence.proxy.async.shared::cta after shared-memory writes"
                         )));
                     }
                     any_reachable_mma = true;

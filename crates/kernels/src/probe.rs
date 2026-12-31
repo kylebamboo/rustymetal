@@ -7,7 +7,10 @@ use crate::Context;
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 mod cuda;
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-pub use cuda::{CudaEnvironment, cuda_context, cuda_fast, cuda_provenance};
+pub use cuda::{
+    CudaEnvironment, CudaSymbolProvenance, cuda_context, cuda_fast, cuda_provenance,
+    cuda_symbol_provenance,
+};
 use metal::{MTLSize, Result};
 use reference::fp::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, flush};
 use reference::math::{exp_f32, log_f32};

@@ -5,20 +5,24 @@
 //!   (fails if native embedded CUBINs are absent). On single-mode qualification hosts (e.g., a
 //!   no-NVRTC native-only host or a generic C6 build without embedded suffix CUBINs), run
 //!   `first_device_native` or `first_device_jit` directly with `-- --ignored --exact`.
+//!
+//! Paired Exact `--full` qualification command (run before and after Fast activation under the
+//! same `--cuda-image` mode, matching `RUSTYMETAL_CUDA_EXACT_IMAGE=embedded|ptx-jit|nvrtc`):
+//! `cargo run --release -p rustymetal-kernels --features cuda --bin fpcheck -- --cuda-image <embedded|ptx-jit|nvrtc> --full`
 
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 mod live {
     use kernels::cuda_embed::build_support::sha256_hex;
     use kernels::cuda_fast::{
         EmbeddedFastArtifact, FastArtifactSource, FastCompilerBackend, FastDenseF16Request,
-        FastRegistry, LiveCudaFastBinder, LiveNvrtcBackend, exact_c4_identity_snapshot,
-        prepare_and_bind_fast,
+        FastRegistry, LiveCudaFastBinder, LiveNvrtcBackend, prepare_and_bind_fast,
     };
     use kernels::metal::MTLSize;
     use kernels::metal::cuda::{
         CompiledArtifact, FastArchTarget, FastNvrtcFailure, FastPtxCache,
         NvrtcSuffixAcceptanceCache,
     };
+    use kernels::probe::{CudaSymbolProvenance, cuda_context, cuda_fast, cuda_symbol_provenance};
     use kernels::{Context, MatmulParams};
     use reference::dtype::Dtype;
     use reference::linalg;
@@ -150,6 +154,57 @@ mod live {
         c_buf.to_vec::<u16>(0, m * n).expect("read Exact C")
     }
 
+    fn exact_cuda_image_mode() -> String {
+        if let Ok(val) = std::env::var("RUSTYMETAL_CUDA_EXACT_IMAGE") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                assert!(
+                    matches!(trimmed, "embedded" | "ptx-jit" | "nvrtc"),
+                    "RUSTYMETAL_CUDA_EXACT_IMAGE must be embedded, ptx-jit, or nvrtc (got {trimmed:?})"
+                );
+                return trimmed.to_string();
+            }
+        }
+        if !kernels::cuda_embed::EMBEDDED_CUDA_DOMAINS.is_empty() {
+            "embedded".to_string()
+        } else {
+            "nvrtc".to_string()
+        }
+    }
+
+    fn run_exact_fpcheck_and_matmul(
+        mode_label: &str,
+        phase: &str,
+        exact_image: &str,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_oh: &[u16],
+        b_oh: &[u16],
+    ) -> (Vec<u16>, CudaSymbolProvenance) {
+        let ctx_exact = cuda_context(exact_image).unwrap_or_else(|e| {
+            panic!("{mode_label}/{phase}: cuda_context({exact_image:?}) failed: {e}")
+        });
+        let checks = cuda_fast(&ctx_exact)
+            .unwrap_or_else(|e| panic!("{mode_label}/{phase}: probe::cuda_fast failed: {e}"));
+        for check in &checks {
+            assert!(
+                check.ok(),
+                "{mode_label}/{phase}: Exact probe `{}` failed with {} mismatches ({:?})",
+                check.name,
+                check.mismatches,
+                check.example
+            );
+        }
+        let a_buf = ctx_exact.buffer(a_oh).expect("alloc Exact A");
+        let b_buf = ctx_exact.buffer(b_oh).expect("alloc Exact B");
+        let out = run_exact_c4(&ctx_exact, m, n, k, &a_buf, &b_buf);
+        let prov = cuda_symbol_provenance(&ctx_exact, "matmul_f16").unwrap_or_else(|e| {
+            panic!("{mode_label}/{phase}: observed matmul_f16 provenance failed: {e}")
+        });
+        (out, prov)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_fast_once(
         ctx: &Context,
@@ -228,18 +283,12 @@ mod live {
             b_oh[11 * n + c] = Dtype::F16.store(0.5 + (c / 16) as f32 * 0.25) as u16;
         }
         let (_, want_oh) = ref_matmul_f16(m, n, k, &a_oh, &b_oh);
-        let (cc_maj, cc_min) = target.cc();
+        let exact_image = exact_cuda_image_mode();
 
-        // Paired Exact-off BEFORE Fast enablement / cache priming on a fresh Context::new()
-        // (no shared Context::pipeline handle with the post-Fast Exact-on check).
-        let (exact_before, prov_before) = {
-            let ctx_exact_off = Context::new().expect("fresh Context::new for Exact-off");
-            let prov = exact_c4_identity_snapshot(cc_maj as u32, cc_min as u32);
-            let a_off = ctx_exact_off.buffer(&a_oh).expect("alloc Exact-off A");
-            let b_off = ctx_exact_off.buffer(&b_oh).expect("alloc Exact-off B");
-            let out = run_exact_c4(&ctx_exact_off, m, n, k, &a_off, &b_off);
-            (out, prov)
-        };
+        // Paired Exact-off BEFORE Fast enablement / cache priming on a fresh cuda_context(exact_image),
+        // running probe::cuda_fast + matmul_f16 and recording the actual loaded module provenance.
+        let (exact_before, prov_before) =
+            run_exact_fpcheck_and_matmul(mode_label, "exact-off", &exact_image, m, n, k, &a_oh, &b_oh);
         assert_eq!(exact_before, want_oh, "{mode_label}: Exact-off != reference at 0 ULP");
 
         let a_oh_buf = ctx.buffer(&a_oh).expect("alloc onehot A");
@@ -259,17 +308,14 @@ mod live {
         assert_eq!(out1, out2, "{mode_label}: 0-ULP repeat determinism failed");
         assert_eq!(out1, want_oh, "{mode_label}: 64x64x16 Layout F / K-major core-matrix mismatch");
 
-        // Paired Exact-on AFTER Fast enablement & cache priming on a fresh Context::new():
-        // must preserve C4/C6 Exact provenance and match Exact-off AND reference bit-for-bit.
-        let (exact_after, prov_after) = {
-            let ctx_exact_on = Context::new().expect("fresh Context::new for Exact-on");
-            let prov = exact_c4_identity_snapshot(cc_maj as u32, cc_min as u32);
-            let a_on = ctx_exact_on.buffer(&a_oh).expect("alloc Exact-on A");
-            let b_on = ctx_exact_on.buffer(&b_oh).expect("alloc Exact-on B");
-            let out = run_exact_c4(&ctx_exact_on, m, n, k, &a_on, &b_on);
-            (out, prov)
-        };
-        assert_eq!(prov_after, prov_before, "{mode_label}: Exact C4/C6 provenance drifted after Fast");
+        // Paired Exact-on AFTER Fast enablement & cache priming on a fresh cuda_context(exact_image):
+        // must match actual observed loaded Exact provenance and Exact-off + reference bit-for-bit.
+        let (exact_after, prov_after) =
+            run_exact_fpcheck_and_matmul(mode_label, "exact-on", &exact_image, m, n, k, &a_oh, &b_oh);
+        assert_eq!(
+            prov_after, prov_before,
+            "{mode_label}: observed loaded Exact matmul_f16 provenance drifted after Fast"
+        );
         assert_eq!(exact_after, exact_before, "{mode_label}: Exact-on drifted vs Exact-off");
         assert_eq!(exact_after, want_oh, "{mode_label}: Exact-on != reference at 0 ULP");
 
@@ -350,11 +396,13 @@ mod live {
             assert!(pred(fast_bits[0]), "{mode_label}: special {label} failed: got {:#06x}", fast_bits[0]);
         }
 
-        // Report the covered qualification envelope per artifact.
+        // Report the covered qualification envelope & observed Exact provenance per artifact.
         eprintln!(
-            "[cuda_sm_dispatch:{mode_label}] target={} digest={} envelope=64x64x16-onehot,1x1x2-rn-0x3c02,17x19x19-same-cta-poison,17x19x27-same-cta-poison,7x9x5,65x67x35,special(cancel,subnormal,signed0,near_ovf,+inf,-inf,nan),exact-off-vs-on-0ulp",
+            "[cuda_sm_dispatch:{mode_label}] target={} digest={} exact_image={} exact_matmul_digest={} envelope=64x64x16-onehot,1x1x2-rn-0x3c02,17x19x19-same-cta-poison,17x19x27-same-cta-poison,7x9x5,65x67x35,special(cancel,subnormal,signed0,near_ovf,+inf,-inf,nan),exact-off-vs-on-0ulp+cuda_fast",
             target.sm_target(),
-            dig1.as_deref().unwrap_or("none")
+            dig1.as_deref().unwrap_or("none"),
+            exact_image,
+            prov_before.image_digest
         );
     }
 

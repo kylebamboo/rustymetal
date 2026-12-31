@@ -417,6 +417,10 @@ pub fn nvrtc_suffix_acceptance_and_ptx_header_verification() {
         ("bra_uni_skips_fence_and_mma", FastArchTarget::Sm90a, "rx_fast_sm90a_dense_f16_v1", b".version 8.7\n.target sm_90a\n.address_size 64\n.visible .entry rx_fast_sm90a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) {\n    bra.uni DONE;\n    fence.proxy.async.shared::cta;\n    wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%f0}, %rd0, %rd1, 1, 1, 1, 0, 0;\nDONE:\n    ret;\n}\0".to_vec()),
         ("bra_uni_skips_only_proxy_fence", FastArchTarget::Sm90a, "rx_fast_sm90a_dense_f16_v1", b".version 8.7\n.target sm_90a\n.address_size 64\n.visible .entry rx_fast_sm90a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) {\n    bra.uni MMA;\n    fence.proxy.async.shared::cta;\nMMA:\n    wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%f0}, %rd0, %rd1, 1, 1, 1, 0, 0;\n    ret;\n}\0".to_vec()),
         ("cond_bra_skips_only_proxy_fence", FastArchTarget::Sm100a, "rx_fast_sm100a_dense_f16_v1", b".version 8.7\n.target sm_100a\n.address_size 64\n.visible .entry rx_fast_sm100a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) {\n    @%p0 bra MMA;\n    fence.proxy.async.shared::cta;\nMMA:\n    tcgen05.mma.cta_group::1.kind::f16 [%r0], %rd0, %rd1, %r1, {%r2, %r3, %r4, %r5}, %p0;\n    ret;\n}\0".to_vec()),
+        ("hoisted_fence_before_k_loop_90a", FastArchTarget::Sm90a, "rx_fast_sm90a_dense_f16_v1", b".version 8.7\n.target sm_90a\n.address_size 64\n.visible .entry rx_fast_sm90a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) {\n    fence.proxy.async.shared::cta;\nL_K:\n    st.shared.b16 [%r0], %rs0;\n    bar.sync 0;\n    wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%f0}, %rd0, %rd1, 1, 1, 1, 0, 0;\n    @%p1 bra L_K;\n    ret;\n}\0".to_vec()),
+        ("hoisted_fence_before_k_loop_100a", FastArchTarget::Sm100a, "rx_fast_sm100a_dense_f16_v1", b".version 8.7\n.target sm_100a\n.address_size 64\n.visible .entry rx_fast_sm100a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) {\n    fence.proxy.async.shared::cta;\nL_K:\n    st.shared.b16 [%r0], %rs0;\n    bar.sync 0;\n    tcgen05.mma.cta_group::1.kind::f16 [%r0], %rd0, %rd1, %r1, {%r2, %r3, %r4, %r5}, %p0;\n    @%p1 bra L_K;\n    ret;\n}\0".to_vec()),
+        ("predicated_shared_store_after_fence_90a", FastArchTarget::Sm90a, "rx_fast_sm90a_dense_f16_v1", b".version 8.7\n.target sm_90a\n.address_size 64\n.visible .entry rx_fast_sm90a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) {\n    fence.proxy.async.shared::cta;\n    @%p0 st.shared.b16 [%r0], %rs0;\n    bar.sync 0;\n    wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%f0}, %rd0, %rd1, 1, 1, 1, 0, 0;\n    ret;\n}\0".to_vec()),
+        ("predicated_shared_store_after_fence_100a", FastArchTarget::Sm100a, "rx_fast_sm100a_dense_f16_v1", b".version 8.7\n.target sm_100a\n.address_size 64\n.visible .entry rx_fast_sm100a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) {\n    fence.proxy.async.shared::cta;\n    @%p0 st.shared.b16 [%r0], %rs0;\n    bar.sync 0;\n    tcgen05.mma.cta_group::1.kind::f16 [%r0], %rd0, %rd1, %r1, {%r2, %r3, %r4, %r5}, %p0;\n    ret;\n}\0".to_vec()),
         ("predicated_only_proxy_fence", FastArchTarget::Sm90a, "rx_fast_sm90a_dense_f16_v1", b".version 8.7\n.target sm_90a\n.address_size 64\n.visible .entry rx_fast_sm90a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) {\n    @%p0 fence.proxy.async.shared::cta;\n    wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%f0}, %rd0, %rd1, 1, 1, 1, 0, 0;\n    ret;\n}\0".to_vec()),
         ("undefined_branch_label", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", b".version 8.7\n.target sm_120a\n.address_size 64\n.visible .entry rx_fast_sm120a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) {\n    @%p0 bra MISSING;\n    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0}, {%r0}, {%r1}, {%f0};\n    ret;\n}\0".to_vec()),
         ("nameless_param", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", b".version 8.7\n.target sm_120a\n.address_size 64\n.visible .entry rx_fast_sm120a_dense_f16_v1(.param .u64, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) {\n    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0}, {%r0}, {%r1}, {%f0};\n    ret;\n}\0".to_vec()),
@@ -447,16 +451,25 @@ pub fn nvrtc_suffix_acceptance_and_ptx_header_verification() {
         Err(PtxValidationError::VersionBelowFloor { actual: (8, 6), required: (8, 7) })
     ));
 
-    // Positive PTX CFG test: multi-block K-loop with conditional exit and unpredicated proxy fence
-    // dominating every reachable async MMA (plus predicated `ret` that still falls through).
-    let valid_loop_ptx = b".version 8.7\n.target sm_90a\n.address_size 64\n.visible .entry rx_fast_sm90a_dense_f16_v1(\n    .param .u64 p0,\n    .param .u64 p1,\n    .param .u64 p2,\n    .param .align 8 .b8 p3[48]\n)\n{\n    .reg .pred %p<2>;\n    .reg .f32 %f<8>;\n    .reg .b64 %rd<2>;\n    @%p0 bra DONE;\nLOOP:\n    fence.proxy.async.shared::cta;\n    bar.sync 0;\n    wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%f0, %f1, %f2, %f3, %f4, %f5, %f6, %f7}, %rd0, %rd1, 1, 1, 1, 0, 0;\n    @%p1 bra LOOP;\nDONE:\n    ret;\n}\0";
+    // Positive PTX CFG controls: multi-block K-loops with per-tile `st.shared.b16` ->
+    // `fence.proxy.async.shared::cta` -> `bar.sync 0` -> MMA -> `@%p1 bra LOOP` for SM 90a & SM 100a.
+    let valid_loop_90a = b".version 8.7\n.target sm_90a\n.address_size 64\n.visible .entry rx_fast_sm90a_dense_f16_v1(\n    .param .u64 p0,\n    .param .u64 p1,\n    .param .u64 p2,\n    .param .align 8 .b8 p3[48]\n)\n{\n    .reg .pred %p<2>;\n    .reg .b16 %rs<1>;\n    .reg .b32 %r<1>;\n    .reg .f32 %f<8>;\n    .reg .b64 %rd<2>;\n    @%p0 bra DONE;\nLOOP:\n    st.shared.b16 [%r0], %rs0;\n    fence.proxy.async.shared::cta;\n    bar.sync 0;\n    wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%f0, %f1, %f2, %f3, %f4, %f5, %f6, %f7}, %rd0, %rd1, 1, 1, 1, 0, 0;\n    @%p1 bra LOOP;\nDONE:\n    ret;\n}\0";
     validate_fast_ptx(
-        valid_loop_ptx,
+        valid_loop_90a,
         FastArchTarget::Sm90a,
         "rx_fast_sm90a_dense_f16_v1",
         Some(FAST_DENSE_F16_PARAM_LAYOUT),
     )
-    .expect("valid multi-block K-loop with dominating unpredicated proxy fence must pass");
+    .expect("valid SM 90a per-tile fenced K-loop must pass");
+
+    let valid_loop_100a = b".version 8.7\n.target sm_100a\n.address_size 64\n.visible .entry rx_fast_sm100a_dense_f16_v1(\n    .param .u64 p0,\n    .param .u64 p1,\n    .param .u64 p2,\n    .param .align 8 .b8 p3[48]\n)\n{\n    .reg .pred %p<2>;\n    .reg .b16 %rs<1>;\n    .reg .b32 %r<6>;\n    .reg .b64 %rd<2>;\n    @%p0 bra DONE;\nLOOP:\n    st.shared.b16 [%r0], %rs0;\n    fence.proxy.async.shared::cta;\n    bar.sync 0;\n    tcgen05.mma.cta_group::1.kind::f16 [%r0], %rd0, %rd1, %r1, {%r2, %r3, %r4, %r5}, %p0;\n    @%p1 bra LOOP;\nDONE:\n    ret;\n}\0";
+    validate_fast_ptx(
+        valid_loop_100a,
+        FastArchTarget::Sm100a,
+        "rx_fast_sm100a_dense_f16_v1",
+        Some(FAST_DENSE_F16_PARAM_LAYOUT),
+    )
+    .expect("valid SM 100a per-tile fenced K-loop must pass");
 
     // Witness `ret`-only stub must fail BEFORE memoizing suffix acceptance or touching driver load.
     let mut comp_stub_probe = MockCompiler::accepting((12, 9), (8, 8), Some("nvrtc-stub"));
