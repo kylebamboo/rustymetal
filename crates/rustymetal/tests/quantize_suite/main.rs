@@ -17,5 +17,7 @@ mod imatrix_collect;
 mod iq1_iq2;
 mod overrides;
 mod q2_iq4;
+#[cfg(target_os = "macos")]
+mod slab_alloc_trace;
 mod slab_cap;
 mod slab_cap_parity;

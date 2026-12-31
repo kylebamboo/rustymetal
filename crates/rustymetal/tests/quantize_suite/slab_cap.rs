@@ -257,6 +257,77 @@ impl QuantSource for WideRowSource {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn parallel_q4k_slab_payload() {
+    use crate::slab_alloc_trace::{self, RAW_ROW_BYTES, WIDTH};
+
+    struct TracedSource(WideRowSource);
+
+    impl QuantSource for TracedSource {
+        fn metadata(&self) -> &[(String, Value)] {
+            self.0.metadata()
+        }
+
+        fn tensors(&self) -> &[TensorInfo] {
+            self.0.tensors()
+        }
+
+        fn tensor_bytes(&self, _: usize) -> Result<Vec<u8>> {
+            panic!("parallel slab case must stream tensor rows");
+        }
+
+        fn visit_tensor_slabs(
+            &self,
+            i: usize,
+            slab_rows: usize,
+            visit: &mut dyn FnMut(&[u8]) -> Result<()>,
+        ) -> Result<()> {
+            assert_eq!(slab_rows, 4, "converter must plan a four-row slab");
+            let rows = self.tensors()[i].dims[1];
+            eprintln!("slab-trace input");
+            let mut raw = vec![0; slab_rows * RAW_ROW_BYTES];
+            for first in (0..rows).step_by(slab_rows) {
+                let count = (rows - first).min(slab_rows);
+                let chunk = &mut raw[..count * RAW_ROW_BYTES];
+                // Give the tail different data so re-emitting row zero cannot pass parity.
+                fill_bf16_pattern(chunk, 123 + first as u32 * 65_537);
+                eprintln!("slab-trace visit {count}");
+                let result = visit(chunk);
+                eprintln!("slab-trace returned");
+                result?;
+            }
+            drop(raw);
+            eprintln!("slab-trace released");
+            Ok(())
+        }
+
+        fn input_files(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+    }
+
+    slab_alloc_trace::isolated(|rows| {
+        let source = TracedSource(WideRowSource::new(
+            "blk.0.attn_v.weight",
+            GgmlType::BF16,
+            vec![WIDTH, rows],
+        ));
+        let work = TmpPath::dir("rmx_slab_cap", "parallel");
+        let parallel = work.join("parallel.gguf");
+        let serial = work.join("serial.gguf");
+        for (threads, path) in [(4, &parallel), (1, &serial)] {
+            let opts = QuantizeOptions { threads, ..Default::default() };
+            let report = quantize(&source, path, QuantType::Q4K, &opts).unwrap();
+            assert_eq!(report[0].to, GgmlType::Q4_K);
+        }
+        let parallel = std::fs::read(parallel).unwrap();
+        let serial = std::fs::read(serial).unwrap();
+        assert!(parallel == serial, "{rows}-row parallel and serial GGUF files differ");
+        assert!(!rustymetal::context_initialized(), "allocation trace must stay on the CPU");
+    });
+}
+
 #[test]
 fn slab_cap_2d_and_3d_rss() {
     const ENV: &str = "RUSTYMETAL_SLAB_CAP_ISOLATED";
