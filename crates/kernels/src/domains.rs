@@ -8,6 +8,7 @@
 pub const PRELUDE: &str = include_str!("msl/prelude.metal");
 pub(crate) const FAST_PRELUDE: &str = include_str!("msl/fast/prelude_t1.metal");
 pub(crate) const FAST_M5_PRELUDE: &str = include_str!("msl/fast/prelude_m5_tensor_t1.metal");
+pub(crate) const SEALED_TQ4_PREFIX: &str = "t1_tq4_sealed_";
 
 /// Isolated Tier T1 fast shader sources (`msl/fast/*.metal`). Never included in `SOURCES`,
 /// `full_source()`, or `generated_source()`.
@@ -217,7 +218,7 @@ impl Domain {
             return Domain::FastDense;
         } else if name.starts_with("t1_gguf_") {
             return Domain::FastGguf;
-        } else if name.starts_with("t1_tq4_sealed_")
+        } else if name.starts_with(SEALED_TQ4_PREFIX)
             || name.starts_with("t1_tq4_dyadic_")
             || name.starts_with("t1_tq4_paged_dyadic_")
             || name.starts_with("t1_tq4_paged_sealed_")

@@ -1,8 +1,117 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::{check_gemma4_norm_tg, check_norm_pair_tg};
+use crate::alloc::fault::GPU_COUNTERS;
 use crate::array::Prim;
 use crate::{Array, Device, Dtype, Error};
+
+fn norm_output_prim(output: &Array) -> Prim {
+    let (prim, inputs) = output.pending().unwrap();
+    if matches!(prim, Prim::View) {
+        inputs[0].pending().unwrap().0
+    } else {
+        prim
+    }
+}
+
+#[test]
+fn fast_moe_norm_builders_share_top_k_and_width_boundaries() {
+    // The MoE permutation unit test toggles forced fallback under the same lock.
+    let _serial = GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::Gpu;
+    let norm_cap = super::fast_fusion_caps().1;
+    let eps = 1e-6;
+    for (top_k, d, eligible) in [(16, 4096, true), (17, 4096, false), (16, 4097, false)] {
+        let d_exp = Array::from_slice(&vec![1.0; top_k * d], &[1, top_k, d], dev).unwrap();
+        let routes = Array::from_slice(&vec![1.0; top_k], &[1, top_k], dev).unwrap();
+        let idx = Array::from_indices(&vec![0; top_k], &[1, top_k], dev).unwrap();
+        let hidden = Array::from_slice(&vec![1.0; d], &[1, d], dev).unwrap();
+        let norm = Array::from_slice(&vec![1.0; d], &[d], dev).unwrap();
+
+        let combined = d_exp.try_fast_moe_combine_rms_norm(&routes, &idx, &norm, None, eps).unwrap();
+        let (ffn, _) = hidden
+            .try_fast_gemma4_combine_post_ffn_norms(
+                &norm, &d_exp, &routes, &idx, &norm, None, &norm, &hidden, None, None, eps, eps, eps, eps,
+            )
+            .unwrap();
+        let fused = eligible && norm_cap;
+        assert_eq!(
+            matches!(norm_output_prim(&combined), Prim::FastMoeCombineRmsNorm { .. }),
+            fused,
+            "k={top_k}, d={d}"
+        );
+        assert_eq!(
+            matches!(norm_output_prim(&ffn), Prim::FastGemma4PostFfnNorms { has_combine: true, .. }),
+            fused,
+            "k={top_k}, d={d}"
+        );
+    }
+}
+
+#[test]
+fn fast_gemma4_post_norm_builders_share_width_boundary() {
+    let _serial = GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::Gpu;
+    let norm_cap = super::fast_fusion_caps().1;
+    let eps = 1e-6;
+    for (d, eligible) in [(4096, true), (4097, false)] {
+        let hidden = Array::from_slice(&vec![1.0; d], &[1, d], dev).unwrap();
+        let norm = Array::from_slice(&vec![1.0; d], &[d], dev).unwrap();
+        let (_, _, _, router) = hidden
+            .try_fast_gemma4_post_attn_norms(&norm, &hidden, &norm, &norm, &norm, eps, eps)
+            .unwrap();
+        let (ffn, _) = hidden
+            .try_fast_gemma4_post_ffn_norms(&norm, &hidden, &norm, &hidden, None, None, eps, eps, eps)
+            .unwrap();
+        let fused = eligible && norm_cap;
+        assert_eq!(
+            matches!(norm_output_prim(&router), Prim::FastGemma4PostAttnNorms { .. }),
+            fused,
+            "d={d}"
+        );
+        assert_eq!(
+            matches!(norm_output_prim(&ffn), Prim::FastGemma4PostFfnNorms { has_combine: false, .. }),
+            fused,
+            "d={d}"
+        );
+    }
+}
+
+#[test]
+fn fast_gemma4_post_ffn_encoder_enforces_width_boundary() {
+    let _serial = GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::Gpu;
+    let eps_bits = 1e-6f32.to_bits();
+    for d in [4096, 4097] {
+        let hidden = Array::from_slice(&vec![1.0; d], &[1, d], dev).unwrap();
+        let norm = Array::from_slice(&vec![1.0; d], &[d], dev).unwrap();
+        // Bypass the builder's fallback to exercise the encoder's own guard.
+        let out = Array::op(
+            Prim::FastGemma4PostFfnNorms {
+                eps1_bits: eps_bits,
+                eps2_bits: eps_bits,
+                eps3_bits: eps_bits,
+                eps_y2_bits: 0,
+                has_scale: false,
+                has_next: false,
+                has_combine: false,
+            },
+            Dtype::F32,
+            vec![1, d],
+            dev,
+            vec![hidden.clone(), norm.clone(), hidden.clone(), norm, hidden],
+        )
+        .unwrap();
+        if d == 4097 {
+            assert_eq!(
+                out.eval(),
+                Err(Error::Internal("FastGemma4PostFfnNorms requires D <= 4096".into()))
+            );
+        } else if super::fast_fusion_caps().1 {
+            out.eval().unwrap();
+        }
+    }
+}
 
 #[test]
 fn fast_gemma4_norm_prims_refuse_cpu_with_verbatim_strings() {

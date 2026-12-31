@@ -1,6 +1,7 @@
 //! Neural-network primitive constructors: SwiGLU, softmax, norms, matmul, RoPE, and attention.
 
 use super::{Array, AttnMask, Dtype, Prim, invalid, or_panic};
+use crate::eval::fast_norm::{MAX_GEMMA4_NORM_D, MAX_MOE_TOP_K};
 use crate::layout::{broadcast_shapes, collapse_batch, kv_head_stride};
 use kernels::metal::{Error, Result};
 
@@ -384,8 +385,8 @@ impl Array {
         }
         if self.device() != crate::Device::Gpu
             || rows > FAST_GEMMA4_NORM_MAX_ROWS
-            || top_k > 16
-            || d > 4096
+            || top_k > MAX_MOE_TOP_K
+            || d > MAX_GEMMA4_NORM_D
             || !crate::eval::fast_norm::fast_fusion_caps().1
         {
             let dt = self.dtype();
@@ -466,7 +467,7 @@ impl Array {
         }
         if self.device() != crate::Device::Gpu
             || rows > FAST_GEMMA4_NORM_MAX_ROWS
-            || d > 4096
+            || d > MAX_GEMMA4_NORM_D
             || !crate::eval::fast_norm::fast_fusion_caps().1
         {
             let dev = self.device();

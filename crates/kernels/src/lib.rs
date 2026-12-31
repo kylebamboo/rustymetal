@@ -124,6 +124,20 @@ impl Drop for Context {
 type DomainEntry = Result<(Library, Option<Arc<PipelineArchive>>)>;
 type DomainCache = Box<[std::sync::OnceLock<DomainEntry>; domains::NUM_DOMAINS]>;
 
+fn min_threads(name: &str) -> usize {
+    if name.starts_with(domains::SEALED_TQ4_PREFIX) {
+        if name.contains("_d512_") { 64 } else { 128 }
+    } else if name.starts_with("kv_tq4_sealed_") {
+        32
+    } else if name.starts_with("kv_tq4_seal_") {
+        64
+    } else if domains::Domain::for_kernel(name).is_fast() {
+        128
+    } else {
+        THREADGROUP
+    }
+}
+
 /// Cached Metal hardware matrix-unit capabilities queried once per [`Context`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GpuCaps {
@@ -351,17 +365,7 @@ impl Context {
         if p.thread_execution_width() != 32 {
             return Err(Error::Unsupported(format!("{name}: SIMD width {} != 32 (contract assumes 32)", p.thread_execution_width())));
         }
-        let min_threads = if name.starts_with("t1_tq4_sealed_") {
-            if name.contains("_d512_") { 64 } else { 128 }
-        } else if name.starts_with("kv_tq4_sealed_") {
-            32
-        } else if name.starts_with("kv_tq4_seal_") {
-            64
-        } else if domains::Domain::for_kernel(name).is_fast() {
-            128
-        } else {
-            THREADGROUP
-        };
+        let min_threads = min_threads(name);
         if p.max_total_threads_per_threadgroup() < min_threads {
             return Err(Error::Unsupported(format!(
                 "{name}: max {} threads/threadgroup < {min_threads} required",
@@ -481,6 +485,18 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sealed_tq4_domain_and_min_threads_match_dispatch() {
+        for (name, threads) in [
+            ("t1_tq4_sealed_prefill_d64_f16", 128),
+            ("t1_tq4_sealed_merge_d512_f16", 64),
+            ("t1_tq4_paged_sealed_attend_d512_f16", 128),
+        ] {
+            assert!(matches!(domains::Domain::for_kernel(name), domains::Domain::SealedTq4Fast), "{name}");
+            assert_eq!(min_threads(name), threads, "{name}");
+        }
+    }
 
     /// Review finding: a row near 2^32 wrapped the RMSNorm loop's 32-bit indices. The guard's
     /// bound matches the MSL constants it is derived from, accepts up to it and refuses past it.

@@ -9,6 +9,9 @@ use crate::{BinaryOp, Device, Dtype, Error, Result};
 use kernels::metal::MTLSize;
 use std::sync::Arc;
 
+pub(crate) const MAX_MOE_TOP_K: usize = 16;
+pub(crate) const MAX_GEMMA4_NORM_D: usize = 4096;
+
 static FORCE_NO_FUSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Test hook (`rustymetal::force_no_fast_fusion`): behave as a device without the capabilities the fused Fast decode
@@ -241,8 +244,8 @@ pub(crate) fn encode_gemma4_post_ffn_norms_gpu(
     if rows == 0 || n == 0 {
         return Ok(0);
     }
-    if n > 4096 {
-        return Err(Error::Internal("FastGemma4PostFfnNorms requires D <= 4096".into()));
+    if n > MAX_GEMMA4_NORM_D {
+        return Err(Error::Internal(format!("FastGemma4PostFfnNorms requires D <= {MAX_GEMMA4_NORM_D}")));
     }
     let mut next_idx = 5usize;
     let scale_slot = if has_scale {
@@ -389,7 +392,7 @@ impl Array {
                 w2.dtype()
             )));
         }
-        if dev != Device::Gpu || rows > FAST_GEMMA4_NORM_MAX_ROWS || d > 4096 || !fast_fusion_caps().1 {
+        if dev != Device::Gpu || rows > FAST_GEMMA4_NORM_MAX_ROWS || d > MAX_GEMMA4_NORM_D || !fast_fusion_caps().1 {
             let norm = |a: &Array, w: &Array, e: f32| -> Result<Array> {
                 if w.dtype() == a.dtype() {
                     a.try_rms_norm(w, e)
@@ -545,8 +548,8 @@ impl Array {
         }
         if dev != Device::Gpu
             || rows > FAST_GEMMA4_NORM_MAX_ROWS
-            || top_k > 16
-            || d > 4096
+            || top_k > MAX_MOE_TOP_K
+            || d > MAX_GEMMA4_NORM_D
             || !fast_fusion_caps().1
         {
             let norm = |a: &Array, w: &Array, e: f32| -> Result<Array> {
