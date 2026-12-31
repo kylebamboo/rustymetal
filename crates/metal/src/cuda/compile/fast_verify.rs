@@ -6,6 +6,9 @@
 //! byte-for-byte identical header, ABI layout, entry-body opcode, proxy-fence, and native ELF/SASS
 //! contracts.
 
+#[path = "fast_verify_entry.rs"]
+mod entry;
+
 /// Parsed top-level PTX header metadata extracted from tokenized PTX text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CorePtxHeader {
@@ -364,291 +367,6 @@ pub fn parse_ptx_header_core(ptx_bytes: &[u8]) -> Result<CorePtxHeader, CorePtxE
     parse_header_tokens(&tokens)
 }
 
-fn parse_single_param(param_tokens: &[PtxToken]) -> Result<(usize, usize), CorePtxError> {
-    if !matches!(param_tokens.first(), Some(PtxToken::Word(w)) if w == ".param") {
-        return Err(CorePtxError::AbiMismatch(format!(
-            "expected .param declaration, got {param_tokens:?}"
-        )));
-    }
-    let mut explicit_align: Option<usize> = None;
-    let mut vec_mult: usize = 1;
-    let mut elem_bytes: Option<usize> = None;
-    let mut array_len: usize = 1;
-    let mut j = 1usize;
-    while j < param_tokens.len() {
-        match &param_tokens[j] {
-            PtxToken::Word(w) if w == ".align" => {
-                let Some(PtxToken::Word(a_tok)) = param_tokens.get(j + 1) else {
-                    return Err(CorePtxError::AbiMismatch("missing .align operand".into()));
-                };
-                let align = a_tok.parse::<usize>().map_err(|_| {
-                    CorePtxError::AbiMismatch(format!("invalid .align value: {a_tok:?}"))
-                })?;
-                if align == 0 || !align.is_power_of_two() {
-                    return Err(CorePtxError::AbiMismatch(format!(
-                        "non-power-of-two .align value: {align}"
-                    )));
-                }
-                explicit_align = Some(align);
-                j += 2;
-            }
-            PtxToken::Word(w) if w == ".v2" => {
-                vec_mult = 2;
-                j += 1;
-            }
-            PtxToken::Word(w) if w == ".v4" => {
-                vec_mult = 4;
-                j += 1;
-            }
-            PtxToken::Word(w) => {
-                match w.as_str() {
-                    ".u8" | ".s8" | ".b8" => elem_bytes = Some(1),
-                    ".u16" | ".s16" | ".b16" | ".f16" => elem_bytes = Some(2),
-                    ".u32" | ".s32" | ".b32" | ".f32" => elem_bytes = Some(4),
-                    ".u64" | ".s64" | ".b64" | ".f64" => elem_bytes = Some(8),
-                    _ => {}
-                }
-                j += 1;
-            }
-            PtxToken::LBracket => {
-                let (Some(PtxToken::Word(len_tok)), Some(PtxToken::RBracket)) =
-                    (param_tokens.get(j + 1), param_tokens.get(j + 2))
-                else {
-                    return Err(CorePtxError::AbiMismatch("malformed PTX array parameter".into()));
-                };
-                array_len = len_tok.parse::<usize>().map_err(|_| {
-                    CorePtxError::AbiMismatch(format!("invalid array length: {len_tok:?}"))
-                })?;
-                if array_len == 0 {
-                    return Err(CorePtxError::AbiMismatch("zero-length PTX array param".into()));
-                }
-                j += 3;
-            }
-            _ => j += 1,
-        }
-    }
-    let scalar = elem_bytes
-        .ok_or_else(|| CorePtxError::AbiMismatch("cannot determine PTX param element width".into()))?;
-    let unit = scalar
-        .checked_mul(vec_mult)
-        .ok_or_else(|| CorePtxError::AbiMismatch("PTX vector parameter overflow".into()))?;
-    let size = unit
-        .checked_mul(array_len)
-        .ok_or_else(|| CorePtxError::AbiMismatch("PTX array parameter size overflow".into()))?;
-    let align = explicit_align.unwrap_or(unit);
-    Ok((align, size))
-}
-
-type EntryLayoutBody<'a> = (Vec<(usize, usize)>, &'a [PtxToken]);
-
-fn parse_entry_layout_and_body<'a>(
-    tokens: &'a [PtxToken],
-    expected_entry: &str,
-) -> Result<EntryLayoutBody<'a>, CorePtxError> {
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut found: Option<EntryLayoutBody<'a>> = None;
-
-    while i < tokens.len() {
-        match &tokens[i] {
-            PtxToken::LBrace => {
-                depth += 1;
-                i += 1;
-            }
-            PtxToken::RBrace => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            PtxToken::Word(w) if depth == 0 && w == ".entry" => {
-                let Some(PtxToken::Word(name)) = tokens.get(i + 1) else {
-                    return Err(CorePtxError::AbiMismatch("malformed .entry declaration".into()));
-                };
-                if name != expected_entry {
-                    i += 2;
-                    continue;
-                }
-                if !matches!(tokens.get(i + 2), Some(PtxToken::LParen)) {
-                    return Err(CorePtxError::AbiMismatch(format!(
-                        "entry {expected_entry} missing '(' parameter list"
-                    )));
-                }
-                // Parse parameters until matching `)`.
-                let mut cur = i + 3;
-                let mut layout = Vec::new();
-                let mut running_offset = 0usize;
-                if !matches!(tokens.get(cur), Some(PtxToken::RParen)) {
-                    loop {
-                        let p_start = cur;
-                        while cur < tokens.len()
-                            && !matches!(tokens[cur], PtxToken::Comma | PtxToken::RParen)
-                        {
-                            cur += 1;
-                        }
-                        if cur == p_start {
-                            return Err(CorePtxError::AbiMismatch(format!(
-                                "empty or dangling comma in {expected_entry} parameter list"
-                            )));
-                        }
-                        let (align, size) = parse_single_param(&tokens[p_start..cur])?;
-                        let offset = running_offset
-                            .checked_next_multiple_of(align)
-                            .ok_or_else(|| {
-                                CorePtxError::AbiMismatch("PTX param offset overflow".into())
-                            })?;
-                        running_offset = offset.checked_add(size).ok_or_else(|| {
-                            CorePtxError::AbiMismatch("PTX param end offset overflow".into())
-                        })?;
-                        layout.push((offset, size));
-                        match tokens.get(cur) {
-                            Some(PtxToken::Comma) => cur += 1,
-                            Some(PtxToken::RParen) => break,
-                            _ => {
-                                return Err(CorePtxError::AbiMismatch(format!(
-                                    "entry {expected_entry} has unterminated parameter list"
-                                )));
-                            }
-                        }
-                    }
-                }
-                cur += 1; // consume `)`
-                // Skip optional performance tuning directives (`.maxntid`, `.reqntid`, etc.)
-                // until `{` (definition) or `;` (forward declaration).
-                while cur < tokens.len()
-                    && !matches!(tokens[cur], PtxToken::LBrace | PtxToken::Semi)
-                {
-                    cur += 1;
-                }
-                if matches!(tokens.get(cur), Some(PtxToken::Semi)) {
-                    // Forward declaration only — continue searching for the real definition.
-                    i = cur + 1;
-                    continue;
-                }
-                if !matches!(tokens.get(cur), Some(PtxToken::LBrace)) {
-                    return Err(CorePtxError::AbiMismatch(format!(
-                        "entry {expected_entry} missing '{{' body"
-                    )));
-                }
-                let body_start = cur + 1;
-                let mut body_depth = 1usize;
-                let mut body_cur = body_start;
-                while body_cur < tokens.len() && body_depth > 0 {
-                    match tokens[body_cur] {
-                        PtxToken::LBrace => body_depth += 1,
-                        PtxToken::RBrace => body_depth -= 1,
-                        _ => {}
-                    }
-                    body_cur += 1;
-                }
-                if body_depth != 0 {
-                    return Err(CorePtxError::Malformed(format!(
-                        "unterminated body for .entry {expected_entry}"
-                    )));
-                }
-                let body_slice = &tokens[body_start..body_cur - 1];
-                if found.is_some() {
-                    return Err(CorePtxError::AbiMismatch(format!(
-                        "duplicate .entry definition for {expected_entry}"
-                    )));
-                }
-                found = Some((layout, body_slice));
-                i = body_cur;
-            }
-            _ => i += 1,
-        }
-    }
-
-    found.ok_or_else(|| CorePtxError::AbiMismatch(format!("missing .entry {expected_entry}")))
-}
-
-fn verify_ptx_entry_body(
-    target_suffix: &str,
-    entry_symbol: &str,
-    body_tokens: &[PtxToken],
-    require_async_proxy_fence: bool,
-) -> Result<(), CorePtxError> {
-    let mut first_fence_idx: Option<usize> = None;
-    let mut first_mma_idx: Option<usize> = None;
-
-    for (idx, tok) in body_tokens.iter().enumerate() {
-        let PtxToken::Word(w) = tok else { continue };
-        let lower = w.to_ascii_lowercase();
-        for forbidden in [
-            "multicast",
-            "cta_group::2",
-            "cluster.sync",
-            "barrier.cluster",
-            "reqnctapercluster",
-        ] {
-            if lower.contains(forbidden) {
-                return Err(CorePtxError::AbiMismatch(format!(
-                    "entry {entry_symbol} contains forbidden cluster/multicast token `{w}`"
-                )));
-            }
-        }
-        if lower == "fence.proxy.async.shared::cta" && first_fence_idx.is_none() {
-            first_fence_idx = Some(idx);
-        }
-        match target_suffix {
-            "sm_90a" => {
-                if lower.starts_with("tcgen05.") {
-                    return Err(CorePtxError::AbiMismatch(format!(
-                        "sm_90a entry {entry_symbol} contains forbidden tcgen05 token `{w}`"
-                    )));
-                }
-                if (lower == "wgmma.mma_async" || lower.starts_with("wgmma.mma_async."))
-                    && first_mma_idx.is_none()
-                {
-                    first_mma_idx = Some(idx);
-                }
-            }
-            "sm_100a" => {
-                if lower.starts_with("wgmma.") {
-                    return Err(CorePtxError::AbiMismatch(format!(
-                        "sm_100a entry {entry_symbol} contains forbidden wgmma token `{w}`"
-                    )));
-                }
-                if lower.starts_with("tcgen05.mma.cta_group::1.") && first_mma_idx.is_none() {
-                    first_mma_idx = Some(idx);
-                }
-            }
-            "sm_120a" => {
-                if lower.starts_with("wgmma.") || lower.starts_with("tcgen05.") {
-                    return Err(CorePtxError::AbiMismatch(format!(
-                        "sm_120a entry {entry_symbol} contains forbidden cross-target token `{w}`"
-                    )));
-                }
-                if lower.starts_with("mma.sync.") && first_mma_idx.is_none() {
-                    first_mma_idx = Some(idx);
-                }
-            }
-            _ => {
-                return Err(CorePtxError::Malformed(format!(
-                    "unsupported Fast target suffix: {target_suffix:?}"
-                )));
-            }
-        }
-    }
-
-    let Some(mma_idx) = first_mma_idx else {
-        return Err(CorePtxError::AbiMismatch(format!(
-            "entry {entry_symbol} missing required {target_suffix} MMA instruction in body"
-        )));
-    };
-    if require_async_proxy_fence && matches!(target_suffix, "sm_90a" | "sm_100a") {
-        let Some(fence_idx) = first_fence_idx else {
-            return Err(CorePtxError::AbiMismatch(format!(
-                "entry {entry_symbol} missing required fence.proxy.async.shared::cta before async MMA"
-            )));
-        };
-        if fence_idx >= mma_idx {
-            return Err(CorePtxError::AbiMismatch(format!(
-                "entry {entry_symbol} fence.proxy.async.shared::cta must precede async MMA"
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Strictly validate NUL-terminated Fast PTX bytes against ordered unique headers, target suffix,
 /// PTX ISA floor, real `.entry` parameter `(offset, size)` layout, live target instruction family
 /// inside the named entry body, and (for production async-MMA shaders) `fence.proxy.async.shared::cta`.
@@ -676,7 +394,7 @@ pub fn validate_fast_ptx_core(
             required: min_ptx_version,
         });
     }
-    let (layout, body_tokens) = parse_entry_layout_and_body(&tokens, expected_entry)?;
+    let (layout, body_tokens) = entry::parse_entry_layout_and_body(&tokens, expected_entry)?;
     if let Some(expected_layout) = expected_param_layout
         && layout.as_slice() != expected_layout
     {
@@ -684,6 +402,11 @@ pub fn validate_fast_ptx_core(
             "entry {expected_entry} param layout {layout:?} != expected {expected_layout:?}"
         )));
     }
-    verify_ptx_entry_body(expected_target, expected_entry, body_tokens, require_async_proxy_fence)?;
+    entry::verify_ptx_entry_body(
+        expected_target,
+        expected_entry,
+        body_tokens,
+        require_async_proxy_fence,
+    )?;
     Ok(header)
 }

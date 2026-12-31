@@ -201,14 +201,15 @@ pub const fn suffix_acceptance_witness(target: FastArchTarget) -> &'static str {
 #endif
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
-    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
     asm volatile(
+        "wgmma.fence.sync.aligned;\n"
         "wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 "
         "{%0, %1, %2, %3, %4, %5, %6, %7}, %8, %9, 1, 1, 1, 0, 0;\n"
+        "wgmma.commit_group.sync.aligned;\n"
+        "wgmma.wait_group.sync.aligned 0;\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3), "+f"(d4), "+f"(d5), "+f"(d6), "+f"(d7)
-        : "l"(desc_a), "l"(desc_b));
-    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+        : "l"(desc_a), "l"(desc_b)
+        : "memory");
     if (threadIdx.x == 0) out[0] = d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7;
 }
 "#
@@ -257,9 +258,10 @@ pub const fn suffix_acceptance_witness(target: FastArchTarget) -> &'static str {
     asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
     unsigned int loaded = 0u;
     if ((threadIdx.x >> 5) == 0u) {
-        asm volatile("tcgen05.ld.sync.aligned.32x32b.x1.b32 {%0}, [%1];\n"
-                     : "=r"(loaded) : "r"(dst) : "memory");
-        asm volatile("tcgen05.wait::ld.sync.aligned;\n" ::: "memory");
+        asm volatile(
+            "tcgen05.ld.sync.aligned.32x32b.x1.b32 {%0}, [%1];\n"
+            "tcgen05.wait::ld.sync.aligned;\n"
+            : "=r"(loaded) : "r"(dst) : "memory");
     }
     __syncthreads();
     if ((threadIdx.x >> 5) == 0u) {

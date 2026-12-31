@@ -69,7 +69,7 @@ pub use cache::fast::{
     FAST_CACHE_FIXED_HEADER_BYTES, FAST_CACHE_MAGIC, FAST_CACHE_VERSION, FastCacheLookup,
     FastCacheMetadata, FastPtxCache, FastPtxCacheKey, FastPtxCacheKeyInput,
     MAX_FAST_CACHE_ENVELOPE_BYTES, MAX_FAST_CACHE_META_BYTES, MAX_FAST_CACHE_PAYLOAD_BYTES,
-    decode_fast_entry, encode_fast_entry,
+    decode_fast_entry, encode_fast_entry, fast_metadata_encoded_len,
 };
 pub use cache::{CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_VERSION, PtxCache, PtxCacheKey};
 pub use caps::{

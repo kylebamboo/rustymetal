@@ -1,5 +1,9 @@
 #pragma once
 
+#if defined(RX_CUDA_EXACT) && defined(RX_CUDA_FAST)
+#error "Exact CUDA kernels must never be compiled with RX_CUDA_FAST"
+#endif
+
 // NVRTC receives no headers. Keep the wire types independent of LP64 and plain char.
 using u8 = unsigned char;
 using i8 = signed char;

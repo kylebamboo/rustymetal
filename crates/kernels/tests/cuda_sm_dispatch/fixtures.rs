@@ -39,18 +39,28 @@ pub fn synthetic_ptx(
     }
     let body_ops = match target_str {
         "sm_90a" => concat!(
+            "    .reg .f32 %f<8>;\n",
+            "    .reg .b64 %rd<2>;\n",
             "    fence.proxy.async.shared::cta;\n",
             "    wgmma.fence.sync.aligned;\n",
-            "    wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {%f0}, %rd0, %rd1, 1, 1, 1, 0, 0;\n",
+            "    wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%f0, %f1, %f2, %f3, %f4, %f5, %f6, %f7}, %rd0, %rd1, 1, 1, 1, 0, 0;\n",
             "    wgmma.commit_group.sync.aligned;\n",
             "    wgmma.wait_group.sync.aligned 0;\n",
         ),
         "sm_100a" => concat!(
+            "    .reg .pred %p<1>;\n",
+            "    .reg .b32 %r<6>;\n",
+            "    .reg .b64 %rd<2>;\n",
             "    fence.proxy.async.shared::cta;\n",
             "    tcgen05.mma.cta_group::1.kind::f16 [%r0], %rd0, %rd1, %r1, {%r2, %r3, %r4, %r5}, %p0;\n",
-            "    tcgen05.ld.sync.aligned.32x32b.x16.b32 {%r0}, [%r1];\n",
+            "    tcgen05.ld.sync.aligned.32x32b.x1.b32 {%r0}, [%r1];\n",
+            "    tcgen05.wait::ld.sync.aligned;\n",
         ),
-        _ => "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%r0, %r1, %r2, %r3}, {%r4, %r5}, {%f0, %f1, %f2, %f3};\n",
+        _ => concat!(
+            "    .reg .f32 %f<4>;\n",
+            "    .reg .b32 %r<6>;\n",
+            "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%r0, %r1, %r2, %r3}, {%r4, %r5}, {%f0, %f1, %f2, %f3};\n",
+        ),
     };
     let mut s = format!(
         ".version {}.{}\n.target {target_str}\n.address_size 64\n\n.visible .entry {entry_symbol}(\n    {}\n)\n{{\n{body_ops}    ret;\n}}\n",

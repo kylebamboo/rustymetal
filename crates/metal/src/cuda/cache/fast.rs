@@ -171,6 +171,24 @@ fn read_str(buf: &[u8], pos: &mut usize) -> Result<String> {
     Ok(s.to_string())
 }
 
+/// Compute the exact serialized metadata byte length of `meta` using checked arithmetic.
+pub fn fast_metadata_encoded_len(meta: &FastCacheMetadata) -> Option<usize> {
+    // 32 (key_digest) + 1 (kind) + 4 (abi_rev) + 4 (cmaj) + 4 (cmin) + 6 * 4 (u32 str lens)
+    let mut total: usize = 32 + 1 + 4 + 4 + 4 + 6 * 4;
+    for s in [
+        meta.tier.as_str(),
+        meta.variant.as_str(),
+        meta.full_target_suffix.as_str(),
+        meta.family_tag.as_str(),
+        meta.entry_symbol.as_str(),
+        meta.compiler_identity.as_str(),
+    ] {
+        let _ = u32::try_from(s.len()).ok()?;
+        total = total.checked_add(s.len())?;
+    }
+    Some(total)
+}
+
 /// Encode a Fast cache envelope binding full metadata + payload digest.
 pub fn encode_fast_entry(meta: &FastCacheMetadata, payload: &[u8]) -> Vec<u8> {
     let mut meta_buf = Vec::new();
@@ -416,6 +434,14 @@ impl FastPtxCache {
             return Err(Error::InvalidArgument(
                 "Fast PTX disk cache refuses non-PTX artifacts".into(),
             ));
+        }
+        let meta_len = fast_metadata_encoded_len(&key.metadata).ok_or_else(|| {
+            Error::InvalidArgument("Fast PTX cache metadata length overflow".into())
+        })?;
+        if meta_len > MAX_FAST_CACHE_META_BYTES {
+            return Err(Error::InvalidArgument(format!(
+                "Fast PTX cache metadata ({meta_len} B) exceeds {MAX_FAST_CACHE_META_BYTES}-byte limit"
+            )));
         }
         if payload.len() > MAX_FAST_CACHE_PAYLOAD_BYTES {
             return Err(Error::InvalidArgument(format!(

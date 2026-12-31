@@ -20,6 +20,7 @@ fn build() -> io::Result<()> {
     println!("cargo:rerun-if-changed=src/cuda_embed/digest.rs");
     println!("cargo:rerun-if-changed=src/cuda_embed/fast_manifest.rs");
     println!("cargo:rerun-if-changed=../metal/src/cuda/compile/fast_verify.rs");
+    println!("cargo:rerun-if-changed=../metal/src/cuda/compile/fast_verify_entry.rs");
     println!("cargo:rerun-if-changed=../metal/src/cuda/compile/fast_verify_native.rs");
     for name in [
         "RUSTYMETAL_CUDA_ARCHS",

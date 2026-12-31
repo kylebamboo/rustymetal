@@ -73,15 +73,18 @@ RX_FAST_KERNEL void rx_fast_sm90a_dense_f16_v1(
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         __syncthreads();
 
-        // Converged warpgroup fence -> wgmma.mma_async -> commit -> wait before staging reuse.
-        asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+        // Keep wgmma.fence, wgmma.mma_async, commit_group, and wait_group 0 in ONE inline asm
+        // block binding all 32 accumulator registers so nvcc/ptxas cannot move/spill d[] early.
         asm volatile(
+            "wgmma.fence.sync.aligned;\n"
             "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
             "{%0, %1, %2, %3, %4, %5, %6, %7, "
             " %8, %9, %10, %11, %12, %13, %14, %15, "
             " %16, %17, %18, %19, %20, %21, %22, %23, "
             " %24, %25, %26, %27, %28, %29, %30, %31}, "
             "%32, %33, 1, 1, 1, 0, 0;\n"
+            "wgmma.commit_group.sync.aligned;\n"
+            "wgmma.wait_group.sync.aligned 0;\n"
             : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
               "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
               "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]),
@@ -93,8 +96,6 @@ RX_FAST_KERNEL void rx_fast_sm90a_dense_f16_v1(
             : "l"(desc_a), "l"(desc_b)
             : "memory"
         );
-        asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-        asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
         __syncthreads();
     }
 

@@ -12,6 +12,10 @@ mod device;
 mod fixtures;
 #[path = "cuda_sm_dispatch/host_artifacts.rs"]
 mod host_artifacts;
+#[path = "cuda_sm_dispatch/host_cache_bind.rs"]
+mod host_cache_bind;
+#[path = "cuda_sm_dispatch/host_exact.rs"]
+mod host_exact;
 #[path = "cuda_sm_dispatch/host_policy.rs"]
 mod host_policy;
 #[path = "cuda_sm_dispatch/toolchain.rs"]
@@ -19,12 +23,12 @@ mod toolchain;
 
 #[test]
 fn exact_bypasses_fast_and_preserves_c4_c6_identity() {
-    host_policy::exact_bypasses_fast_and_preserves_c4_c6_identity();
+    host_exact::exact_bypasses_fast_and_preserves_c4_c6_identity();
 }
 
 #[test]
 fn generic_c6_build_skips_suffix_tools() {
-    host_policy::generic_c6_build_skips_suffix_tools();
+    host_exact::generic_c6_build_skips_suffix_tools();
 }
 
 #[test]
@@ -54,12 +58,12 @@ fn nvrtc_suffix_acceptance_and_ptx_header_verification() {
 
 #[test]
 fn fast_cache_isolates_and_revalidates_every_input() {
-    host_artifacts::fast_cache_isolates_and_revalidates_every_input();
+    host_cache_bind::fast_cache_isolates_and_revalidates_every_input();
 }
 
 #[test]
 fn raw_load_and_checked_bind_gate_auto() {
-    host_artifacts::raw_load_and_checked_bind_gate_auto();
+    host_cache_bind::raw_load_and_checked_bind_gate_auto();
 }
 
 #[test]
@@ -72,4 +76,16 @@ fn compile_target_matrix() {
 #[ignore]
 fn first_device() {
     device::run_first_device();
+}
+
+#[test]
+#[ignore]
+fn first_device_native() {
+    device::run_first_device_native();
+}
+
+#[test]
+#[ignore]
+fn first_device_jit() {
+    device::run_first_device_jit();
 }

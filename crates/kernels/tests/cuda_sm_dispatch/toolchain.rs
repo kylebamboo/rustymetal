@@ -167,6 +167,20 @@ pub fn run_compile_target_matrix() {
     let st = nvcc_command(&nvcc).args(&exact_args).output().expect("nvcc Exact compile");
     assert!(st.status.success(), "Exact matmul.cu failed: {}", String::from_utf8_lossy(&st.stderr));
 
+    // Injected Fast macro into Exact shader MUST fail compilation via `#if defined(RX_CUDA_EXACT) && defined(RX_CUDA_FAST)`.
+    let mut leaked_fast_into_exact = nvcc_args(
+        Tier::ExactT2,
+        &exact_archs,
+        &cuda_root.join("matmul.cu"),
+        &tmp.join("matmul_exact_leaked_fast.fatbin"),
+    );
+    leaked_fast_into_exact.push("-DRX_CUDA_FAST=1".into());
+    let leaked_exact_st = nvcc_command(&nvcc).args(&leaked_fast_into_exact).output().expect("nvcc Exact+Fast leak check");
+    assert!(
+        !leaked_exact_st.status.success(),
+        "Exact matmul.cu compiled with -DRX_CUDA_FAST=1 must fail closed"
+    );
+
     // Injected Exact macro into Fast shader MUST fail compilation via `#ifdef RX_CUDA_EXACT`.
     let mut leaked_args = nvcc_fast_ptx_args(
         FAST_SUFFIX_SPECS[0],

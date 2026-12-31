@@ -149,17 +149,19 @@ RX_FAST_KERNEL void rx_fast_sm100a_dense_f16_v1(
     for (u32 c_off = 0u; c_off < BN; c_off += 16u) {
         u32 vals[16];
         const u32 col_addr = warp_tmem_base + c_off;
+        // Keep tcgen05.ld and tcgen05.wait::ld in ONE inline asm block binding vals[] outputs.
         asm volatile(
             "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
             "{%0, %1, %2, %3, %4, %5, %6, %7, "
             " %8, %9, %10, %11, %12, %13, %14, %15}, [%16];\n"
+            "tcgen05.wait::ld.sync.aligned;\n"
             : "=r"(vals[0]), "=r"(vals[1]), "=r"(vals[2]), "=r"(vals[3]),
               "=r"(vals[4]), "=r"(vals[5]), "=r"(vals[6]), "=r"(vals[7]),
               "=r"(vals[8]), "=r"(vals[9]), "=r"(vals[10]), "=r"(vals[11]),
               "=r"(vals[12]), "=r"(vals[13]), "=r"(vals[14]), "=r"(vals[15])
             : "r"(col_addr)
+            : "memory"
         );
-        asm volatile("tcgen05.wait::ld.sync.aligned;\n" ::: "memory");
         if (lane < 16u) {
             const u64 row = tile_m + u64(warp * 16u + lane);
             #pragma unroll
