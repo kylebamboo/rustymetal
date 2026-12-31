@@ -329,11 +329,10 @@ for line in sys.stdin:
             .collect()
     }
 
-    fn run(&self, out: &Path, command: &str, extra: &[&str]) -> (Option<i32>, String, String) {
-        let base = [
+    fn args<'a>(&'a self, out: &'a Path, command: &'a str) -> [&'a str; 9] {
+        [
             "rl-train",
             self.model.to_str().unwrap(),
-            "--cpu",
             "--data",
             self.data.to_str().unwrap(),
             "--out",
@@ -341,8 +340,11 @@ for line in sys.stdin:
             "--reward-cmd",
             command,
             "--skip-preflight",
-        ];
-        run_code(&[base.as_slice(), extra].concat())
+        ]
+    }
+
+    fn run(&self, out: &Path, command: &str, extra: &[&str]) -> (Option<i32>, String, String) {
+        run_code(&[self.args(out, command).as_slice(), &["--cpu"], extra].concat())
     }
 }
 

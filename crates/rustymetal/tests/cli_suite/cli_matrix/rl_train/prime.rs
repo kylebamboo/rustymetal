@@ -562,3 +562,132 @@ pub(crate) fn resume_contract() {
         assert_eq!(fs::read(from_yield.join(name)).unwrap(), expected, "{name}");
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn prime_metal_resume_contract() {
+    use rustymetal::lora::checkpoint::SaveReason;
+
+    let f = Fixture::new("prime-metal-resume");
+    let prm = f.root.join("prm");
+    start(&f, &prm);
+    fs::remove_file(&f.log).unwrap();
+    fs::remove_file(&f.starts).unwrap();
+    let cmd = f.command("good");
+    let launch =
+        |out: &Path, extra: &[&str]| run_code(&[f.args(out, &cmd).as_slice(), extra].concat());
+    let run = [&RUN[..], &["--updates-per-cohort=2", "--prm-beta=0.25"]].concat();
+    let flag = f.root.join("yield-flag");
+    fs::write(&flag, []).unwrap();
+    let yielded = f.root.join("yielded");
+    let (code, _, err) = launch(
+        &yielded,
+        &[
+            run.as_slice(),
+            &[
+                "--prm-adapter",
+                prm.to_str().unwrap(),
+                "--yield-on-file",
+                flag.to_str().unwrap(),
+                "--min-hold-secs=0",
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(code, Some(75), "first Metal cohort: {err}");
+    let saved = peek_trainer_state_metadata(&yielded).unwrap();
+    assert_eq!(saved.completed_steps, 2);
+    assert_eq!(saved.next_example_idx, 1);
+    assert_eq!(saved.save_reason, Some(SaveReason::CooperativeYield));
+    let objective = saved.rl_objective.unwrap();
+    assert_eq!(objective.config().updates_per_cohort, 2);
+    assert_eq!(objective.config().rollout_temp.to_bits(), 0.75f32.to_bits());
+    assert_eq!(objective.prm().unwrap().beta().to_bits(), 0.25f32.to_bits());
+    assert_eq!(f.logs().len(), 1);
+    assert_eq!(fs::read(&f.starts).unwrap(), b"1");
+
+    let moved = f.root.join("relocated-prm");
+    fs::rename(&prm, &moved).unwrap();
+    let relocated = ["--prm-adapter", moved.to_str().unwrap()];
+    let resume = [&["--resume", yielded.to_str().unwrap()][..], &relocated].concat();
+
+    let rejected = f.root.join("rejected");
+    let changed_beta = [resume.as_slice(), &["--prm-beta=0.5"]].concat();
+    let state_files = [
+        CONFIG_FILE,
+        WEIGHTS_FILE,
+        OPTIMIZER_STATE_FILE,
+        TRAINER_STATE_FILE,
+    ];
+    let before = state_files.map(|name| fs::read(yielded.join(name)).unwrap());
+    let request_log = fs::read(&f.log).unwrap();
+    let suffix = "reward model identity does not match the checkpoint";
+    fail(launch(&rejected, &changed_beta), suffix);
+
+    // The mapping counter is thread-local, so probe the same CLI path in-process.
+    let maps = rustymetal::weight_file_mappings_created();
+    let args = [&f.args(&rejected, &cmd)[1..], changed_beta.as_slice()].concat();
+    let error = crate::rl_train_bin::support::run(args.into_iter().map(str::to_owned).collect());
+    assert!(matches!(error, Err(rustymetal::Error::InvalidArgument(msg)) if msg == suffix));
+    assert_eq!(rustymetal::weight_file_mappings_created(), maps);
+    assert_eq!(
+        fs::read(&f.starts).unwrap(),
+        b"1",
+        "judge launched on refusal"
+    );
+    assert_eq!(fs::read(&f.log).unwrap(), request_log);
+    assert!(!rejected.exists());
+    for (name, bytes) in state_files.into_iter().zip(before) {
+        assert!(
+            fs::read(yielded.join(name)).unwrap() == bytes,
+            "refusal modified {name}"
+        );
+    }
+
+    let resumed = f.root.join("resumed");
+    let (code, _, err) = launch(&resumed, &resume);
+    assert_eq!(code, Some(0), "resumed Metal training: {err}");
+    let final_state = peek_trainer_state_metadata(&resumed).unwrap();
+    assert_eq!(final_state.completed_steps, 6);
+    assert_eq!(final_state.rl_objective.as_ref(), Some(&objective));
+    let split_requests = judge_request_payloads(&f, &[1, 1, 2]);
+    assert_eq!(fs::read(&f.starts).unwrap(), b"11");
+    fs::remove_file(&f.log).unwrap();
+    fs::remove_file(&f.starts).unwrap();
+
+    let full = f.root.join("full");
+    let (code, _, err) = launch(&full, &[run.as_slice(), &relocated].concat());
+    assert_eq!(code, Some(0), "uninterrupted Metal training: {err}");
+    assert_eq!(fs::read(&f.starts).unwrap(), b"1");
+    assert_eq!(split_requests, judge_request_payloads(&f, &[1, 2, 3]));
+    for name in state_files {
+        let expected = fs::read(full.join(name)).unwrap();
+        assert!(
+            fs::read(resumed.join(name)).unwrap() == expected,
+            "resume changed {name}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn judge_request_payloads(f: &Fixture, transport_ids: &[u64]) -> Vec<Json> {
+    let logs = f.logs();
+    assert_eq!(logs.len(), transport_ids.len());
+    // Request IDs count exchanges within a single training process.
+    logs.iter()
+        .zip(transport_ids)
+        .map(|(row, id)| {
+            let request = row.get("request").unwrap();
+            assert_eq!(request.get("req_id").and_then(Json::as_u64), Some(*id));
+            Json::Object(
+                request
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(key, _)| key != "req_id")
+                    .cloned()
+                    .collect(),
+            )
+        })
+        .collect()
+}
