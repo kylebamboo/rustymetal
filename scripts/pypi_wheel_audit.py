@@ -133,8 +133,8 @@ def check_imports(platform, output):
 def check_fatbins(executable, target_dir):
     source_root = ROOT / "crates/kernels/src/cuda"
     expected = {
-        f"{tier}_{source.stem}.fatbin"
-        for directory, tier in [(source_root, "t2"), (source_root / "fast", "t1")]
+        (tier, source.stem)
+        for directory, tier in [(source_root, "ExactT2"), (source_root / "fast", "FastT1")]
         for source in directory.glob("*.cu")
         if source.is_file() and not source.is_symlink()
     }
@@ -143,11 +143,29 @@ def check_fatbins(executable, target_dir):
     manifests = sorted(target_dir.glob("**/release/build/rustymetal-kernels-*/out/cuda_embedded.rs"))
     if len(manifests) != 1:
         raise AuditError(f"expected one release CUDA build manifest, found {len(manifests)}")
-    for name in sorted(expected):
-        fatbin = (manifests[0].parent / name).read_bytes()
+    manifest = manifests[0]
+    entries = re.findall(
+        r'^    EmbeddedCudaDomain \{ name: "([^"]*)", tier: EmbeddedCudaTier::(ExactT2|FastT1), '
+        r'sha256_hex: "([0-9a-f]{64})", bytes: include_bytes!\("cuda-fatbins/([^"]*)"\) \},$',
+        manifest.read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    for escaped, tier, digest, name in entries:
+        # Rust's Debug string escapes non-printing Unicode in otherwise valid domain names.
+        domain = re.sub(r"\\u\{([0-9a-f]+)\}", lambda match: chr(int(match[1], 16)), escaped)
+        prefix = "t2" if tier == "ExactT2" else "t1"
+        if name != f"{prefix}_{digest}.fatbin" or (tier, domain) not in expected:
+            raise AuditError(f"unexpected CUDA fatbin in manifest: {name}")
+        expected.remove((tier, domain))
+        fatbin = (manifest.parent / "cuda-fatbins" / name).read_bytes()
+        if hashlib.sha256(fatbin).hexdigest() != digest:
+            raise AuditError(f"CUDA fatbin does not match manifest digest: {name}")
         if not fatbin or fatbin not in executable:
             raise AuditError(f"stripped wheel executable is missing {name}")
-    print(f"verified {len(expected)} fatbin(s) in the stripped executable")
+    if expected:
+        missing = ", ".join(f"{tier}/{domain}" for tier, domain in sorted(expected))
+        raise AuditError(f"CUDA build manifest is missing fatbins for {missing}")
+    print(f"verified {len(entries)} fatbin(s) in the stripped executable")
 
 
 def check_native(wheel, platform, member, target_dir):

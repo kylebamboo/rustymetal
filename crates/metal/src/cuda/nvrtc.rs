@@ -42,9 +42,16 @@ impl Platform {
         match self {
             Self::Linux => exe_dir.parent().map_or_else(Vec::new, linux_wheel_dirs),
             Self::Windows => {
-                let mut dirs = vec![exe_dir.join("nvidia/cuda_nvrtc/bin")];
+                let mut dirs = vec![exe_dir.join("nvidia").join("cuda_nvrtc").join("bin")];
                 if let Some(parent) = exe_dir.parent() {
-                    dirs.push(parent.join("Lib/site-packages/nvidia/cuda_nvrtc/bin"));
+                    dirs.push(
+                        parent
+                            .join("Lib")
+                            .join("site-packages")
+                            .join("nvidia")
+                            .join("cuda_nvrtc")
+                            .join("bin"),
+                    );
                 }
                 dirs
             }

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const DEFAULT_ARCHS: &str = "sm_80,sm_86,sm_89,sm_90,sm_120";
+const FATBIN_DIR: &str = "cuda-fatbins";
 const MISSING_NVCC: &str = "nvcc not found (set CUDA_PATH or NVCC; set RUSTYMETAL_CUDA_ALLOW_NVRTC_ONLY=1 for non-release check builds)";
 const RELEASE_OVERRIDE: &str = "RUSTYMETAL_CUDA_ALLOW_NVRTC_ONLY=1 is forbidden for release builds";
 
@@ -22,6 +23,15 @@ pub(super) enum Tier {
     FastT1,
 }
 
+impl Tier {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::ExactT2 => "t2",
+            Self::FastT1 => "t1",
+        }
+    }
+}
+
 pub(super) struct Source {
     path: PathBuf,
     name: String,
@@ -29,12 +39,12 @@ pub(super) struct Source {
 }
 
 impl Source {
-    fn output_name(&self) -> String {
-        let prefix = match self.tier {
-            Tier::ExactT2 => "t2",
-            Tier::FastT1 => "t1",
-        };
-        format!("{prefix}_{}.fatbin", self.name)
+    fn staged_name(&self) -> String {
+        format!("{}_{}.fatbin", self.tier.prefix(), self.name)
+    }
+
+    fn published_name(&self, digest: &str) -> String {
+        format!("{}_{digest}.fatbin", self.tier.prefix())
     }
 }
 
@@ -42,18 +52,21 @@ pub(super) fn build(
     out: &Path,
     root: &Path,
     env: impl Fn(&str) -> Option<OsString>,
-    track_compiler: impl Fn(&Path),
+    mut track_compiler: impl FnMut(&Path),
 ) -> io::Result<()> {
     build_with(
         out,
         root,
         env,
         |nvcc| {
-            track_compiler(nvcc);
-            nvcc_command(nvcc)
+            let works = nvcc_command(nvcc)
                 .arg("--version")
                 .output()
-                .is_ok_and(|o| o.status.success())
+                .is_ok_and(|o| o.status.success());
+            if works {
+                track_compiler(nvcc);
+            }
+            works
         },
         |nvcc, args| {
             let status = nvcc_command(nvcc).args(args).status()?;
@@ -114,7 +127,7 @@ pub(super) fn build_with(
     fs::create_dir(&staging)?;
     let mut entries = Vec::with_capacity(sources.len());
     for source in sources {
-        let output = staging.join(source.output_name());
+        let output = staging.join(source.staged_name());
         let args = nvcc_args(source.tier, &archs, &source.path, &output);
         compile(&nvcc, &args)
             .map_err(|error| io::Error::other(format!("{}: {error}", source.path.display())))?;
@@ -127,9 +140,23 @@ pub(super) fn build_with(
         }
         entries.push((source, sha256_hex(&bytes)));
     }
-    for (source, _) in &entries {
-        let name = source.output_name();
-        fs::rename(staging.join(&name), out.join(&name))?;
+    // Keep every file reachable from the old manifest intact until the new one commits.
+    let published = out.join(FATBIN_DIR);
+    fs::create_dir_all(&published)?;
+    for (source, digest) in &entries {
+        let staged = staging.join(source.staged_name());
+        let destination = published.join(source.published_name(digest));
+        if destination.try_exists()? {
+            if fs::read(&destination)? != fs::read(&staged)? {
+                return Err(io::Error::other(format!(
+                    "fatbin contents do not match: {}",
+                    destination.display()
+                )));
+            }
+            fs::remove_file(staged)?;
+        } else {
+            fs::rename(staged, destination)?;
+        }
     }
     fs::remove_dir(staging)?;
     publish_manifest(out, &entries)
@@ -275,10 +302,10 @@ fn sources(root: &Path) -> io::Result<Vec<Source>> {
                 path,
                 tier,
             };
-            if !outputs.insert(source.output_name().to_lowercase()) {
+            if !outputs.insert(source.staged_name().to_lowercase()) {
                 return Err(io::Error::other(format!(
                     "duplicate CUDA fatbin: {}",
-                    source.output_name()
+                    source.staged_name()
                 )));
             }
             found.push(source);
@@ -298,7 +325,33 @@ fn publish_manifest(out: &Path, entries: &[(Source, String)]) -> io::Result<()> 
         write_manifest(&mut file, entries)?;
         file.flush()?;
     }
-    fs::rename(temporary, out.join("cuda_embedded.rs"))
+    fs::rename(temporary, out.join("cuda_embedded.rs"))?;
+    if let Err(error) = prune_fatbins(&out.join(FATBIN_DIR), entries) {
+        println!("cargo:warning=crates/kernels: could not remove stale CUDA fatbins: {error}");
+    }
+    Ok(())
+}
+
+fn prune_fatbins(dir: &Path, entries: &[(Source, String)]) -> io::Result<()> {
+    let files = match fs::read_dir(dir) {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let live: HashSet<_> = entries
+        .iter()
+        .map(|(source, digest)| OsString::from(source.published_name(digest)))
+        .collect();
+    for file in files {
+        let file = file?;
+        if file.path().extension() == Some(OsStr::new("fatbin"))
+            && file.file_type()?.is_file()
+            && !live.contains(&file.file_name())
+        {
+            fs::remove_file(file.path())?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn write_manifest(mut out: impl Write, entries: &[(Source, String)]) -> io::Result<()> {
@@ -326,11 +379,11 @@ pub struct EmbeddedCudaDomain {{\n    pub name: &'static str,\n    pub tier: Emb
             Tier::ExactT2 => "ExactT2",
             Tier::FastT1 => "FastT1",
         };
+        let path = format!("{FATBIN_DIR}/{}", source.published_name(digest));
         write!(
             out,
-            "\n    EmbeddedCudaDomain {{ name: {:?}, tier: EmbeddedCudaTier::{tier}, sha256_hex: {digest:?}, bytes: include_bytes!({:?}) }},",
-            source.name,
-            source.output_name()
+            "\n    EmbeddedCudaDomain {{ name: {:?}, tier: EmbeddedCudaTier::{tier}, sha256_hex: {digest:?}, bytes: include_bytes!({path:?}) }},",
+            source.name
         )?;
     }
     if !entries.is_empty() {

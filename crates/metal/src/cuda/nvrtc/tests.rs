@@ -206,17 +206,49 @@ fn site_packages_probe_rejects_symlink_and_cwd_decoy() {
 #[test]
 fn nvrtc_windows_loader_uses_hardened_flags() {
     use crate::cuda::dynlib::DynLib;
-    let root = TmpPath::dir("rmx-nvrtc", "DLL space");
-    let absolute = root.join("nvrtc64_120_0.dll");
-    for (path, flags) in [
-        (&absolute, 0x0900),
-        (&PathBuf::from("nvrtc64_130_0.dll"), 0x1000),
-    ] {
-        let result = DynLib::open_nvrtc_candidate_with(path, |wide, actual| {
-            assert_eq!(actual, flags);
+    use std::os::windows::ffi::OsStrExt;
+
+    let basename = "nvrtc64_120_0.dll";
+    let dirs = Platform::Windows.wheel_dirs(Path::new(r"C:\Python venv\Scripts"));
+    assert_eq!(dirs.len(), 2);
+    for (dir, expected) in dirs.into_iter().zip([
+        r"C:\Python venv\Scripts\nvidia\cuda_nvrtc\bin\nvrtc64_120_0.dll",
+        r"C:\Python venv\Lib\site-packages\nvidia\cuda_nvrtc\bin\nvrtc64_120_0.dll",
+    ]) {
+        let path = dir.join(basename);
+        assert!(!path.as_os_str().encode_wide().any(|unit| unit == 0x002F));
+        let result = DynLib::open_nvrtc_candidate_with(&path, |wide, flags| {
+            assert_eq!(flags, 0x0900);
+            assert!(!wide.contains(&0x002F));
             assert_eq!(
                 String::from_utf16(wide).expect("DLL path"),
-                format!("{}\0", path.display())
+                format!("{expected}\0")
+            );
+            None
+        });
+        assert!(result.is_none());
+    }
+    for (path, expected, flags) in [
+        (
+            "C:/CUDA Toolkit/bin/nvrtc64_120_0.dll",
+            r"C:\CUDA Toolkit\bin\nvrtc64_120_0.dll",
+            0x0900,
+        ),
+        (
+            r"\\?\C:\CUDA Toolkit\bin/nvrtc64_120_0.dll",
+            r"\\?\C:\CUDA Toolkit\bin/nvrtc64_120_0.dll",
+            0x0900,
+        ),
+        (basename, basename, 0x1000),
+    ] {
+        let result = DynLib::open_nvrtc_candidate_with(Path::new(path), |wide, actual| {
+            assert_eq!(actual, flags);
+            if !path.starts_with(r"\\?\") {
+                assert!(!wide.contains(&0x002F));
+            }
+            assert_eq!(
+                String::from_utf16(wide).expect("DLL path"),
+                format!("{expected}\0")
             );
             None
         });

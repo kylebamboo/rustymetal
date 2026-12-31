@@ -179,6 +179,34 @@ fn nvcc_discovery_order() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn watches_only_the_selected_nvcc() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let out = TmpPath::dir("rmx-cuda-embed", "watch");
+    let missing = out.join("missing nvcc");
+    let toolkit = out.join("toolkit");
+    let compiler = toolkit.join("bin/nvcc");
+    fs::create_dir_all(toolkit.join("bin"))?;
+    fs::write(&compiler, b"#!/bin/sh\n[ \"$1\" = --version ]\n")?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700))?;
+
+    let mut watches = Vec::new();
+    build_support::build(
+        &out,
+        &out.join("missing sources"),
+        |name| match name {
+            "NVCC" => Some(missing.as_os_str().to_owned()),
+            "CUDA_PATH" => Some(toolkit.as_os_str().to_owned()),
+            _ => cuda_env(name),
+        },
+        |path| watches.push(path.to_owned()),
+    )?;
+    assert_eq!(watches, [compiler]);
+    Ok(())
+}
+
 #[test]
 fn t2_t1_flag_isolation() -> io::Result<()> {
     let command = nvcc_command(Path::new("fixture-nvcc"));
@@ -266,7 +294,9 @@ fn deterministic_manifest() -> io::Result<()> {
         fs::write(root.join(name), "")?;
     }
     fs::create_dir(root.join("skip.cu"))?;
-    let stale = dir.join("t1_stale.fatbin");
+    let published = dir.join("cuda-fatbins");
+    fs::create_dir(&published)?;
+    let stale = published.join(format!("t1_{}.fatbin", sha256_hex(b"stale")));
     fs::write(&stale, b"stale")?;
     let env = |name: &str| match name {
         "NVCC" => Some(dir.join("nvcc").into_os_string()),
@@ -291,6 +321,7 @@ fn deterministic_manifest() -> io::Result<()> {
             fs::write(output, b"abc")
         },
     )?;
+    assert!(!stale.exists());
     assert_eq!(
         outputs,
         [
@@ -312,12 +343,11 @@ fn deterministic_manifest() -> io::Result<()> {
     assert!(entries[0].contains("name: \"a space\", tier: EmbeddedCudaTier::ExactT2"));
     assert!(entries[1].contains(r#"name: "e\u{200b}""#));
     assert!(entries[2].contains("name: \"a\", tier: EmbeddedCudaTier::FastT1"));
-    assert!(entries[3].ends_with("include_bytes!(\"t2_z.fatbin\") },"));
-    assert!(
-        entries
-            .iter()
-            .all(|line| line.contains(&sha256_hex(b"abc")))
-    );
+    let digest = sha256_hex(b"abc");
+    assert!(entries[3].ends_with(&format!(
+        "include_bytes!(\"cuda-fatbins/t2_{digest}.fatbin\") }},"
+    )));
+    assert!(entries.iter().all(|line| line.contains(&digest)));
 
     let error = build_with(
         &dir,
@@ -336,9 +366,97 @@ fn deterministic_manifest() -> io::Result<()> {
     .expect_err("compile failure must abort, including non-release builds");
     assert!(error.to_string().ends_with("compiler failed"));
     assert_eq!(fs::read_to_string(manifest)?, contents);
-    for name in outputs {
-        assert_eq!(fs::read(dir.join(name))?, b"abc");
+    for prefix in ["t1", "t2"] {
+        assert_eq!(
+            fs::read(published.join(format!("{prefix}_{digest}.fatbin")))?,
+            b"abc"
+        );
     }
+    Ok(())
+}
+
+#[test]
+fn failed_manifest_write_preserves_live_fatbins_and_retries() -> io::Result<()> {
+    let out = TmpPath::dir("rmx-cuda-embed", "manifest transaction");
+    let root = out.join("src");
+    fs::create_dir_all(root.join("fast"))?;
+    fs::write(root.join("exact.cu"), b"exact v1")?;
+    fs::write(root.join("fast/fast.cu"), b"fast v1")?;
+    let rebuild = || {
+        build_with(
+            &out,
+            &root,
+            |name| match name {
+                "NVCC" => Some(out.join("nvcc").into_os_string()),
+                _ => cuda_env(name),
+            },
+            |_| true,
+            |_, args| {
+                let output = &args[args.len() - 2];
+                let source = &args[args.len() - 1];
+                fs::copy(source, output)?;
+                Ok(())
+            },
+        )
+    };
+    let payload_name = |stem: &str, bytes: &[u8]| format!("{stem}_{}.fatbin", sha256_hex(bytes));
+    let assert_payloads = |manifest: &str, payloads: [(&str, &[u8]); 2]| -> io::Result<()> {
+        for (stem, bytes) in payloads {
+            let name = payload_name(stem, bytes);
+            assert!(manifest.contains(&format!(
+                "sha256_hex: {:?}, bytes: include_bytes!(\"cuda-fatbins/{name}\")",
+                sha256_hex(bytes)
+            )));
+            assert_eq!(fs::read(out.join("cuda-fatbins").join(name))?, bytes);
+        }
+        Ok(())
+    };
+    let first: [(&str, &[u8]); 2] = [("t2", b"exact v1"), ("t1", b"fast v1")];
+    let second: [(&str, &[u8]); 2] = [("t2", b"exact v2"), ("t1", b"fast v2")];
+    let manifest_path = out.join("cuda_embedded.rs");
+    rebuild()?;
+    let previous = fs::read_to_string(&manifest_path)?;
+    assert_payloads(&previous, first)?;
+
+    fs::write(root.join("exact.cu"), second[0].1)?;
+    fs::write(root.join("fast/fast.cu"), second[1].1)?;
+    let blocker = out.join("cuda_embedded.rs.tmp");
+    fs::create_dir(&blocker)?;
+    rebuild().expect_err("manifest temporary file is blocked by a directory");
+    assert_eq!(fs::read_to_string(&manifest_path)?, previous);
+    assert_payloads(&previous, first)?;
+    for (stem, bytes) in second {
+        assert_eq!(
+            fs::read(out.join("cuda-fatbins").join(payload_name(stem, bytes)))?,
+            bytes
+        );
+    }
+
+    fs::remove_dir(blocker)?;
+    rebuild()?;
+    let committed = fs::read_to_string(&manifest_path)?;
+    assert_ne!(previous, committed);
+    assert_payloads(&committed, second)?;
+    for (stem, bytes) in first {
+        assert!(
+            !out.join("cuda-fatbins")
+                .join(payload_name(stem, bytes))
+                .exists()
+        );
+    }
+
+    fs::write(root.join("exact.cu"), b"exact v3")?;
+    let bad = out
+        .join("cuda-fatbins")
+        .join(payload_name("t2", b"exact v3"));
+    fs::write(&bad, b"wrong contents")?;
+    let error = rebuild().expect_err("an existing version must contain the same bytes");
+    assert_eq!(
+        error.to_string(),
+        format!("fatbin contents do not match: {}", bad.display())
+    );
+    assert_eq!(fs::read_to_string(&manifest_path)?, committed);
+    assert_payloads(&committed, second)?;
     Ok(())
 }
 

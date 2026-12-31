@@ -141,6 +141,14 @@ impl DynLib {
         if wide.contains(&0) {
             return None;
         }
+        // Win32 DLL search needs backslashes. Preserve verbatim path semantics.
+        if !wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]) {
+            for unit in &mut wide {
+                if *unit == b'/' as u16 {
+                    *unit = b'\\' as u16;
+                }
+            }
+        }
         wide.push(0);
         load(&wide, flags)
     }

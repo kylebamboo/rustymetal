@@ -183,17 +183,40 @@ class WheelAuditTests(unittest.TestCase):
     def test_checks_fatbins_for_each_source(self):
         sources = self.root / "crates/kernels/src/cuda"
         (sources / "fast").mkdir(parents=True)
-        (sources / "domain.cu").touch()
+        (sources / "do\u200bmain.cu").touch()
         (sources / "fast/domain.cu").touch()
         out = self.root / "target/release/build/rustymetal-kernels-one/out"
-        out.mkdir(parents=True)
-        (out / "cuda_embedded.rs").touch()
-        (out / "t2_domain.fatbin").write_bytes(b"exact")
-        (out / "t1_domain.fatbin").write_bytes(b"fast")
+        fatbins = out / "cuda-fatbins"
+        fatbins.mkdir(parents=True)
+        manifest = out / "cuda_embedded.rs"
+        entries = []
+        for domain, tier, prefix, payload in [
+            (r"do\u{200b}main", "ExactT2", "t2", b"exact"),
+            ("domain", "FastT1", "t1", b"fast"),
+        ]:
+            digest = hashlib.sha256(payload).hexdigest()
+            name = f"{prefix}_{digest}.fatbin"
+            (fatbins / name).write_bytes(payload)
+            entries.append(
+                f'    EmbeddedCudaDomain {{ name: "{domain}", tier: EmbeddedCudaTier::{tier}, '
+                f'sha256_hex: "{digest}", bytes: include_bytes!("cuda-fatbins/{name}") }},\n'
+            )
+        manifest.write_text("".join(entries), encoding="utf-8")
+        old_digest = hashlib.sha256(b"stale").hexdigest()
+        (fatbins / f"t1_{old_digest}.fatbin").write_bytes(b"stale")
         with patch.object(audit, "ROOT", self.root):
             audit.check_fatbins(b"an exact and fast executable", self.root / "target")
-            with self.assertRaisesRegex(audit.AuditError, "missing t1_domain.fatbin"):
-                audit.check_fatbins(b"an exact executable", self.root / "target")
+            with self.assertRaisesRegex(audit.AuditError, "missing t1_"):
+                audit.check_fatbins(b"an exact and stale executable", self.root / "target")
+            (fatbins / name).write_bytes(b"changed")
+            with self.assertRaisesRegex(audit.AuditError, "does not match manifest digest"):
+                audit.check_fatbins(b"an exact and changed executable", self.root / "target")
+            manifest.write_text(entries[0], encoding="utf-8")
+            with self.assertRaisesRegex(audit.AuditError, "manifest is missing fatbins for FastT1/domain"):
+                audit.check_fatbins(b"an exact and fast executable", self.root / "target")
+            manifest.write_text(entries[0] * 2 + entries[1], encoding="utf-8")
+            with self.assertRaisesRegex(audit.AuditError, "unexpected CUDA fatbin in manifest: t2_"):
+                audit.check_fatbins(b"an exact and fast executable", self.root / "target")
 
     def test_prepare_publish_matches_tag_and_stages_three_sorted_hashes(self):
         artifacts = self.root / "artifacts"
