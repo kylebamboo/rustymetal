@@ -128,11 +128,13 @@ See [inference.md](inference.md). The same file runs in llama.cpp (`llama-cli`, 
 
 - The output depends only on the input, the type, the imatrix and the per-tensor overrides. The
   thread count (`--threads N`) does not change it.
-- A Hugging Face input is converted tensor by tensor while it is quantised, so it needs free disk
-  space only for the output (earlier versions wrote a full-precision temporary copy first: 18 GB
-  more for Qwen3.5-9B). Memory peaks with the largest tensor (about 12 bytes per value of it,
-  e.g. 12.5 GB for Qwen3.5-9B's 1.0 G-value embedding), not with the model size; file pages are
-  dropped from the resident set once read.
+- A Hugging Face or GGUF input is streamed in ascending row slabs bounded by the unified
+  `64 MiB` slab cap (`SLAB_BUDGET_BYTES`) without `mmap`, GPU initialization, or a temporary
+  intermediate file (earlier versions wrote a full-precision temporary copy first: 18 GB more
+  for Qwen3.5-9B, and materialized whole 2-D tensors in memory). Peak conversion and quantisation
+  memory now stays bounded by the `64 MiB` slab budget across 2-D and 3-D tensors rather than
+  scaling with the largest tensor or model size; only a tensor whose minimum streaming unit
+  exceeds `64 MiB` is refused.
 - The per-row encoder is a scalar implementation, about 1.2-1.4x slower than `llama-quantize` on all
   cores (seconds for a 0.6B model; docs/QUANTIZE_MEASUREMENTS.md, Speed). Rows are already split across threads
   (`--threads N`, default all cores; the output is byte-identical for any thread count); making

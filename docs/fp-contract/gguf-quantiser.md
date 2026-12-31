@@ -25,7 +25,18 @@ ggml's `GGML_FP32_TO_FP16`, checked exhaustively) and `f32(h)` the exact widenin
   Row encoders that call `prepare_weights` reject non-finite or strictly negative weights
   (`< 0.0`), accept `-0.0`, and keep subnormal weights. The Q8_0 row encoder checks only
   the optional slice length and ignores its values. Whole-file `quantize` validates
-  the derived importance map before selecting any tensor's row encoder.
+  the derived importance map before selecting any tensor's row encoder. Calling
+  `reference::gguf_quant::warm_tables(fmt)` eagerly initializes static `OnceLock` lookup
+  tables for `IQ1`/`IQ2`/`IQ3`, after which successful calls to
+  `reference::gguf_quant::quantize_row_into(fmt, row, weights, out)` write bit-identical
+  bytes directly into pre-allocated `out` (`(row.len() / block_elems) * block_bytes`) with
+  zero per-call heap allocations while preserving whole-row `sigma2` for weighted
+  `Q4_0`, `Q4_1`, `Q5_0`, and `Q5_1` (error paths for invalid lengths, weights, non-finite
+  inputs, or scale overflow allocate owned `String` diagnostics; `reference/src/gguf_quant.rs:155-185, 223-259`).
+  In whole-file `gguf_quantize::quantize`, `warm_tables` is called for changed (`ty != t.ty`)
+  quantized target formats (`gguf_quantize.rs:675-682`), passthrough tensors copy raw bytes,
+  float targets take cast branches (`gguf_quantize.rs:450-473, 714-718`), and `NVFP4`
+  companions encode via `encode_nvfp4_scaled` (`gguf_quantize/nvfp4.rs:205-230`).
 - **`nearest_int(v)`** = `(bits(add(v, 12582912.0)) & 0x7fffff) - 0x400000` as i32 (round half to even for
   `|v| ≤ 2^22 - 1`; llama.cpp asserts that range in debug builds and computes the same bits otherwise).
   `clamp(l, a, b)` = `max(a, min(b, l))` in integers.

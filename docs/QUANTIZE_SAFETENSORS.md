@@ -301,17 +301,26 @@ removes its partial file on a returned conversion error.
 
 `quantize --input <dir> --type q4_k_m` quantises the lossless conversion (F16 if every matrix is
 F16, BF16 if every one is BF16, else F32) directly from `gguf_quantize::HfSource` with no
-intermediate file: standard architectures read one tensor at a time from memory-mapped shards and
-stream 3-D expert layouts (`ExpertStack2D`, `ExpertSlice3D`, and non-Llama 3-D `Direct`) in bounded
-row slabs (`SLAB_BUDGET = 1536 MiB`), while NemoChonk directories route through `NemoChonkSource`
-(positioned `FileExt::read_exact_at` reads, zero `mmap`, `128 MiB` source slabs; `ple_export != PleOnly`).
-Disk GGUF inputs likewise stream through header-only positioned reads (`DiskGguf`, zero Metal buffers).
-In all cases 3-D per-expert imatrix weights index each row by its global expert slice, so the output is
-byte-identical to converting to a GGUF file and quantising whole tensors
-(test `quantize_hf_stream` & `expert_slabs_match_whole_tensor_bytes_across_formats_and_imatrix`: synthetic llama with permuted Q/K, Llama 3.1 `rope_freqs`, qwen2,
-qwen3 with mixed dtypes, Qwen3-MoE with v5 3-D experts, Qwen3.5 and Qwen3.5-MoE, and NemoChonk; K-quant mixes,
-pure, legacy, imatrix types, `--tensor-type` / `--output-tensor-type`; 1 and 3 threads); the result
-equals `convert_hf_to_gguf.py --outtype f16|bf16` + `llama-quantize` for F16/BF16 checkpoints. The
+intermediate file: standard architectures (`hf_to_gguf/stream.rs`) and `glm_loop` open shards via
+zero-GPU, zero-`mmap` `DiskSafeTensors` (`read_range_into`) and stream both 2-D and 3-D layouts
+(`Direct`, head-aligned Llama Q/K permutation, `SsmOut`, `ExpertStack2D`, `ExpertSlice3D`, `KvB`)
+under the unified `SLAB_BUDGET_BYTES = 64 MiB` cap (`gguf_write::slab_rows_for_budget`), while
+NemoChonk directories route through `NemoChonkSource` (`read_exact_at`, zero `mmap`, zero GPU
+init, same `64 MiB` cap across `Direct`, `GdpReorderRows`, `GdpConvCat`, and `ExpertSlabs`;
+`ple_export != PleOnly`). Single- and multi-shard disk GGUF inputs likewise stream through
+unmapped header-only positioned reads (`DiskGguf` via `gguf::open_split_files_unmapped`, zero
+`mmap`, zero Metal buffers) under the same `64 MiB` slab cap, and `gguf_quantize::quantize`
+eagerly warms static IQ lookup tables (`reference::gguf_quant::warm_tables`) before encoding
+rows in place via zero-allocation `reference::gguf_quant::quantize_row_into`. Any tensor whose
+minimum streaming unit exceeds `64 MiB` is refused with `Error::Unsupported`.
+In all cases whole-row `sigma2` statistics and 3-D per-expert imatrix weights (indexed by global
+expert slice) are preserved, so the output is byte-identical to converting to a GGUF file and
+quantising whole tensors (tests `quantize_hf_stream`,
+`expert_slabs_match_whole_tensor_bytes_across_formats_and_imatrix`, and
+`tests/quantize_suite/{slab_cap,slab_cap_parity}.rs`: synthetic llama with permuted Q/K, Llama 3.1
+`rope_freqs`, qwen2, qwen3 with mixed dtypes, Qwen3-MoE with v5 3-D experts, Qwen3.5 and
+Qwen3.5-MoE, and NemoChonk; K-quant mixes, pure, legacy, imatrix types, `--tensor-type` /
+`--output-tensor-type`; 1 and 3 threads); the result equals `convert_hf_to_gguf.py --outtype f16|bf16` + `llama-quantize` for F16/BF16 checkpoints. The
 measurements below were taken with `llama-quantize` 1.1.1 (historical). The pinned reference is now
 1.2.0, whose quantised files differ only in their 4-dimension tensor headers, and we now write those
 too ([QUANTIZE.md](QUANTIZE.md), Reference pin). `hf-to-gguf` and `quantize` also take `--no-ple` (omit PLE / Engram lookup tables; metadata, the tokenizer and the layer projections stay) and `--ple-only` (export only that lookup shard; layer weights and `tokenizer.*` metadata are dropped). The two flags cannot be combined (exit 2). `quantize` has no `--text-only`.

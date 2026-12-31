@@ -335,15 +335,23 @@ decode, and `"mtp_nemochonk"` slot persistence as an inline MTP head.
     **`~27.0 MiB` Nano** (`24.0 MiB` `S` + `~3.0 MiB` `conv`) / **`~56.25 MiB` Flash** (`50.0 MiB` `S`
     + `~6.25 MiB` `conv`).
 - **`hf_to_gguf` & direct quantization streaming rules (`0-ULP`):**
-  - Zero `mmap`, zero `unsafe`: parse safetensors headers via plain `std::fs::File`, read tensor
-    payloads via offset-sorted `FileExt::read_exact_at` into bounded slabs (`SLAB_BUDGET_BYTES = 128 MiB`
-    per source slab in `hf_to_gguf/nemochonk/io.rs`; overall quantizer 3-D expert slab budget `1536 MiB`
-    in `gguf_quantize.rs`) through chunked `GgufWriter::begin_tensor` / `write_tensor_chunk` / `end_tensor`.
+  - Zero `mmap`, zero `unsafe`, zero GPU init: parse safetensors headers via plain `std::fs::File`,
+    read tensor payloads via positioned `kernels::metal::sys::fs::read_exact_at` under the unified
+    `SLAB_BUDGET_BYTES = 64 MiB` cap (`gguf_write::slab_rows_for_budget`) across `Direct`,
+    `GdpReorderRows` (`[H, 3, D] -> [3, H, D]`, coalescing contiguous source-row runs within each
+    ascending output-row slab where the slab step can split a `D`-row span;
+    `hf_to_gguf/nemochonk/io.rs:238-301`), `GdpConvCat`, and `ExpertSlabs`
+    (`hf_to_gguf/nemochonk/io.rs`, matching the unified `64 MiB` quantizer slab cap in
+    `gguf_quantize.rs`) through chunked `GgufWriter::begin_tensor` / `write_tensor_chunk` /
+    `end_tensor`.
   - `NemoChonkSource` (`hf_to_gguf/nemochonk.rs`) also backs `gguf_quantize::HfSource` (when
-    `ple_export != PleOnly`), so `rustymetal quantize --input <nemochonk-hf-dir>` streams 3-D expert
-    rows directly through the existing quant encoders without materializing a full expert tensor or
-    intermediate GGUF, preserving per-expert imatrix weights and whole-file byte parity with
-    two-step convert-then-quantize ([FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md) §4).
+    `ple_export != PleOnly`), so `rustymetal quantize --input <nemochonk-hf-dir>` streams 2-D and
+    3-D tensor rows without materializing a full tensor or intermediate GGUF, encoding ordinary
+    quantized target rows via `quantize_row_into` (passthrough copies bytes, float targets cast,
+    and `NVFP4` companions use `encode_nvfp4_scaled`), preserving per-expert imatrix weights and
+    whole-file byte parity with two-step convert-then-quantize (verified for `NVFP4`, `TQ1_0`, and
+    `TQ2_0` in `crates/rustymetal/tests/nemochonk/convert_and_surface.rs:315-328`;
+    [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md) §4).
   - Structural REAP calibration (`reap-collect`) and raw-byte trunk slicing (`reap-slice`) preserve
     inline MTP blocks and validate `nemochonk.mtp.expert_count`; see [FP_CONTRACT_PRUNE.md](FP_CONTRACT_PRUNE.md) §§2–4.
   - Skip `*.qscale_weight` ONLY when paired `<base>.weight` is `BF16`/`F16`/`F32` (never multiply

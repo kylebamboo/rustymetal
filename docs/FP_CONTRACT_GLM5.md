@@ -195,7 +195,21 @@ present. Before tensor streaming it requires both key norm tensors for every
 planned `indexer_q.weight`, including those in MTP blocks. It accepts `default` or
 `yarn` RoPE types when specified. The output type is `f16`, `bf16`, or `f32`.
 
-Unstacked routed experts stream in ascending expert ID order into 3-D GGUF tensors.
+Unstacked routed experts and direct tensors stream through zero-GPU, zero-`mmap`
+`DiskSafeTensors` positioned reads (`read_range_into`) using `SLAB_BUDGET_BYTES = 64 MiB`
+as a per-slab sizing budget: rank-`>= 2` direct tensors and unstacked routed experts
+size ascending row slabs via `gguf_write::slab_rows_for_budget` (emitting unstacked
+routed experts in ascending expert ID order into 3-D GGUF tensors), while rank-1 direct
+tensors stream in element chunks sized by `SLAB_BUDGET_BYTES / per_elem`
+(`glm_loop/io.rs:226-248`). Because `64 MiB` is a per-slab sizing budget rather than an
+absolute live-buffer ceiling across dtype transitions, a single stacked tensor containing
+mixed `F8_E4M3` (`MXFP8`) and plain float (`BF16`/`F16`/`F32`) experts
+(`glm_loop/mod.rs:471-525`) retains the outer-loop `raw_s`, `out_f32`, and `enc` buffers
+allocated for an earlier `MXFP8` expert when `raw_w` grows for a subsequent passthrough
+expert (`glm_loop/io.rs:252-302, 322-339`; for consecutive `4096×4096` `MXFP8` + `BF16`
+experts with `BF16` output, the `MXFP8` step is `floor(64 MiB / 28,928) = 2,319` rows,
+giving a source-derived live-buffer lower bound of `90,546,176` bytes / `86.35 MiB`
+before `raw_s` or `Vec` spare capacity).
 For `F8_E4M3` expert weights the companion `weight_scale_inv` must be `U8` or
 `F8_E8M0`. Each scale covers 32 contiguous input columns and either one output
 row or a group of 32 output rows. The converter multiplies the decoded float by

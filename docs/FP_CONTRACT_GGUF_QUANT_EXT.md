@@ -150,4 +150,43 @@ Pinned against `llama.cpp` `src/llama-quant.cpp` (source read at `1579b02`, 1.1.
      - `AttnOut`: `Q4_K` under `Q3_K_M`.
      - `FfnDown` (`(idx, n)` where `idx = layer_of(name)` when `expert_count >= 2`, else running `i_ffn_down`). When `expert_count >= 2` the layer must be `< block_count + nextn_predict_layers` (`{arch}.nextn_predict_layers`, `0` when absent); `n` stays `block_count` (or the `ffn_down` count when `block_count` is 0), so an accepted MTP layer is still scored by `use_more_bits(idx, block_count)`. A layer outside `0..upper` is `Error::Format` (`MoE ffn_down tensor {name:?} has layer {l} outside 0..{upper}`, `plan.rs`). The mix is: `Q6_K` on `use_more_bits(idx, n)` for `Q4_K_M` / `Q5_K_M`; `Q5_K` if `idx < n / 16` else `Q4_K` under `Q3_K_M`.
    - **`Q4_0` / `Q5_0` imatrix `FfnDown` (not `is_k_mix`, any architecture):** when `has_imatrix && idx < total / 8`, `Q4_0` promotes to `Q4_1` and `Q5_0` promotes to `Q5_1`. Other `FfnDown` rows stay at the base type. `i_ffn_down` increments either way. `idx` / `total` are `ffn_idx` (`layer_of` when `expert_count >= 2`, else the running counter; `total` is `block_count` when it is non-zero).
-4. **3-D MoE importance matrices & streaming expert slabs:** For a 3-D expert tensor `dims = [ne0, ne1, ne2]` (`E = ne2` expert matrices of `ne1` rows of width `ne0`), an imatrix entry of `ne2 * ne0` values (`sum2` shape `[ne0, ne2]`) slices `&weights[m * ne0..(m + 1) * ne0]` for every row of expert `m in 0..ne2` (`row / ne1 == m`). `gguf_quantize::quantize` streams 3-D expert tensors through `QuantSource::visit_tensor_slabs` in ascending row slabs bounded by `SLAB_BUDGET = 1536 MiB` (`row_budget = ne0 * 24` bytes; refusing a single row exceeding `SLAB_BUDGET` with `Error::Unsupported`), passing `first_row` and `total_rows` to `encode_rows` so expert index `m = (first_row + slab_row + r) / ne1` preserves per-expert imatrix weights across arbitrary slab boundaries (`DiskGguf` header-only positioned reads, `Gguf`, standard `HfSource` 3-D expert layouts, and zero-mmap `NemoChonkSource` produce whole-file byte-identical output to whole-tensor encoding; `tests/quantize_suite/hf_stream.rs`).
+4. **3-D MoE importance matrices & unified `64 MiB` streaming slabs:** For a 3-D expert tensor
+   `dims = [ne0, ne1, ne2]` (`E = ne2` expert matrices of `ne1` rows of width `ne0`), an imatrix
+   entry of `ne2 * ne0` values (`sum2` shape `[ne0, ne2]`) slices `&weights[m * ne0..(m + 1) * ne0]`
+   for every row of expert `m in 0..ne2` (`row / ne1 == m`). For 2-D and 3-D tensors
+   (`t.dims.len() >= 2`), `gguf_quantize::quantize` plans an ascending row slab size `slab_rows`
+   under `SLAB_BUDGET_BYTES = 64 MiB` (`gguf_write::slab_rows_for_budget`), with
+   `row_budget = in_row + f32_row + out_row` (`f32_row = out_row = 0` on passthrough `ty == t.ty`,
+   else `f32_row = 4 * ne0` and `out_row = (ne0 / ty.block_size()) * ty.type_size()`, or
+   `(ne0 / 64) * 36` for `NVFP4` companions) and minimum alignment `min_rows = src.min_slab_rows(i)`
+   (`head_dim` for HF Llama 2-D Q/K permutation in `HfSource`, and `1` for `Gguf`, `DiskGguf`,
+   `NemoChonkSource`, and the `QuantSource` default; `gguf_quantize/source.rs:41-45, 229-233`),
+   refusing any tensor whose minimum streaming unit `min_rows * row_budget` exceeds `64 MiB` with
+   `Error::Unsupported("quantize: row of {bytes} bytes exceeds 64 MiB slab budget for \"{name}\"")`.
+   The `64 MiB` slab bound holds for sources and transforms that honor the requested `slab_rows`
+   (single- and multi-shard `DiskGguf`, `Gguf`, `NemoChonkSource`, and streamed `HfSource` 2-D/3-D
+   transforms including head-aligned Llama Q/K permutation, `SsmOut`, `ExpertStack2D`,
+   `ExpertSlice3D`, and `KvB`). Whole-tensor fallbacks remain for the public `QuantSource` trait
+   default `visit_tensor_slabs` (`source.rs:33-39`, which delegates to `tensor_bytes`) and for
+   built-in rank-2 HF `TensorSource::SsmConv1d` (`hybrid_moe/linear_attn.rs:51-58`,
+   `hf_to_gguf/stream.rs:587-592`, `hf_to_gguf/tensors.rs:451-456`); the ordinary `quantize`
+   consumer accepts callbacks larger than `slab_rows` provided the slice is a row multiple fitting
+   within the remaining tensor rows (`gguf_quantize.rs:708-724`), whereas `NVFP4` companions
+   re-chunk oversized callbacks to `slab_rows` (`gguf_quantize/nvfp4.rs:144-150`).
+   Before allocating output buffers or tensor slabs, `quantize` calls
+   `reference::gguf_quant::warm_tables(fmt)` for changed (`ty != t.ty`) quantized target formats
+   (`IQ1`/`IQ2`/`IQ3`; `gguf_quantize.rs:675-682`). Passthrough tensors (`ty == t.ty`) copy raw
+   bytes directly (`gguf_quantize.rs:714-715`), float targets (`F16`/`BF16`/`F32`) take cast
+   branches in `encode_rows` (`gguf_quantize.rs:450-473`), and `NVFP4` companions encode via
+   `encode_nvfp4_scaled` (`gguf_quantize/nvfp4.rs:205-230`). For ordinary quantized targets,
+   `encode_rows` writes each row directly into a pre-allocated slab buffer via
+   `reference::gguf_quant::quantize_row_into` (`gguf_quantize.rs:499-538`), incurring zero
+   per-call heap allocations on successful quantized-row encoding after `warm_tables` (invalid
+   length, weight, input, or scale-overflow error paths build owned `String` diagnostics;
+   `reference/src/gguf_quant.rs:155-185, 223-259`) while preserving whole-row `sigma2` for
+   weighted `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1` and expert index `m = (first_row + slab_row + r) / ne1`
+   across arbitrary slab boundaries. Single- and multi-shard `DiskGguf`
+   (`gguf::open_split_files_unmapped`, zero `mmap`, zero GPU init), `Gguf`, zero-`mmap`
+   `DiskSafeTensors`-backed `HfSource`, and zero-`mmap` `NemoChonkSource` produce whole-file
+   byte-identical output to whole-tensor encoding
+   (`tests/quantize_suite/{hf_stream,slab_cap,slab_cap_parity}.rs`).

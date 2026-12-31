@@ -144,6 +144,18 @@ agree with their declared byte lengths, all spans fit inside the data section, a
 spans do not overlap. For known dtypes without a rustymetal array dtype, such as `U64`,
 `SafeTensors::raw_bytes` returns the payload and `SafeTensors::get` returns `Error::Unsupported`.
 
+For offline conversion and export without mapping or GPU initialization, `rustymetal::safetensors`
+also exposes zero-`mmap`, zero-GPU M2 streaming primitives (`safetensors/{disk,sharded,writer,publish}.rs`):
+`DiskSafeTensors` opens shards via `open_read_nonblock`, parses only the JSON header, and serves
+arbitrary slices and bounded slabs through positioned `read_exact_at` I/O (safe on unpadded MLX
+shards without full-shard host copies); `ShardedSafetensorsWriter` (`ShardedWriteOptions`,
+`ShardedWriteReport`, `RawTensorSpec`) greedily packs ordered tensors into `1..=99_999` shards
+bounded by `max_shard_bytes` in `[1 MiB, 64 GiB]` (default `5 GiB`), writes 8-byte space-padded
+JSON headers through a `4 MiB` `BufWriter` with `O(1)` open descriptors, enforces `FileId` +
+canonical-path input-collision and symlink/unsafe-path refusals, and commits atomically via
+journaled non-clobbering rollback (`model.safetensors.index.json` last for `N >= 2`, or
+`model.safetensors` for `N == 1`).
+
 When loading a model directory, `Weights::open_dir` (`nn/weights.rs`) skips indexed safetensors
 shards whose tensors all match `is_skipped_multimodal_safetensor` (`audio_tower.`, `embed_audio.`,
 `vision_tower.`, `embed_vision.`, `multi_modal_projector.`, with or without a `model.` prefix) and

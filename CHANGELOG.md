@@ -7,6 +7,36 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Zero-GPU streaming safetensors primitives (`DiskSafeTensors`, `ShardedSafetensorsWriter`),
+  zero-allocation `reference::gguf_quant::quantize_row_into` + `warm_tables`, and unified
+  `<= 64 MiB` conversion/quantization slab cap
+  (`crates/rustymetal/src/safetensors/{disk,sharded,writer,publish}.rs`,
+  `crates/rustymetal/src/gguf/split.rs`, `crates/rustymetal/src/gguf_write.rs`,
+  `crates/rustymetal/src/gguf_quantize.rs`, `crates/rustymetal/src/gguf_quantize/{nvfp4,source}.rs`,
+  `crates/rustymetal/src/hf_to_gguf/{stream,tensors,glm_loop/io,nemochonk/io}.rs`,
+  `crates/reference/src/gguf_quant.rs`, `crates/reference/src/gguf_quant/*.rs`):
+  - Adds M2 zero-`mmap`, zero-GPU `DiskSafeTensors` (`open_read_nonblock`, header-only parse,
+    positioned `read_exact_at` slices/slabs safe on unpadded MLX shards) and crash-safe
+    `ShardedSafetensorsWriter` (`ShardedWriteOptions`, `ShardedWriteReport`, `RawTensorSpec`,
+    greedy `1..=99_999` sharding with `max_shard_bytes` in `[1 MiB, 64 GiB]` default `5 GiB`,
+    8-byte space-padded headers, `4 MiB` `BufWriter`, `O(1)` open FDs, `FileId` + canonical-path
+    input-collision and symlink/unsafe-path refusals, and journaled non-clobbering rollback
+    committing `model.safetensors.index.json` last for `N >= 2` or `model.safetensors` for `N == 1`).
+  - Adds `reference::gguf_quant::warm_tables` (eagerly initializing static `OnceLock` IQ1/IQ2/IQ3
+    lookup tables before slab staging) and `reference::gguf_quant::quantize_row_into` (writing
+    encoded GGUF rows directly into pre-allocated slices with zero per-call heap allocations while
+    preserving whole-row `sigma2` for weighted `Q4_0`, `Q4_1`, `Q5_0`, and `Q5_1`).
+  - Unifies the `SLAB_BUDGET_BYTES = 64 MiB` streaming slab cap (`gguf_write::slab_rows_for_budget`,
+    refusing tensors whose minimum streaming unit exceeds `64 MiB`) and eliminates `mmap` across
+    2-D and 3-D `DiskGguf` (`open_split_files_unmapped`), standard `hf_to_gguf` (including
+    head-aligned Llama Q/K permutation, `SsmOut`, `ExpertStack2D`, `ExpertSlice3D`, and `KvB`),
+    `glm_loop`, and `nemochonk` conversion/quantization paths, verified by cold-start zero-GPU,
+    `TestAllocator` heap-peak, and `0-ULP` byte-oracle parity tests
+    (`tests/quantize_suite/{slab_cap,slab_cap_parity}.rs`).
+    [Quantization contract](docs/FP_CONTRACT_GGUF_QUANT_EXT.md) ·
+    [GGUF quantiser](docs/fp-contract/gguf-quantiser.md) ·
+    [Safetensors input](docs/QUANTIZE_SAFETENSORS.md) ·
+    [Mapped weights](docs/MAPPED_WEIGHTS.md)
 - Cross-OS zero-dependency host scatter I/O substrate (`metal::sys::scatter`), `O_DIRECT`-safe
   window alignment (`transport::outward_align_direct_window`), live `io_uring_available()` probe,
   Darwin `F_RDAHEAD` toggle, and `serve` macOS `RLIMIT_NOFILE` raise
