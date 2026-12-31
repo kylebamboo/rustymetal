@@ -7,9 +7,12 @@
 //!   it up to 2^-126.
 //!
 //! Every reference op must be built only from these functions (plus exact operations:
-//! comparisons, `rint`, bit manipulation, int<->float of exactly representable values). The
-//! exception is the GGUF block encoder (`gguf_quant`), which reproduces a CPU library and uses
-//! [`ieee`]: plain IEEE-754 binary32 with subnormals kept.
+//! comparisons, `rint`, bit manipulation, int<->float of exactly representable values).
+//! [`ieee`] provides plain IEEE-754 binary32 with subnormals kept (for `gguf_quant` and the
+//! right-axis local 4-point EXL3 scalar butterfly); [`half`] provides exact signed `i128` dyadic
+//! IEEE-754 binary16 arithmetic for `transcode::{exl3, exl2}`.
+
+pub(crate) mod half;
 
 use crate::fp::{CANONICAL_NAN_F32, flush};
 
@@ -127,8 +130,8 @@ pub fn sqrt_f64(a: f64) -> f64 {
     a.sqrt()
 }
 
-/// Plain IEEE-754 binary32 arithmetic with subnormals kept (no DAZ/FTZ): the CPU semantics of
-/// llama.cpp's quantiser (macOS arm64 leaves `FPCR.FZ` off). Used by `gguf_quant` only.
+/// Plain IEEE-754 binary32 arithmetic with subnormals kept (no DAZ/FTZ): CPU/CUDA scalar IEEE
+/// binary32 semantics used by `gguf_quant` and `transcode::exl3`'s right-axis 4-point butterfly.
 pub mod ieee {
     #[inline]
     pub fn add(a: f32, b: f32) -> f32 {

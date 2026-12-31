@@ -830,6 +830,46 @@ arithmetic routes through `reference::ops` (no raw float math methods even on `f
   `1 / scale`); rejects `scale <= 0` or non-finite (`InvalidScale`) and `q in {0x7f, 0xff}` or
   non-finite product (`NonFiniteValue`).
 
+### EXL2 pre-shuffle serialized reconstruction (`reference::transcode::exl2`)
+
+Sibling to the EXL3 contract ([FP_CONTRACT_EXL3.md](../FP_CONTRACT_EXL3.md)), sharing exact software
+binary16 arithmetic (`reference::ops::half`).
+
+- **Pinned upstream oracle:** `turboderp-org/exllamav2` commit `7dc12af3a81f34ac3f27cd7602ed539b638933ca`
+  (`adaptivegptq.py:565-672`, `ext.py:301-350`, `qdq_util.cuh:22-39`, `q_matrix.cu:349-430`).
+- **Profile admission:** Strictly raw serialized pre-shuffle checkpoints (`Exl2Profile::RawSerialized`).
+  Runtime-prescaled inputs are deferred and refused (`InvalidExl2TensorLayout`).
+- **Geometry & layout preflight:**
+  - Logical `K` in `1..=65_536`, `N >= 1`, `K' >= 1`, `G >= 1` (`G <= K / 32`), exporter padding
+    `Npad = ceil(N / 32) * 32` (all checked against overflow).
+  - `q_weight`: LE `I32 [K', Npad]` (pre-shuffle, LSB-first at fixed output column `c`).
+  - `q_groups`: LE `U16` or raw `I16` `[2 * G]` pairs `(b, start)` with `b in {8, 6, 5, 4, 3, 2}`
+    (nonincreasing, no `7`), `start[0] == 0`, strictly increasing `start[g] < K'`, implicit final
+    end `K'`, `(end - start) * 32 % b == 0`, positive group decoded length divisible by `32`, and
+    decoded lengths summing to `K`.
+  - `q_scale`: LE `I32 [G, Npad / 8]` (column `c` nibble at bit `4 * (c % 8)`).
+  - `q_scale_max`: LE `F16 [G]` (every entry must be finite; else `NonFiniteDecodedWeightOrScale`).
+  - `q_invperm`: `[K]` bijective indices in LE `I32` (nonnegative), `U16`, or raw `I16` (`0..K`,
+    including `65_535` when `K = 65_536`). Logical input row `k` reads packed decoded row
+    `q_invperm[k]`. When optional `q_perm` is supplied, verify dtype/length and
+    `q_perm[q_invperm[k]] == k` for every `k`.
+- **Three binary16 rounding points (subnormals preserved):**
+  1. Group prescale: `h = f16_mul_rn(raw_max, 0x1c00)` (`0x1c00 = 2^-8`; e.g., `0x0100 -> 0x0001`,
+     `0x0080 -> 0x0000` tie-to-even, `0x0081 -> 0x0001`).
+  2. Column-group scale: `s = f16_mul_rn(RN16((nibble + 1)^2), h)` (`(nibble + 1)^2 in 1..=256`,
+     exact in binary16).
+  3. Weight decode: at group-local row `j`, extract `b` LSB-first bits at `j * b` (crossing into
+     `start + (j * b)/32 + 1` at the same column only while inside the group), then
+     `v = f16_mul_rn(RN16(code - (1 << (b - 1))), s)`. Any non-finite `s` or `v` fails with
+     `NonFiniteDecodedWeightOrScale`.
+- **Trimming & bounded strips:** `try_decode_strip(n_start, max_bytes)` caps width to
+  `min(256, N - n_start, max_bytes / (K * 2))`, trims exporter padding (`c < N`, never emitting
+  `N..Npad`), un-permutes directly into one contiguous `[strip_n, K]` F16 bit buffer, and returns
+  no buffer on error.
+- **Tolerance & killer test:** `0-ULP` bit equality (including `-0.0`, `max_abs_err == 0.0` over
+  finite outputs widened to `f64`). Killer test: `cargo test -p rustymetal-reference transcode::exl2::exact_killer`.
+  Oracle provenance: `crates/reference/tests/fixtures/transcode/exl2/PROVENANCE.md`.
+
 ### Pinned `TranscodeError` strings
 
 `TranscodeError`'s `Display` implementation emits ONLY the verbatim base string (with optional
@@ -842,3 +882,7 @@ diagnostic context exposed separately via `detail(&self) -> &str`):
 | `NonFiniteValue` | `non-finite decoded value` |
 | `RequiresRequant` | `conversion requires requantization` |
 | `FidelityMismatch` | `requested fidelity cannot preserve decoded weights` |
+| `UnsupportedExl3Codebook` | `unsupported EXL3 codebook` |
+| `InvalidExl3TensorLayout` | `invalid EXL3 tensor layout` |
+| `InvalidExl2TensorLayout` | `invalid EXL2 tensor layout` |
+| `NonFiniteDecodedWeightOrScale` | `non-finite decoded weight or scale` |

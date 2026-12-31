@@ -8,6 +8,8 @@
 
 pub mod affine;
 pub mod cuda_pack;
+pub mod exl2;
+pub mod exl3;
 pub mod microscale;
 pub mod swizzle;
 
@@ -17,12 +19,16 @@ mod tests;
 use crate::dtype::Dtype;
 use std::fmt;
 
-/// Verbatim §4 base strings emitted by [`TranscodeError`]'s [`fmt::Display`] implementation.
+/// Verbatim base strings emitted by [`TranscodeError`]'s [`fmt::Display`] implementation.
 pub const ERR_UNSUPPORTED_LAYOUT: &str = "unsupported quantized layout";
 pub const ERR_INVALID_SCALE: &str = "invalid quantization scale";
 pub const ERR_NON_FINITE_VALUE: &str = "non-finite decoded value";
 pub const ERR_REQUIRES_REQUANT: &str = "conversion requires requantization";
 pub const ERR_FIDELITY_MISMATCH: &str = "requested fidelity cannot preserve decoded weights";
+pub const ERR_UNSUPPORTED_EXL3_CODEBOOK: &str = "unsupported EXL3 codebook";
+pub const ERR_INVALID_EXL3_TENSOR_LAYOUT: &str = "invalid EXL3 tensor layout";
+pub const ERR_INVALID_EXL2_TENSOR_LAYOUT: &str = "invalid EXL2 tensor layout";
+pub const ERR_NON_FINITE_DECODED_WEIGHT_OR_SCALE: &str = "non-finite decoded weight or scale";
 
 /// Typed error returned by all `reference::transcode` codecs and certificates.
 ///
@@ -35,6 +41,10 @@ pub enum TranscodeError {
     NonFiniteValue { detail: String },
     RequiresRequant { detail: String },
     FidelityMismatch { detail: String },
+    UnsupportedExl3Codebook { detail: String },
+    InvalidExl3TensorLayout { detail: String },
+    InvalidExl2TensorLayout { detail: String },
+    NonFiniteDecodedWeightOrScale { detail: String },
 }
 
 impl TranscodeError {
@@ -58,6 +68,22 @@ impl TranscodeError {
         Self::FidelityMismatch { detail: detail.into() }
     }
 
+    pub fn unsupported_exl3_codebook(detail: impl Into<String>) -> Self {
+        Self::UnsupportedExl3Codebook { detail: detail.into() }
+    }
+
+    pub fn invalid_exl3_tensor_layout(detail: impl Into<String>) -> Self {
+        Self::InvalidExl3TensorLayout { detail: detail.into() }
+    }
+
+    pub fn invalid_exl2_tensor_layout(detail: impl Into<String>) -> Self {
+        Self::InvalidExl2TensorLayout { detail: detail.into() }
+    }
+
+    pub fn non_finite_decoded_weight_or_scale(detail: impl Into<String>) -> Self {
+        Self::NonFiniteDecodedWeightOrScale { detail: detail.into() }
+    }
+
     /// Diagnostic detail attached to this error (kept separate from [`fmt::Display`]).
     pub fn detail(&self) -> &str {
         match self {
@@ -65,7 +91,11 @@ impl TranscodeError {
             | Self::InvalidScale { detail }
             | Self::NonFiniteValue { detail }
             | Self::RequiresRequant { detail }
-            | Self::FidelityMismatch { detail } => detail,
+            | Self::FidelityMismatch { detail }
+            | Self::UnsupportedExl3Codebook { detail }
+            | Self::InvalidExl3TensorLayout { detail }
+            | Self::InvalidExl2TensorLayout { detail }
+            | Self::NonFiniteDecodedWeightOrScale { detail } => detail,
         }
     }
 
@@ -77,6 +107,10 @@ impl TranscodeError {
             Self::NonFiniteValue { .. } => ERR_NON_FINITE_VALUE,
             Self::RequiresRequant { .. } => ERR_REQUIRES_REQUANT,
             Self::FidelityMismatch { .. } => ERR_FIDELITY_MISMATCH,
+            Self::UnsupportedExl3Codebook { .. } => ERR_UNSUPPORTED_EXL3_CODEBOOK,
+            Self::InvalidExl3TensorLayout { .. } => ERR_INVALID_EXL3_TENSOR_LAYOUT,
+            Self::InvalidExl2TensorLayout { .. } => ERR_INVALID_EXL2_TENSOR_LAYOUT,
+            Self::NonFiniteDecodedWeightOrScale { .. } => ERR_NON_FINITE_DECODED_WEIGHT_OR_SCALE,
         }
     }
 }
