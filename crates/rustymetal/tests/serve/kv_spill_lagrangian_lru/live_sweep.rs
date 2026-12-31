@@ -313,27 +313,26 @@ fn live_cow_siblings_survive_abort_storm_at_two_gpu_pages() {
         assert!(!text.is_empty(), "surviving completion returned no text");
         survivor_outputs.push((survivor_prompt, text));
 
-        // The surviving request can finish while the victim is still prefilling. With
-        // delayed SSE, the stream handler can report the closed socket on its first write.
+        // The survivor's HTTP response can finish before the scheduler records completion,
+        // and the disconnected victim can still be prefilling. Wait for both slots to drain.
         let deadline = Instant::now() + WAIT;
-        loop {
+        let expected_completed = baseline.requests_completed + 1;
+        let metrics = loop {
             let slots = sched.slot_snapshots();
-            if !slots[victim_id].is_processing {
+            let metrics = model.metrics_snapshot().2;
+            if slots.iter().all(|slot| !slot.is_processing)
+                && metrics.requests_completed >= expected_completed
+            {
                 assert_eq!(slots[victim_id].n_decoded, 0, "{slots:?}");
-                break;
+                break metrics;
             }
             assert!(
                 Instant::now() < deadline,
-                "disconnected slot did not drain: {slots:?}"
+                "slots did not drain with {expected_completed} completed requests: {slots:?}, {metrics:?}"
             );
             thread::sleep(Duration::from_millis(5));
-        }
-        let metrics = model.metrics_snapshot().2;
-        assert_eq!(
-            metrics.requests_completed,
-            baseline.requests_completed + 1,
-            "{metrics:?}"
-        );
+        };
+        assert_eq!(metrics.requests_completed, expected_completed, "{metrics:?}");
         assert_eq!(metrics.model_failures, 0, "{metrics:?}");
         assert!(
             metrics.kv_spill_page_outs > baseline.kv_spill_page_outs,
