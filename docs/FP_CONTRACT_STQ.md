@@ -22,13 +22,13 @@ STQ identifies codebooks strictly by family (`Spec1` or `Pair1`), explicit table
 | `spec1-w15` | `Spec1` | `37f72431` | `16..=128` (57) | `W15` only; `Pack` and `Standalone` |
 | `spec1-w16` | `Spec1` | `a8acacfc` | `16..=128` (57) | `W16` only; `Pack` and `Standalone` |
 | `pair1-w16-v1` | `Pair1` | `c089b4eb` | `24..=64` (21) | `W16` only (incl. unstamped legacy W16 when unambiguous); `Pack` and `Standalone` |
-| `pair1-w18-v3` | `Pair1` | `9ed5fd49` | `32..=80` (25) | `W18` only; `Pack` and `Standalone`; **mandatory bidirectional** table name + digest match |
+| `pair1-w18-v3` | `Pair1` | `9ed5fd49` | `32..=80` (25) | `W18` only; `Pack` and `Standalone`; **mandatory bidirectional** table name + digest match (in `Pack` scope, required independently on both config/tensor and enclosing shard stamps) |
 | `pair1-v2` | `Pair1` | `8ce0c41f` | `16..=80` (33) | **`Standalone` only**; **mandatory** matching digest; `W16` (`n <= 46`), explicit `W18` (`n >= 44`), mixed `16+18` (`n < 48 -> W16`, `n >= 48 -> W18`) |
 
 - **Canonical digest:** First 8 lowercase hex characters (`SHA-256[0..4]`) over lines `<n decimal>,<c0:08x>,...\n` in ascending even `n` order (2 fields for `Spec1`, 4 fields for `Pair1`).
 - **Admission refusals:**
   - `UnsupportedStqCodebook` (`"unsupported STQ codebook"`): retired/legacy families (`std1` `c5dba171`, `mcg`, `mul1`, `alpha`, `andonly`, `s1`, `dd1`, `beta`, `sushi1`, `cantona`, `exs`), `*-partial` or unknown tables, `SPEC1` windows `8..=14` or cross-window table/window pairs, legacy `pair1-w16-v1` at `W18` or `16+18`, `pair1-v2` in `Pack` scope, `pair1-v2` `W16` at `n >= 48` or `W18` at `n < 44`, or any legal even `n` lacking a row in the selected table.
-  - `StqCodebookTableMismatch` (`"STQ codebook table mismatch"`): contradictory tensor vs enclosing shard/pack stamps (table name, family, window, or digest), wrong or superseded digests (`2ac2594d`, `753ffa03`), missing mandatory table name or digest for `pair1-w18-v3`, missing mandatory digest for `pair1-v2`, or a `pair1-w18-v3` / `pair1-v2` table name or digest paired with a different or absent table identity.
+  - `StqCodebookTableMismatch` (`"STQ codebook table mismatch"`): contradictory tensor vs enclosing shard/pack stamps (table name, family, window, or digest), wrong or superseded digests (`2ac2594d`, `753ffa03`), missing mandatory table name or digest for `pair1-w18-v3` (including missing config/tensor or shard table/digest in `Pack` scope), missing mandatory digest for `pair1-v2`, or a `pair1-w18-v3` / `pair1-v2` table name or digest paired with a different or absent table identity.
   - Enclosing shard family `"mixed"` acts as context only and does not override an explicit per-tensor family; every supplied digest must match the selected table's pinned digest.
 
 ---
@@ -71,7 +71,7 @@ STQ identifies codebooks strictly by family (`Spec1` or `Pair1`), explicit table
    - **Folded scale applied LAST:** For absolute expert-local `(i, o)`, compute `s = ops::ieee::mul(fp::f16_to_f32(suh[i]), fp::f16_to_f32(svh[o]))` and `w = ops::ieee::mul(v, s)`. Reject any non-finite `w` with `NonFiniteDecodedWeightOrScale`.
    - **Orientation & cropping:** Standalone `orig_shape` leaves `E` in place; its final pair `(d0, d1)` maps to `(orig_out, orig_in) = (d0, d1)` when `transposed == true` and `(d1, d0)` when `transposed == false`. All decode APIs work on physical `[pad_in, pad_out]` and publish clipped row-major logical `[out, in]` F32. Stock `bento dequant --dtype f32` writes `[out, in]` when `transposed == true` and `[in, out]` when `transposed == false`; golden normalization transposes the latter once.
 3. **Bounded streaming & atomic publication (`SLAB_BUDGET_BYTES = 64 MiB`):**
-   - `try_decode_tile(expert, k0, n0, out_f32)`: `128`-aligned starts, `67,072 B <= 72 KiB` explicit scratch (`64 KiB` F32 tile + `512 B` F16 subtile + `1,024 B` line buffers + `0 B` LUT), copies clipped `[clipped_out, clipped_in]` only after all values validate finite.
+   - `try_decode_tile(expert, k0, n0, out_f32)`: `128`-aligned starts, `67,072 B <= 72 KiB` explicit scratch (`64 KiB` F32 tile + `512 B` F16 subtile + `1,024 B` line buffers, with `line_in` reused for widened `svh` after H128 + `0 B` LUT), copies clipped `[clipped_out, clipped_in]` only after all values validate finite.
    - `try_decode_out_strip(expert, n0, max_bytes, out_f32)`: decodes up to `128` output rows across all `orig_in` columns (`4` adjacent `PairMajor` runs; `4 MiB` at `K = 8192`, `32 MiB <= 64 MiB` at `K = 65536`), checks `strip_bytes <= min(max_bytes, 64 MiB)` and exact destination length, and validates every macro-tile before writing `out_f32` so any error leaves `out_f32` completely untouched.
    - Optional F16/BF16 narrowing helpers round once with RNE (`fp::{f32_to_f16, f32_to_bf16}`) and reject any non-finite input or overflow to non-finite before touching caller output.
 

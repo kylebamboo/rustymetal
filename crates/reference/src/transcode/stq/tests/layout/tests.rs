@@ -63,18 +63,26 @@ fn five_table_digests_and_admission() {
         }
     }
 
-    // pair1-w18-v3 n=48 W18 allow + mandatory bidirectional table/digest checks.
+    // pair1-w18-v3 n=48 W18 allow (dual config+shard stamps in Pack; single stamp in Standalone)
+    // + mandatory bidirectional table/digest checks.
+    let v3_full = stamp(Some("pair1"), Some("pair1-w18-v3"), Some("9ed5fd49"), Some("18"));
+    let v3_shard_min = stamp(None, Some("pair1-w18-v3"), Some("9ed5fd49"), None);
     let v3_ok = must_ok(
-        resolve_stq_codebook(
-            StqScope::Pack,
-            48,
-            stamp(Some("pair1"), Some("pair1-w18-v3"), Some("9ed5fd49"), Some("18")),
-            StqStamp::default(),
-        ),
-        "v3 valid pack",
+        resolve_stq_codebook(StqScope::Pack, 48, v3_full, v3_full),
+        "v3 valid dual-stamp pack",
     );
     assert_eq!(v3_ok.table, StqTable::Pair1W18V3);
     assert_eq!(v3_ok.effective_window, EffectiveWindow::W18);
+    let v3_ok_min_shard = must_ok(
+        resolve_stq_codebook(StqScope::Pack, 48, v3_full, v3_shard_min),
+        "v3 valid pack with minimal shard table+digest",
+    );
+    assert_eq!(v3_ok_min_shard.table, StqTable::Pair1W18V3);
+    let v3_standalone = must_ok(
+        resolve_stq_codebook(StqScope::Standalone, 48, v3_full, StqStamp::default()),
+        "v3 valid single-stamp standalone",
+    );
+    assert_eq!(v3_standalone.table, StqTable::Pair1W18V3);
     must_ok(
         check_pack_shard_v3_stamp(StqTable::Pair1W18V3, Some("pair1-w18-v3"), Some("9ed5fd49")),
         "pack shard v3 bidirectional ok",
@@ -407,20 +415,62 @@ fn circular_shifts_and_tile_order() {
         tile_order: StqTileOrder::PairMajor,
         transposed: true,
     };
-    let dec_pm_off = must_ok(
+    let v3_full = stamp(Some("pair1"), Some("pair1-w18-v3"), Some("9ed5fd49"), Some("18"));
+    let v3_no_digest = stamp(Some("pair1"), Some("pair1-w18-v3"), None, Some("18"));
+    let v3_no_table = stamp(Some("pair1"), None, Some("9ed5fd49"), Some("18"));
+    let off_base = StqInput {
+        desc: desc_off,
+        buffers: StqBankBuffers::Backed { trellis: &backed_pm, suh: &suh, svh: &svh },
+        trellis_dtype: StqTrellisDtype::U16,
+        trellis_shape: &[e, 4, 8, 2, usize::from(n)],
+        suh_dtype: StqScaleDtype::F16,
+        suh_shape: &[e, pin],
+        svh_dtype: StqScaleDtype::F16,
+        svh_shape: &[e, pout],
+        tensor_stamp: v3_full,
+        enclosing_stamp: v3_full,
+    };
+    let dec_pm_off = must_ok(StqDecoder::try_new(off_base), "off-page PairMajor decoder");
+    // Pack-scope StqDecoder::try_new enforces dual v3 stamps on BOTH config/tensor and shard.
+    must_ok(
         StqDecoder::try_new(StqInput {
-            desc: desc_off,
-            buffers: StqBankBuffers::Backed { trellis: &backed_pm, suh: &suh, svh: &svh },
-            trellis_dtype: StqTrellisDtype::U16,
-            trellis_shape: &[e, 4, 8, 2, usize::from(n)],
-            suh_dtype: StqScaleDtype::F16,
-            suh_shape: &[e, pin],
-            svh_dtype: StqScaleDtype::F16,
-            svh_shape: &[e, pout],
-            tensor_stamp: stamp(Some("pair1"), Some("pair1-w18-v3"), Some("9ed5fd49"), Some("18")),
-            enclosing_stamp: StqStamp::default(),
+            enclosing_stamp: stamp(None, Some("pair1-w18-v3"), Some("9ed5fd49"), None),
+            ..off_base
         }),
-        "off-page PairMajor decoder",
+        "pack v3 with minimal shard table+digest",
+    );
+    for (lbl, t_st, e_st) in [
+        ("pack v3 missing shard stamp", v3_full, StqStamp::default()),
+        ("pack v3 missing config stamp", StqStamp::default(), v3_full),
+        ("pack v3 missing shard digest", v3_full, v3_no_digest),
+        ("pack v3 missing config digest", v3_no_digest, v3_full),
+        ("pack v3 missing shard table", v3_full, v3_no_table),
+        ("pack v3 missing config table", v3_no_table, v3_full),
+        ("pack v3 bare legacy config + v3 shard", stamp(Some("pair1"), None, None, Some("16")), v3_full),
+    ] {
+        assert_err_variant(
+            StqDecoder::try_new(StqInput { tensor_stamp: t_st, enclosing_stamp: e_st, ..off_base }),
+            ERR_STQ_CODEBOOK_TABLE_MISMATCH,
+            lbl,
+        );
+    }
+    // Standalone single-stamp v3 and Pack legacy pair1-w16-v1 remain admitted via try_new.
+    must_ok(
+        StqDecoder::try_new(StqInput {
+            desc: StqBankDesc { scope: StqScope::Standalone, ..desc_off },
+            enclosing_stamp: StqStamp::default(),
+            ..off_base
+        }),
+        "standalone single-stamp v3 try_new",
+    );
+    must_ok(
+        StqDecoder::try_new(StqInput {
+            desc: StqBankDesc { table: StqTable::Pair1W16V1, window: StqWindow::W16, ..desc_off },
+            tensor_stamp: stamp(Some("pair1"), None, None, None),
+            enclosing_stamp: StqStamp::default(),
+            ..off_base
+        }),
+        "pack legacy unstamped pair1-w16-v1 try_new",
     );
     for expert in 0..e {
         let mut out_pack = vec![0.0_f32; pin * pout];
@@ -534,6 +584,83 @@ fn tensor_names_and_pad_layout() {
     let mut bad_dt = g0_ok.to_vec();
     bad_dt[0].dtype = "I16";
     assert_err_variant(validate_routed_moe_layer_entries(&bad_dt), ERR_INVALID_STQ_TENSOR_LAYOUT, "I16 trellis");
+
+    // Cross-layer, mixed-prefix, trunk/MTP, and foreign-group substitutions must all fail.
+    let mut single_role_layer = g0_ok.to_vec();
+    single_role_layer[1].name = "model.layers.1.mlp.switch_mlp.gate_proj.g0.suh";
+    assert_err_variant(
+        validate_routed_moe_layer_entries(&single_role_layer),
+        ERR_INVALID_STQ_TENSOR_LAYOUT,
+        "single-role layer substitution",
+    );
+    let split_names: Vec<String> = g0_ok
+        .iter()
+        .map(|e| {
+            if e.name.ends_with(".trellis_pm") {
+                e.name.to_owned()
+            } else {
+                e.name.replacen("model.layers.0.", "model.layers.1.", 1)
+            }
+        })
+        .collect();
+    let split_entries: Vec<StqLayerEntry<'_>> = g0_ok
+        .iter()
+        .zip(split_names.iter())
+        .map(|(e, name)| StqLayerEntry { name, dtype: e.dtype, shape: e.shape })
+        .collect();
+    assert_err_variant(
+        validate_routed_moe_layer_entries(&split_entries),
+        ERR_INVALID_STQ_TENSOR_LAYOUT,
+        "3-trellis layer 0 + 6-scale layer 1 split",
+    );
+    let mut mixed_prefix = g0_ok.to_vec();
+    mixed_prefix[1].name = "language_model.layers.0.mlp.switch_mlp.gate_proj.g0.suh";
+    assert_err_variant(
+        validate_routed_moe_layer_entries(&mixed_prefix),
+        ERR_INVALID_STQ_TENSOR_LAYOUT,
+        "mixed routed prefix",
+    );
+    let mut trunk_vs_mtp = g0_ok.to_vec();
+    trunk_vs_mtp[1].name = "mtp.0.mlp.switch_mlp.gate_proj.g0.suh";
+    assert_err_variant(
+        validate_routed_moe_layer_entries(&trunk_vs_mtp),
+        ERR_INVALID_STQ_TENSOR_LAYOUT,
+        "trunk vs MTP substitution",
+    );
+    let mtp_names: Vec<String> = g0_ok
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let stem = if i == 1 { "mtp.layers.0." } else { "mtp.0." };
+            e.name.replacen("model.layers.0.", stem, 1)
+        })
+        .collect();
+    let mtp_entries: Vec<StqLayerEntry<'_>> = g0_ok
+        .iter()
+        .zip(mtp_names.iter())
+        .map(|(e, name)| StqLayerEntry { name, dtype: e.dtype, shape: e.shape })
+        .collect();
+    assert_err_variant(
+        validate_routed_moe_layer_entries(&mtp_entries),
+        ERR_INVALID_STQ_TENSOR_LAYOUT,
+        "mixed MTP stem syntax (mtp.0 vs mtp.layers.0)",
+    );
+    let foreign_g1_names: Vec<String> = g32_entries[9..18]
+        .iter()
+        .map(|e| e.name.replacen("model.layers.0.", "model.layers.1.", 1))
+        .collect();
+    let mut foreign_g1 = g0_ok.to_vec();
+    foreign_g1.extend(
+        g32_entries[9..18]
+            .iter()
+            .zip(foreign_g1_names.iter())
+            .map(|(e, name)| StqLayerEntry { name, dtype: e.dtype, shape: e.shape }),
+    );
+    assert_err_variant(
+        validate_routed_moe_layer_entries(&foreign_g1),
+        ERR_INVALID_STQ_TENSOR_LAYOUT,
+        "complete second group g1 from foreign layer",
+    );
 
     // Mistral-5 pair1_meta: [G, 4] and legacy [G, 3].
     let mut m4 = Vec::new();

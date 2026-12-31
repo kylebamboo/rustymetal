@@ -171,6 +171,11 @@ pub(super) fn make_exact_decoder<'a>(
         window: Some(window.text()),
         has_separate_global_scale: false,
     };
+    let enclosing_stamp = if scope == StqScope::Pack && table == StqTable::Pair1W18V3 {
+        stamp
+    } else {
+        StqStamp::default()
+    };
     must_ok(
         StqDecoder::try_new(StqInput {
             desc,
@@ -182,7 +187,7 @@ pub(super) fn make_exact_decoder<'a>(
             svh_dtype: StqScaleDtype::F16,
             svh_shape: &v_shape,
             tensor_stamp: stamp,
-            enclosing_stamp: StqStamp::default(),
+            enclosing_stamp,
         }),
         "make_exact_decoder",
     )

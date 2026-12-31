@@ -8,6 +8,8 @@ use crate::transcode::TranscodeError;
 pub const STQ_PAGE_BYTES: usize = 16_384;
 /// Maximum number of routed STQ rate groups (`g0..g31`).
 pub const STQ_MAX_GROUPS: usize = 32;
+/// Complete 9-bit role mask for one routed STQ group (`3` projections × `{trellis|trellis_pm, suh, svh}`).
+const STQ_COMPLETE_ROUTED_GROUP_MASK: u16 = (1u16 << 9) - 1;
 
 /// Strict `16 KiB` padding tensor filter (`docs/FP_CONTRACT_STQ.md` §2).
 ///
@@ -284,6 +286,7 @@ pub fn validate_routed_moe_layer_entries(
     if entries.is_empty() {
         return Err(TranscodeError::invalid_stq_tensor_layout("empty routed STQ layer"));
     }
+    let mut layer_identity: Option<(&str, &str, usize, bool)> = None;
     let mut grouped: Option<bool> = None;
     let mut tile_order: Option<StqTileOrder> = None;
     let mut group_masks = [0u16; STQ_MAX_GROUPS];
@@ -291,7 +294,7 @@ pub fn validate_routed_moe_layer_entries(
     let mut max_group = 0usize;
 
     for e in entries {
-        let Some(StqTensorKind::RoutedMoe { proj, group, role, .. }) =
+        let Some(StqTensorKind::RoutedMoe { prefix, layer, is_mtp, proj, group, role }) =
             classify_stq_tensor_name(e.name)?
         else {
             return Err(TranscodeError::invalid_stq_tensor_layout(format!(
@@ -299,6 +302,22 @@ pub fn validate_routed_moe_layer_entries(
                 e.name
             )));
         };
+        let Some((stem, _)) = e.name.split_once(".mlp.switch_mlp.") else {
+            return Err(TranscodeError::invalid_stq_tensor_layout(format!(
+                "missing routed STQ stem in `{}`",
+                e.name
+            )));
+        };
+        let current_identity = (stem, prefix, layer, is_mtp);
+        if let Some(prev_identity) = layer_identity
+            && prev_identity != current_identity
+        {
+            return Err(TranscodeError::invalid_stq_tensor_layout(format!(
+                "mixed routed STQ layer stems `{}` and `{stem}`",
+                prev_identity.0
+            )));
+        }
+        layer_identity = Some(current_identity);
         let is_grouped = group.is_some();
         if let Some(g_prev) = grouped
             && g_prev != is_grouped
@@ -368,7 +387,7 @@ pub fn validate_routed_moe_layer_entries(
         return Err(TranscodeError::invalid_stq_tensor_layout("routed STQ layer missing trellis"));
     };
     for (gi, &mask) in group_masks.iter().enumerate().take(max_group) {
-        if mask != 0x1ff {
+        if mask != STQ_COMPLETE_ROUTED_GROUP_MASK {
             return Err(TranscodeError::invalid_stq_tensor_layout(format!(
                 "incomplete or gapped routed STQ group g{gi} (mask={mask:#05x})"
             )));

@@ -287,8 +287,8 @@ impl<'a> StqDecoder<'a> {
         }
 
         // Stage 3: folded scales applied LAST: `RN32(v * RN32(widen(suh[i]) * widen(svh[o])))`.
-        let mut svh_f32 = [0.0_f32; STQ_HAD_DIM];
-        for (c, slot) in svh_f32.iter_mut().enumerate() {
+        // Reuse completed H128 `line_in` for widened `svh` so explicit scratch stays `67,072 B`.
+        for (c, slot) in scratch.line_in.iter_mut().enumerate() {
             let off = (n0 + c) * 2;
             *slot = f16_to_f32(u16::from_le_bytes([svh_e[off], svh_e[off + 1]]));
         }
@@ -296,7 +296,7 @@ impl<'a> StqDecoder<'a> {
             let u_off = (k0 + r) * 2;
             let su = f16_to_f32(u16::from_le_bytes([suh_e[u_off], suh_e[u_off + 1]]));
             let row_off = r * STQ_HAD_DIM;
-            for (c, &sv) in svh_f32.iter().enumerate() {
+            for (c, &sv) in scratch.line_in.iter().enumerate() {
                 let s = ieee::mul(su, sv);
                 let out = ieee::mul(scratch.tile_f32[row_off + c], s);
                 if !out.is_finite() {

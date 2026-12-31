@@ -453,6 +453,7 @@ pub fn unpack_subtile(
     let total = 16 * n;
     match (window, row) {
         (EffectiveWindow::W18, StqCodebookRow::Pair1(pr)) => {
+            let mask = window.mask();
             for j in 0..128usize {
                 let end = ((2 * j + 2) * n) >> 4;
                 let last = (end - 1) / 32;
@@ -461,7 +462,7 @@ pub fn unpack_subtile(
                 debug_assert!(shift < 32);
                 let merged = (u64::from(read_word_u32(tile_bytes, prev)) << 32)
                     | u64::from(read_word_u32(tile_bytes, last));
-                let cw = ((merged >> shift) as u32) & 0x3_ffff;
+                let cw = ((merged >> shift) as u32) & mask;
                 let [w0, w1] = decode_pair1_state(cw, pr);
                 let (r0, c0) = LANE_PERM[2 * j];
                 let (r1, c1) = LANE_PERM[2 * j + 1];
@@ -497,6 +498,7 @@ pub fn unpack_subtile(
             Ok(())
         }
         (EffectiveWindow::W16, StqCodebookRow::Pair1(pr)) => {
+            let mask = window.mask();
             for j in 0..128usize {
                 let e0 = ((2 * j + 1) * n) >> 4;
                 let e1 = ((2 * j + 2) * n) >> 4;
@@ -509,7 +511,7 @@ pub fn unpack_subtile(
                 let merged = (u64::from(read_word_u32(tile_bytes, i0 % words)) << 32)
                     | u64::from(read_word_u32(tile_bytes, i1 % words));
                 let funnel = (merged >> shift) as u32;
-                let cw1 = funnel & 0xffff;
+                let cw1 = funnel & mask;
                 let [w0, w1] = decode_pair1_state(cw1, pr);
                 let (r0, c0) = LANE_PERM[2 * j];
                 let (r1, c1) = LANE_PERM[2 * j + 1];

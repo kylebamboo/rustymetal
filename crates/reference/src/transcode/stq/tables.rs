@@ -376,21 +376,30 @@ pub fn select_row(
     Ok((eff, row))
 }
 
+fn check_pack_v3_stamp_side(
+    table: StqTable,
+    stamp_table: Option<&str>,
+    stamp_digest: Option<&str>,
+    side: &str,
+) -> Result<(), TranscodeError> {
+    let is_v3 = table == StqTable::Pair1W18V3;
+    let named = stamp_table == Some(StqTable::Pair1W18V3.name());
+    let stamped = stamp_digest == Some(StqTable::Pair1W18V3.digest());
+    if named != is_v3 || stamped != is_v3 {
+        return Err(TranscodeError::stq_codebook_table_mismatch(format!(
+            "pair1-w18-v3 requires bidirectional table name and digest match on {side}"
+        )));
+    }
+    Ok(())
+}
+
 /// Bidirectional pack-shard stamp guard for `pair1-w18-v3` (mirrors Sushi `Decode.checkShardTable`).
 pub fn check_pack_shard_v3_stamp(
     table: StqTable,
     shard_table: Option<&str>,
     shard_digest: Option<&str>,
 ) -> Result<(), TranscodeError> {
-    let is_v3 = table == StqTable::Pair1W18V3;
-    let named = shard_table == Some(StqTable::Pair1W18V3.name());
-    let stamped = shard_digest == Some(StqTable::Pair1W18V3.digest());
-    if named != is_v3 || stamped != is_v3 {
-        return Err(TranscodeError::stq_codebook_table_mismatch(
-            "pair1-w18-v3 requires bidirectional table name and digest match on shard",
-        ));
-    }
-    Ok(())
+    check_pack_v3_stamp_side(table, shard_table, shard_digest, "shard")
 }
 
 /// Reconcile tensor and enclosing stamps against the strict five-table STQ admission policy.
@@ -488,6 +497,13 @@ pub fn resolve_stq_codebook(
         return Err(TranscodeError::unsupported_stq_codebook(
             "pair1-v2 is admitted in standalone scope only",
         ));
+    }
+
+    // In Pack scope, enforce the bidirectional pair1-w18-v3 rule independently on BOTH
+    // config/tensor and enclosing shard stamps (preserving Standalone and legacy W16 admission).
+    if scope == StqScope::Pack {
+        check_pack_v3_stamp_side(table, tensor.table, tensor.digest, "config/tensor")?;
+        check_pack_shard_v3_stamp(table, enclosing.table, enclosing.digest)?;
     }
 
     // Verify every supplied digest and require a digest for mandatory-digest tables (v3, v2).
