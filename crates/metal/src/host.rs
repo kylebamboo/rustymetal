@@ -7,6 +7,7 @@
 use core::ffi::{c_char, c_int, c_void};
 use core::mem::offset_of;
 pub use crate::cuda::caps as probe;
+pub use crate::diag_hook;
 
 #[link(name = "System")]
 unsafe extern "C" {

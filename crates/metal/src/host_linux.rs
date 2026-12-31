@@ -4,6 +4,7 @@
 
 use core::ffi::c_int;
 pub use crate::cuda::caps as probe;
+pub use crate::diag_hook;
 
 unsafe extern "C" {
     fn kill(pid: c_int, sig: c_int) -> c_int;

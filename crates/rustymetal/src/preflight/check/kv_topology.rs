@@ -6,12 +6,15 @@ use crate::gguf::{Arch, Header as GgufHeader, HeaderArch, Value as GgufValue};
 use crate::json::Json;
 use crate::preflight::autotune::headers::ParsedArchMeta;
 use reference::dtype::Dtype;
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 
+/// Matches `preflight::autotune::caps::layer_visits`, including full-stack repeats when
+/// `loop_range` is `None`.
 fn layer_visits(i: usize, loop_range: Option<(usize, usize)>, loop_cycles: usize) -> usize {
+    let cycles = loop_cycles.max(1);
     match loop_range {
-        Some((ls, le)) if i >= ls && i < le => loop_cycles.max(1),
-        _ => 1,
+        Some((ls, le)) if i < ls || i >= le => 1,
+        _ => cycles,
     }
 }
 
@@ -35,82 +38,97 @@ fn push_or_merge_group(groups: &mut Vec<KvLayerGroup>, template: KvLayerGroup, a
     }
 }
 
-fn logical_first_last_group(
-    layer_group: &[Option<usize>],
-    loop_range: Option<(usize, usize)>,
-    loop_cycles: usize,
-) -> (Option<usize>, Option<usize>) {
-    let n = layer_group.len();
+/// First and last attention group indices in logical execution order.
+///
+/// Whether `loop_range` repeats an interior span or repeats the full stack (`None`), every cycle
+/// visits the same ordered physical slice, so one `O(n)` scan of physical layers always yields the
+/// exact logical first and last attention slots regardless of `loop_cycles`.
+fn logical_first_last_group(layer_group: &[Option<usize>]) -> (Option<usize>, Option<usize>) {
     let mut first = None;
     let mut last = None;
-    let mut visit = |i: usize| {
-        if let Some(gi) = layer_group.get(i).copied().flatten() {
-            if first.is_none() {
-                first = Some(gi);
-            }
-            last = Some(gi);
+    for gi in layer_group.iter().copied().flatten() {
+        if first.is_none() {
+            first = Some(gi);
         }
-    };
-    if let Some((ls, le)) = loop_range
-        && ls < le
-        && le <= n
-        && loop_cycles > 1
-    {
-        for i in 0..ls {
-            visit(i);
-        }
-        for _ in 0..loop_cycles {
-            for i in ls..le {
-                visit(i);
-            }
-        }
-        for i in le..n {
-            visit(i);
-        }
-    } else {
-        for i in 0..n {
-            visit(i);
-        }
+        last = Some(gi);
     }
     (first, last)
 }
 
+fn parse_blk_kv_tensor(name: &str) -> Option<(usize, bool)> {
+    let rest = name.strip_prefix("blk.")?;
+    let (idx_s, suffix) = rest.split_once('.')?;
+    let is_v = match suffix {
+        "attn_k.weight" => false,
+        "attn_v.weight" => true,
+        _ => return None,
+    };
+    if idx_s.is_empty() || (idx_s.len() > 1 && idx_s.starts_with('0')) {
+        return None;
+    }
+    let idx = idx_s.parse::<usize>().ok()?;
+    Some((idx, is_v))
+}
+
 /// Infer Gemma 4 global donor `K == V` backing strictly from donor tensor evidence
-/// (`gguf/gemma4.rs:533-568`), never from `attention.shared_kv_layers > 0`.
+/// (`gguf/gemma4.rs:533-568`) in `O(|h.tensors|)` time, never looping over untrusted `cache_layers`.
 fn infer_gemma4_gguf_global_k_eq_v(
     h: &GgufHeader,
     cache_layers: usize,
+    has_swa: bool,
+    pattern_array: Option<&[bool]>,
+    pattern_period: usize,
     is_swa: &dyn Fn(usize) -> bool,
 ) -> core::result::Result<bool, String> {
-    let tensor_names: HashSet<&str> = h.tensors.iter().map(|t| t.name.as_str()).collect();
+    let expected_global_donors = if !has_swa {
+        cache_layers
+    } else if let Some(pat) = pattern_array {
+        pat.iter().take(cache_layers).filter(|&&swa| !swa).count()
+    } else {
+        cache_layers.checked_div(pattern_period).unwrap_or(0)
+    };
+
+    let mut per_layer: BTreeMap<usize, (bool, bool)> = BTreeMap::new();
+    for t in &h.tensors {
+        let Some((idx, is_v)) = parse_blk_kv_tensor(&t.name) else { continue };
+        if idx >= cache_layers {
+            continue;
+        }
+        let entry = per_layer.entry(idx).or_insert((false, false));
+        if is_v {
+            entry.1 = true;
+        } else {
+            entry.0 = true;
+        }
+    }
+
+    let mut seen_global_donors = 0usize;
     let mut global_donor_has_v: Option<bool> = None;
-    for i in 0..cache_layers {
-        let k_name = format!("blk.{i}.attn_k.weight");
-        let v_name = format!("blk.{i}.attn_v.weight");
-        let has_k = tensor_names.contains(k_name.as_str());
-        let has_v = tensor_names.contains(v_name.as_str());
-        if is_swa(i) {
+    for (idx, (has_k, has_v)) in per_layer {
+        if is_swa(idx) {
             if has_k && !has_v {
                 return Err(format!(
-                    "Gemma 4 SWA donor layer {i} is missing required {v_name}"
+                    "Gemma 4 SWA donor layer {idx} is missing required blk.{idx}.attn_v.weight"
                 ));
             }
             continue;
         }
-        if !has_k && !has_v {
-            return Err(format!(
-                "Gemma 4 global donor layer {i} lacks attn_k/attn_v tensor evidence to determine K=V sharing"
-            ));
-        }
+        seen_global_donors += 1;
         match global_donor_has_v {
             None => global_donor_has_v = Some(has_v),
             Some(prev) if prev == has_v => {}
             Some(_) => {
                 return Err(format!(
-                    "Gemma 4 GGUF has inconsistent attn_v.weight across global donor layers (layer {i})"
+                    "Gemma 4 GGUF has inconsistent attn_v.weight across global donor layers (layer {idx})"
                 ));
             }
         }
+    }
+    if seen_global_donors < expected_global_donors {
+        return Err(
+            "Gemma 4 global donor layer lacks attn_k/attn_v tensor evidence to determine K=V sharing"
+                .into(),
+        );
     }
     Ok(global_donor_has_v == Some(false))
 }
@@ -180,7 +198,14 @@ pub(in crate::preflight) fn build_gguf_kv_topology(
 
     let mut layout_unknown: Option<String> = None;
     let shared_k_eq_v = if id == HeaderArch::GEMMA4 && !meta.is_mla {
-        match infer_gemma4_gguf_global_k_eq_v(h, cache_layers, &is_swa) {
+        match infer_gemma4_gguf_global_k_eq_v(
+            h,
+            cache_layers,
+            has_swa,
+            pattern_array,
+            pattern_period,
+            &is_swa,
+        ) {
             Ok(keqv) => keqv,
             Err(reason) => {
                 layout_unknown = Some(reason);
@@ -269,8 +294,7 @@ pub(in crate::preflight) fn build_gguf_kv_topology(
                 layer_group[i] = Some(gi);
             }
             if layout_unknown.is_none() {
-                (first_attn_group, last_attn_group) =
-                    logical_first_last_group(&layer_group, meta.loop_range, meta.loop_cycles);
+                (first_attn_group, last_attn_group) = logical_first_last_group(&layer_group);
             }
         } else {
             let scalar_kv = kv_meta

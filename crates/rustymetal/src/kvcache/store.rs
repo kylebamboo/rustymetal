@@ -35,7 +35,7 @@ pub const ERR_TQ4_PROTECT_REQUIRES_TQ4: &str =
 
 pub use super::tq4::load::{
     ERR_DRAFT_MTP_TQ4, kv_quant_name, parse_kv_quant, resolve_kv_config, resolve_kv_config_with_notice,
-    validate_tq4_protect_flag,
+    resolve_kv_config_with_notice_to, validate_tq4_protect_flag,
 };
 pub(crate) use super::tq4::load::reject_tq4_draft_or_mtp;
 

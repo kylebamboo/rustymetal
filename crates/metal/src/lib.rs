@@ -44,6 +44,8 @@ mod checkpoint_dir;
 #[cfg(target_os = "macos")]
 mod clonefile;
 pub mod cuda;
+#[doc(hidden)]
+pub mod diag_hook;
 #[cfg(unix)]
 mod dir_ops;
 #[cfg(unix)]

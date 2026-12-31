@@ -3,30 +3,31 @@
 
 use crate::kvcache::topology::KvModelTopology;
 use crate::kvcache::tq4::load::{
-    is_classic_mla, supports_sealed, validate_csa2_kv_overrides, validate_mla_sparse,
+    is_classic_mla, resolve_kv_config_with_notice_to, supports_sealed, validate_csa2_kv_overrides,
+    validate_mla_sparse,
 };
-use crate::kvcache::{KvCacheConfig, KvQuant, KvUse, kv_quant_name, resolve_kv_config};
+use crate::kvcache::{KvCacheConfig, KvQuant, KvUse, kv_quant_name, resolve_kv_config_with_notice};
 use crate::nn::LlamaModel;
 use crate::preflight::autotune::{
     ArchTuneCaps, KvQuantCap, ModelByteInventory, solve_auto_kv, solve_auto_kv_conservative,
 };
-use crate::preflight::check::hook::emit_on_downgrade;
 use crate::{Device, Error, Result};
 use std::path::Path;
 
 /// Resolve MLA TQ4/TqK8V4 bypass and emit the unified single-line `W_KV_MLA_BYPASS` downgrade
-/// hook notice when triggered (preserving the exact `bypassed on compressed MLA latent cache` body).
+/// hook notice to `sink` through the shared re-entry-guarded emitter.
+pub fn resolve_mla_bypass_with_hook_to<W: std::io::Write>(
+    model: &LlamaModel,
+    cfg: KvCacheConfig,
+    sink: &mut W,
+) -> KvCacheConfig {
+    resolve_kv_config_with_notice_to(model, cfg, sink)
+}
+
+/// Resolve MLA TQ4/TqK8V4 bypass and emit the unified single-line `W_KV_MLA_BYPASS` downgrade
+/// hook notice to `stderr` through the shared re-entry-guarded emitter.
 pub fn resolve_mla_bypass_with_hook(model: &LlamaModel, cfg: KvCacheConfig) -> KvCacheConfig {
-    let (resolved, notice) = resolve_kv_config(model, cfg);
-    if let Some(msg) = notice {
-        let body = msg.strip_prefix("preflight: note: ").unwrap_or(msg.as_str());
-        emit_on_downgrade(
-            "W_KV_MLA_BYPASS",
-            body,
-            Some("omit --kv-quant on MLA checkpoints or use dense bf16/f16"),
-        );
-    }
-    resolved
+    resolve_kv_config_with_notice(model, cfg)
 }
 
 /// Concrete mode probed when checking a loaded model for persisted TQ4 tuning.

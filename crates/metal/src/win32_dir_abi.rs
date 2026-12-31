@@ -20,6 +20,23 @@ pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
 pub const FILE_ID_BOTH_DIRECTORY_INFO: u32 = 10;
 pub const FILE_ID_BOTH_DIRECTORY_RESTART_INFO: u32 = 11;
 
+/// Compute Win32 `ReOpenFile` `(desired_access, share_mode, flags_and_attributes)` for opening an
+/// independent directory enumeration handle on an already-pinned directory handle.
+///
+/// Always includes `FILE_FLAG_BACKUP_SEMANTICS` (so Win32 does not pass `FILE_NON_DIRECTORY_FILE`
+/// to `NtCreateFile` and reject directory handles) and `FILE_FLAG_OPEN_REPARSE_POINT`.
+pub const fn plan_reopen_dir_enum_windows() -> (u32, u32, u32) {
+    use crate::win32_abi::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+    };
+    (
+        FILE_LIST_DIRECTORY | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+}
+
 /// `UNICODE_STRING` (16 bytes on 64-bit Windows).
 #[repr(C)]
 pub struct UnicodeString {

@@ -12,7 +12,7 @@ use crate::win32_dir_abi::{
     FILE_DIRECTORY_FILE, FILE_ID_BOTH_DIRECTORY_INFO, FILE_ID_BOTH_DIRECTORY_RESTART_INFO,
     FILE_LIST_DIRECTORY, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
     FILE_SYNCHRONOUS_IO_NONALERT, FILE_TRAVERSE, IoStatusBlock, OBJ_CASE_INSENSITIVE,
-    ObjectAttributes, UnicodeString, parse_file_id_both_dir_buffer,
+    ObjectAttributes, UnicodeString, parse_file_id_both_dir_buffer, plan_reopen_dir_enum_windows,
 };
 use core::ffi::c_void;
 use std::fs::File;
@@ -169,18 +169,11 @@ pub(super) fn open_child_dir_at(dir: &File, name: &str) -> io::Result<File> {
 pub(super) fn read_entries_at(dir: &File, max_entries: usize) -> io::Result<Vec<DirEntryInfo>> {
     // Reopen an independent directory handle on the SAME pinned kernel object via `ReOpenFile`
     // (zero path TOCTOU) so concurrent `Sync` `read_entries(&self)` calls never race on a shared
-    // directory enumeration cursor.
-    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    // directory enumeration cursor. `FILE_FLAG_BACKUP_SEMANTICS` is mandatory for directory handles.
+    let (access, share, flags) = plan_reopen_dir_enum_windows();
     // SAFETY: `dir.as_raw_handle()` is a live directory handle opened with full sharing;
     // `ReOpenFile` returns either `INVALID_HANDLE_VALUE` or a fresh owned handle.
-    let raw_enum = unsafe {
-        ReOpenFile(
-            dir.as_raw_handle(),
-            FILE_LIST_DIRECTORY | SYNCHRONIZE,
-            share,
-            0,
-        )
-    };
+    let raw_enum = unsafe { ReOpenFile(dir.as_raw_handle(), access, share, flags) };
     if raw_enum == INVALID_HANDLE_VALUE || raw_enum.is_null() {
         return Err(io::Error::last_os_error());
     }

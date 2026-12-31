@@ -298,6 +298,23 @@ fn cuda_arch_caps_matrix_checkpoint_dir_and_win32_dir_abi() {
     assert!(entries.iter().any(|e| e.name == "loop" && e.kind == DirEntryKind::Directory));
     assert!(pinned.read_entries(1).is_err(), "over-limit enumeration must fail closed");
 
+    // Verify Win32 `ReOpenFile` directory enumeration plan always sets `FILE_FLAG_BACKUP_SEMANTICS`
+    // and `FILE_FLAG_OPEN_REPARSE_POINT` (omitting backup semantics rejects directory handles).
+    let (reopen_access, reopen_share, reopen_flags) =
+        crate::win32_dir_abi::plan_reopen_dir_enum_windows();
+    assert_eq!(
+        reopen_access,
+        crate::win32_dir_abi::FILE_LIST_DIRECTORY | crate::win32_abi::SYNCHRONIZE
+    );
+    assert_eq!(
+        reopen_share,
+        crate::win32_abi::FILE_SHARE_READ
+            | crate::win32_abi::FILE_SHARE_WRITE
+            | crate::win32_abi::FILE_SHARE_DELETE
+    );
+    assert_ne!(reopen_flags & crate::win32_abi::FILE_FLAG_BACKUP_SEMANTICS, 0);
+    assert_ne!(reopen_flags & crate::win32_abi::FILE_FLAG_OPEN_REPARSE_POINT, 0);
+
     // Verify Win32 FILE_ID_BOTH_DIR_INFO record parser on synthetic 2-record buffer.
     let mut rec_buf = vec![0u8; 320];
     let write_rec = |buf: &mut [u8], off: usize, next: u32, attrs: u32, name: &str| {

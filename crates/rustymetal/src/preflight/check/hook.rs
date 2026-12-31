@@ -9,46 +9,21 @@ use super::headers::{HeaderRefusal, inspect_model_headers};
 use super::kv::{KvEvalInput, KvEvalOutcome, evaluate_kv};
 use super::{CheckRequest, DeviceRequest, Diagnostic, Severity, inspect_and_diagnose_with};
 use crate::{Device, ExecMode};
+use kernels::metal::host::diag_hook;
 use kernels::metal::host::probe::DeviceProbeProps;
 use reference::kvcache::Quant;
-use std::cell::Cell;
 use std::path::Path;
-
-thread_local! {
-    static HOOK_ACTIVE: Cell<bool> = const { Cell::new(false) };
-}
-
-struct HookGuard;
-impl Drop for HookGuard {
-    fn drop(&mut self) {
-        HOOK_ACTIVE.set(false);
-    }
-}
 
 /// Escape carriage returns and line feeds so one finding always stays on one terminal line.
 pub fn escape_hook_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\r' => out.push_str("\\r"),
-            '\n' => out.push_str("\\n"),
-            c => out.push(c),
-        }
-    }
-    out
+    diag_hook::escape_hook_text(s)
 }
 
 /// Format one diagnostic as the pinned single-line hook string:
 /// `check[<severity>]: <code>: <message> | fix: <recommendation>` (deduplicating when `message`
 /// already begins with `<code>:`).
 pub fn format_hook_line(d: &Diagnostic) -> String {
-    let msg = escape_hook_text(&d.message);
-    let rec = escape_hook_text(&d.recommendation);
-    if msg.starts_with(d.code) && msg.as_bytes().get(d.code.len()) == Some(&b':') {
-        format!("check[{}]: {msg} | fix: {rec}", d.severity.as_str())
-    } else {
-        format!("check[{}]: {}: {msg} | fix: {rec}", d.severity.as_str(), d.code)
-    }
+    diag_hook::format_hook_line_parts(d.severity.as_str(), d.code, &d.message, &d.recommendation)
 }
 
 /// Caller context forwarded into the fail-open model-load diagnostic hook.
@@ -126,10 +101,7 @@ pub fn diagnose_load_failure_with<F>(
 where
     F: FnOnce() -> DeviceProbeProps,
 {
-    if HOOK_ACTIVE.replace(true) {
-        return None;
-    }
-    let _guard = HookGuard;
+    let _guard = diag_hook::enter_guard()?;
     if ctx.device == Device::Cpu {
         return diagnose_cpu_load_failure(ctx);
     }
@@ -152,7 +124,7 @@ where
 
 /// Best-effort single-line writer that ignores I/O failures so logging never panics or masks errors.
 pub(crate) fn emit_line_to<W: std::io::Write>(sink: &mut W, line: &str) {
-    let _ = writeln!(sink, "{line}");
+    diag_hook::emit_line_to(sink, line);
 }
 
 /// Fail-open single-line stderr hook for typed model-load/admission/KV refusals.
@@ -170,22 +142,10 @@ pub fn emit_on_downgrade_to<W: std::io::Write>(
     message: &str,
     recommendation: Option<&str>,
 ) {
-    if HOOK_ACTIVE.replace(true) {
-        return;
-    }
-    let _guard = HookGuard;
-    let d = Diagnostic {
-        severity: Severity::SuboptimalFallback,
-        code,
-        message: message.to_string(),
-        recommendation: recommendation
-            .unwrap_or("see `rustymetal check` for recommended settings")
-            .to_string(),
-    };
-    emit_line_to(sink, &format_hook_line(&d));
+    diag_hook::emit_downgrade_to(sink, code, message, recommendation);
 }
 
 /// Emit one escaped single-line hook notice for a confirmed runtime downgrade (e.g. MLA TQ4 bypass).
 pub fn emit_on_downgrade(code: &'static str, message: &str, recommendation: Option<&str>) {
-    emit_on_downgrade_to(&mut std::io::stderr(), code, message, recommendation);
+    diag_hook::emit_downgrade(code, message, recommendation);
 }

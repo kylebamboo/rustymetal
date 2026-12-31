@@ -300,14 +300,14 @@ fn preflight_check_header_safety_tq4_boundaries_and_conservative_auto() {
             weight_and_scratch_bytes: Some(fixed),
         },
     );
-    match out_mid {
-        KvEvalOutcome::Computed { resolved_mode, kv_bytes, .. } => {
-            assert_ne!(resolved_mode, "tq-k4v2", "narrow topology must skip asymmetric V2b");
-            assert!(kv_bytes > mid_pool, "must exceed budget between asym and sym");
-        }
-        KvEvalOutcome::Unavailable { .. } => {}
-        other => panic!("unexpected narrow auto outcome: {other:?}"),
-    }
+    assert!(
+        matches!(
+            out_mid,
+            KvEvalOutcome::Unavailable { resolved_mode: None, ref reason }
+                if reason.contains("no fitting candidate")
+        ),
+        "expected unresolved no-candidate Unavailable between asym and sym, got: {out_mid:?}"
+    );
 
     // With budget >= sym_b (and < dense_b), conservative auto selects symmetric `tq4` (`SealedTq4`).
     let sym_usable = fixed + sym_b;

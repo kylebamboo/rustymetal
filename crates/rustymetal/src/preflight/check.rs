@@ -22,6 +22,9 @@ mod sushi_tests;
 #[cfg(test)]
 #[path = "check/rework_tests.rs"]
 mod rework_tests;
+#[cfg(test)]
+#[path = "check/delta_tests.rs"]
+mod delta_tests;
 
 use self::device::resolve_device;
 use self::headers::{HeaderRefusal, HeaderTestHooks, InspectedModel, inspect_model_headers};
@@ -367,7 +370,17 @@ where
 
     let weight_bytes = model.inventory.resident_weight_bytes;
     let mtp_weight_bytes = model.inventory.mtp_weight_bytes();
-    let weight_and_scratch = weight_bytes.checked_add(SCRATCH_BYTES);
+    let aux_bytes = if model.inventory.has_mtp && mtp_weight_bytes > 0 {
+        model
+            .inline_mtp_aux_override
+            .or_else(|| model.inline_mtp_aux.checked_bytes(req.ctx_tokens, req.slots.max(1)))
+    } else {
+        Some(0)
+    };
+    let verified_aux = aux_bytes.unwrap_or(0);
+    let weight_and_scratch = weight_bytes
+        .checked_add(SCRATCH_BYTES)
+        .and_then(|v| v.checked_add(verified_aux));
 
     let kv_eval = evaluate_kv(
         &model.kv_topology,
@@ -382,7 +395,7 @@ where
         },
     );
 
-    let (kv_resolved, kv_bytes, unquant_kv_bytes) = match kv_eval {
+    let (kv_resolved, trunk_kv_bytes, unquant_kv_bytes) = match kv_eval {
         KvEvalOutcome::Computed { resolved_mode, kv_bytes, unquant_kv_bytes } => {
             (Some(resolved_mode), Some(kv_bytes), unquant_kv_bytes)
         }
@@ -404,6 +417,24 @@ where
             });
             (None, None, None)
         }
+    };
+
+    // Reflect verified resident inline MTP cache aux in the KV contribution & fit calculation
+    // before deriving `fit`, preserving the v1 total equation `weight + kv + scratch`.
+    let kv_bytes = match trunk_kv_bytes {
+        Some(tkv) => match tkv.checked_add(verified_aux) {
+            Some(sum) => Some(sum),
+            None => {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::SuboptimalFallback,
+                    code: "W_KV_ESTIMATE_UNAVAILABLE",
+                    message: "KV cache plus inline MTP auxiliary residency overflowed 64-bit integer range".into(),
+                    recommendation: "reduce --ctx-size for valid 64-bit KV residency sizing".into(),
+                });
+                None
+            }
+        },
+        None => None,
     };
 
     // If a detected host lacks verified usable capacity (e.g. unknown Metal wired limit), note it.
@@ -450,7 +481,10 @@ where
     if fit == FitStatus::Fits
         && kv_resolved.as_deref().is_some_and(|m| m != "none")
         && let (Some(unquant_kv), Some(usable)) = (unquant_kv_bytes, dev.usable_bytes)
-        && let Some(unquant_total) = weight_bytes.checked_add(unquant_kv).and_then(|s| s.checked_add(SCRATCH_BYTES))
+        && let Some(unquant_total) = unquant_kv
+            .checked_add(verified_aux)
+            .and_then(|kv| weight_bytes.checked_add(kv))
+            .and_then(|s| s.checked_add(SCRATCH_BYTES))
         && unquant_total <= usable
     {
         diagnostics.push(Diagnostic {
@@ -466,8 +500,9 @@ where
     }
 
     // WDDM spill and §6 inline-MTP `E_DRAFTER_VRAM_SQUEEZE` emission matrix.
+    // Keep trunk-only `non_weight = trunk_kv + SCRATCH_BYTES` so `check_vram_squeeze` adds `aux` once.
     if fit == FitStatus::Exceeds
-        && let (Some(total), Some(usable), Some(kv)) = (total_bytes, dev.usable_bytes, kv_bytes)
+        && let (Some(total), Some(usable), Some(trunk_kv)) = (total_bytes, dev.usable_bytes, trunk_kv_bytes)
     {
         if dev.backend == BackendKind::CudaWindowsWddm {
             let total_vram = dev.total_vram_bytes.unwrap_or(usable);
@@ -483,10 +518,7 @@ where
                 recommendation: "reduce --ctx-size, quantise KV (--kv-quant q8/tq4), or use a smaller quantisation".into(),
             });
         }
-        let aux_bytes = model
-            .inline_mtp_aux_override
-            .or_else(|| model.inline_mtp_aux.checked_bytes(req.ctx_tokens, req.slots.max(1)));
-        if let (Some(non_weight), Some(aux)) = (kv.checked_add(SCRATCH_BYTES), aux_bytes)
+        if let (Some(non_weight), Some(aux)) = (trunk_kv.checked_add(SCRATCH_BYTES), aux_bytes)
             && let Some(advice) = check_vram_squeeze(
                 &model.inventory,
                 non_weight,

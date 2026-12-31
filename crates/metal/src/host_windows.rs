@@ -12,6 +12,7 @@ use crate::win32_abi::{
 };
 use core::ffi::c_void;
 pub use crate::cuda::caps as probe;
+pub use crate::diag_hook;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {

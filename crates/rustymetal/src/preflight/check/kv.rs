@@ -546,7 +546,12 @@ pub(crate) fn evaluate_kv(
                     } else if dense_b <= pool {
                         None
                     } else {
-                        Some(Quant::SealedTq4)
+                        return KvEvalOutcome::Unavailable {
+                            resolved_mode: None,
+                            reason: format!(
+                                "conservative auto KV has no fitting candidate for ctx={ctx}, slots={slots} (pool budget {pool} B; symmetric tq4 needs {sealed_b} B)"
+                            ),
+                        };
                     }
                 } else if checked_kv_residency_bytes(
                     topo,

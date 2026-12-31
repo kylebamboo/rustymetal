@@ -217,7 +217,7 @@ fn take_value<'a>(
     idx: &mut usize,
 ) -> Result<&'a str, String> {
     if let Some(v) = inline_val {
-        if v.is_empty() {
+        if v.is_empty() || is_flag_like_operand(canonical_flag, v) {
             return Err(format!("check: missing value for {canonical_flag}"));
         }
         return Ok(v);

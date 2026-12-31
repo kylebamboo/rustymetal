@@ -69,6 +69,8 @@ pub use store::{
     ERR_DRAFT_MTP_TQ4, ERR_TQ4_PROTECT_REQUIRES_TQ4, check_flash_kv, kv_quant_name, parse_kv_dtype,
     parse_kv_quant, resolve_kv_config, resolve_kv_config_with_notice, validate_tq4_protect_flag,
 };
+#[doc(hidden)]
+pub use store::resolve_kv_config_with_notice_to;
 pub(crate) mod tq4;
 pub use tq4::KvPlane;
 pub use tq4::dyadic::{

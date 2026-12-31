@@ -131,16 +131,23 @@ fn cli_matrix_check_parse_and_help() {
         (&["-m"], "check: missing value for --model\n"),
         (&["--model="], "check: missing value for --model\n"),
         (&["--device", "metal", "-m", "--json"], "check: missing value for --model\n"),
+        (&["--device", "metal", "--model=--json"], "check: missing value for --model\n"),
+        (&["--device", "metal", "-m=--json"], "check: missing value for --model\n"),
         (&["-m", "--device", "metal"], "check: missing value for --model\n"),
         (&["-m", "--"], "check: missing value for --model\n"),
+        (&["--model=--"], "check: missing value for --model\n"),
         (&["a.gguf", "--device"], "check: missing value for --device\n"),
         (&["a.gguf", "--device="], "check: missing value for --device\n"),
         (&["a.gguf", "--device", "--json"], "check: missing value for --device\n"),
+        (&["a.gguf", "--device=--json"], "check: missing value for --device\n"),
         (&["a.gguf", "-c"], "check: missing value for --ctx-size\n"),
         (&["a.gguf", "--ctx="], "check: missing value for --ctx-size\n"),
         (&["a.gguf", "-c", "--json"], "check: missing value for --ctx-size\n"),
+        (&["a.gguf", "--ctx-size=--json"], "check: missing value for --ctx-size\n"),
+        (&["a.gguf", "-c=--json"], "check: missing value for --ctx-size\n"),
         (&["a.gguf", "--kv-quant"], "check: missing value for --kv-quant\n"),
         (&["a.gguf", "--kv-quant", "--json"], "check: missing value for --kv-quant\n"),
+        (&["a.gguf", "--kv-quant=--json"], "check: missing value for --kv-quant\n"),
         (&["a.gguf", "--device", "metal", "--device=sm_90"], "check: duplicate option --device\n"),
         (&["a.gguf", "-c", "1024", "--ctx", "2048"], "check: duplicate option --ctx-size\n"),
         (&["a.gguf", "--kv-quant", "none", "--kv-quant=q8"], "check: duplicate option --kv-quant\n"),
@@ -152,6 +159,8 @@ fn cli_matrix_check_parse_and_help() {
         (&["a.gguf", "-c", "1"], "check: --ctx-size must be an integer >= 2\n"),
         (&["a.gguf", "-c", "0"], "check: --ctx-size must be an integer >= 2\n"),
         (&["a.gguf", "-c", "-8"], "check: --ctx-size must be an integer >= 2\n"),
+        (&["a.gguf", "-c=-8"], "check: --ctx-size must be an integer >= 2\n"),
+        (&["a.gguf", "--ctx-size=-8"], "check: --ctx-size must be an integer >= 2\n"),
         (&["a.gguf", "--ctx-size", "999999999999999999999999999"], "check: --ctx-size must be an integer >= 2\n"),
         (&["a.gguf", "--kv-quant", "q8_0"], "check: invalid --kv-quant \"q8_0\" (use q8 for KV cache quantisation)\n"),
         (&["a.gguf", "--kv-quant", "fp8"], "check: invalid --kv-quant \"fp8\" (expected auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2)\n"),
@@ -174,6 +183,9 @@ fn cli_matrix_check_parse_and_help() {
     let (code2, _, err2) = run_check(&["--device", "sm_120", "-m", "./-weird-model.gguf"]);
     assert_eq!(code2, 1, "./-leading path must pass CLI parser: {err2}");
     assert!(err2.contains("E_MODEL_HEADER"));
+    let (code3, _, err3) = run_check(&["--device", "sm_120", "--model=./-weird-model.gguf"]);
+    assert_eq!(code3, 1, "attached ./-leading path must pass CLI parser: {err3}");
+    assert!(err3.contains("E_MODEL_HEADER"));
 }
 
 #[test]
@@ -464,4 +476,34 @@ fn cli_matrix_check_hook_preserves_refusal() {
         aerr.lines().all(|l| !l.starts_with("check[")),
         "ordinary auto KV selection must not emit any check[...] downgrade line: {aerr}"
     );
+
+    // 8. Public `kvcache::resolve_kv_config_with_notice_to` and `offload::cli::resolve_mla_bypass_with_hook_to`
+    //    emit identical single-line output and stay silent on `auto`.
+    let mla_model = rustymetal::gguf::Gguf::open(&mla_gguf, rustymetal::Device::Cpu)
+        .unwrap()
+        .load_model()
+        .unwrap();
+    let tq4_cfg = rustymetal::kvcache::KvCacheConfig {
+        quant: Some(rustymetal::kvcache::KvQuant::Tq4),
+        ..Default::default()
+    };
+    let mut pub_kv_buf = Vec::new();
+    let mut pub_off_buf = Vec::new();
+    let r1 = rustymetal::kvcache::resolve_kv_config_with_notice_to(&mla_model, tq4_cfg, &mut pub_kv_buf);
+    let r2 = rustymetal::offload::cli::resolve_mla_bypass_with_hook_to(&mla_model, tq4_cfg, &mut pub_off_buf);
+    assert_eq!(r1.quant, None);
+    assert_eq!(r2.quant, None);
+    assert_eq!(pub_kv_buf, pub_off_buf);
+    let pub_line = String::from_utf8(pub_kv_buf).unwrap();
+    assert_eq!(pub_line.lines().count(), 1);
+    assert!(pub_line.starts_with("check[SUBOPTIMAL_FALLBACK]: W_KV_MLA_BYPASS:"));
+    assert!(pub_line.contains("bypassed on compressed MLA latent cache"));
+
+    let auto_cfg = rustymetal::kvcache::KvCacheConfig {
+        quant: Some(rustymetal::kvcache::KvQuant::Auto),
+        ..Default::default()
+    };
+    let mut auto_buf = Vec::new();
+    let _ = rustymetal::kvcache::resolve_kv_config_with_notice_to(&mla_model, auto_cfg, &mut auto_buf);
+    assert!(auto_buf.is_empty());
 }

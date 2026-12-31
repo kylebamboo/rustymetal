@@ -93,31 +93,27 @@ pub fn resolve_kv_config(
     (cfg, None)
 }
 
-/// [`resolve_kv_config`] that prints the MLA bypass downgrade notice once to `stderr` via a
-/// best-effort fallible single-line `check[SUBOPTIMAL_FALLBACK]: W_KV_MLA_BYPASS` write.
+/// [`resolve_kv_config`] that writes the MLA bypass downgrade notice to `sink` through the
+/// shared re-entry-guarded `W_KV_MLA_BYPASS` emitter.
+pub fn resolve_kv_config_with_notice_to<W: std::io::Write>(
+    model: &crate::nn::LlamaModel,
+    cfg: KvCacheConfig,
+    sink: &mut W,
+) -> KvCacheConfig {
+    let (resolved, notice) = resolve_kv_config(model, cfg);
+    if let Some(msg) = notice {
+        kernels::metal::host::diag_hook::emit_mla_bypass_notice_to(sink, &msg);
+    }
+    resolved
+}
+
+/// [`resolve_kv_config`] that prints the MLA bypass downgrade notice once to `stderr` via the
+/// shared re-entry-guarded `W_KV_MLA_BYPASS` emitter.
 pub fn resolve_kv_config_with_notice(
     model: &crate::nn::LlamaModel,
     cfg: KvCacheConfig,
 ) -> KvCacheConfig {
-    let (resolved, notice) = resolve_kv_config(model, cfg);
-    if let Some(msg) = notice {
-        let body = msg.strip_prefix("preflight: note: ").unwrap_or(msg.as_str());
-        let clean: String = body
-            .chars()
-            .flat_map(|c| match c {
-                '\r' => ['\\', 'r'].into_iter().take(2),
-                '\n' => ['\\', 'n'].into_iter().take(2),
-                other => [other, '\0'].into_iter().take(1),
-            })
-            .collect();
-        let _ = std::io::Write::write_fmt(
-            &mut std::io::stderr(),
-            format_args!(
-                "check[SUBOPTIMAL_FALLBACK]: W_KV_MLA_BYPASS: {clean} | fix: omit --kv-quant on MLA checkpoints or use dense bf16/f16\n"
-            ),
-        );
-    }
-    resolved
+    resolve_kv_config_with_notice_to(model, cfg, &mut std::io::stderr())
 }
 
 pub(crate) fn sealed_head_dim(model: &LlamaModel) -> usize {

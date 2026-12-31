@@ -13,6 +13,8 @@ pub use kv_load::{
     resolve_kv_at_load, resolve_kv_at_load_for_paged, resolve_kv_at_load_with_notice,
     resolve_mla_bypass_with_hook, tq4_mode_for_model,
 };
+#[doc(hidden)]
+pub use kv_load::resolve_mla_bypass_with_hook_to;
 
 use super::{OffloadMode, OffloadOptions};
 use crate::kvcache::{
