@@ -5,8 +5,11 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-31
+
 ### Added
 
+- Verified v0.5.5 M3 Ultra 14-model benchmark matrix (`cd22230b` vs `llama-bench b13368`: `14/14 ok`, zero `rx_error`, `6/14 >= 1.00x tg64`, `12/14 >= 0.90x`, `7/14 >= 1.00x pp4096`, `14/14 >= 0.90x`, zero regressions `> 3.3%` across all 56 cells vs v0.5.4) published in `README.md` and `site/leaderboard/` feeds.
 - Detached PRIME implicit PRM token rewards for GS-CISPO (`rustymetal rl-train --prm-adapter`,
   `--prm-beta`, `dpo::rl::prime`, `rl_objective.prm`, `lora::io::verified`, `lora::bank::sequence`,
   `checkpoint::score_only`, `filemap::verified_inputs`, `examples/bench_prime_prefill.rs`):
