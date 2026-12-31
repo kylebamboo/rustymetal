@@ -7,6 +7,60 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Exact cDPO (`--loss cdpo`) and the online VfDPO bridge (`--loss vfdpo`) with SAC & Riemannion
+  integration and case-variant ref-cache destination guards
+  (`crates/rustymetal/src/dpo/{ref_eligibility,vfdpo/{mod,rollout,bellman},trainer/{accumulation,vfdpo_step,mod},objective,loss,ref_cache/mod}.rs`,
+  `crates/rustymetal/src/lora/{batch/head_scores,checkpoint/{preference_objective,preference_objective/rollout,load,mod},merge/training_memory,telemetry/{jsonl,paths}}.rs`,
+  `crates/rustymetal/src/nn/training_checkpoint.rs`,
+  `crates/rustymetal/examples/{dpo_train,dpo_train_support/{objective_args,rollout_args,rollout_setup,refs,setup,mod}}.rs`):
+  - Adds `--loss cdpo` (DPO pair log-ratio with smoothed BCE, default `beta = 0.1`,
+    `label_smoothing = 0.1`, live/cached detached-base or cached attached-init reference with
+    step-0 `check_attached_step0` `<= 5e-3` verification) and `--loss vfdpo` (offline smoothed DPO,
+    default `beta = 0.02`, `label_smoothing = +0.0`, detached-base v1 ref cache required, plus
+    online Bellman residual penalty with `--vfdpo-alpha` `0.04`, `--rollouts-per-step` `1..=2`,
+    `--rollout-max-tokens` `32`, `--rollout-temp` `1.0`, `--rollout-seed` `0`, and `--exact-rollouts`
+    on resident plain LoRA fixed-RoPE Llama/Qwen2/Qwen3 models with a frozen head).
+  - Supports `exact-cacheless-prefix-v1` (Exact GPU/CPU `0-ULP` parity, `kl_t1_t2_est == +0.0` and
+    `p99_abs_logp_drift == +0.0` enforced before commit) and `fast-native-kv-v1` (macOS GPU default:
+    `FastRolloutGuard` with `T1ThresholdsGuard`, M5 tensor ops disabled via
+    `M5TensorOverrideGuard::disable()`, and suspended checkpointing including SAC, restored before
+    Exact learner/reference scoring and one-prefix-at-a-time Bellman VJP), integrates with `--sac`
+    and `--optimizer riemannion`, emits `kl_t1_t2_est`, `p99_abs_logp_drift`, `N`, `T`, and
+    `schedule` on committed VfDPO `opt_step` telemetry records, binds `cdpo` (`2u8`) and `vfdpo`
+    (`3u8` + rollout spec and `Fast/Flash/Fast/native-default/no-m5-tensor-v1` identity) into v1
+    `trainer_state.json["preference_objective"]` and `checkpoint_id`, and rejects explicit
+    `--cache-ref-logprobs` destinations overlapping training inputs, `<out>`, or reserved
+    checkpoint artifact paths (including ASCII case variants).
+    [cDPO & VfDPO contract](docs/FP_CONTRACT_RL.md) ·
+    [LoRA resume contract](docs/FP_CONTRACT_LORA_RESUME.md) ·
+    [CLI reference](docs/CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags)
+- Pure-Rust `C0` EXL3 & EXL2 reference decoders and exact software binary16 arithmetic
+  (`crates/reference/src/ops/half.rs`,
+  `crates/reference/src/transcode/{exl3{,/codebook,/fwht,/trellis},exl2{,/layout}}.rs`,
+  `crates/reference/tests/fixtures/transcode/{exl3,exl2}/`):
+  - Adds exact signed `i128` dyadic software IEEE-754 binary16 arithmetic (`reference::ops::half`:
+    `f16_add_rn`, `f16_sub_rn`, `f16_mul_rn`, `f16_fma_rn`, `i16_to_f16_exact`) with single-round
+    RNE, gradual underflow, exact signed-zero rules, and canonical `0x7e00` NaN (zero `f32`
+    double-rounding).
+  - Adds `reference::transcode::exl3` (`Exl3Decoder`: `ThreeInst`/`Mcg`/`Mul1` `OnceLock` LUTs,
+    circular ring unpack for integer `1..=8` and `Mul1`-only fractional `1.5`/`2.5`/`3.5` rates,
+    `128 × 128` scalar FWHT pinned to `exllamav3` `reconstruct_had_tile` scalar fallback, zero-copy
+    borrowed `AxisScaleView` `.suh`/`.svh` and legacy `.su`/`.sv` scale carriers) and
+    `reference::transcode::exl2` (`Exl2Decoder`: `RawSerialized` pre-shuffle strip decoder with
+    3-point binary16 scaling, `EXL2_MAX_GROUP_DECODED_ROWS = 65_504`, `32`-column exporter padding
+    trim, and bijective `q_invperm` un-permutation), verified at `0-ULP` against checked-in
+    dual-oracle harnesses (ARMv8.2-A `FEAT_FP16` C + Python exact `fractions.Fraction`).
+    [EXL3 contract](docs/FP_CONTRACT_EXL3.md) ·
+    [EXL2 contract](docs/fp-contract/quant.md#exl2-pre-shuffle-serialized-reconstruction-referencetranscodeexl2) ·
+    [FP contract](docs/FP_CONTRACT.md)
+- NB-LoRA `0-ULP` row-outer CPU startup & chunked SHA-256 (`crates/reference/src/procrustes/householder.rs`,
+  `crates/reference/src/abliterate/subspace.rs`, `crates/rustymetal/src/lora/null_basis/basis.rs`,
+  `crates/rustymetal/src/sha256.rs`):
+  - Inverts strided column-major CPU loops in `apply_householder`, `check_complement`, and
+    `basis_ortho_err_f64` to contiguous row-outer traversal with wave-bounded within-layer
+    `std::thread::scope` parallelism and `[u8; 4096]` chunked `Sha256::update_f32_le_slice`,
+    preserving exact ascending non-FMA reduction order (`0-ULP` bit-identical) and 1-layer
+    `host_peak_bytes` bounds.
 - Exact Riemannion optimizer (`--optimizer adamw|riemannion`) for dense 2D F32 LoRA across
   `rustymetal lora-train` and `rustymetal dpo-train`
   (`crates/rustymetal/src/optim/{mod,adamw,riemannion,riemannion_ops,trainer}.rs`,

@@ -99,13 +99,16 @@ indexed batches and reports `dpo-train: non-finite preference operands for pair 
 (`side` is `pair` for the margin). Weighted batches require the token-weighted
 objective because v1 reference totals cover the full completion.
 
-New objectives append a length-prefixed `preference_objective` domain and
-a length-prefixed kind (`apo-down` or `token-weighted`) to the v1 checkpoint
-ID input after the optional training plan and Tail-EMA record. With no
-preference record, Tail-EMA checkpoints keep the same ID bytes. Both
-preference objectives then append LE `beta_bits`.
-APO-Down appends the length-prefixed route and init-adapter digest (or
-`none`). Token-weighted appends LE `gamma_bits` and its length-prefixed
+New objectives append a length-prefixed `preference_objective` domain to the v1 checkpoint
+ID input after the optional training plan and Tail-EMA record (`apo-down` and `token-weighted`
+append a length-prefixed kind string; `cdpo` uses byte tag `2u8` followed by LE `beta_bits`,
+`label_smoothing_bits`, and reference provenance; `vfdpo` uses byte tag `3u8` followed by LE
+`beta_bits`, `label_smoothing_bits`, detached-base reference provenance, and its rollout fields;
+see [FP_CONTRACT_RL.md](FP_CONTRACT_RL.md) and [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md)).
+With no preference record, Tail-EMA checkpoints keep the same ID bytes. All four persisted
+preference kinds append LE `beta_bits` immediately after their kind discriminator. For the two
+original selective objectives, `apo-down` then appends the length-prefixed route and init-adapter
+digest (or `none`), while `token-weighted` appends LE `gamma_bits` and its length-prefixed
 weight digest. The weight digest uses the length-prefixed
 `preference-completion-weights-v1` domain, an LE u64 pair count, and each
 chosen then rejected side's LE u64 completion length and LE u32 canonical
@@ -114,8 +117,11 @@ reference-cache key and legacy trainer-state identity stay intact.
 
 ## 1. Single-Model Zero-Extra-RAM Reference Pass (`DetachedRefGuard`)
 
-For **online DPO / APO-Down** and the default cached mode, the reference distribution $\pi_{\text{ref}}$ is the frozen
-base model before adapter training:
+For **online DPO / APO-Down / cDPO** and **detached-base cached scoring** (`pi_ref = "base"` on
+`dpo`, `apo-down`, `cdpo`, and `vfdpo`, as well as VfDPO's online reference pass), the reference
+distribution $\pi_{\text{ref}}$ is the frozen base model before adapter training (attached-init
+caches on `dpo`, `apo-down`, and `cdpo` instead score with the frozen init adapter installed via
+`AttachedRefGuard`; see §4):
 
 1. Only **one** `LlamaModel` resides in memory (dense safetensors, MLX 4/8-bit, or GGUF).
 2. Before evaluating $\pi_{\text{ref}}$ on a preference batch, `DetachedRefGuard` (`src/dpo/loss.rs`) atomically:
@@ -309,15 +315,19 @@ init adapter and its saved modules. Both modes include any edits already applied
    past the data section with `Error::Format`. Cache read errors include the cache path and
    `--cache-ref-logprobs` in the diagnostic. Regenerate older caches missing a required metadata
    field such as `wsp_patch_sha256` with `--rewrite-ref-logprobs`.
-5. **Trainer binding.** `DpoTrainer::with_ref_cache(ref_w, ref_l)` accepts DPO and APO-Down,
+5. **Trainer binding.** `DpoTrainer::with_ref_cache(ref_w, ref_l)` accepts the reference-based
+   objectives (`Dpo`, `ApoDown`, `Cdpo`, `Vfdpo`, refusing `BaseLive`-restored checkpoints),
    `F32` 1-D arrays of equal non-zero length on one device matching the model and optimizer, and finite
    values. Once installed, `step_batch_indexed` / `accumulate_indexed` / `step_accum_indexed` gather the
    pair rows (`gather_cached_refs`, `pair_indices.len()` must equal the batch length and every index must be
    in range) and `step_batch` / `step_pair` / `accumulate` / `step_accum` fail closed with
-   `Error::InvalidArgument`. A restored APO-Down trainer on a cached route
-   requires a cache before stepping. A restored base-live trainer refuses cache installation.
-6. **CLI & auto content-addressed cache.** On `--loss dpo` and `--loss apo-down`, reference NLL caching is enabled by default
-   unless `--no-ref-cache` is passed. When `--cache-ref-logprobs FILE` is omitted, auto-cache
+   `Error::InvalidArgument`. A trainer restored on a cached reference route (`base-cache` or
+   `init-cache`, across `apo-down`, `cdpo`, and `vfdpo`) — and any `vfdpo` trainer — requires an
+   installed `ref_cache` before stepping. A restored `base-live` trainer refuses cache installation.
+6. **CLI & auto content-addressed cache.** On `--loss dpo`, `--loss apo-down`, and `--loss cdpo`,
+   reference NLL caching is enabled by default unless `--no-ref-cache` is passed; `--loss vfdpo`
+   requires the detached-base v1 reference cache for offline preference rows and refuses
+   `--no-ref-cache`. When `--cache-ref-logprobs FILE` is omitted, auto-cache
    selection priority (`examples/dpo_train_support/refs.rs`) is: (1) `<out>`'s canonical auto-cache
    `auto_ref_cache_path(out_dir, &key)` (`<out>/ref_nlls_<data_sha16>_<ref_sha16>.safetensors`) if an
    entry already exists there (or whenever `--resume` is absent, `--out == --resume`, or
@@ -333,15 +343,20 @@ init adapter and its saved modules. Both modes include any edits already applied
    `--ref-from-init-adapter`. When a cache is installed the per-step reference forward is skipped and
    the loop steps with `step_batch_indexed` (`accum == 1`) or `step_accum_indexed`. Cache hit /
    computation reports a key short id (`RefCacheKey::short_id`, 16 hex) and `pi_ref`.
-7. **Attached init adapter & SFT->DPO anchor guard.** On `--loss dpo` and `--loss apo-down`, `--init-adapter DIR` fails closed
-   pre-load (`exit 2`, `check_dpo_init_adapter_anchor`) unless either `--ref-from-init-adapter`
-   (recommended for SFT->DPO) or explicit `--allow-base-ref` is supplied (mutually exclusive;
-   `--allow-base-ref` requires `--loss dpo` or `--loss apo-down` and `--init-adapter DIR`). `--ref-from-init-adapter`
-   requires `--loss dpo` or `--loss apo-down` and `--init-adapter DIR` and uses either the default auto cache or an explicit
-   `--cache-ref-logprobs FILE` (refusing `--no-ref-cache`). Whenever both an init adapter and caching
-   are active on a fresh run, the CLI loads the adapter from a private snapshot of its config and
-   weights and uses the same snapshot's digest for the cache key. A digest mismatch during capture
-   returns `Error::Io`.
+7. **Attached init adapter & SFT->DPO anchor guard.** On `--loss dpo`, `--loss apo-down`, and
+   `--loss cdpo`, `--init-adapter DIR` fails closed pre-load (`exit 2`,
+   `check_dpo_init_adapter_anchor`) unless either `--ref-from-init-adapter` (recommended for
+   SFT->DPO; scores the frozen init adapter as `pi_ref = "init_adapter"` via `AttachedRefGuard`) or
+   explicit `--allow-base-ref` is supplied (mutually exclusive). `--ref-from-init-adapter` requires
+   `--loss dpo`, `--loss apo-down`, or `--loss cdpo` together with `--init-adapter DIR`, and uses
+   either the default auto cache or an explicit `--cache-ref-logprobs FILE` (refusing
+   `--no-ref-cache`). `--loss vfdpo` requires the detached-base reference cache for offline
+   preference rows, refuses `--ref-from-init-adapter` and `--no-ref-cache`, and requires explicit
+   `--allow-base-ref` when combined with `--init-adapter DIR`. `--allow-base-ref` always requires a
+   reference-based loss (`dpo`, `apo-down`, `cdpo`, or `vfdpo`) and `--init-adapter DIR`. Whenever
+   both an init adapter and caching are active on a fresh run, the CLI loads the adapter from a
+   private snapshot of its config and weights and uses the same snapshot's digest for the cache key.
+   A digest mismatch during capture returns `Error::Io`.
 
    Resumable preference checkpoints (`DpoTrainer::{save_checkpoint, save_checkpoint_with_reason, save_checkpoint_with_objective, from_checkpoint, from_checkpoint_with_objective}`
    in `crates/rustymetal/src/dpo/checkpoint.rs`, reusing the 4-file `lora::checkpoint` layout plus,
@@ -350,7 +365,7 @@ init adapter and its saved modules. Both modes include any edits already applied
    PEFT export — staged only once `updates > 0` and omitted when `updates == 0`; see
    [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md))
    persist adapter and trainer state (including `trainer_state.json["preference_objective"]` for
-   `apo-down` and `token-weighted`); when ref-caching is active, `dpo-train` also atomically
+   `apo-down`, `token-weighted`, `cdpo`, and `vfdpo`); when ref-caching is active, `dpo-train` also atomically
    writes `dpo_ref_meta.json` (`{"pi_ref": ..., "init_adapter_sha256": ...}`) via
    `save_dpo_ref_meta_atomic` (`examples/dpo_train_support/ckpt.rs`) alongside root and periodic
    (`<out>/checkpoints/step-DDDDDD/`) checkpoints (alongside `train_plan` in `trainer_state.json`).

@@ -66,11 +66,17 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `BertModel::load`), all training/calibration entry points (`lora-train`, `dpo-train`,
   `draft-train`, `full-train`, `imatrix`), the `steer`, `abliterate`, `wsp`, `prune`, and `extent` CLIs, autodiff (`grad::value_and_grad`),
   and the entire T2 test suite stay strictly on **`ExecMode::Exact` (T2)** by default; `--cpu`
-  always runs exact. Autodiff and training refuse `ExecMode::Fast` (the sole opt-in GPU-only T1
-  training exception is `extent step --fast-train`, which accelerates `Q4_K`/`Q4_0`/`MXFP4` `dX`
+  always runs exact. Autodiff and training refuse `ExecMode::Fast`, with two explicit GPU-only T1
+  training boundaries: opt-in `extent step --fast-train` (accelerating `Q4_K`/`Q4_0`/`MXFP4` `dX`
   VJPs via `Prim::FastGgufMatmulT` / `Prim::FastGatherGgufMatmulT` while keeping prefix caching,
   anchor baselines, exam, and T0 drift guards strictly `Exact`/`T0`; see
-  [FP_CONTRACT_EXTENT.md](FP_CONTRACT_EXTENT.md#1-determinism-tiers--scope)). `prune` `reap-collect`, `width-ridge` and `fold-gates`
+  [FP_CONTRACT_EXTENT.md](FP_CONTRACT_EXTENT.md#1-determinism-tiers--scope)) and `dpo-train --loss vfdpo`
+  on macOS GPU (where fresh GPU runs default to `fast-native-kv-v1`, entering `FastRolloutGuard`
+  with tracing disabled and M5 tensor ops off solely during online rollout emission and restoring
+  Exact before learner scoring, reference scoring, and Bellman VJP replay; `--exact-rollouts` or
+  `--cpu` selects a compatible `exact-cacheless-prefix-v1` schedule, while resuming an existing
+  Fast checkpoint with `--exact-rollouts` or `--cpu` fails closed as a saved schedule mismatch; see
+  [FP_CONTRACT_RL.md](FP_CONTRACT_RL.md)). `prune` `reap-collect`, `width-ridge` and `fold-gates`
   require Exact execution. `wsp` loads Exact and its probes force Exact matmul and attention even if the model is Fast.
 - **What Fast changes:** dense / GGUF / MoE matmuls and flash attention on `simdgroup_matrix`
   (several with `half` operand tiles), plus split-K decode kernels (MLA, QSA, flash decode,
@@ -498,7 +504,7 @@ covers the 64 × 32 output tile and its staging and rounding.
 
 ### GGUF quantisation (encoder: `reference::gguf_quant`)
 
-Deterministic `reference::ops` block encoders (plain and `--imatrix`-weighted): [fp-contract/gguf-quantiser.md](fp-contract/gguf-quantiser.md), [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md), [FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md), [FP_CONTRACT_GGUF_QUANT_IQ3.md](FP_CONTRACT_GGUF_QUANT_IQ3.md), [FP_CONTRACT_GGUF_QUANT_IQ2.md](FP_CONTRACT_GGUF_QUANT_IQ2.md), and [FP_CONTRACT_GGUF_QUANT_IQ1.md](FP_CONTRACT_GGUF_QUANT_IQ1.md). Two-level `NVFP4` and ternary `TQ1_0`/`TQ2_0` encoders: [Two-level NVFP4](fp-contract/quant.md#two-level-nvfp4-gguf-encoding) and [TQ1_0 and TQ2_0](fp-contract/quant.md#tq1_0-and-tq2_0-gguf-encoding). Pure-Rust `C0` quantisation transcode codecs (`reference::transcode`), bounded-scratch AWQ/GPTQ/Marlin un-shufflers, microscaling transcoders, and fidelity proofs: [Quantisation transcode codecs](fp-contract/quant.md#quantisation-transcode-codecs-and-fidelity-proofs-referencetranscode). M2 reverse GGUF-to-HF/MLX metadata, tokenizer, RoPE, NVFP4 `.scale`, and MoE synthesis: [Reverse GGUF-to-HF/MLX synthesis](fp-contract/quant.md#reverse-gguf-to-hfmlx-synthesis-ggufhf_synth-tokenizerhf_synth). Native importance-matrix collection (`rustymetal imatrix`), count normalisation, and validation at serialization and quantisation: [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md).
+Deterministic `reference::ops` block encoders (plain and `--imatrix`-weighted): [fp-contract/gguf-quantiser.md](fp-contract/gguf-quantiser.md), [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md), [FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md), [FP_CONTRACT_GGUF_QUANT_IQ3.md](FP_CONTRACT_GGUF_QUANT_IQ3.md), [FP_CONTRACT_GGUF_QUANT_IQ2.md](FP_CONTRACT_GGUF_QUANT_IQ2.md), and [FP_CONTRACT_GGUF_QUANT_IQ1.md](FP_CONTRACT_GGUF_QUANT_IQ1.md). Two-level `NVFP4` and ternary `TQ1_0`/`TQ2_0` encoders: [Two-level NVFP4](fp-contract/quant.md#two-level-nvfp4-gguf-encoding) and [TQ1_0 and TQ2_0](fp-contract/quant.md#tq1_0-and-tq2_0-gguf-encoding). Pure-Rust `C0` quantisation transcode codecs (`reference::transcode`), bounded-scratch AWQ/GPTQ/Marlin un-shufflers, microscaling transcoders, and fidelity proofs: [Quantisation transcode codecs](fp-contract/quant.md#quantisation-transcode-codecs-and-fidelity-proofs-referencetranscode); pure-Rust `C0` EXL3 and EXL2 decoders over exact software binary16 arithmetic (`reference::ops::half`): [FP_CONTRACT_EXL3.md](FP_CONTRACT_EXL3.md) and [EXL2 serialized reconstruction](fp-contract/quant.md#exl2-pre-shuffle-serialized-reconstruction-referencetranscodeexl2). M2 reverse GGUF-to-HF/MLX metadata, tokenizer, RoPE, NVFP4 `.scale`, and MoE synthesis: [Reverse GGUF-to-HF/MLX synthesis](fp-contract/quant.md#reverse-gguf-to-hfmlx-synthesis-ggufhf_synth-tokenizerhf_synth). Native importance-matrix collection (`rustymetal imatrix`), count normalisation, and validation at serialization and quantisation: [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md).
 The shared HF converter's [shard selection and atomic output](QUANTIZE_SAFETENSORS.md#shared-converter-shard-selection-and-output)
 and [weight encoding rules](QUANTIZE_SAFETENSORS.md#safetensors-input-convert_hf_to_ggufpy) cover
 index fallback, output-path checks, non-finite input, and F16 overflow.

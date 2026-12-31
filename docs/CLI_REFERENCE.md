@@ -212,6 +212,8 @@ the acceptance floor and shortlist mode.
 | **IA³** (`ia3_l` vectors) | Any base; ultra-light multiplicative vectors (`peft_type = "IA3"`) | `rustymetal lora-train --ia3 --lr 1e-3 --lr-schedule cosine --warmup-steps 10 --steps 100 --data train.jsonl --out ia3-ad <model>` |
 | **NB-LoRA** (null-basis) | Residual-input trunk LoRA in a frozen subspace (`rmx-subspace-bank-v1`, `complement` or `direct`); exports standard folded PEFT + `nb_lora_state.safetensors` | `rustymetal lora-train --null-basis bank.safetensors --targets q_proj,k_proj,v_proj,gate_proj,up_proj --rank 16 --alpha 32 --lr 2e-4 --steps 100 --data train.jsonl --out nb-ad <model>` |
 | **DPO** (1-model $\pi_{\text{ref}}$) | Any base; zero duplicate base RAM (`DetachedRefGuard`), auto content-addressed ref-cache (`--no-ref-cache` opts out), optional `--init-adapter` (`--ref-from-init-adapter` or `--allow-base-ref`), 4-file `--resume` | `rustymetal dpo-train --loss dpo --beta 0.1 [--dora] [--loraplus-lr-ratio 8] --lr 5e-5 --lr-schedule cosine --warmup-steps 10 --steps 100 --data prefs.jsonl --out dpo-ad <model>` |
+| **cDPO** (smoothed 1-model $\pi_{\text{ref}}$) | Any base; DPO pair objective with label smoothing (default `0.1`), same ref routes as DPO, bound into `trainer_state.json["preference_objective"]` | `rustymetal dpo-train --loss cdpo --beta 0.1 --label-smoothing 0.1 --lr 5e-5 --steps 100 --data prefs.jsonl --out cdpo-ad <model>` |
+| **VfDPO** (offline + online Bellman) | Resident plain LoRA on fixed-RoPE Llama/Qwen2/Qwen3 with frozen head; detached-base ref cache + online rollouts (`fast-native-kv-v1` on GPU or `--exact-rollouts` / `--cpu`), bound into `trainer_state.json["preference_objective"]` | `rustymetal dpo-train --loss vfdpo --beta 0.02 --vfdpo-alpha 0.04 --rollouts-per-step 1 --rollout-max-tokens 32 --lr 5e-5 --steps 100 --data prefs.jsonl --out vfdpo-ad <model>` |
 | **APO-Down** (anchored 1-model $\pi_{\text{ref}}$) | Any base; Exact zero-offset anchored objective over v1 ref-cache or `--no-ref-cache` live base, optional `--init-adapter` (`--ref-from-init-adapter` or `--allow-base-ref`), bound into `trainer_state.json["preference_objective"]` | `rustymetal dpo-train --loss apo-down --beta 0.1 --init-adapter sft-ad --ref-from-init-adapter --lr 5e-5 --steps 100 --data prefs.jsonl --out apo-ad <model>` |
 | **SimPO** (reference-free) | Any base; length-normalised margin objective (`1` forward+backward/step) | `rustymetal dpo-train --loss simpo --beta 2.0 --gamma 0.5 --lr 5e-5 --steps 100 --data prefs.jsonl --out simpo-ad <model>` |
 | **Token-weighted** (reference-free) | Any base; external per-token completion weights (`chosen_weights` / `rejected_weights`) normalized by each side's weight mass, bound into `trainer_state.json["preference_objective"]` | `rustymetal dpo-train --loss token-weighted --beta 2.0 --gamma 0.5 --data weighted.jsonl --out tw-ad <model>` |
@@ -232,7 +234,7 @@ Both trainers exit with status `2` for an unknown option beginning with `-`.
 
 ```sh
 rustymetal lora-train [FLAGS] --out <adapter-dir> <model-dir-or.gguf>
-rustymetal dpo-train  [--loss dpo|simpo|orpo|apo-down|token-weighted|cdpo|vfdpo] [--optimizer adamw|riemannion] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--resume DIR | --init-adapter DIR] [--ref-from-init-adapter | --allow-base-ref] [--cache-ref-logprobs FILE | --no-ref-cache] [--rewrite-ref-logprobs] [--max-steps-this-run K] [--save-trainer-state] [--ema-decay D] [--ema-start-step N] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [FLAGS] --out <adapter-dir> <model-dir-or.gguf>
+rustymetal dpo-train  [--loss dpo|simpo|orpo|apo-down|token-weighted|cdpo|vfdpo] [--optimizer adamw|riemannion] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--vfdpo-alpha A] [--rollouts-per-step N] [--rollout-max-tokens N] [--rollout-temp T] [--rollout-seed N] [--exact-rollouts] [--resume DIR | --init-adapter DIR] [--ref-from-init-adapter | --allow-base-ref] [--cache-ref-logprobs FILE | --no-ref-cache] [--rewrite-ref-logprobs] [--max-steps-this-run K] [--save-trainer-state] [--ema-decay D] [--ema-start-step N] [--save-every N] [--keep-last-checkpoints K] [--yield-on-file PATH] [--min-hold-secs N] [FLAGS] --out <adapter-dir> <model-dir-or.gguf>
 ```
 
 *(With `--preflight-only`, `--out <adapter-dir>` may be omitted: the run exits after reporting its memory estimate. `--sac`, `--ema-decay`, `--optimizer riemannion`, and `--resume` `--preflight-only` run detached Phase B estimation from bounded headers without mapping weights, including Qwen4; non-EMA AdamW fresh Qwen4 reports the estimate for the loaded model.)*
@@ -328,19 +330,23 @@ rustymetal dpo-train --resume weighted --data weighted.jsonl --out weighted mode
 ```
 
 
-On `--loss dpo` and `--loss apo-down`, reference NLL caching is **enabled by default** via an auto content-addressed
-path `<out>/ref_nlls_<data_sha16>_<ref_sha16>.safetensors` unless `--no-ref-cache` is passed
-(which conflicts with `--cache-ref-logprobs`, `--ref-from-init-adapter`, and `--resume` of a
+On `--loss dpo`, `--loss apo-down`, `--loss cdpo`, and `--loss vfdpo`, reference NLL caching is
+**enabled by default** via an auto content-addressed path
+`<out>/ref_nlls_<data_sha16>_<ref_sha16>.safetensors` unless `--no-ref-cache` is passed
+(`--no-ref-cache` is valid on `dpo`, `apo-down`, and `cdpo` only; it conflicts with `--loss vfdpo`,
+`--cache-ref-logprobs`, `--ref-from-init-adapter`, and `--resume` of a
 `pi_ref = "init_adapter"` / `init-cache` checkpoint). `--cache-ref-logprobs FILE` overrides the cache path,
-loads a matching cache or computes and atomically saves F32 reference NLL sums in Safetensors,
-and fails closed on any mismatch. Use `--rewrite-ref-logprobs` to regenerate an explicit cache
-(refused during `--resume` when anchored to `init_adapter`). `--ref-from-init-adapter` requires
-`--loss dpo` or `--loss apo-down` and `--init-adapter DIR`, scores the frozen warm-start adapter before training
-(`pi_ref = "init_adapter"`), persists `dpo_ref_meta.json` alongside trainer checkpoints (and
-`trainer_state.json["preference_objective"]` on `--loss apo-down`), and
-fails closed on `--resume` if the cache is missing (or `dpo_ref_meta.json` is malformed on `--loss dpo`).
+validates destination disjointness against training inputs, `<out>`, and reserved checkpoint
+artifact paths (including ASCII case variants), loads a matching cache or computes and atomically
+saves F32 reference NLL sums in Safetensors, and fails closed on any mismatch. Use
+`--rewrite-ref-logprobs` to regenerate an explicit cache (refused during `--resume` when anchored to
+`init_adapter`). `--ref-from-init-adapter` requires `--loss dpo`, `--loss apo-down`, or `--loss cdpo`
+and `--init-adapter DIR` (refused with `--loss vfdpo`), scores the frozen warm-start adapter before
+training (`pi_ref = "init_adapter"`), persists `dpo_ref_meta.json` alongside trainer checkpoints (and
+`trainer_state.json["preference_objective"]` on `--loss apo-down` and `--loss cdpo`), and
+fails closed on `--resume` if the cache is missing (or `dpo_ref_meta.json` is malformed).
 On `--loss dpo` with zero dropout and label smoothing, the first micro-batch loss must be finite and within `5e-3`
-of `ln(2)` before any optimizer update (while `--loss apo-down` checks each scheduled step-0 reward within `5e-3` of zero).
+of `ln(2)` before any optimizer update (while `--loss apo-down` and `--loss cdpo` check each scheduled step-0 reward within `5e-3` of zero, independent of label smoothing).
 
 With Dynamic NTK RoPE, either cached reference mode rejects a scheduled
 micro-batch with unequal input widths on the chosen or rejected side when its

@@ -1,6 +1,6 @@
 # FP Contract — EXL3 Pure-Rust Reference Decoder (`reference::transcode::exl3`)
 
-Companion to [FP_CONTRACT.md](FP_CONTRACT.md) and [fp-contract/quant.md](fp-contract/quant.md#3-way-quantisation-transcode-codecs-referencetranscode) (which also specifies sibling [EXL2 serialized reconstruction](fp-contract/quant.md#exl2-pre-shuffle-serialized-reconstruction-referencetranscodeexl2)).
+Companion to [FP_CONTRACT.md](FP_CONTRACT.md) and [fp-contract/quant.md](fp-contract/quant.md#quantisation-transcode-codecs-and-fidelity-proofs-referencetranscode) (which also specifies sibling [EXL2 serialized reconstruction](fp-contract/quant.md#exl2-pre-shuffle-serialized-reconstruction-referencetranscodeexl2)).
 
 - **Crate & layer:** `C0` (`crates/reference/src/ops/half.rs`, `crates/reference/src/transcode/exl3/**`) — zero external crates, `#![deny(unsafe_code)]`, zero file I/O, zero GPU/Metal/CUDA.
 - **Pinned upstream oracle:** `turboderp-org/exllamav3` commit `a7c9ade2940f58281d77a556699ccb3c1bfe8454`

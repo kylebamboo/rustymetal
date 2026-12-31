@@ -160,24 +160,45 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
      `update_len_prefixed(b"ema")`, `update_u32_le(decay_bits)`, `update_u64_le(start_step)`,
      `update_u64_le(updates)`, `update_len_prefixed(ema_payload_sha256.as_bytes())`.
    - `preference_objective` (optional, in `OPT_TOP_KEYS`, sorts after `peft_type`;
-     `src/lora/checkpoint/preference_objective.rs`): persisted only by `dpo-train` /
-     `DpoTrainer::save_checkpoint_with_objective` for `--loss apo-down` and `--loss token-weighted`
-     (`None` for `lora-train` and `dpo` / `simpo` / `orpo`, appending `0` bytes to `checkpoint_id`
-     so legacy and EMA-only checkpoints stay byte-identical). Exact keys are enforced fail-closed
+     `src/lora/checkpoint/preference_objective.rs`, `preference_objective/rollout.rs`): persisted
+     only by `dpo-train` / `DpoTrainer::save_checkpoint_with_objective` for `--loss apo-down`,
+     `--loss token-weighted`, `--loss cdpo`, and `--loss vfdpo` (`None` for `lora-train` and
+     `dpo` / `simpo` / `orpo`, appending `0` bytes to `checkpoint_id` so legacy and EMA-only
+     checkpoints stay byte-identical). Exact keys are enforced fail-closed
      (`Error::Format("trainer_state.json: invalid preference_objective")`):
      - `apo-down`: `{"beta_bits": u32, "kind": "apo-down", "ref": {"init_adapter_sha256": "<64-hex>|none", "kind": "base-live"|"base-cache"|"init-cache"}}`,
        requiring normal positive `f32::from_bits(beta_bits)`, `"none"` for `base-live`, `"none"`
        or 64-lowercase-hex for `base-cache`, and 64-lowercase-hex for `init-cache`.
+     - `cdpo`: `{"beta_bits": u32, "kind": "cdpo", "label_smoothing_bits": u32, "ref": {"init_adapter_sha256": "<64-hex>|none", "kind": "base-live"|"base-cache"|"init-cache"}}`,
+       requiring normal positive `beta`, `label_smoothing_bits == 0` (`+0.0`) or normal `0 < eps < 0.5`,
+       and valid `ref` provenance.
+     - `vfdpo`: sorted keys `["alpha_bits", "beta_bits", "kind", "label_smoothing_bits", "max_tokens", "per_step", "ref", "rng_version", "schedule", "seed", "stop_ids", "temp_bits"]`,
+       where `schedule` is one of `"exact-cacheless-prefix-v1"` or `"fast-native-kv-v1"`, plus a
+       nonempty `"fast_schedule_id"` string iff `schedule == "fast-native-kv-v1"` (omitted on
+       Exact); `"ref"` is an object with exact keys `{"init_adapter_sha256": "<64-hex>|none", "kind": "base-cache"}`
+       (`"init-cache"` fails with `Error::Format("trainer_state.json: VfDPO requires a detached base reference")`,
+       and other kinds fail with `invalid preference_objective`). The parser requires `u64` for
+       `seed`, strictly ascending `u32` elements for `stop_ids`, and `u32` for the remaining
+       numeric fields (`alpha_bits`, `beta_bits`, `label_smoothing_bits`, `max_tokens`, `per_step`,
+       `rng_version`, `temp_bits`), with normal positive `beta`/`alpha`/`temp`, valid smoothing,
+       `per_step in 1..=2`, `max_tokens > 0`, and `rng_version == 1`.
      - `token-weighted`: `{"beta_bits": u32, "gamma_bits": u32, "kind": "token-weighted", "weights_sha256": "<64-hex>"}`,
        requiring normal positive `beta`, `gamma_bits == 0` (`+0.0`) or normal positive `gamma`,
        and 64-lowercase-hex `weights_sha256`.
-     - `checkpoint_id` framing (`src/lora/checkpoint/identity.rs:12-113`,
-       `preference_objective.rs:199-229`): hashed **after** `train_plan` and optional `ema` via
-       `update_len_prefixed(b"preference_objective")`, `update_len_prefixed(kind)`,
-       `update_u32_le(beta_bits)`, followed by `update_len_prefixed(ref.kind)` +
-       `update_len_prefixed(init_adapter_sha256)` (`apo-down`) or `update_u32_le(gamma_bits)` +
-       `update_len_prefixed(weights_sha256)` (`token-weighted`). See
-       [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md#shifted-head-scores-and-selective-objectives).
+     - `checkpoint_id` framing (`src/lora/checkpoint/identity.rs`,
+       `preference_objective.rs:228-259,306-315`, `rollout.rs:197-216`): hashed **after**
+       `train_plan` and optional `ema` via `update_len_prefixed(b"preference_objective")` followed by:
+       `apo-down` (`len_prefixed("apo-down")`, `u32_le(beta_bits)`, `len_prefixed(ref.kind)`,
+       `len_prefixed(init_adapter_sha256)`), `token-weighted` (`len_prefixed("token-weighted")`,
+       `u32_le(beta_bits)`, `u32_le(gamma_bits)`, `len_prefixed(weights_sha256)`), `cdpo` (byte tag
+       `2u8`, `u32_le(beta_bits)`, `u32_le(label_smoothing_bits)`, `len_prefixed(ref.kind)`,
+       `len_prefixed(init_adapter_sha256)`), or `vfdpo` (byte tag `3u8`, `u32_le(beta_bits)`,
+       `u32_le(label_smoothing_bits)`, `len_prefixed("base-cache")`,
+       `len_prefixed(init_adapter_sha256)`, `u32_le(alpha_bits, per_step, max_tokens, temp_bits)`,
+       `len_prefixed(schedule)`, `u64_le(stop_ids.len())`, `u32_le(stop_id)` each, `u32_le(1)`,
+       `u64_le(seed)`, and optional `len_prefixed(fast_schedule_id)`). See
+       [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md#shifted-head-scores-and-selective-objectives) and
+       [FP_CONTRACT_RL.md](FP_CONTRACT_RL.md).
    - `params`: 1:1 manifest (`name`, `shape`, `dtype`, `saved_storage_dtype`) matching `LoraAdapter`.
 4. **`ema_state.safetensors` (optional 5th streaming sidecar, present iff `trainer_state.json["ema"]` is present) and `<dir>/ema/` PEFT export:**
    - Tensors `e.<canon_name>` (`F32`) in exact canonical `LoraAdapter::params()` /
