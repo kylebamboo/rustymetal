@@ -283,9 +283,10 @@ pub fn transcode_mxfp4_to_nvfp4_rows(
     }
 
     // Pass 1 (O(1) stack scratch): fail-closed validation of every E8M0 scale byte (including
-    // all-zero blocks) and global/per-row exponent-span feasibility before touching outputs.
+    // all-zero blocks) before returning any row/global feasibility error or touching outputs.
     let mut global_p_min = i32::MAX;
     let mut global_p_max = i32::MIN;
+    let mut first_row_err: Option<TranscodeError> = None;
     for r in 0..n {
         let mut row_p_min = i32::MAX;
         let mut row_p_max = i32::MIN;
@@ -304,12 +305,20 @@ pub fn transcode_mxfp4_to_nvfp4_rows(
         }
         if row_p_min <= row_p_max {
             if per_row_s2 {
-                let _ = choose_mxfp4_to_nvfp4_k(row_p_min, row_p_max, require_normal_reciprocal)?;
+                if first_row_err.is_none()
+                    && let Err(err) =
+                        choose_mxfp4_to_nvfp4_k(row_p_min, row_p_max, require_normal_reciprocal)
+                {
+                    first_row_err = Some(err);
+                }
             } else {
                 global_p_min = global_p_min.min(row_p_min);
                 global_p_max = global_p_max.max(row_p_max);
             }
         }
+    }
+    if let Some(err) = first_row_err {
+        return Err(err);
     }
 
     let shared_k = if !per_row_s2 && global_p_min <= global_p_max {

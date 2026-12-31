@@ -202,7 +202,10 @@ pub fn certify_metadata_exact(
             }
             if b_back.to_bits() == b.to_bits() {
                 (Some(b_bits), false)
-            } else if meta.allow_f16_offset_rounding && b_dt == Dtype::F16 {
+            } else if meta.allow_f16_offset_rounding
+                && meta.dst_scale_dt == Dtype::F16
+                && b_dt == Dtype::F16
+            {
                 (Some(b_bits), true)
             } else {
                 return Err(TranscodeError::requires_requant(format!(
@@ -316,7 +319,10 @@ fn verify_graph_metadata(
                 }
                 if f64::from(b_back).to_bits() == b_exact.to_bits() {
                     Ok(false)
-                } else if meta.allow_f16_offset_rounding && b_dt == Dtype::F16 {
+                } else if meta.allow_f16_offset_rounding
+                    && meta.dst_scale_dt == Dtype::F16
+                    && b_dt == Dtype::F16
+                {
                     Ok(true)
                 } else {
                     Err(TranscodeError::requires_requant(format!(
@@ -387,10 +393,38 @@ fn verify_graph_metadata(
             }
             Ok(false)
         }
-        (_, AffineGraph::Centered { .. }) => {
+        (
+            AffineGraph::Q41AddMul { m_f32: src_b, .. } | AffineGraph::MlxFma { b_f32: src_b, .. },
+            AffineGraph::Centered { z, d_f32, .. },
+        ) => {
             if meta.dst_bias_dt.is_some() {
                 return Err(TranscodeError::unsupported_layout(
                     "centered destination graph must not specify dst_bias_dt",
+                ));
+            }
+            if !src_b.is_finite() {
+                return Err(TranscodeError::invalid_scale("non-finite source bias"));
+            }
+            let expected_b = -(f64::from(z)) * f64::from(d_f32);
+            if f64::from(src_b) != expected_b {
+                return Err(TranscodeError::requires_requant(format!(
+                    "source bias {src_b} does not match centered offset {expected_b}"
+                )));
+            }
+            Ok(false)
+        }
+        (
+            AffineGraph::Centered { z: src_z, d_f32: src_d, .. },
+            AffineGraph::Centered { z: dst_z, d_f32: dst_d, .. },
+        ) => {
+            if meta.dst_bias_dt.is_some() {
+                return Err(TranscodeError::unsupported_layout(
+                    "centered destination graph must not specify dst_bias_dt",
+                ));
+            }
+            if -(f64::from(src_z)) * f64::from(src_d) != -(f64::from(dst_z)) * f64::from(dst_d) {
+                return Err(TranscodeError::requires_requant(
+                    "centered destination offset does not match source centered offset",
                 ));
             }
             Ok(false)
