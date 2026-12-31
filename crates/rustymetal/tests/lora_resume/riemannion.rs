@@ -514,20 +514,26 @@ fn riemannion_cli_warm_start_and_inherited_split_resume() {
         fs::rename(&file, &blob).unwrap();
         std::os::unix::fs::symlink(blob.file_name().unwrap(), file).unwrap();
     }
-    for (cmd, rows) in [
+    let plain_dpo = r#"{"prompt":"abc","chosen":"def","rejected":"xyz"}
+{"prompt":"ghi","chosen":"jkl","rejected":"tuv"}
+"#;
+    let weighted = r#"{"prompt":"abc","chosen":"def","rejected":"xyz","chosen_weights":[1,0,1],"rejected_weights":[1,0,1]}
+{"prompt":"ghi","chosen":"jkl","rejected":"tuv","chosen_weights":[0,1,1],"rejected_weights":[1,1,0]}
+"#;
+    for (cmd, route, rows, fresh_flags) in [
         (
-            "lora-train",
+            "lora-train", "sft",
             "{\"prompt\":\"abc\",\"response\":\"def\"}\n{\"prompt\":\"ghi\",\"response\":\"jkl\"}\n",
+            &[][..],
         ),
-        (
-            "dpo-train",
-            "{\"prompt\":\"abc\",\"chosen\":\"def\",\"rejected\":\"xyz\"}\n{\"prompt\":\"ghi\",\"chosen\":\"jkl\",\"rejected\":\"tuv\"}\n",
-        ),
+        ("dpo-train", "orpo", plain_dpo, &[][..]),
+        ("dpo-train", "apo-down", plain_dpo, &["--loss=apo-down", "--allow-base-ref", "--no-ref-cache"][..]),
+        ("dpo-train", "token-weighted", weighted, &["--loss=token-weighted"][..]),
     ] {
-        let data = root.join(format!("{cmd}.jsonl"));
+        let data = root.join(format!("{route}.jsonl"));
         fs::write(&data, rows).unwrap();
-        let full = root.join(format!("{cmd}-full"));
-        let fork = root.join(format!("{cmd}-fork"));
+        let full = root.join(format!("{route}-full"));
+        let fork = root.join(format!("{route}-fork"));
         let run = |args: &[&str], out: &std::path::Path, code| {
             let mut process = std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"));
             process.args([
@@ -542,8 +548,8 @@ fn riemannion_cli_warm_start_and_inherited_split_resume() {
                 data.to_str().unwrap(),
                 "--save-trainer-state",
             ]);
-            if cmd == "dpo-train" {
-                process.args(["--loss", "orpo"]);
+            if route == "orpo" {
+                process.arg("--loss=orpo");
             }
             let result = process.args(args).output().unwrap();
             let stderr = String::from_utf8(result.stderr).unwrap();
@@ -564,12 +570,24 @@ fn riemannion_cli_warm_start_and_inherited_split_resume() {
             "--ema-decay",
             "0.5",
         ];
+        let args = [&args[..], fresh_flags].concat();
         run(&args, &full, 0);
         run(
             &[&args[..], &["--max-steps-this-run", "2"]].concat(),
             &fork,
             0,
         );
+        if matches!(route, "apo-down" | "token-weighted") {
+            let mut state = peek_trainer_state_metadata(&fork).unwrap();
+            assert!(state.preference_objective.take().is_some());
+            assert!(state.riemannion.is_some() && state.ema.is_some());
+            let manifest = fork.join(TRAINER_STATE_FILE);
+            let valid = fs::read(&manifest).unwrap();
+            fs::write(&manifest, state.to_json()).unwrap();
+            let err = run(&["--resume", fork.to_str().unwrap()], &root.join("refused"), 2);
+            assert_eq!(err, "dpo-train: preference objective does not match the saved training state\n");
+            fs::write(manifest, valid).unwrap();
+        }
         for _ in 0..2 {
             run(
                 &[

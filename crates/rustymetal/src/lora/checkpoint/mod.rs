@@ -22,7 +22,6 @@ pub use ema_export::verify_ema_export_dir_present;
 pub use nb_state::{DPO_NB_RESUME, NB_RESUME_BANK_REQUIRED, NB_RESUME_LEGACY, NbCheckpointState, read_nb_peft_headers, verify_nb_checkpoint};
 pub use ema_schema::{EMA_PAYLOAD_DOMAIN, EMA_STATE_FORMAT, EMA_STATE_VERSION, EmaCheckpointState};
 pub(crate) use ema_io::verify_ema_state_file;
-pub(crate) use ema_schema::is_ema_schema_error;
 pub(crate) use fs::{open_safe_regular_file as open_bounded_checkpoint_file, read_capped_regular_file as read_bounded_checkpoint_file};
 pub use fs::{
     MAX_JSON_BYTES, save_peft_atomic, save_peft_atomic_and_unlink_stale, unlink_stale_sidecars,
@@ -253,7 +252,7 @@ pub(super) use riemannion_schema::peek_trainer_state_for_cli;
 
 pub(super) fn peek_trainer_step_window(dir: &Path) -> Result<(usize, usize)> {
     ensure_safe_existing_dir(dir)?;
-    let (state, _) = read_trainer_state(dir, true)?;
+    let (state, _) = read_trainer_state_unbound(dir, true)?;
     Ok((state.completed_steps as usize, state.lr_schedule.total_steps))
 }
 

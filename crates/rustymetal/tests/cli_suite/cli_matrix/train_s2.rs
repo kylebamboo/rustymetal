@@ -67,7 +67,7 @@ fn write_padded_split_gguf_header(path: &Path, split_count: u32, pad_mib: usize)
     f.write_all(&split_count.to_le_bytes()).unwrap();
 }
 
-fn write_synth_resume_state(dir: &Path, completed_steps: u32, total_steps: usize) {
+fn write_synth_resume_state(dir: &Path, completed_steps: u32, total_steps: usize, tampered: bool) {
     fs::create_dir_all(dir).unwrap();
     let hex64 = "a".repeat(64);
     let mut state = TrainerState {
@@ -161,7 +161,7 @@ fn write_synth_resume_state(dir: &Path, completed_steps: u32, total_steps: usize
     id.update_u64_le(schedule.warmup_steps as u64);
     id.update_u64_le(schedule.total_steps as u64);
 
-    let adamw = &state.adamw;
+    let adamw = state.adamw.as_ref().unwrap();
     id.update_u32_le(adamw.b1_bits);
     id.update_u32_le(adamw.b2_bits);
     id.update_u32_le(adamw.eps_bits);
@@ -184,7 +184,7 @@ fn write_synth_resume_state(dir: &Path, completed_steps: u32, total_steps: usize
             id.update_u64_le(dim as u64);
         }
     }
-    state.checkpoint_id = id.finalize_hex();
+    state.checkpoint_id = if tampered { "a".repeat(64) } else { id.finalize_hex() };
     fs::write(dir.join(TRAINER_STATE_FILE), state.to_json()).unwrap();
 }
 
@@ -194,6 +194,7 @@ pub(super) fn run_contract() {
     let data_file = work.join("data.jsonl");
     let init_dir = work.join("init_ad");
     let resume_dir = work.join("resume_ckpt");
+    let tampered_resume_dir = work.join("tampered_resume_ckpt");
     let merged_dir = work.join("merged");
     let ref_cache = work.join("ref_cache.safetensors");
     let yield_file = work.join("yield.flag");
@@ -270,7 +271,8 @@ pub(super) fn run_contract() {
     fs::write(&telem_a, b"").unwrap();
     fs::hard_link(&telem_a, &telem_hard).unwrap();
     symlink(&telem_a, &telem_sym).unwrap();
-    write_synth_resume_state(&resume_dir, 4, 6);
+    write_synth_resume_state(&resume_dir, 4, 6, false);
+    write_synth_resume_state(&tampered_resume_dir, 4, 6, true);
 
     fs::write(&ext_model, b"SENTINEL_MODEL_SHARD").unwrap();
     fs::hard_link(&ext_model, &hard_model).unwrap();
@@ -301,7 +303,7 @@ pub(super) fn run_contract() {
     fs::hard_link(&ext_opt, &hard_opt).unwrap();
     symlink(&ext_opt, resume_dir.join("optimizer_state.safetensors")).unwrap();
 
-    write_synth_resume_state(&parent_step, 2, 6);
+    write_synth_resume_state(&parent_step, 2, 6, false);
     fs::write(&parent_ref, b"SENTINEL_PARENT_REF").unwrap();
     fs::hard_link(&parent_ref, &hard_parent_ref).unwrap();
     fs::write(&parent_loop_ref, b"SENTINEL_PARENT_LOOP_REF").unwrap();
@@ -343,6 +345,7 @@ pub(super) fn run_contract() {
     let data_s = data_file.to_str().unwrap();
     let init_s = init_dir.to_str().unwrap();
     let res_s = resume_dir.to_str().unwrap();
+    let tampered_res_s = tampered_resume_dir.to_str().unwrap();
     let merged_s = merged_dir.to_str().unwrap();
     let ref_s = ref_cache.to_str().unwrap();
     let yf_s = yield_file.to_str().unwrap();
@@ -555,6 +558,15 @@ pub(super) fn run_contract() {
                     &range_msg,
                 );
             }
+            // An invalid trace window takes precedence over checkpoint binding.
+            assert_exit2_exact(
+                &[cmd, "--resume", tampered_res_s, "--trace-kernels", gtr_s, "--trace-kernels-steps", "4", "--out", out_s, MISSING],
+                &range_msg,
+            );
+            assert_exit2_contains(
+                &[cmd, "--resume", tampered_res_s, "--trace-kernels", gtr_s, "--trace-kernels-steps", "5", "--out", out_s, MISSING],
+                &format!("{cmd}: trainer_state.json: checkpoint_id mismatch ("),
+            );
             let in_win = run_code(&[
                 cmd, "--resume", res_s, "--trace-kernels", gtr_s, "--trace-kernels-steps", "5..=6", "--out", out_s, MISSING,
             ]);
@@ -616,6 +628,10 @@ pub(super) fn run_contract() {
             assert_exit2_exact(&[cmd, diag_flag, MISSING, "--out", out_s, MISSING], &expected);
             assert_exit2_exact(&[cmd, diag_flag, data_s, "--data", data_s, "--out", out_s, MISSING], &expected);
             assert_exit2_exact(&[cmd, diag_flag, res_s, "--resume", res_s, "--out", out_s, MISSING], &expected);
+            assert_exit2_exact(
+                &[cmd, diag_flag, tampered_res_s, "--resume", tampered_res_s, "--out", out_s, MISSING],
+                &expected,
+            );
             assert_exit2_exact(&[cmd, diag_flag, out_s, "--out", out_s, MISSING], &expected);
             assert_exit2_exact(&[cmd, diag_flag, inside_ckpt_s, "--out", out_s, MISSING], &expected);
             assert_exit2_exact(&[cmd, diag_flag, merged_s, "--save-merged", merged_s, "--out", out_s, MISSING], &expected);

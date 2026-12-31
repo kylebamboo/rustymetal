@@ -747,7 +747,7 @@ fn check_bound_objective_probes() {
         let probed = tr.probe_fwd_bwd_step(&mut m, 1, 3, 4, cache).unwrap();
         assert_eq!(probed.loss_sum.to_bits(), expected);
         assert_eq!(probed.forward_rows, 7);
-        assert_eq!(tr.opt.steps(), 0);
+        assert_eq!(tr.optimizer().steps(), 0);
         assert_eq!(tr.dropout_step(), 0);
     }
 }

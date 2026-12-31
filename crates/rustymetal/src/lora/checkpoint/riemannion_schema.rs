@@ -212,21 +212,6 @@ impl TrainerState {
         })
     }
 
-    fn id_binding_error(&self) -> Option<String> {
-        let expected = compute_checkpoint_id(self);
-        (expected != self.checkpoint_id).then(|| {
-            format!(
-                "trainer_state.json: checkpoint_id mismatch ({} != {})",
-                short16(&self.checkpoint_id),
-                short16(&expected),
-            )
-        })
-    }
-
-    pub(super) fn validate_id(&self) -> Result<()> {
-        self.id_binding_error()
-            .map_or(Ok(()), |message| Err(Error::Format(message)))
-    }
 }
 
 /// Binding-aware CLI peek preserving the existing EMA diagnostic for a corrupt EMA manifest.
@@ -237,17 +222,22 @@ pub(crate) fn peek_trainer_state_for_cli(
     metadata_only: bool,
 ) -> Result<TrainerState> {
     use super::fs::{check_required_files, ensure_safe_existing_dir};
-    use super::{ema_schema::is_ema_schema_error, read_trainer_state_unbound};
-    use crate::lora::{EMA_STATE_FILE, err_resume_invalid_ema};
+    use super::{ema_schema::is_ema_schema_error, identity::verify_cli_checkpoint_id, read_trainer_state_unbound};
+    use crate::lora::err_resume_invalid_ema;
     ensure_safe_existing_dir(dir)?;
     let invalid_ema = || Error::InvalidArgument(format!("{cmd}: {}", err_resume_invalid_ema(dir)));
     let (state, _) = read_trainer_state_unbound(dir, allow_completed).map_err(|e| {
         if is_ema_schema_error(&e) {
             invalid_ema()
+        } else if cmd == "dpo-train" && super::preference_objective::is_schema_error(&e) {
+            Error::InvalidArgument(super::ERR_PREFERENCE_OBJECTIVE_MISMATCH.into())
         } else {
             e
         }
     })?;
+    if cmd == "dpo-train" && state.nb_lora.is_some() {
+        return Err(Error::Unsupported(format!("{cmd}: {}", super::DPO_NB_RESUME)));
+    }
     let invalid_binding = |message| Error::InvalidArgument(format!("{cmd}: {message}"));
     if state.optimizer_kind != state.payload_kind().as_str() {
         if let Some(message) = state.optimizer_tag_binding_error() {
@@ -255,12 +245,7 @@ pub(crate) fn peek_trainer_state_for_cli(
         }
         state.verify_optimizer_tag(false)?;
     }
-    if let Some(message) = state.id_binding_error() {
-        if state.ema.is_none() && dir.join(EMA_STATE_FILE).symlink_metadata().is_ok() {
-            return Err(invalid_ema());
-        }
-        return Err(invalid_binding(message));
-    }
+    verify_cli_checkpoint_id(cmd, dir, &state)?;
     if !metadata_only {
         check_required_files(dir)?;
     }

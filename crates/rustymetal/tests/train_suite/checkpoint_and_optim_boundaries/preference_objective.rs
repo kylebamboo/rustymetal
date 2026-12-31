@@ -231,12 +231,12 @@ pub(super) fn run() {
 }
 
 fn snapshot(m: &rustymetal::nn::LlamaModel, t: &DpoTrainer) -> (u32, u32, Vec<Vec<u32>>) {
-    let bits = t.opt.state().into_iter()
+    let bits = t.optimizer().state().into_iter()
         .chain(m.adapter.as_ref().unwrap().params().iter())
         .chain(t.ema().into_iter().flat_map(|ema| ema.shadows()))
         .map(|a| a.to_bits().unwrap())
         .collect();
-    (t.opt.steps(), t.dropout_step(), bits)
+    (t.optimizer().steps(), t.dropout_step(), bits)
 }
 
 fn restored_apo_reference_routes(root: &std::path::Path) {

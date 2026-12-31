@@ -289,8 +289,6 @@ fn binding_refusals(tmp: &Path, out: &str) {
             build_tiny_optimizer_ckpt(&dir, 6, ema, riemannion);
             let path = dir.join(TRAINER_STATE_FILE);
             let json = json::parse(&fs::read_to_string(&path).unwrap()).unwrap();
-            fs::remove_file(dir.join(OPTIMIZER_STATE_FILE)).unwrap();
-            fs::create_dir(dir.join(OPTIMIZER_STATE_FILE)).unwrap();
             (dir, path, json)
         };
         let adamw = load(false);
@@ -298,40 +296,48 @@ fn binding_refusals(tmp: &Path, out: &str) {
         for ((dir, path, original), (_, _, replacement)) in
             [(&adamw, &riemannion), (&riemannion, &adamw)]
         {
-            for swap_payload in [false, true] {
-                let mut fields = original.as_object().unwrap().to_vec();
-                let tag = replacement.get("optimizer_kind").unwrap();
-                fields.retain(|(key, _)| {
-                    key != "optimizer_kind"
-                        && (!swap_payload || !matches!(key.as_str(), "adamw" | "riemannion"))
-                });
-                fields.push(("optimizer_kind".into(), tag.clone()));
-                if swap_payload {
-                    fields.push(("adamw".into(), replacement.get("adamw").unwrap().clone()));
-                    if let Some(block) = replacement.get("riemannion") {
-                        fields.push(("riemannion".into(), block.clone()));
-                    }
+            let sidecar = dir.join(OPTIMIZER_STATE_FILE);
+            for sidecar_case in ["present", "missing", "directory"] {
+                match sidecar_case {
+                    "missing" => fs::remove_file(&sidecar).unwrap(),
+                    "directory" => fs::create_dir(&sidecar).unwrap(),
+                    _ => {}
                 }
-                fs::write(path, Json::Object(fields).to_json()).unwrap();
-                for cmd in ["lora-train", "dpo-train"] {
-                    let (code, _, stderr) = run_code(&[
-                        cmd,
-                        MISSING,
-                        "--out",
-                        out,
-                        "--cpu",
-                        "--resume",
-                        dir.to_str().unwrap(),
-                    ]);
-                    assert_eq!(code, Some(2), "{swap_payload} {cmd}: {stderr}");
-                    assert!(
-                        stderr.starts_with(&format!(
-                            "{cmd}: trainer_state.json: checkpoint_id mismatch ("
-                        )),
-                        "{stderr}"
-                    );
-                    assert_eq!(stderr.lines().count(), 1);
-                    assert!(!Path::new(out).exists());
+                for swap_payload in [false, true] {
+                    let mut fields = original.as_object().unwrap().to_vec();
+                    let tag = replacement.get("optimizer_kind").unwrap();
+                    fields.retain(|(key, _)| {
+                        key != "optimizer_kind"
+                            && (!swap_payload || !matches!(key.as_str(), "adamw" | "riemannion"))
+                    });
+                    fields.push(("optimizer_kind".into(), tag.clone()));
+                    if swap_payload {
+                        fields.push(("adamw".into(), replacement.get("adamw").unwrap().clone()));
+                        if let Some(block) = replacement.get("riemannion") {
+                            fields.push(("riemannion".into(), block.clone()));
+                        }
+                    }
+                    fs::write(path, Json::Object(fields).to_json()).unwrap();
+                    for cmd in ["lora-train", "dpo-train"] {
+                        let (code, _, stderr) = run_code(&[
+                            cmd,
+                            MISSING,
+                            "--out",
+                            out,
+                            "--cpu",
+                            "--resume",
+                            dir.to_str().unwrap(),
+                        ]);
+                        assert_eq!(code, Some(2), "{swap_payload} {cmd}: {stderr}");
+                        assert!(
+                            stderr.starts_with(&format!(
+                                "{cmd}: trainer_state.json: checkpoint_id mismatch ("
+                            )),
+                            "{stderr}"
+                        );
+                        assert_eq!(stderr.lines().count(), 1);
+                        assert!(!Path::new(out).exists());
+                    }
                 }
             }
         }

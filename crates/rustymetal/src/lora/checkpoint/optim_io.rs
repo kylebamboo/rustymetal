@@ -2,10 +2,10 @@
 //! strict header/metadata/size checks, and finite/non-negative `m`/`v` validation.
 
 use super::fs::{hash_file_from_start, open_safe_regular_file};
-use super::schema::{OPTIMIZER_STATE_FORMAT, OPTIMIZER_STATE_VERSION};
+use super::schema::{OPTIMIZER_STATE_FORMAT, OPTIMIZER_STATE_VERSION, TrainerState};
 use crate::lora::OPTIMIZER_STATE_FILE;
 use crate::optim::OptimizerKind;
-use crate::safetensors::{MAX_HEADER_BYTES, TensorInfo, parse_header};
+use crate::safetensors::{MAX_HEADER_BYTES, TensorInfo, parse_header, parse_header_from_fd};
 use crate::{Array, Device, Error, Result};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -19,6 +19,18 @@ fn torn(dir: &Path, expected: &str, actual: &str) -> Error {
         dir.display(),
         OPTIMIZER_STATE_FILE
     ))
+}
+
+/// Check the generation and kind from the bounded header for CLI refusal classification.
+pub(super) fn header_matches_generation(dir: &Path, state: &TrainerState) -> bool {
+    let path = dir.join(OPTIMIZER_STATE_FILE);
+    let Ok(mut file) = open_safe_regular_file(&path) else { return false };
+    let Ok((_, _, metadata)) = parse_header_from_fd(&mut file, &path) else { return false };
+    let value = |key| metadata.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    value("format") == Some(OPTIMIZER_STATE_FORMAT)
+        && value("version") == Some(OPTIMIZER_STATE_VERSION)
+        && value("checkpoint_id") == Some(state.checkpoint_id.as_str())
+        && value("optimizer_kind").unwrap_or(OptimizerKind::AdamW.as_str()) == state.optimizer_kind
 }
 
 /// Open `dir/optimizer_state.safetensors` with `O_NOFOLLOW`, verify its SHA-256, exact file length,

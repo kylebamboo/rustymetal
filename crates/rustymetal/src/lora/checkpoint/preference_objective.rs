@@ -58,6 +58,10 @@ fn invalid() -> Error {
     Error::Format("trainer_state.json: invalid preference_objective".into())
 }
 
+pub(super) fn is_schema_error(err: &Error) -> bool {
+    matches!(err, Error::Format(message) if message == "trainer_state.json: invalid preference_objective")
+}
+
 fn exact_keys(value: &Json, keys: &[&str]) -> bool {
     value.as_object().is_some_and(|entries| {
         entries.len() == keys.len()

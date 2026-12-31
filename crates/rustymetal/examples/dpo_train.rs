@@ -437,7 +437,11 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         }
     }
     if resume.is_some() && init_adapter.is_some() {
-        return Err(cli_error("--resume and --init-adapter are mutually exclusive"));
+        let message = "--resume and --init-adapter are mutually exclusive";
+        return Err(match objective.kind {
+            Some(rustymetal::dpo::PreferenceLossKind::ApoDown | rustymetal::dpo::PreferenceLossKind::TokenWeighted) => cli_error(message),
+            _ => Error::InvalidArgument(message.into()),
+        });
     }
     if targets_spec.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("routed-experts")) {
         return Err(Error::InvalidArgument("dpo-train: --targets routed-experts is not supported".into()));
@@ -509,34 +513,6 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--resume loads an existing adapter and trainer state and cannot be combined with adapter-creation flags".into(),
         ));
     }
-    if resume.is_some() && init_adapter.is_some() {
-        return Err(cli_error("--resume and --init-adapter are mutually exclusive"));
-    }
-    let ref_args = ReferenceArgs {
-        explicit_cache: cache_ref_logprobs.is_some(),
-        rewrite: rewrite_ref_logprobs,
-        no_cache: no_ref_cache,
-        from_init: ref_from_init_adapter,
-        allow_base: allow_base_ref,
-    };
-    let objective_input = if resume.is_some() {
-        DpoObjectiveInput::Deferred { objective, refs: ref_args }
-    } else {
-        let (dpo_cfg, saved_objective, resolved_no_ref_cache) =
-            objective.resolve(ref_args, None, init_adapter.is_some(), data.is_some())?;
-        DpoObjectiveInput::Resolved {
-            dpo_cfg,
-            saved_objective,
-            no_ref_cache: resolved_no_ref_cache,
-        }
-    };
-    telemetry_cfg.validate_flags("dpo-train", preflight_only, cpu)?;
-    let optimizer = optimizer::select(
-        "dpo-train", optimizer_kind, std::path::Path::new(&model_path), resume.as_deref(), init_adapter.as_deref(),
-        loraplus_opt, max_lora_frob.is_some(), if cpu { rustymetal::Device::Cpu } else { rustymetal::Device::Gpu },
-        |path, device| rustymetal::gguf::GgufHeaderPlan::read_resident_training(path, device, &Default::default()), use_ia3, cfg.use_dora,
-        train_norms || train_lm_head || !extra_saved.is_empty(),
-    )?;
     if telemetry_cfg.is_any_enabled() {
         let mut reserved: Vec<&std::path::Path> = vec![std::path::Path::new(&model_path)];
         if !out.is_empty() {
@@ -556,6 +532,30 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             max_steps_this_run,
         )?;
     }
+    let optimizer = optimizer::select(
+        "dpo-train", optimizer_kind, std::path::Path::new(&model_path), resume.as_deref(), init_adapter.as_deref(),
+        loraplus_opt, max_lora_frob.is_some(), if cpu { rustymetal::Device::Cpu } else { rustymetal::Device::Gpu },
+        |path, device| rustymetal::gguf::GgufHeaderPlan::read_resident_training(path, device, &Default::default()), use_ia3, cfg.use_dora,
+        train_norms || train_lm_head || !extra_saved.is_empty(),
+    )?;
+    let ref_args = ReferenceArgs {
+        explicit_cache: cache_ref_logprobs.is_some(),
+        rewrite: rewrite_ref_logprobs,
+        no_cache: no_ref_cache,
+        from_init: ref_from_init_adapter,
+        allow_base: allow_base_ref,
+    };
+    let objective_input = if resume.is_some() {
+        DpoObjectiveInput::Deferred { objective, refs: ref_args }
+    } else {
+        let (dpo_cfg, saved_objective, resolved_no_ref_cache) =
+            objective.resolve(ref_args, None, init_adapter.is_some(), data.is_some())?;
+        DpoObjectiveInput::Resolved {
+            dpo_cfg,
+            saved_objective,
+            no_ref_cache: resolved_no_ref_cache,
+        }
+    };
     if max_steps_this_run == Some(0) {
         return Err(Error::InvalidArgument("--max-steps-this-run must be >= 1".into()));
     }

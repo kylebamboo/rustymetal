@@ -115,7 +115,7 @@ pub(super) fn apo_overflow_rollback(dev: Device, sequential: bool) {
         );
         assert_eq!(accumulated(&trainer), pending);
     }
-    assert_eq!(trainer.opt.steps(), 0);
+    assert_eq!(trainer.optimizer().steps(), 0);
     assert_eq!(trainer.dropout_step(), 0);
     assert_eq!(snapshot(&model, &trainer), before);
 }
@@ -140,7 +140,7 @@ pub(super) fn weighted_v1_references(dev: Device, sequential: bool) {
         assert_argument(trainer.step_batch_indexed(&mut model, &batch, &[0]), want);
         assert_argument(trainer.accumulate_indexed(&mut model, &batch, &[0]), want);
         assert!(trainer.accumulated().is_err());
-        assert_eq!(trainer.opt.steps(), 0);
+        assert_eq!(trainer.optimizer().steps(), 0);
         assert_eq!(trainer.dropout_step(), 0);
         assert_eq!(snapshot(&model, &trainer), before);
     }

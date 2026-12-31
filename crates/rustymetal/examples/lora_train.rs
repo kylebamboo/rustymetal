@@ -499,12 +499,6 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     }
     telemetry_cfg.validate_flags("lora-train", preflight_only, cpu)?;
     support::check_adapter_source_flags(resume.is_some(), init_adapter.is_some(), &seen_flags)?;
-    let optimizer = optimizer::select(
-        "lora-train", optimizer_kind, std::path::Path::new(&model_path), resume.as_deref(), init_adapter.as_deref(),
-        loraplus_opt, max_lora_frob.is_some(), if cpu { rustymetal::Device::Cpu } else { rustymetal::Device::Gpu },
-        |path, device| rustymetal::gguf::GgufHeaderPlan::read_resident_training(path, device, &offload), use_ia3, cfg.use_dora,
-        train_norms || train_lm_head || !extra_saved.is_empty(),
-    )?;
     if telemetry_cfg.is_any_enabled() {
         let mut reserved: Vec<&std::path::Path> = vec![std::path::Path::new(&model_path)];
         if !out.is_empty() {
@@ -529,6 +523,12 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             max_steps_this_run,
         )?;
     }
+    let optimizer = optimizer::select(
+        "lora-train", optimizer_kind, std::path::Path::new(&model_path), resume.as_deref(), init_adapter.as_deref(),
+        loraplus_opt, max_lora_frob.is_some(), if cpu { rustymetal::Device::Cpu } else { rustymetal::Device::Gpu },
+        |path, device| rustymetal::gguf::GgufHeaderPlan::read_resident_training(path, device, &offload), use_ia3, cfg.use_dora,
+        train_norms || train_lm_head || !extra_saved.is_empty(),
+    )?;
     if max_steps_this_run == Some(0) {
         return Err(Error::InvalidArgument("--max-steps-this-run must be >= 1".into()));
     }

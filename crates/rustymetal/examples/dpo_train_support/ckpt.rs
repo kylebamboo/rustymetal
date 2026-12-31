@@ -34,7 +34,11 @@ pub(super) fn save_dpo_ref_meta_atomic(dir: &Path, pi_ref: &str, init_adapter_sh
     write_atomic_file_checked(dir, DPO_REF_META_FILE, body.as_bytes())
 }
 
-pub(super) fn load_dpo_ref_meta(dir: &Path) -> Result<Option<(RefPolicyMode, String)>> {
+pub(super) fn load_dpo_ref_meta(
+    dir: &Path,
+    no_ref_cache: bool,
+    rewrite_ref_logprobs: bool,
+) -> Result<Option<(RefPolicyMode, String)>> {
     let path = dir.join(DPO_REF_META_FILE);
     match std::fs::symlink_metadata(&path) {
         Ok(_) => {}
@@ -72,6 +76,18 @@ pub(super) fn load_dpo_ref_meta(dir: &Path) -> Result<Option<(RefPolicyMode, Str
             )));
         }
     };
+    if mode == RefPolicyMode::AttachedInitAdapter {
+        for (enabled, flag) in [
+            (no_ref_cache, "--no-ref-cache"),
+            (rewrite_ref_logprobs, "--rewrite-ref-logprobs"),
+        ] {
+            if enabled {
+                return Err(Error::InvalidArgument(format!(
+                    "dpo-train: {flag} cannot be combined with --resume on a checkpoint anchored to pi_ref = init_adapter"
+                )));
+            }
+        }
+    }
     Ok(Some((mode, init_sha.to_string())))
 }
 

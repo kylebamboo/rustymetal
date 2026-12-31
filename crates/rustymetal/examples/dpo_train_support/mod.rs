@@ -41,9 +41,7 @@ use rustymetal::lora::{
     DEFAULT_TRAIN_STEPS, DeltaNormClamp, EmaCliConfig, EmaMemoryFootprint, LoraAdapter,
     LoraConfig, save_merged_checkpoint, validate_save_merged_ema_overlap,
 };
-use rustymetal::nn::{
-    ERR_SELECTIVE_FROZEN_LM_HEAD, TrainingCheckpointSchedule,
-};
+use rustymetal::nn::{ERR_SELECTIVE_FROZEN_LM_HEAD, TrainingCheckpointSchedule};
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
 use rustymetal::{Device, Dtype, Error, Result};
 use std::path::Path;
@@ -249,11 +247,11 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
 
     let planned_base = optimizer.planned_base_weight_bytes();
     let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
+    let detached_online_ref = dpo_cfg.kind.uses_reference_nlls() && no_ref_cache;
     if preflight_only && let Some(ref st) = pre_resumed_state {
-        let needs_online_ref = dpo_cfg.kind.uses_reference_nlls() && no_ref_cache;
         let widths = widths(&prepared.as_ref().ok_or_else(|| Error::Internal("missing pre-checked preference data".into()))?.pairs);
         return run_detached_resume_preflight_with_base_weights(
-            path, device, planned_base, false, st, legacy_checkpoint_every, true, needs_online_ref, widths, &facts, skip_preflight,
+            path, device, planned_base, false, st, legacy_checkpoint_every, true, detached_online_ref, widths, &facts, skip_preflight,
         );
     }
     if preflight_only && let Some((r, ema)) = optimizer.memory {
@@ -267,11 +265,10 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         let widths = widths(&prepared.pairs);
         return rustymetal::lora::train_probe::run_detached_riemannion_preflight(
             path, device, planned_base, r, resolved_ema_cfg.map(|_| ema), &sched,
-            batch_opt.unwrap_or(1), true, dpo_cfg.kind.uses_reference_nlls() && no_ref_cache, widths, &facts, skip_preflight,
+            batch_opt.unwrap_or(1), true, detached_online_ref, widths, &facts, skip_preflight,
         );
     }
     if preflight_only && (resolved_ema_cfg.is_some() || train_plan_cli.sac) {
-        let needs_online_ref = dpo_cfg.kind.uses_reference_nlls() && no_ref_cache;
         let sched = resolve_detached_checkpoint_schedule(
             train_plan_cli.sac,
             train_plan_cli.checkpoint_layers,
@@ -286,7 +283,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             path, device, init_adapter.as_deref().map(Path::new), &cfg, layers_spec.as_deref(),
             targets_spec.as_deref(), train_norms, train_lm_head, &extra_saved, use_ia3,
             ia3_ffn_spec.as_deref(), peft_experts, widths(&prepared.pairs), &sched,
-            batch_opt.unwrap_or(1), resolved_ema_cfg.is_some(), needs_online_ref, &facts, skip_preflight,
+            batch_opt.unwrap_or(1), resolved_ema_cfg.is_some(), detached_online_ref, &facts, skip_preflight,
         );
     }
     let base_weight_bytes = match planned_base {
@@ -304,27 +301,12 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     if preflight_only {
         return Ok(());
     }
-    // Load optional `dpo_ref_meta.json` only on real resume (zero ref-sidecar I/O on detached preflight).
-    let pre_resumed_ref_meta = if dpo_cfg.kind == PreferenceLossKind::Dpo
-        && let Some(resume_dir) = resume.as_deref()
-    {
-        let meta = load_dpo_ref_meta(Path::new(resume_dir))?;
-        if matches!(meta, Some((RefPolicyMode::AttachedInitAdapter, _))) {
-            if no_ref_cache {
-                return Err(Error::InvalidArgument(
-                    "dpo-train: --no-ref-cache cannot be combined with --resume on a checkpoint anchored to pi_ref = init_adapter".into(),
-                ));
-            }
-            if rewrite_ref_logprobs {
-                return Err(Error::InvalidArgument(
-                    "dpo-train: --rewrite-ref-logprobs cannot be combined with --resume on a checkpoint anchored to pi_ref = init_adapter".into(),
-                ));
-            }
-        }
-        meta
-    } else {
-        None
-    };
+    let pre_resumed_ref_meta = if dpo_cfg.kind == PreferenceLossKind::Dpo {
+        resume.as_deref()
+            .map(|dir| load_dpo_ref_meta(Path::new(dir), no_ref_cache, rewrite_ref_logprobs))
+            .transpose()?
+            .flatten()
+    } else { None };
     let prepared = match prepared {
         Some(data) => data,
         None => PreferenceData::read(path, None, dpo_cfg.kind, effective_raw)?,

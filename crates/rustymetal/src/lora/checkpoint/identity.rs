@@ -3,6 +3,7 @@
 use super::{EmaCheckpointState, PreferenceObjective, SavedTrainPlan};
 use super::ema_io::verify_ema_state_file;
 use super::schema::{TrainerState, short16};
+use super::{ERR_PREFERENCE_OBJECTIVE_MISMATCH, optim_io};
 use crate::lora::{EMA_STATE_FILE, err_resume_invalid_ema};
 use crate::sha256::Sha256;
 use crate::{Error, Result};
@@ -117,29 +118,38 @@ pub(super) fn compute_checkpoint_id(state: &TrainerState) -> String {
     h.finalize_hex()
 }
 
-pub(super) fn verify_checkpoint_id(state: &TrainerState) -> Result<()> {
-    let expected_ckpt_id = compute_checkpoint_id(state);
-    if expected_ckpt_id != state.checkpoint_id {
-        return Err(Error::Format(format!(
+fn checkpoint_id_mismatch(state: &TrainerState) -> Option<String> {
+    let expected = compute_checkpoint_id(state);
+    (expected != state.checkpoint_id).then(|| {
+        format!(
             "trainer_state.json: checkpoint_id mismatch ({} != {})",
             short16(&state.checkpoint_id),
-            short16(&expected_ckpt_id)
-        )));
-    }
-    Ok(())
+            short16(&expected)
+        )
+    })
+}
+
+pub(super) fn verify_checkpoint_id(state: &TrainerState) -> Result<()> {
+    checkpoint_id_mismatch(state).map_or(Ok(()), |message| Err(Error::Format(message)))
 }
 
 pub(super) fn verify_cli_checkpoint_id(cmd: &str, dir: &Path, state: &TrainerState) -> Result<()> {
-    let Err(err) = verify_checkpoint_id(state) else {
+    let Some(message) = checkpoint_id_mismatch(state) else {
         return Ok(());
     };
     // An orphaned or mismatched EMA sidecar takes precedence over the DPO objective error.
     let invalid_ema = match &state.ema {
         None => dir.join(EMA_STATE_FILE).symlink_metadata().is_ok(),
-        Some(_) => cmd != "dpo-train" || verify_ema_state_file(dir, state).is_err(),
+        Some(_) => verify_ema_state_file(dir, state).is_err(),
     };
     if invalid_ema {
         return Err(Error::InvalidArgument(format!("{cmd}: {}", err_resume_invalid_ema(dir))));
     }
-    Err(err)
+    // A removed objective and a replaced optimizer block can both leave the same
+    // saved ID. Preserve DPO's objective refusal when the optimizer sidecar header
+    // corroborates the generation and kind.
+    if cmd == "dpo-train" && optim_io::header_matches_generation(dir, state) {
+        return Err(Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into()));
+    }
+    Err(Error::InvalidArgument(format!("{cmd}: {message}")))
 }

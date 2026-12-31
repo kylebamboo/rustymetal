@@ -115,6 +115,9 @@ pub(super) fn load_trainer_checkpoint_inner(
             ))
         });
     }
+    if state.preference_objective.is_some() {
+        super::identity::verify_checkpoint_id(&state)?;
+    }
     super::check_trainer_state_not_completed(dir, &state, expect.allow_completed)?;
 
     // 0b. Recheck explicit CLI EMA expectations for unpinned callers / direct API checks.
@@ -489,7 +492,9 @@ pub(super) fn load_trainer_checkpoint_inner(
 
     // 6. Verify deterministic checkpoint_id (including train_plan & optional EMA) BEFORE opening
     //    optimizer_state.safetensors or ema_state.safetensors (owned F32 arrays, zero mmap).
-    if let Err(e) = super::identity::verify_checkpoint_id(&state) {
+    if state.preference_objective.is_none()
+        && let Err(e) = super::identity::verify_checkpoint_id(&state)
+    {
         if expect.cli_cmd.is_some() && ema_involved {
             return Err(Error::InvalidArgument(cli_msg(expect.cli_cmd, &err_resume_invalid_ema(dir))));
         }

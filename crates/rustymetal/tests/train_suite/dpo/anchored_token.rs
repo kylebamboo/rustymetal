@@ -159,7 +159,7 @@ fn weighted_oracle(w: &[f32], l: &[f32], cfg: DpoConfig, dev: Device) -> u32 {
 
 fn snapshot(model: &LlamaModel, trainer: &DpoTrainer) -> Vec<Vec<u32>> {
     trainer
-        .opt
+        .optimizer()
         .state()
         .into_iter()
         .chain(model.adapter.as_ref().unwrap().params().iter())

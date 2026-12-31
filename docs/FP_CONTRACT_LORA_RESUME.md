@@ -627,8 +627,11 @@ Both adapter trainers can save the single tangent state described in the
 `optimizer_kind` to `riemannion`, carries a null `adamw`, and adds a
 `riemannion` object. The object binds `math_version`, `beta_bits`,
 `weight_decay_bits`, `ns_steps`, nullable `grad_clip_bits`, and the
-ordered `lr_mults_bits` and `wd_mults_bits` arrays after the optional
-EMA bytes. The sidecar has the sixth metadata entry
+ordered `lr_mults_bits` and `wd_mults_bits` arrays. Checkpoint identity
+uses the v1 prefix (including the AdamW block when present), then appends
+the optional EMA record, the optional preference objective, and finally
+the Riemannion record. The absent Riemannion record contributes zero bytes
+to an AdamW checkpoint ID. The sidecar has the sixth metadata entry
 `optimizer_kind="riemannion"` and contains one F32 `m.<canon_name>`
 tensor per canonical factor. Its length is `data_start + 4 * sum(numel)`.
 The reader preserves finite signed zeros on the owned, bounded path.
