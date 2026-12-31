@@ -11,7 +11,12 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::Duration;
+
+#[path = "scatter_rework_fixture.rs"]
+mod fixture;
+use fixture::{SCATTER_FRAGMENT_BYTES, SCATTER_WAIT, ScatterCallLog, pause_scatter_hook, scatter_f32_desc};
 
 struct SimpleMemBackend {
     shard: Vec<u8>,
@@ -475,4 +480,214 @@ fn scatter_wide_rows_cap_physical_fragments_per_call_and_fail_on_late_fragment()
     assert!(store_fail.finish_step(Device::Cpu).is_err());
     assert!(!store_fail.cache_contains(&RowKey { table_id: 0, row_idx: 0 }));
     assert_eq!(store_fail.ring_in_flight_flags(), [false, false]);
+}
+
+#[test]
+fn scatter_cancel_under_two_slot_backpressure_retries_same_keys_with_new_damp() {
+    const ROWS: usize = 193;
+    const COLS: usize = SCATTER_FRAGMENT_BYTES / 4;
+    let call_sizes = Arc::new(Mutex::new(Vec::new()));
+    let mut store = StreamedPleStore::open_with_backend(
+        BTreeMap::from([(0, scatter_f32_desc(0, 0, ROWS, COLS))]),
+        0,
+        Dtype::F32,
+        Box::new(ScatterCallLog {
+            shard: (1..=ROWS * COLS)
+                .flat_map(|word| (word as f32).to_le_bytes())
+                .collect(),
+            call_sizes: Arc::clone(&call_sizes),
+            omit_after_decode: Mutex::new(None),
+        }),
+    )
+    .unwrap();
+    let rows: Vec<u64> = (0..ROWS as u64).collect();
+    let requests: Vec<_> = rows.iter().map(|&row| (0, Some(row))).collect();
+    let undo = store.apply_overlay(0, &rows, 0.5).unwrap();
+    let (pause_decode, decode_parked, release_decode) = pause_scatter_hook();
+    let (pause_io, io_parked, release_io) = pause_scatter_hook();
+    let claimed_waves = Arc::new(AtomicUsize::new(0));
+    let hook_waves = Arc::clone(&claimed_waves);
+    store.set_schedule_hook(Some(Arc::new(move |point| match point {
+        ScatterHookPoint::DecodeBeforeAcquire => {
+            hook_waves.fetch_add(1, Ordering::Relaxed);
+            pause_decode();
+        }
+        ScatterHookPoint::IoAfterProbeBusy => pause_io(),
+        ScatterHookPoint::DecodeAfterReleaseNotify => {}
+    })));
+
+    let (draining, wait_draining) = mpsc::channel();
+    let (drained, wait_drained) = mpsc::channel();
+    let (finished, wait_finished) = mpsc::channel();
+    let owner = std::thread::spawn(move || {
+        store
+            .submit_step(&requests, 1, ROWS, COLS, Dtype::F32)
+            .unwrap();
+        // Wave one is claimed by decode, wave two is queued, and I/O is probing
+        // for wave three with wave four still pending. The hook precedes the read lease.
+        decode_parked
+            .recv_timeout(SCATTER_WAIT)
+            .expect("decode did not claim its first wave");
+        io_parked
+            .recv_timeout(SCATTER_WAIT)
+            .expect("I/O did not hit both busy slots");
+        assert_eq!(store.ring_in_flight_flags(), [true, true]);
+        assert_eq!(*call_sizes.lock().unwrap(), [64, 64]);
+        draining.send(()).unwrap();
+        store.cancel_and_drain();
+        drained.send(()).unwrap();
+
+        assert_eq!(store.ring_in_flight_flags(), [false, false]);
+        assert_eq!(
+            claimed_waves.load(Ordering::Relaxed),
+            1,
+            "queued decode wave survived cancel"
+        );
+        assert_eq!(
+            *call_sizes.lock().unwrap(),
+            [64, 64],
+            "pending I/O survived cancel"
+        );
+        store.set_schedule_hook(None);
+        store.restore_overlay(&undo);
+        store.apply_overlay(0, &rows, 0.25).unwrap();
+        store
+            .submit_step(&requests, 1, ROWS, COLS, Dtype::F32)
+            .unwrap();
+        let words = store.finish_step(Device::Cpu).unwrap().to_bits().unwrap();
+        assert_eq!(words.len(), ROWS * COLS);
+        for (index, word) in words.into_iter().enumerate() {
+            assert_eq!(
+                word,
+                (((index + 1) as f32) * 0.25).to_bits(),
+                "retry word {index}"
+            );
+        }
+        assert_eq!(*call_sizes.lock().unwrap(), [64, 64, 64, 64, 64, 1]);
+        assert_eq!(store.ring_in_flight_flags(), [false, false]);
+        drop(store);
+        finished.send(()).unwrap();
+    });
+    wait_draining
+        .recv_timeout(SCATTER_WAIT)
+        .expect("cancel schedule was not reached");
+    assert_eq!(
+        wait_drained.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "cancel returned with both workers still parked",
+    );
+    release_io.send(()).unwrap();
+    release_decode.send(()).unwrap();
+    wait_drained
+        .recv_timeout(SCATTER_WAIT)
+        .expect("cancel failed to drain the ring");
+    wait_finished
+        .recv_timeout(SCATTER_WAIT)
+        .expect("retry or teardown did not complete");
+    owner.join().unwrap();
+}
+
+#[test]
+fn scatter_reversed_callbacks_missing_in_second_chunk_abort_cache_commit() {
+    const SMALL_COLS: usize = 4;
+    const WIDE_FRAGMENTS: usize = 66;
+    const WIDE_COLS: usize = WIDE_FRAGMENTS * SCATTER_FRAGMENT_BYTES / 4;
+    const OUT_COLS: usize = SMALL_COLS * 2 + WIDE_COLS;
+    let cold = RowKey {
+        table_id: 0,
+        row_idx: 0,
+    };
+    let warm = RowKey {
+        table_id: 0,
+        row_idx: 1,
+    };
+    let small_words = [-8.0_f32, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0];
+    let mut shard: Vec<u8> = small_words.into_iter().flat_map(f32::to_le_bytes).collect();
+    shard.resize(SCATTER_FRAGMENT_BYTES, 0);
+    shard.extend((1..=WIDE_COLS).flat_map(|word| (word as f32).to_le_bytes()));
+    let call_sizes = Arc::new(Mutex::new(Vec::new()));
+    let (decoded, wait_decoded) = mpsc::channel();
+    let mut store = StreamedPleStore::open_with_backend(
+        BTreeMap::from([
+            (0, scatter_f32_desc(0, 0, 2, SMALL_COLS)),
+            (
+                1,
+                scatter_f32_desc(1, SCATTER_FRAGMENT_BYTES as u64, 1, WIDE_COLS),
+            ),
+        ]),
+        ShardedRowCache::min_active_budget_bytes(),
+        Dtype::F32,
+        Box::new(ScatterCallLog {
+            shard,
+            call_sizes: Arc::clone(&call_sizes),
+            // The wide row begins one fragment into the shard. Omit its final fragment.
+            omit_after_decode: Mutex::new(Some((
+                (WIDE_FRAGMENTS * SCATTER_FRAGMENT_BYTES) as u64,
+                wait_decoded,
+            ))),
+        }),
+    )
+    .unwrap();
+    store
+        .submit_step(&[(0, Some(1))], 1, 1, SMALL_COLS, Dtype::F32)
+        .unwrap();
+    store.finish_step(Device::Cpu).unwrap();
+    assert!(store.cache_contains(&warm));
+    assert!(!store.cache_contains(&cold));
+    call_sizes.lock().unwrap().clear();
+
+    let decoded = Mutex::new(Some(decoded));
+    store.set_schedule_hook(Some(Arc::new(move |point| {
+        if point == ScatterHookPoint::DecodeAfterReleaseNotify
+            && let Some(decoded) = decoded.lock().unwrap().take()
+        {
+            decoded.send(()).unwrap();
+        }
+    })));
+    let cache_stats = |store: &StreamedPleStore| {
+        (
+            store.cache_hits(),
+            store.cache_misses(),
+            store.cache_bytes_used(),
+            store.cache_total_footprint_bytes(),
+        )
+    };
+    let before = cache_stats(&store);
+    let requests = [(0, Some(0)), (1, Some(0)), (0, Some(1))];
+    store
+        .submit_step(&requests, 1, 1, OUT_COLS, Dtype::F32)
+        .unwrap();
+    let error = store.finish_step(Device::Cpu).unwrap_err().to_string();
+    assert!(
+        error.contains("missing scatter completion for read_idx 65"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(*call_sizes.lock().unwrap(), [1, 64, 2]);
+    assert!(store.cache_contains(&warm));
+    assert!(
+        !store.cache_contains(&cold),
+        "decoded sibling was admitted after the failed step"
+    );
+    assert_eq!(cache_stats(&store), before);
+    assert_eq!(store.ring_in_flight_flags(), [false, false]);
+
+    store
+        .submit_step(&requests, 1, 1, OUT_COLS, Dtype::F32)
+        .unwrap();
+    let words = store.finish_step(Device::Cpu).unwrap().to_bits().unwrap();
+    assert_eq!(words.len(), OUT_COLS);
+    let small_bits = small_words.map(f32::to_bits);
+    assert_eq!(words[..SMALL_COLS], small_bits[..SMALL_COLS]);
+    for (index, &word) in words[SMALL_COLS..SMALL_COLS + WIDE_COLS].iter().enumerate() {
+        assert_eq!(word, ((index + 1) as f32).to_bits(), "wide word {index}");
+    }
+    assert_eq!(words[SMALL_COLS + WIDE_COLS..], small_bits[SMALL_COLS..]);
+    assert_eq!(*call_sizes.lock().unwrap(), [1, 64, 2, 1, 64, 2]);
+    assert!(
+        store.cache_contains(&cold),
+        "successful retry must admit the small row"
+    );
+    assert_eq!(store.cache_hits(), before.0 + 1);
+    assert_eq!(store.cache_misses(), before.1 + 2);
+    assert_eq!(store.ring_in_flight_flags(), [false, false]);
 }
