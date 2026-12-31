@@ -19,9 +19,11 @@
 //! so it acts as a constant, and no gradient flows through it (undetectable afterwards;
 //! do not evaluate inside `f`).
 
+mod cotangent_trace;
+
 pub(crate) use crate::grad_attention::{ATTN_BWD_CHUNK_ROWS, key_range};
 
-use crate::array::{Prim, ReduceOp, ViewKind};
+use crate::array::{Prim, ReduceOp, ViewKind, train_trace};
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result, UnaryOp};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -219,7 +221,7 @@ pub(crate) fn zeros(shape: &[usize], dtype: Dtype, device: crate::Device) -> Res
 }
 
 fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array], custom: &TraceFrame) -> Result<Vec<Array>> {
-    let _backward = crate::array::train_trace::phase(crate::array::train_trace::Phase::Backward);
+    let _backward = train_trace::phase(train_trace::Phase::Backward);
     let primal_ids: HashSet<Id> = primals.iter().map(Array::ptr_id).collect();
     // deterministic post-order DFS from the outputs; stops at primals and evaluated leaves
     let mut order: Vec<Array> = vec![];
@@ -273,21 +275,27 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array], custom: &Tr
         }
     }
     let mut grads: HashMap<Id, Array> = HashMap::new();
-    let add = |grads: &mut HashMap<Id, Array>, a: &Array, c: Array| -> Result<()> {
+    let trace_step = train_trace::owner();
+    let mut join_owners = trace_step.map(|_| cotangent_trace::JoinOwners::default());
+    let mut add = |grads: &mut HashMap<Id, Array>, a: &Array, c: Array, source| -> Result<()> {
         let c = if c.dtype() == a.dtype() { c } else { c.try_astype(a.dtype())? };
-        match grads.remove(&a.ptr_id()) {
+        let id = a.ptr_id();
+        let prev = grads.remove(&id);
+        let _join = join_owners.as_mut()
+            .and_then(|owners| owners.record(id, prev.is_some(), source));
+        match prev {
             Some(prev) => {
-                grads.insert(a.ptr_id(), prev.try_binary(&c, BinaryOp::Add)?);
+                grads.insert(id, prev.try_binary(&c, BinaryOp::Add)?);
             }
             None => {
-                grads.insert(a.ptr_id(), c);
+                grads.insert(id, c);
             }
         }
         Ok(())
     };
     for (o, c) in outs.iter().zip(cotangents) {
         if o.dtype().is_float() {
-            add(&mut grads, o, c.clone())?;
+            add(&mut grads, o, c.clone(), None)?;
         }
     }
     // consumers before their inputs
@@ -306,7 +314,7 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array], custom: &Tr
                         if let Some(c) = c
                             && inp.dtype().is_float()
                         {
-                            add(&mut grads, inp, c)?;
+                            add(&mut grads, inp, c, None)?;
                         }
                     }
                 }
@@ -316,14 +324,15 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array], custom: &Tr
         let Some(g) = grads.get(&node.ptr_id()).cloned() else { continue };
         let Some((prim, inputs)) = node.pending() else { continue }; // a leaf (evaluated)
         let contribs = {
-            let _producer = crate::array::train_trace::derivative(node, prim, &inputs);
+            let _producer = train_trace::derivative(node, prim, &inputs);
             rule(prim, node, &inputs, &g, &active)?
         };
+        let source = trace_step.and_then(|step| cotangent_trace::eligible_tail(step, node));
         for (inp, c) in inputs.iter().zip(contribs) {
             if let Some(c) = c
                 && inp.dtype().is_float()
             {
-                add(&mut grads, inp, c)?;
+                add(&mut grads, inp, c, source)?;
             }
         }
     }

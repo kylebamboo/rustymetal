@@ -12,6 +12,7 @@ fn member_json(member: &Signature) -> Json {
     let (role, geometry) = match member.role() {
         Other => ("other", Json::Null),
         Unknown => ("unknown", Json::Null),
+        AmbiguousHeadTailJoin => ("ambiguous_head_tail_join", Json::Null),
         Decoder(layer) | Moe(layer) => ("decoder", obj([("layer", number(*layer))])),
         Head(h, op) => {
             let role = match op {

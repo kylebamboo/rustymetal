@@ -107,7 +107,7 @@ pub(super) fn run_train_loop(ctx: TrainLoopCtx<'_>) -> Result<TrainLoopOut> {
                 KernelTraceGuard::enter(opt_step)
             }
         });
-        let step_trace_active = trace_guard.is_some();
+        let step_trace_active = trace_guard.as_ref().is_some_and(KernelTraceGuard::is_armed);
 
         let st = if accum == 1 {
             let batch_info = Some(MicroBatch { index: 1, total: 1, width: mbs[0].width() });

@@ -109,6 +109,12 @@ impl KernelTraceGuard {
         Self { opt_step, flags, window: Some(window) }
     }
 
+    /// Whether this guard acquired tracing for the step.
+    #[doc(hidden)]
+    pub fn is_armed(&self) -> bool {
+        self.flags.is_some()
+    }
+
     fn arm() -> (bool, bool) {
         let flags = (crate::alloc::kernel_profile_active(), crate::alloc::kernel_trace_active());
         let _ = crate::alloc::kernel_profile();

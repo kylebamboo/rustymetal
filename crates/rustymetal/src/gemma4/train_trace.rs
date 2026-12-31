@@ -3,6 +3,11 @@ use super::{Gemma4Env, Gemma4Extra, LlamaModel, image_rows_noncausal};
 use crate::array::train_trace::{self, Attention, Role, Scope};
 use crate::{Array, AttnImpl, AttnMask, Dtype, Result};
 
+/// The first 3B Fast candidate is scoped to Gemma 4 SWA heads of this width.
+const FAST_SWA_HEAD_DIM: usize = 256;
+/// The 3B Fast candidate's causal window in key positions.
+const FAST_SWA_WINDOW: u32 = 1024;
+
 pub(super) fn projections(layer: usize) -> Scope {
     train_trace::role(Role::Decoder(layer))
 }
@@ -36,8 +41,8 @@ pub(super) fn attend(
                 dtype: q.dtype(),
                 resident,
                 eligible: resident
-                    && window == 1024
-                    && q.shape()[3] == 256
+                    && window == FAST_SWA_WINDOW
+                    && q.shape()[3] == FAST_SWA_HEAD_DIM
                     && q.dtype() == Dtype::BF16
                     && env.img_spans.is_empty()
                     && env.ple_all.is_none()

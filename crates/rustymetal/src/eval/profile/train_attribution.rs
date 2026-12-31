@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 const INCOMPLETE: &str = "train-s4: Stage 0 GPU time attribution incomplete";
 const NO_WINNER: &str = "train-s4: Stage 0 did not qualify a backward kernel";
+/// Eligibility requires at least one fifth (20%) of full optimizer-step GPU time.
+const MIN_STEP_SHARE_DENOMINATOR: u128 = 5;
 pub(crate) const CANDIDATES: [&str; 3] = ["3A Exact", "3A Fast", "3B Fast"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +72,7 @@ impl Signature {
         let phase = self.tag.as_ref().map(|tag| tag.phase);
         match self.role() {
             Role::Unknown => [true; 3],
+            Role::AmbiguousHeadTailJoin => [true, false, false],
             Role::Head(h, HeadOp::Tail)
                 if matches!(phase, Some(Phase::Replay | Phase::Backward)) =>
             {
@@ -205,11 +208,13 @@ impl Report {
             };
             let mut possible = [false; 3];
             let mut unknown = record.members.is_empty();
+            let mut ambiguous_join = false;
             for signature in &record.members {
                 for (dest, src) in possible.iter_mut().zip(signature.possible_candidates()) {
                     *dest |= src;
                 }
                 unknown |= matches!(signature.role(), Role::Unknown);
+                ambiguous_join |= matches!(signature.role(), Role::AmbiguousHeadTailJoin);
             }
             let mixed = record.members.len() > 1;
             if mixed {
@@ -220,7 +225,7 @@ impl Report {
             }
             for (candidate, could_credit) in possible.into_iter().enumerate() {
                 if could_credit {
-                    let dest = if mixed || unknown {
+                    let dest = if mixed || unknown || ambiguous_join {
                         &mut self.possible_extra
                     } else {
                         &mut self.credited
@@ -268,7 +273,8 @@ impl Report {
         // Eligibility and rank use the integer reporting precision. If the counters differ,
         // allow the full per-buffer rounding budget in the pessimistic direction.
         let uncertainty = if remainder == 0 { 0 } else { bound };
-        let qualifies = |ns| u128::from(ns) * 5 >= u128::from(self.measured.ns);
+        let qualifies =
+            |ns| u128::from(ns) * MIN_STEP_SHARE_DENOMINATOR >= u128::from(self.measured.ns);
         let low = self.credited.map(|ns| ns.saturating_sub(uncertainty));
         let mut high = self.credited;
         for (upper, extra) in high.iter_mut().zip(self.possible_extra) {
@@ -277,7 +283,10 @@ impl Report {
         if !high.into_iter().any(qualifies) {
             return Some(Decision::NoWinner);
         }
-        let complete = self.mixed_ns == 0 && self.unknown_ns == 0 && remainder == 0;
+        let complete = self.mixed_ns == 0
+            && self.unknown_ns == 0
+            && self.possible_extra == [0; 3]
+            && remainder == 0;
         for (i, score) in low.into_iter().enumerate() {
             if qualifies(score)
                 && high.iter().enumerate().all(|(j, &upper)| {

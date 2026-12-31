@@ -1,5 +1,5 @@
 //! Actual VJP geometry and producer scopes. This module observes the stock graph.
-use crate::array::train_trace::{self, Attention, Phase, Role, Scope};
+use crate::array::train_trace::{self, Attention, BF16_OFFSET_ALIGNMENT_ELEMS, Phase, Role, Scope};
 use crate::{Array, Device, Dtype};
 use std::sync::Arc;
 
@@ -16,7 +16,10 @@ pub(super) fn backward_route(q: &Array, k: &Array, v: &Array, g: &Array) -> Opti
 }
 
 fn layout_supported(x: &Array) -> bool {
-    if x.device() != Device::Gpu || x.dtype() != Dtype::BF16 || !x.offset().is_multiple_of(8) {
+    if x.device() != Device::Gpu
+        || x.dtype() != Dtype::BF16
+        || !x.offset().is_multiple_of(BF16_OFFSET_ALIGNMENT_ELEMS)
+    {
         return false;
     }
     // Stock post-RoPE tensors and dO are packed in either BHTD or BTHD order.
@@ -33,6 +36,27 @@ fn layout_supported(x: &Array) -> bool {
         && x.offset()
             .checked_add(x.size())
             .is_some_and(|end| u32::try_from(end).is_ok())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn stage0_attention_layout_checks_bf16_element_offsets() {
+    let _serial = crate::alloc::fault::GPU_COUNTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let data = Array::from_slice(&[0.25f32; 24], &[24], Device::Gpu)
+        .unwrap()
+        .try_astype(Dtype::BF16)
+        .unwrap();
+    for (offset, aligned) in [(0, true), (1, false), (8, true)] {
+        let x = data
+            .try_slice(0, offset, offset + 16)
+            .unwrap()
+            .try_reshape(&[1, 2, 2, 4])
+            .unwrap();
+        assert_eq!(x.offset(), offset);
+        assert_eq!(layout_supported(&x), aligned);
+    }
 }
 
 pub(super) fn chunk(

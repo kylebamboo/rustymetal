@@ -76,7 +76,7 @@ pub(crate) fn target_nlls(model: &LlamaModel, x_tgt: &Array, ids: &[u32]) -> Res
     let head = model.try_head_linear()?;
     let post = model.head_post();
     let tied = model.lm_head.is_none();
-    let vocab = head.out_features();
+    let vocab = head_route::vocab(head);
     let forced = LOSS_CHUNK_ROWS_FORCE.load(Ordering::Relaxed);
     let chunk = if forced > 0 { forced } else { LOSS_CHUNK_ROWS };
     if n <= chunk {

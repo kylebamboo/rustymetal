@@ -71,6 +71,12 @@ fn stage0_reconciles_exact_buckets() {
     assert_eq!(report.phases["optimizer"].dispatches, 4);
     assert_eq!(report.decision, Decision::Winner(0));
 
+    rows[2].timing = Timing::Measured(65);
+    assert_eq!(
+        Report::new(rows.clone(), Totals { ns: 101, ..measured }, None).diagnostic(),
+        Some(NO_WINNER)
+    );
+
     rows[0].timing = Timing::Measured(19);
     rows[2].timing = Timing::Measured(65);
     assert_eq!(
@@ -148,6 +154,19 @@ fn stage0_reconciles_exact_buckets() {
         Report::new(rows, measured, None).diagnostic(),
         Some(INCOMPLETE)
     );
+}
+
+#[test]
+fn stage0_ambiguous_tail_joins_only_extend_exact_upper_bound() {
+    let rows = vec![
+        buffer(0, 19, 1, vec![exact()]),
+        buffer(1, 1, 1, vec![sig(Phase::Backward, Role::AmbiguousHeadTailJoin)]),
+        buffer(2, 80, 1, vec![sig(Phase::Backward, Role::Head(head(), HeadOp::Post))]),
+    ];
+    let report = Report::new(rows, Totals { ns: 100, buffers: 3, dispatches: 3 }, None);
+    assert_eq!(report.credited, [19, 0, 0]);
+    assert_eq!(report.possible_extra, [1, 0, 0]);
+    assert_eq!(report.diagnostic(), Some(INCOMPLETE));
 }
 
 #[test]

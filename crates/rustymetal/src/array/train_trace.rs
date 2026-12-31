@@ -5,6 +5,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// The guarded 3A/3B Fast BF16 buffers require 16-byte alignment, measured in elements.
+pub(crate) const BF16_OFFSET_ALIGNMENT_ELEMS: usize = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
     Forward,
@@ -56,6 +59,8 @@ pub(crate) enum Role {
     Decoder(usize),
     Moe(usize),
     Head(Head, HeadOp),
+    /// At least one eligible Exact tail contributed, with no exclusive tail owner.
+    AmbiguousHeadTailJoin,
     AttentionForward(Attention),
     AttentionScores(Attention),
     AttentionValue(Attention),

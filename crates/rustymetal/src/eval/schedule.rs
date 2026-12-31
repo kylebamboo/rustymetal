@@ -472,6 +472,7 @@ mod tests {
         let trace = KernelTraceGuard::enter_attributed(1);
         release.send(()).unwrap();
         worker.join().unwrap();
+        assert!(!trace.is_armed());
         assert_eq!(counters(), before);
         assert_eq!(trace.finish().stage0_attribution.unwrap().diagnostic(),
             Some("train-s4: Stage 0 GPU time attribution incomplete"));
@@ -479,6 +480,7 @@ mod tests {
         assert!(!crate::alloc::kernel_trace_active());
 
         let trace = KernelTraceGuard::enter_attributed(2);
+        assert!(trace.is_armed());
         let x = Array::from_slice(&[1.0f32; 4], &[4], crate::Device::Gpu).unwrap();
         x.try_exp().unwrap().eval().unwrap();
         let report = trace.finish().stage0_attribution.unwrap();
