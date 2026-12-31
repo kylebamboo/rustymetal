@@ -455,10 +455,7 @@ fn estimate_load_kv(mc: &ModelConfig, device: crate::Device) -> crate::kvcache::
         Some(h) => h.layer_types.iter().filter(|k| **k == crate::nn::LayerKind::Full).count(),
         None => c.num_layers,
     };
-    let dims = crate::kvcache::KvDims {
-        layers: attn_layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim,
-        dt: crate::Dtype::BF16, device, attn: crate::AttnImpl::Flash,
-    };
+    let dims = crate::kvcache::KvDims::flash(attn_layers, c.num_heads, c.num_kv_heads, c.head_dim, crate::Dtype::BF16, device);
     let ctx = c.sliding_window.unwrap_or(2048).clamp(1, 2048);
     crate::kvcache::estimate(&dims, 1, ctx, &crate::kvcache::KvCacheConfig::default(), crate::kvcache::KvUse::PromptThenDecode)
 }

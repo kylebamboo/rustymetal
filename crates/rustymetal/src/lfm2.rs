@@ -127,7 +127,7 @@ impl ShortConv {
         let mut v = vec![self.conv_w.clone()];
         v.extend(self.taps.iter().cloned());
         for l in [&self.in_proj, &self.out_proj] {
-            crate::mtp::lin_arrays(l, &mut v);
+            l.append_weight_arrays(&mut v);
         }
         v
     }

@@ -218,7 +218,7 @@ impl NhMoe {
     pub fn arrays(&self) -> Vec<Array> {
         let mut v = vec![self.exp_probs_b.clone()];
         for l in [&self.router, &self.shared_up, &self.shared_down].into_iter().chain(self.latent.iter().flat_map(|(a, b)| [a, b])) {
-            crate::mtp::lin_arrays(l, &mut v);
+            l.append_weight_arrays(&mut v);
         }
         v.extend(self.up.arrays());
         v.extend(self.down.arrays());

@@ -42,6 +42,12 @@ pub struct KvDims {
     pub attn: crate::AttnImpl,
 }
 
+impl KvDims {
+    pub(crate) fn flash(layers: usize, heads: usize, kv_heads: usize, head_dim: usize, dt: Dtype, device: Device) -> Self {
+        Self { layers, heads, kv_heads, head_dim, dt, device, attn: crate::AttnImpl::Flash }
+    }
+}
+
 /// How a cache is used after its first call: whether [`estimate`] must allow for the
 /// rollback copies of a later chunked call.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
