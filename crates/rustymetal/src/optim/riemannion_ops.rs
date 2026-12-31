@@ -63,6 +63,11 @@ fn column_norm(v: &Array) -> Result<(f32, Option<(Array, f32)>)> {
     Ok((finite(ops::mul(a, s))?, Some((w, s))))
 }
 
+const PIVOT_RATIO: f32 = f32::from_bits(0x3980_0000);
+const NS_LINEAR: f32 = 1.5;
+const NS_CUBIC: f32 = 0.5;
+const SIGN_MASK: u32 = 0x8000_0000;
+
 #[derive(Clone, Copy)]
 pub(super) enum Pivot {
     Start,
@@ -132,7 +137,7 @@ pub(super) fn mgs_qr(x: &Array, pivot: Pivot) -> Result<Qr> {
         let (norm, residual) = column_norm(&v)?;
         if let Some((w, s)) = residual
             && norm > 0.0
-            && norm > ops::mul(f32::from_bits(0x3980_0000), original)
+            && norm > ops::mul(PIVOT_RATIO, original)
         {
             r[j * k + j] = norm;
             cols.push(div(&w, s)?);
@@ -177,7 +182,7 @@ pub(super) fn momentum(m: &Array, g: &Array, beta: f32) -> Result<Array> {
 pub(super) fn direction(
     u: &Array,
     v: &Array,
-    m: &Tangent,
+    m: Tangent,
     steps: usize,
     mut core: impl FnMut(&Array),
 ) -> Result<Tangent> {
@@ -192,16 +197,20 @@ pub(super) fn direction(
         if h == 0.0 {
             return Ok([zeros(&m[0])?, zeros(&m[1])?]);
         }
+        drop(m);
         let w = div(&c, h)?;
         div(&w, square_norm(&w)?)?
     };
     for _ in 0..steps {
         let t = mm(&x, &x.try_t()?)?;
-        let cubic = scaled(&mm(&t, &x)?, 0.5)?;
-        x = checked(bin(&scaled(&x, 1.5)?, &cubic, Sub)?)?;
+        let cubic = scaled(&mm(&t, &x)?, NS_CUBIC)?;
+        x = checked(bin(&scaled(&x, NS_LINEAR)?, &cubic, Sub)?)?;
         core(&x);
     }
-    project(u, v, &mm(&f.q, &x)?, &e.q.try_t()?)
+    let f_ns = mm(&f.q, &x)?;
+    let e_ns = e.q.try_t()?;
+    drop((f, e, x));
+    project(u, v, &f_ns, &e_ns)
 }
 
 pub(super) fn retract(
@@ -221,7 +230,7 @@ pub(super) fn retract(
         (a.clone(), scaled(b, decay)?)
     } else {
         let f = Array::try_concatenate(&[b, u, &dir[1]], 1)?;
-        let neg_eta = f32::from_bits(eta.to_bits() ^ 0x8000_0000);
+        let neg_eta = f32::from_bits(eta.to_bits() ^ SIGN_MASK);
         let e = Array::try_concatenate(
             &[
                 &scaled(a, decay)?,

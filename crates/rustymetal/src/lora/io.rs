@@ -356,8 +356,8 @@ impl LoraAdapter {
                 (true, 0) => vec![num_experts, r, fin],
                 (true, 1) => vec![num_experts, fout, r],
                 (true, _) => vec![num_experts, fout],
-                (false, 0) => vec![r, fin],
-                (false, 1) => vec![fout, r],
+                (false, 0) => dense_factor_shapes(r, (fin, fout))[0].to_vec(),
+                (false, 1) => dense_factor_shapes(r, (fin, fout))[1].to_vec(),
                 (false, _) => vec![fout],
             };
             let t = st.get(name)?;
@@ -477,6 +477,10 @@ impl LoraAdapter {
     }
 }
 
+pub(super) fn dense_factor_shapes(rank: usize, (input, output): (usize, usize)) -> [[usize; 2]; 2] {
+    [[rank, input], [output, rank]]
+}
+
 pub(super) fn select_export_param(override_params: Option<&[Array]>, p_idx: &mut usize, live: &Array) -> Result<Array> {
     match override_params {
         None => Ok(live.clone()),
@@ -532,7 +536,7 @@ fn parse_peft_expert_tensor(name: &str, num_layers: usize) -> Option<(usize, usi
 
 /// `base_model.model.model.layers.{i}.{parent}.{name}.{lora_A.weight|lora_B.weight|lora_magnitude_vector[.weight]}`
 /// -> `(i, module, 0 for A / 1 for B / 2 for magnitude, is_moe_expert)`.
-fn parse_name(name: &str, num_layers: usize) -> Option<(usize, Module, usize, bool)> {
+pub(super) fn parse_name(name: &str, num_layers: usize) -> Option<(usize, Module, usize, bool)> {
     let rest = name.strip_prefix(PEFT_PREFIX)?;
     let rest = rest.strip_prefix("model.layers.").or_else(|| rest.strip_prefix("model.language_model.layers."))?;
     let (i, rest) = rest.split_once('.')?;

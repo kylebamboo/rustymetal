@@ -297,3 +297,25 @@ naive `base + ((x @ A) @ B) * s` breaking `-0` preservation in `LoraLayer::apply
 host-oracle `dW` verification (including unused experts and out-of-range indices across
 `F32`/`BF16`/`F16`) plus T3 finite differences, dense-vs-expert tensor name mismatch (`Error::Format`),
 and GPU == CPU == rerun training parity on dense, MLX 4-bit, and GGUF Q8_0 MoE models.
+
+## Exact Riemannion
+
+The Riemannion killer in `crates/rustymetal/tests/train_suite/riemannion_exact_killer.rs`
+passed at 0 ULP on CPU and Metal. Each variant below was compiled from a temporary
+copy of the optimizer source linked to the release Array and reference libraries.
+The unmodified source compiled and passed the same control.
+
+| Source mutation | First failing assertion |
+|---|---|
+| Run Newton–Schulz on the two factors independently | Orthogonal direction |
+| Fuse each triangular multiply and subtraction | Updated A |
+| Reassociate the cubic step as `X (X^T X)` | Newton–Schulz core 0 |
+| Store the direction before transport | Transported momentum |
+| Apply the decay factor twice | Updated A |
+| Move the tangent clip after Newton–Schulz | Clipped projection |
+| Clip pairs independently | Unequal-pair global clipping |
+| Subtract triangular terms in reverse order | Rank-three transposed solve |
+
+The rank-three upper-solve fixture also compares its ascending and reversed
+scalar oracles and requires a bit difference before comparing the trainer output
+at 0 ULP.

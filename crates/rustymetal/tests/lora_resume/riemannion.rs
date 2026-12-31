@@ -508,6 +508,12 @@ fn riemannion_cli_warm_start_and_inherited_split_resume() {
         .unwrap()
         .save(&singular)
         .unwrap();
+    #[cfg(unix)]
+    for file in [model_dir.join("config.json"), init.join("adapter_config.json"), init.join(WEIGHTS_FILE)] {
+        let blob = file.with_extension("blob");
+        fs::rename(&file, &blob).unwrap();
+        std::os::unix::fs::symlink(blob.file_name().unwrap(), file).unwrap();
+    }
     for (cmd, rows) in [
         (
             "lora-train",
@@ -669,3 +675,35 @@ fn riemannion_accepts_plain_pairs_on_moe_and_frozen_quantized_bases() {
         );
     }
 }
+
+#[test]
+fn riemannion_tall_projection_workspace_peak() {
+    let _guard = alloc_guard();
+    let (r, input, out) = (2, 512, 4096);
+    assert_eq!(out, 8 * input);
+    assert!(r * out * 4 > kernels::metal::PAGE_SIZE);
+    for device in [Device::Cpu, Device::Gpu] {
+        let make = |rows, cols, fill| {
+            let mut values = vec![fill; rows * cols];
+            if fill == 0.0 {
+                for i in 0..r {
+                    values[i * (cols + 1)] = 1.0;
+                }
+            }
+            Array::from_slice(&values, &[rows, cols], device).unwrap()
+        };
+        let params = [make(r, input, 0.0), make(out, r, 0.0)];
+        let grads = [make(r, input, 0.03125), make(out, r, -0.015625)];
+        let mut opt = rustymetal::optim::Riemannion::new(&params, 0.03125, Default::default()).unwrap();
+        let state = RiemannionMemory::from_shapes(params.iter().map(Array::shape), false).unwrap();
+        let limit = state.staging_and_workspace_bytes + state.workspace_padding_bytes();
+        let live = rustymetal::alloc::live_bytes();
+        rustymetal::alloc::reset_peak();
+        let _next = opt.step_pairs(&params, &grads).unwrap();
+        let peak = (rustymetal::alloc::peak_bytes() - live) as u64;
+        assert!(peak <= limit, "{device:?}: peak {peak} > {limit}");
+    }
+}
+
+#[path = "riemannion_probe.rs"]
+mod probe;

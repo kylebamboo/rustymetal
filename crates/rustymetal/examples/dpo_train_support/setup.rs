@@ -15,6 +15,25 @@ use rustymetal::preflight::Facts;
 use rustymetal::{Array, Device, Error, Result};
 use std::path::Path;
 
+pub(super) fn load_training_model(
+    path: &Path,
+    device: Device,
+    optimizer: &rustymetal::lora::train_probe::optimizer_cli::Selection,
+) -> Result<LlamaModel> {
+    use rustymetal::gguf::Gguf;
+    if let Some((plan, placement)) = &optimizer.gguf {
+        let g = Gguf::open_planned(plan, device, placement)?;
+        g.check_arch()?;
+        return g.load_planned_model(placement, &Default::default());
+    }
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) {
+        let g = Gguf::open(path, device)?;
+        g.check_arch()?;
+        return g.load_model();
+    }
+    LlamaModel::load(path, device)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn phase_b_need_with_ema(
     model: &LlamaModel,

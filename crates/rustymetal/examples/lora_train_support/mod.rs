@@ -14,7 +14,7 @@ mod train_loop;
 pub(super) mod yield_ctl;
 
 use probe_runner::{estimate_detached_width_lora, run_lora_autotune};
-pub(super) use setup::{ExpertSelection, check_creation_flags, parse_expert_selection};
+pub(super) use setup::{ExpertSelection, check_adapter_source_flags, parse_expert_selection};
 use setup::{
     check_loaded_sac_topology, encode_dataset, pad_token_id, parse_layers, phase_b_need_with_ema,
     planned_detached_gguf_weight_bytes, run_fresh_ema_preflight_lora, sac_offload_requested,
@@ -42,10 +42,10 @@ use rustymetal::lora::{
     validate_save_merged_ema_overlap,
 };
 use train_loop::{TrainLoopCtx, run_train_loop};
-use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
+use rustymetal::nn::TrainingCheckpointSchedule;
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::{Device, Error, Result};
+use rustymetal::{Device, Dtype, Error, Result};
 use std::path::Path;
 use std::time::Instant;
 
@@ -168,7 +168,8 @@ pub(super) fn run(args: Args) -> Result<()> {
     // Stage 3: bounded header-only topology pre-check (zero mmap).
     let sac_active = train_plan_cli.sac
         || matches!(pre_resumed_state.as_ref().and_then(|s| s.train_plan.as_ref()), Some(SavedTrainPlan::Sac));
-    let offload_active = if sac_active { sac_offload_requested(&offload) } else { !offload.is_default() };
+    let offload_active = optimizer.gguf.is_none()
+        && if sac_active { sac_offload_requested(&offload) } else { !offload.is_default() };
     let pre_topo = train_plan_cli.precheck_model_and_init_adapter(
         "lora-train", false, path, offload_active,
         init_adapter.as_deref().map(Path::new),
@@ -177,10 +178,11 @@ pub(super) fn run(args: Args) -> Result<()> {
     if prepared_nb.is_none() {
         loop_guard::precheck_loop_flags_from_path(&loop_depth_cfg, loop_aux_exit_weight, path)?;
     }
-    let pre_gguf_plan = if gguf && preflight_only {
-        Some(rustymetal::gguf::GgufHeaderPlan::read(path, &offload)?)
-    } else if gguf && wsp_patch.is_some() {
-        rustymetal::gguf::GgufHeaderPlan::read(path, &offload).ok()
+    let pre_gguf_plan = if let Some((plan, _)) = &optimizer.gguf {
+        Some(plan.clone())
+    } else if gguf && (preflight_only || wsp_patch.is_some()) {
+        let plan = rustymetal::gguf::GgufHeaderPlan::read(path, &offload);
+        if preflight_only { Some(plan?) } else { plan.ok() }
     } else {
         None
     };
@@ -197,10 +199,14 @@ pub(super) fn run(args: Args) -> Result<()> {
     if save_merged.is_some() && !path.is_dir() {
         return Err(Error::Unsupported("--save-merged requires a dense safetensors model directory (not a .gguf file)".into()));
     }
+    let planned_base = optimizer.planned_base_weight_bytes();
     let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
     if preflight_only && let Some(ref st) = pre_resumed_state {
         let w = estimate_detached_width_lora(path, data.as_deref(), raw_mode || st.raw_mode, no_append_eos || st.no_append_eos)?;
-        let base_override = planned_detached_gguf_weight_bytes(pre_gguf_plan.as_ref(), device, &offload, sac_active)?;
+        let base_override = match planned_base {
+            Some(bytes) => Some(bytes),
+            None => planned_detached_gguf_weight_bytes(pre_gguf_plan.as_ref(), device, &offload, sac_active)?,
+        };
         return run_detached_resume_preflight_with_base_weights(
             path, device, base_override, offload_active, st, legacy_checkpoint_every, false, false, (w, w), &facts, skip_preflight,
         );
@@ -211,7 +217,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         )?;
         let widths = { let w = estimate_detached_width_lora(path, data.as_deref(), raw_mode, no_append_eos)?; (w, w) };
         return rustymetal::lora::train_probe::run_detached_riemannion_preflight(
-            path, device, r, resolved_ema_cfg.map(|_| ema), &sched,
+            path, device, planned_base, r, resolved_ema_cfg.map(|_| ema), &sched,
             batch_opt.unwrap_or(1), false, false, widths, &facts, skip_preflight,
         );
     }
@@ -225,10 +231,16 @@ pub(super) fn run(args: Args) -> Result<()> {
             resolved_ema_cfg.is_some(), &facts, skip_preflight,
         );
     }
-    let need_a = rustymetal::preflight::Need {
-        base_weight_bytes: rustymetal::preflight::estimate_weight_bytes(path)?
+    let base_weight_bytes = match planned_base {
+        Some(bytes) => bytes,
+        None => rustymetal::preflight::estimate_weight_bytes(path)?
             .saturating_mul(rustymetal::preflight::weight_multiplier()),
-        trainable_state_bytes: 0, activation_bytes: 0, pool_bytes: rustymetal::alloc::max_cached_bytes() as u64,
+    };
+    let need_a = rustymetal::preflight::Need {
+        base_weight_bytes,
+        trainable_state_bytes: 0,
+        activation_bytes: 0,
+        pool_bytes: rustymetal::alloc::max_cached_bytes() as u64,
     };
     let qwen4_preflight = if preflight_only && gguf {
         pre_gguf_plan.as_ref().map(rustymetal::gguf::GgufHeaderPlan::is_qwen4).transpose()?.unwrap_or(false)
@@ -239,13 +251,7 @@ pub(super) fn run(args: Args) -> Result<()> {
     }
     let memory = TrainingMemoryTrace::new(trace_peak_mem, cpu);
     let t0 = Instant::now();
-    let (tok, mut model) = if gguf {
-        let g = rustymetal::gguf::Gguf::open_with_offload(path, device, &offload)?;
-        g.check_arch()?;
-        (Tokenizer::from_gguf(&g)?, g.load_model_with_offload(Default::default(), &offload)?)
-    } else {
-        (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
-    };
+    let (tok, mut model) = setup::load_training_model(path, device, &optimizer, &offload)?;
     let model_load_ms = t0.elapsed().as_secs_f64() * 1e3;
     let metal_post_load_bytes = u64::try_from(rustymetal::alloc::live_bytes()).unwrap_or(0);
     memory.phase("setup");

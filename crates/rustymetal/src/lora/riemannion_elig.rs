@@ -1,9 +1,16 @@
 //! Admission shared by the adapter trainers and the CLI.
 
 use super::{LoraAdapter, LoraConfig};
+use crate::gguf::{GgufHeaderPlan, GgufPlacement};
 use crate::nn::LlamaModel;
 use crate::optim::{AdamW, RIEMANNION_FULL_RANK, Riemannion, RiemannionConfig, TrainerOptimizer};
+use crate::preflight::autotune::headers::read_regular_bounded_optional;
 use crate::{Array, Error, Result};
+use crate::{
+    Device,
+    json::{self, Json},
+};
+use std::path::Path;
 
 pub fn riemannion_refusal(reason: &str) -> Error {
     Error::InvalidArgument(format!(
@@ -112,28 +119,51 @@ pub(crate) fn create_trainer_optimizer(
     Ok(TrainerOptimizer::AdamW(opt))
 }
 
+pub type PlannedGguf = (GgufHeaderPlan, GgufPlacement);
+
+fn read_regular_json(path: &Path) -> Result<Json> {
+    let bytes = read_regular_bounded_optional(path, super::checkpoint::MAX_JSON_BYTES)?
+        .ok_or_else(|| Error::Io(format!("{}: missing file", path.display())))?;
+    Ok(json::parse_bytes(&bytes)?)
+}
+
 /// Read adapter headers and validate the optimizer's Slice 1 requirements before mapping weights.
-#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub fn inspect_riemannion_init(
-    model: &std::path::Path,
-    adapter: &std::path::Path,
+pub(super) fn inspect_riemannion_init(
+    model: &Path,
+    adapter: &Path,
+    is_resume: bool,
+    device: Device,
+    gguf_plan: impl FnOnce(&Path, Device) -> Result<Option<PlannedGguf>>,
     ratio: f32,
     clamp: bool,
-    offload: bool,
     cli_ia3: bool,
     cli_dora: bool,
     cli_saved: bool,
-) -> Result<(super::RiemannionMemory, super::EmaMemoryFootprint)> {
+) -> Result<(
+    super::RiemannionMemory,
+    super::EmaMemoryFootprint,
+    Option<PlannedGguf>,
+)> {
     use super::checkpoint::{
         MAX_JSON_BYTES, open_bounded_checkpoint_file, read_bounded_checkpoint_file,
     };
-    use crate::json::{self, Json};
     let config_path = adapter.join(super::CONFIG_FILE);
-    let j = json::parse_bytes(&read_bounded_checkpoint_file(&config_path, MAX_JSON_BYTES)?)?;
     let path = adapter.join(super::WEIGHTS_FILE);
-    let mut file = open_bounded_checkpoint_file(&path)?;
-    let (_, tensors, _) = crate::safetensors::parse_header_from_fd(&mut file, &path)?;
+    let (j, (_, tensors, _)) = if is_resume {
+        let config =
+            json::parse_bytes(&read_bounded_checkpoint_file(&config_path, MAX_JSON_BYTES)?)?;
+        let mut file = open_bounded_checkpoint_file(&path)?;
+        (
+            config,
+            crate::safetensors::parse_header_from_fd(&mut file, &path)?,
+        )
+    } else {
+        (
+            read_regular_json(&config_path)?,
+            crate::safetensors::parse_header_from_file(&path)?,
+        )
+    };
     let ia3 = cli_ia3 || j.get("peft_type").and_then(Json::as_str) == Some("IA3");
     let dora = cli_dora
         || j.get("use_dora").and_then(Json::as_bool) == Some(true)
@@ -154,52 +184,52 @@ pub fn inspect_riemannion_init(
             t.name.contains(".modules_to_save.")
                 || !t.name.contains(".lora_") && !t.name.ends_with(".ia3_l")
         });
-    validate_riemannion_flags(ia3, dora, packed, saved, ratio, clamp, offload)?;
-    let nonresident_or_looped = if model
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-    {
-        let options = Default::default();
-        let plan = crate::gguf::GgufHeaderPlan::read(model, &options)?;
-        let meta = plan.metadata_view(crate::Device::Cpu).model_config()?;
-        let nonresident_ple = if meta.qwen4.as_ref().is_some_and(|q| q.ple.is_some()) {
-            let placement = plan.placement(
-                crate::Device::Cpu,
-                crate::gguf::GgufLoadOptions::default(),
-                &options,
-                None,
-                None,
-            )?;
-            plan.qwen4_resident_ple_bytes(&placement) == 0
-        } else {
-            false
-        };
-        meta.nanbeige.is_some_and(|n| n.loops > 1)
+    validate_riemannion_flags(ia3, dora, packed, saved, ratio, clamp, false)?;
+    let (base, planned_gguf) = if crate::gguf::is_gguf(model) {
+        let refuse = || riemannion_refusal("non-resident or looped base layers");
+        let (plan, placement) = gguf_plan(model, device)?.ok_or_else(refuse)?;
+        let meta = plan.metadata_view(device).model_config()?;
+        let looped = meta.nanbeige.is_some_and(|n| n.loops > 1)
             || meta
                 .inkling2
                 .as_ref()
                 .is_some_and(|i| i.loop_cfg.as_ref().is_some_and(|l| l.num_passes > 1))
-            || meta.glm5.as_ref().is_some_and(|g| g.loop_cfg.is_some())
-            || nonresident_ple
+            || meta.glm5.as_ref().is_some_and(|g| g.loop_cfg.is_some());
+        if looped {
+            return Err(refuse());
+        }
+        (meta.config, Some((plan, placement)))
     } else {
         let path = model.join(crate::safetensors::hf_files::CONFIG_FILE);
-        let cfg = json::parse_bytes(&read_bounded_checkpoint_file(&path, MAX_JSON_BYTES)?)?;
-        !crate::nn::looped_header_from_hf_json(&cfg).spans.is_empty()
+        let root = read_regular_json(&path)?;
+        if !crate::nn::looped_header_from_hf_json(&root)
+            .spans
+            .is_empty()
+        {
+            return Err(riemannion_refusal("non-resident or looped base layers"));
+        }
+        let config = if crate::nn::is_hf_model_type(
+            &root,
+            &[
+                "inkling2",
+                "inkling2_loop",
+                "inkling2_text",
+                "inkling2_loop_text",
+            ],
+        ) {
+            crate::inkling2::safetensors::parse_inkling2_hf_config(&root)?.0
+        } else {
+            super::ema_cli::hf_training_config(&root)?
+        };
+        (config, None)
     };
-    validate_riemannion_flags(
-        false,
-        false,
-        false,
-        false,
-        ratio,
-        clamp,
-        nonresident_or_looped,
-    )?;
     let cfg = LoraConfig::from_json(&j)?;
     let by_name: std::collections::BTreeMap<&str, _> =
         tensors.iter().map(|t| (t.name.as_str(), t)).collect();
     // A warm-start inherits ranks from the actual stored factors.
     let mut pairs = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let full_rank = || Error::InvalidArgument(RIEMANNION_FULL_RANK.into());
     for t in &tensors {
         let Some(prefix) = t.name.strip_suffix(".lora_A.weight") else {
             continue;
@@ -211,11 +241,28 @@ pub fn inspect_riemannion_init(
         if t.dtype != "F32" || b.dtype != "F32" {
             return Err(Error::InvalidArgument(RIEMANNION_FULL_RANK.into()));
         }
-        let pair = super::RiemannionMemory::pair(&t.shape, &b.shape)?;
-        let (rank, alpha) = cfg.rank_alpha(prefix);
-        if rank != t.shape[0] || LoraConfig::scale(rank, alpha, cfg.use_rslora).is_err() {
-            return Err(Error::InvalidArgument(RIEMANNION_FULL_RANK.into()));
+        let (layer, module, _, expert) =
+            super::io::parse_name(&t.name, base.num_layers).ok_or_else(full_rank)?;
+        if expert
+            || module.is_moe_expert(&base, layer)
+            || !module.exists(&base, layer)
+            || !cfg.targets_at(&base, layer, module)
+            || !seen.insert((layer, module.index()))
+        {
+            return Err(full_rank());
         }
+        let path = prefix
+            .strip_prefix(super::PEFT_PREFIX)
+            .ok_or_else(full_rank)?;
+        let (rank, alpha) = cfg.rank_alpha(path);
+        let [want_a, want_b] = super::io::dense_factor_shapes(rank, module.dims_at(&base, layer));
+        if t.shape != want_a
+            || b.shape != want_b
+            || LoraConfig::scale(rank, alpha, cfg.use_rslora).is_err()
+        {
+            return Err(full_rank());
+        }
+        let pair = super::RiemannionMemory::pair(&t.shape, &b.shape)?;
         pairs.push(pair);
     }
     if pairs.is_empty() || pairs.len().saturating_mul(2) != tensors.len() {
@@ -233,5 +280,6 @@ pub fn inspect_riemannion_init(
     Ok((
         super::RiemannionMemory::from_pairs(pairs, false),
         super::EmaMemoryFootprint::from_param_specs(&specs, false),
+        planned_gguf,
     ))
 }

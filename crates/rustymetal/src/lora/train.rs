@@ -156,7 +156,7 @@ impl LoraTrainer {
         Self::new_with_optimizer(model, lr, riemannion.weight_decay, Some(riemannion))
     }
 
-    pub fn new_with_optimizer(
+    fn new_with_optimizer(
         model: &LlamaModel, lr: f32, weight_decay: f32, riemannion: Option<RiemannionConfig>,
     ) -> Result<Self> {
         if let Some(ad) = &model.adapter {

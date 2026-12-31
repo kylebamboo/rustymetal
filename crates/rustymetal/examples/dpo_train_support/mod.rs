@@ -42,7 +42,7 @@ use rustymetal::lora::{
     LoraConfig, save_merged_checkpoint, validate_save_merged_ema_overlap,
 };
 use rustymetal::nn::{
-    ERR_SELECTIVE_FROZEN_LM_HEAD, LlamaModel, TrainingCheckpointSchedule,
+    ERR_SELECTIVE_FROZEN_LM_HEAD, TrainingCheckpointSchedule,
 };
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
 use rustymetal::{Device, Dtype, Error, Result};
@@ -247,12 +247,13 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         }
     }
 
+    let planned_base = optimizer.planned_base_weight_bytes();
     let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
     if preflight_only && let Some(ref st) = pre_resumed_state {
         let needs_online_ref = dpo_cfg.kind.uses_reference_nlls() && no_ref_cache;
         let widths = widths(&prepared.as_ref().ok_or_else(|| Error::Internal("missing pre-checked preference data".into()))?.pairs);
         return run_detached_resume_preflight_with_base_weights(
-            path, device, None, false, st, legacy_checkpoint_every, true, needs_online_ref, widths, &facts, skip_preflight,
+            path, device, planned_base, false, st, legacy_checkpoint_every, true, needs_online_ref, widths, &facts, skip_preflight,
         );
     }
     if preflight_only && let Some((r, ema)) = optimizer.memory {
@@ -265,7 +266,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         };
         let widths = widths(&prepared.pairs);
         return rustymetal::lora::train_probe::run_detached_riemannion_preflight(
-            path, device, r, resolved_ema_cfg.map(|_| ema), &sched,
+            path, device, planned_base, r, resolved_ema_cfg.map(|_| ema), &sched,
             batch_opt.unwrap_or(1), true, dpo_cfg.kind.uses_reference_nlls() && no_ref_cache, widths, &facts, skip_preflight,
         );
     }
@@ -288,9 +289,13 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             batch_opt.unwrap_or(1), resolved_ema_cfg.is_some(), needs_online_ref, &facts, skip_preflight,
         );
     }
-    let need_a = rustymetal::preflight::Need {
-        base_weight_bytes: rustymetal::preflight::estimate_weight_bytes(path)?
+    let base_weight_bytes = match planned_base {
+        Some(bytes) => bytes,
+        None => rustymetal::preflight::estimate_weight_bytes(path)?
             .saturating_mul(rustymetal::preflight::weight_multiplier()),
+    };
+    let need_a = rustymetal::preflight::Need {
+        base_weight_bytes,
         trainable_state_bytes: 0,
         activation_bytes: 0,
         pool_bytes: rustymetal::alloc::max_cached_bytes() as u64,
@@ -325,13 +330,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         None => PreferenceData::read(path, None, dpo_cfg.kind, effective_raw)?,
     };
     let t0 = Instant::now();
-    let mut model = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
-        let g = rustymetal::gguf::Gguf::open(path, device)?;
-        g.check_arch()?;
-        g.load_model()?
-    } else {
-        LlamaModel::load(path, device)?
-    };
+    let mut model = setup::load_training_model(path, device, &optimizer)?;
     let model_load_ms = t0.elapsed().as_secs_f64() * 1e3;
     let metal_post_load_bytes = u64::try_from(rustymetal::alloc::live_bytes()).unwrap_or(0);
     check_loaded_sac_topology("dpo-train", &model, pre_topo.as_ref(), sac_active)?;

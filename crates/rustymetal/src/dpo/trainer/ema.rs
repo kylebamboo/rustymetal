@@ -25,7 +25,7 @@ impl DpoTrainer {
         self.ema = Some(EmaState::new_for_optimizer_params(
             config,
             &t.masters,
-            self.opt.moments().0,
+            self.opt.momentum(),
         )?);
         Ok(())
     }

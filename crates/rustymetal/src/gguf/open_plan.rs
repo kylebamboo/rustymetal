@@ -587,6 +587,26 @@ impl GgufHeaderPlan {
         self.gguf(device, &placement, Vec::new())
     }
 
+    /// Inspect the training load plan before mapping any weights, requiring fully resident layers.
+    #[doc(hidden)]
+    pub fn read_resident_training(
+        path: &Path,
+        device: Device,
+        offload: &OffloadOptions,
+    ) -> Result<Option<(Self, GgufPlacement)>> {
+        if offload.mode.requires_streaming() || offload.offload_embed {
+            return Ok(None);
+        }
+        let plan = Self::read(path, offload)?;
+        let placement = plan.placement(device, GgufLoadOptions::default(), offload, None, None)?;
+        let meta = plan.metadata_view(device).model_config()?;
+        let nonresident = placement.offload_embed
+            || placement.moe.as_ref().is_some_and(|m| m.rung != OffloadRung::AllResident)
+            || (meta.qwen4.as_ref().is_some_and(|q| q.ple.is_some())
+                && plan.qwen4_resident_ple_bytes(&placement) == 0);
+        Ok((!nonresident).then_some((plan, placement)))
+    }
+
     /// Resolve placement from headers and the working-set budget before building file windows.
     pub fn placement(
         &self,

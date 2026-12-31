@@ -174,6 +174,11 @@ impl Module {
     /// layers and `c.layer_attn[layer]` when heterogeneous per-layer attention geometry is set,
     /// otherwise [`Module::dims`]).
     pub fn dims_at(self, c: &Config, layer: usize) -> (usize, usize) {
+        if self == Module::Q && let Some(h) = &c.hybrid {
+            let hd = c.layer_attn.as_ref().and_then(|v| v.get(layer)).map_or(c.head_dim, |la| la.head_dim);
+            let q = c.num_heads * hd;
+            return (c.hidden_size, if h.layer_output_gate(layer) { 2 * q } else { q });
+        }
         if let Some(la) = c.layer_attn.as_ref().and_then(|v| v.get(layer)) {
             let d = c.hidden_size;
             let q = c.num_heads * la.head_dim;

@@ -481,11 +481,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     if batch_zero || batch_opt == Some(0) {
         usage();
     }
-    let optimizer = optimizer::select(
-        "dpo-train", optimizer_kind, std::path::Path::new(&model_path), resume.as_deref(), init_adapter.as_deref(),
-        loraplus_opt, max_lora_frob.is_some(), false, use_ia3, cfg.use_dora,
-        train_norms || train_lm_head || !extra_saved.is_empty(),
-    )?;
+    telemetry_cfg.validate_flags("dpo-train", preflight_only, cpu)?;
     let has_creation_flag = cfg.use_dora
         || cfg.dora_skip_normed
         || use_ia3
@@ -535,6 +531,12 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         }
     };
     telemetry_cfg.validate_flags("dpo-train", preflight_only, cpu)?;
+    let optimizer = optimizer::select(
+        "dpo-train", optimizer_kind, std::path::Path::new(&model_path), resume.as_deref(), init_adapter.as_deref(),
+        loraplus_opt, max_lora_frob.is_some(), if cpu { rustymetal::Device::Cpu } else { rustymetal::Device::Gpu },
+        |path, device| rustymetal::gguf::GgufHeaderPlan::read_resident_training(path, device, &Default::default()), use_ia3, cfg.use_dora,
+        train_norms || train_lm_head || !extra_saved.is_empty(),
+    )?;
     if telemetry_cfg.is_any_enabled() {
         let mut reserved: Vec<&std::path::Path> = vec![std::path::Path::new(&model_path)];
         if !out.is_empty() {

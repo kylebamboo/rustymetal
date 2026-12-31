@@ -111,11 +111,20 @@ fn qr(x: &Mat, skip_pivot: bool) -> (Mat, Mat) {
 }
 
 fn solve(r: &Mat, rhs: &Mat, transposed: bool) -> Mat {
+    solve_order(r, rhs, transposed, false)
+}
+
+fn solve_order(r: &Mat, rhs: &Mat, transposed: bool, reverse: bool) -> Mat {
     let mut x = rhs.clone();
     for j in 0..r.rows {
         let i = if transposed { j } else { r.rows - 1 - j };
         let known = if transposed { 0..i } else { i + 1..r.rows };
-        for k in known {
+        for j in 0..known.len() {
+            let k = if reverse {
+                known.end - 1 - j
+            } else {
+                known.start + j
+            };
             let coeff = if transposed { r.at(k, i) } else { r.at(i, k) };
             for c in 0..x.cols {
                 x.values[i * x.cols + c] = ops::sub(x.at(i, c), ops::mul(coeff, x.at(k, c)));
@@ -153,6 +162,19 @@ fn orthographic(
     eta: f32,
     decay: f32,
 ) -> [Mat; 2] {
+    let (r, rhs, b) = retraction_system(a, b, u, v, d, eta, decay);
+    [solve(&r, &rhs, false), b]
+}
+
+fn retraction_system(
+    a: &Mat,
+    b: &Mat,
+    u: &Mat,
+    v: &Mat,
+    d: &[Mat; 2],
+    eta: f32,
+    decay: f32,
+) -> (Mat, Mat, Mat) {
     let f = Mat::join(&[b, u, &d[1]]);
     let e = Mat::join(&[
         &a.scaled(decay).t(),
@@ -162,8 +184,7 @@ fn orthographic(
     .t();
     let b = f.mul(&e.mul(v));
     let (q, r) = qr(&u.t().mul(&b), false);
-    let a = solve(&r, &q.t().mul(&u.t().mul(&f).mul(&e)), false);
-    [a, b]
+    (r, q.t().mul(&u.t().mul(&f).mul(&e)), b)
 }
 
 const ETA: f32 = 1.0 / 32.0;
@@ -276,6 +297,203 @@ fn riemannion_exact_killer() {
             }
             (a, b, params) = (an, bn, new);
         }
+    }
+}
+
+#[test]
+fn riemannion_exact_killer_rank_three_solve_order() {
+    let _lock = crate::TELEMETRY_LOCK.lock().unwrap();
+    let a = Mat::new(3, 4, |i, j| if i == j { 1.0 } else { 0.0 });
+    let b = Mat::new(3, 3, |i, j| if i == j || j == 2 { 1.0 } else { 0.0 });
+    let ga = Mat::new(3, 4, |i, j| {
+        if j == 0 {
+            [33_554_432.0, 1.0, 33_554_432.0][i]
+        } else {
+            ((i * 7 + j * 3) % 11) as f32 * 0.125
+        }
+    });
+    let gb = Mat::new(3, 3, |_, _| 0.0);
+    let (_, l) = qr(&b, false);
+    let (_, _, projected) = tangent(&a, &b, &ga, &gb);
+    assert_eq!(projected[0].at(2, 0).to_bits(), (-1.0f32).to_bits());
+    assert_eq!(solve_order(&l, &ga, true, true).at(2, 0).to_bits(), 0);
+    let upper_a = Mat {
+        rows: 3,
+        cols: 4,
+        values: vec![
+            1.0, 0.25, -0.125, 0.5, 0.25, 1.5, 0.375, -0.25, -0.5, 0.125, 1.25, 0.75,
+        ],
+    };
+    let upper_b = Mat {
+        rows: 4,
+        cols: 3,
+        values: vec![
+            1.0, 0.25, 0.75, 0.5, 1.0, -0.25, 0.125, 0.375, 1.0, 0.25, 0.5, -0.75,
+        ],
+    };
+    let dense_grad = Mat::new(4, 4, |i, j| (((i * 7 + j * 3) % 11) as f32 - 5.0) * 0.125);
+    let upper_ga = upper_b.t().mul(&dense_grad);
+    let upper_gb = dense_grad.mul(&upper_a.t());
+    let (u, v, _) = tangent(&upper_a, &upper_b, &upper_ga, &upper_gb);
+    for dev in [Device::Cpu, Device::Gpu] {
+        let mut trace = RiemannionTrace::default();
+        let params = [a.array(dev), b.array(dev)];
+        let grads = [ga.array(dev), gb.array(dev)];
+        let mut optimizer = Riemannion::new(&params, 0.0, RiemannionConfig::default()).unwrap();
+        optimizer
+            .step_pairs_traced(&params, &grads, &mut trace)
+            .unwrap();
+        projected[0].assert_bits(
+            &trace.projected.as_ref().unwrap()[0],
+            "ascending transpose solve",
+        );
+
+        let params = [upper_a.array(dev), upper_b.array(dev)];
+        let grads = [upper_ga.array(dev), upper_gb.array(dev)];
+        let mut optimizer = Riemannion::new(&params, ETA, RiemannionConfig::default()).unwrap();
+        let next = optimizer
+            .step_pairs_traced(&params, &grads, &mut trace)
+            .unwrap();
+        let direction = trace.direction.unwrap().map(|x| Mat {
+            rows: x.shape()[0],
+            cols: x.shape()[1],
+            values: x.to_vec().unwrap(),
+        });
+        let (r, rhs, want_b) = retraction_system(&upper_a, &upper_b, &u, &v, &direction, ETA, 1.0);
+        let want_a = solve(&r, &rhs, false);
+        assert_ne!(want_a.bits(), solve_order(&r, &rhs, false, true).bits());
+        want_a.assert_bits(&next[0], "ascending upper solve");
+        want_b.assert_bits(&next[1], "rank-three B");
+    }
+}
+
+fn raw_bits(xs: &[Array]) -> Vec<Vec<u32>> {
+    xs.iter().map(|x| x.to_bits().unwrap()).collect()
+}
+
+#[test]
+fn riemannion_exact_killer_daz_carry_and_zero_gradient_momentum() {
+    let _lock = crate::TELEMETRY_LOCK.lock().unwrap();
+    let values = [
+        1.0,
+        0.0,
+        -0.0,
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        0.0,
+        1.0,
+        -0.0,
+        f32::from_bits(2),
+        f32::from_bits(0x8000_0002),
+    ];
+    let a = Mat::new(2, 5, |i, j| values[i * 5 + j]);
+    let b = a.t();
+    let ga = Mat::new(2, 5, |i, j| (i + j + 1) as f32 * 0.125);
+    for dev in [Device::Cpu, Device::Gpu] {
+        let params = [a.array(dev), b.array(dev)];
+        let grads = [
+            ga.t().array(dev).try_t().unwrap(),
+            Array::from_slice(&[0.125, -0.25], &[1, 2], dev)
+                .unwrap()
+                .try_broadcast_to(&[5, 2])
+                .unwrap(),
+        ];
+        let mut opt =
+            Riemannion::new(&params, f32::from_bits(1), RiemannionConfig::default()).unwrap();
+        let mut trace = RiemannionTrace::default();
+        let next = opt.step_pairs_traced(&params, &grads, &mut trace).unwrap();
+        assert_eq!(raw_bits(&next), vec![a.bits(), b.bits()]);
+        let direction = trace.direction.as_ref().unwrap();
+        assert!(direction[0].to_vec().unwrap().iter().any(|v| *v != 0.0));
+        let first_m = raw_bits(direction);
+        assert_eq!(raw_bits(opt.momentum()), first_m);
+        assert_eq!(opt.steps(), 1);
+
+        let incoming = opt
+            .momentum()
+            .iter()
+            .map(|x| x.to_vec().unwrap())
+            .collect::<Vec<_>>();
+        let zeros = [
+            Mat::new(2, 5, |_, _| 0.0).array(dev),
+            Mat::new(5, 2, |_, _| 0.0).array(dev),
+        ];
+        let next = opt.step_pairs_traced(&params, &zeros, &mut trace).unwrap();
+        assert_eq!(raw_bits(&next), vec![a.bits(), b.bits()]);
+        for (want, got) in incoming.iter().zip(trace.momentum.unwrap()) {
+            let want: Vec<_> = want
+                .iter()
+                .map(|&x| ops::add(ops::mul(f32::from_bits(0x3f66_6666), x), 0.0).to_bits())
+                .collect();
+            assert_eq!(got.to_bits().unwrap(), want);
+        }
+        let direction = trace.direction.as_ref().unwrap();
+        assert!(direction[0].to_vec().unwrap().iter().any(|v| *v != 0.0));
+        assert_eq!(raw_bits(opt.momentum()), raw_bits(direction));
+        assert_eq!(opt.steps(), 2);
+    }
+}
+
+#[test]
+fn riemannion_exact_killer_refusal_precedence_and_late_pair_rollback() {
+    let _lock = crate::TELEMETRY_LOCK.lock().unwrap();
+    use rustymetal::Error;
+    for dev in [Device::Cpu, Device::Gpu] {
+        let array = |x| Array::from_slice(&[x], &[1, 1], dev).unwrap();
+        let params = [array(1.0), array(1.0), array(1.0), array(1.0)];
+        let before = raw_bits(&params);
+        let invalid_config = RiemannionConfig {
+            weight_decay: f32::INFINITY,
+            grad_clip: None,
+        };
+        assert!(matches!(
+            Riemannion::new(&params, 1.0, invalid_config),
+            Err(Error::InvalidArgument(s)) if s == "riemannion learning rate and weight decay must be finite"
+        ));
+        assert!(matches!(
+            Riemannion::from_state(&params, f32::NAN, RiemannionConfig::default(), 7, vec![array(0.0); 4]),
+            Err(Error::InvalidArgument(s)) if s == "riemannion learning rate and weight decay must be finite"
+        ));
+        let config = RiemannionConfig {
+            weight_decay: 1.0,
+            grad_clip: None,
+        };
+        let mut opt =
+            Riemannion::from_state(&params, 1.0, config, 7, vec![array(0.25); 4]).unwrap();
+        let m = raw_bits(opt.momentum());
+        let err = opt
+            .step_pairs(
+                &params,
+                &[array(f32::NAN), array(0.0), array(1.0), array(0.0)],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Internal(s) if s == "riemannion step refused: non-finite input or intermediate")
+        );
+        assert_eq!(raw_bits(&params), before);
+        assert_eq!(raw_bits(opt.momentum()), m);
+        assert_eq!(opt.steps(), 7);
+
+        let mut opt = Riemannion::from_state(
+            &params,
+            1.0,
+            RiemannionConfig::default(),
+            7,
+            vec![array(0.0); 4],
+        )
+        .unwrap();
+        let m = raw_bits(opt.momentum());
+        let grads = [array(-1.0), array(0.0), array(1.0), array(0.0)];
+        let mut first = Riemannion::new(&params[..2], 1.0, RiemannionConfig::default()).unwrap();
+        let updated = first.step_pairs(&params[..2], &grads[..2]).unwrap();
+        assert_ne!(raw_bits(&updated), before[..2]);
+        let err = opt.step_pairs(&params, &grads).unwrap_err();
+        assert!(
+            matches!(err, Error::Internal(s) if s == "riemannion step refused: rank-deficient retraction")
+        );
+        assert_eq!(raw_bits(&params), before);
+        assert_eq!(raw_bits(opt.momentum()), m);
+        assert_eq!(opt.steps(), 7);
     }
 }
 

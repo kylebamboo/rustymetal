@@ -32,6 +32,16 @@ impl RiemannionMemory {
         let ri = r.saturating_mul(input);
         let ro = r.saturating_mul(out);
         let rr = r.saturating_mul(r);
+        // During compression QR the old basis and momentum take one factor each.
+        // The concat input, accumulated QR columns and output basis can each occupy
+        // two factors (8 total). The input side also allows one transpose buffer.
+        // The later tall projection keeps U, F_NS (two factors), J, U(U^T J) and K
+        // (six factors) live after dropping the compression bases. Retraction keeps
+        // the old basis, direction, three-factor concat and candidate factor.
+        // The 36*r*r allowance covers nine (2r)-square buffers: two R matrices,
+        // old core, transpose, square, cubic product, scaled cubic, scaled linear
+        // term and new core. Column, absolute-value and normalization scratch
+        // reserve three vectors of length max(in, out).
         let workspace = ri
             .saturating_mul(9)
             .saturating_add(ro.saturating_mul(8))
@@ -120,6 +130,21 @@ impl RiemannionMemory {
         self.factor_padding
             .saturating_mul(2 + u64::from(self.clip))
             .saturating_add(self.pair_padding)
+    }
+
+    /// Post-backward bytes absent from the probe's resident factors and momentum.
+    #[doc(hidden)]
+    pub fn nonresident_update_reserve(self, ema: Option<super::EmaMemoryFootprint>) -> u64 {
+        let grad_and_accum_bytes = self.elements.saturating_mul(8);
+        let ema_bytes = ema.map_or(0, |fp| {
+            // The current shadows are materialized in the static baseline.
+            fp.update_scratch_bytes.saturating_add(self.factor_padding)
+        });
+        grad_and_accum_bytes
+            .saturating_add(self.factor_padding.saturating_mul(2))
+            .saturating_add(self.staging_and_workspace_bytes)
+            .saturating_add(self.workspace_padding_bytes())
+            .saturating_add(ema_bytes)
     }
 
     /// All page capacity beyond the logical terms of Phase B, including resident factors,

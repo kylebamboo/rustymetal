@@ -38,7 +38,7 @@ pub use ref_cache::{
 };
 pub use trainer::{
     DpoAccumulationEvent, DpoMicroBatchMetrics, DpoProbeStepMetrics, DpoTrainer,
-    DpoPrefixFlowEvent, DpoPrefixFlowMode, build_synthetic_dpo_batch, requires_sequential_backward,
+    DpoPrefixFlowEvent, DpoPrefixFlowMode, DpoProbeShape, build_synthetic_dpo_batch, requires_sequential_backward,
     requires_sequential_backward_for_active,
 };
 

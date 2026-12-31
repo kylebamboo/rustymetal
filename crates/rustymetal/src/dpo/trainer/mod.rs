@@ -17,7 +17,7 @@ use super::objective::TOKEN_REF_ERROR;
 use super::{DpoConfig, DpoStepStats, PreferenceBatch, PreferenceLossKind, PreferencePair};
 use crate::grad::value_and_grad;
 use crate::lora::{
-    DeltaNormClamp, DeltaNormSummary, EmaConfig, EmaState, Trainable, UpdateFaultForTest, leaf_ids,
+    DeltaNormClamp, DeltaNormSummary, EmaState, Trainable, UpdateFaultForTest, leaf_ids,
     scalar_value, widen_saved_grads,
 };
 use crate::lora::checkpoint::{ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceReferenceKind};
@@ -88,6 +88,34 @@ pub fn requires_sequential_backward_for_active(model: &LlamaModel, schedule_acti
             .is_some_and(|ik| ik.config.loop_cfg.as_ref().is_some_and(|lc| lc.num_passes > 1))
 }
 
+/// Sequence widths and reference mode for a synthetic DPO training probe.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct DpoProbeShape {
+    pub chosen_width: usize,
+    pub rejected_width: usize,
+    pub needs_online_ref: bool,
+}
+
+impl DpoProbeShape {
+    #[doc(hidden)]
+    pub fn memory_mode(self, model: &LlamaModel, width: usize, mask: &[bool]) -> crate::lora::DpoMemoryMode {
+        use crate::lora::DpoMemoryMode;
+        let chosen_seq_len = self.chosen_width.min(width).max(1);
+        let rejected_seq_len = self.rejected_width.min(width).max(1);
+        if requires_sequential_backward_for_active(model, mask.iter().any(|&active| active)) {
+            DpoMemoryMode::Sequential {
+                chosen_seq_len,
+                rejected_seq_len,
+                retained_grad_bytes: 0,
+                needs_online_ref: self.needs_online_ref,
+            }
+        } else {
+            DpoMemoryMode::Joint { chosen_seq_len, rejected_seq_len }
+        }
+    }
+}
+
 /// AdamW preference trainer supporting single-pair (`step_pair`), batched (`step_batch`), and
 /// gradient-accumulated (`accumulate` + `apply`, or `step_accum`) updates across DPO, SimPO, and ORPO.
 pub struct DpoTrainer {
@@ -125,7 +153,7 @@ impl DpoTrainer {
         Self::new_with_optimizer(model, config, lr, riemannion.weight_decay, Some(riemannion))
     }
 
-    pub fn new_with_optimizer(
+    fn new_with_optimizer(
         model: &LlamaModel, config: DpoConfig, lr: f32, weight_decay: f32, riemannion: Option<RiemannionConfig>,
     ) -> Result<Self> {
         config.validate()?;
@@ -285,25 +313,6 @@ impl DpoTrainer {
     }
 
     pub fn dropout_step(&self) -> u32 { self.dropout_step }
-    pub fn ema(&self) -> Option<&EmaState> { self.ema.as_ref() }
-    pub fn enable_ema(&mut self, model: &LlamaModel, config: EmaConfig) -> Result<()> {
-        self.no_pending()?;
-        if self.dropout_step != 0 || self.optimizer().steps() != 0 {
-            return Err(Error::InvalidArgument("ema: cannot enable EMA after optimizer steps have completed".into()));
-        }
-        if self.ema.is_some() {
-            return Err(Error::InvalidArgument("ema: already enabled on this trainer".into()));
-        }
-        let t = trainable(model)?;
-        self.ema = Some(EmaState::new_for_optimizer_params(config, &t.masters, self.opt.momentum())?);
-        Ok(())
-    }
-    pub fn with_ema(mut self, model: &LlamaModel, config: EmaConfig) -> Result<Self> {
-        self.enable_ema(model, config)?;
-        Ok(self)
-    }
-    #[doc(hidden)]
-    pub fn inject_update_fault_for_test(&mut self, fault: UpdateFaultForTest) { self.fault_for_test = Some(fault); }
     pub(super) fn ensure_no_pending(&self) -> Result<()> { self.no_pending() }
     pub(super) fn from_restored(
         opt: TrainerOptimizer, config: DpoConfig, loraplus_lr_ratio: f32, dropout_step: u32,

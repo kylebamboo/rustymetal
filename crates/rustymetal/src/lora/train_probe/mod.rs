@@ -48,6 +48,10 @@ pub use selection::{
     format_climb_stop, live_limit_error, run_phase_b_anchors, run_phase_c_trials, trial_is_better,
 };
 
+use crate::lora::{
+    DpoMemoryMode, EmaMemoryFootprint, LoraConfig, RiemannionMemory, ScheduleTrainShape,
+    estimate_memory_for_schedule_with_optimizer,
+};
 use crate::lora::telemetry::{AutoProbeEvent, unix_time_ms};
 use crate::nn::{LlamaModel, TrainingCheckpointSchedule};
 use crate::preflight::{Facts, Level, Need};
@@ -156,6 +160,24 @@ pub struct TrainAutotuneResult {
     pub auto_probe_event: AutoProbeEvent,
 }
 
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn training_probe_need(
+    model: &LlamaModel,
+    config: &LoraConfig,
+    batch: usize,
+    width: usize,
+    mask: &[bool],
+    dpo: DpoMemoryMode,
+    ema: Option<EmaMemoryFootprint>,
+    riemannion: Option<RiemannionMemory>,
+) -> Result<(Need, u64)> {
+    let schedule = TrainingCheckpointSchedule::Mask(mask.to_vec());
+    let shape = ScheduleTrainShape { seq_len: width, batch, dpo };
+    let est = estimate_memory_for_schedule_with_optimizer(model, config, &schedule, shape, ema, riemannion)?;
+    Ok((est.to_preflight_need(), est.activation_bytes.saturating_add(est.logit_bytes)))
+}
+
 /// Configuration for one Mode-A training autotune invocation.
 pub struct TrainAutotuneRequest<'a> {
     pub cmd: &'static str,
@@ -166,6 +188,8 @@ pub struct TrainAutotuneRequest<'a> {
     pub profile_dir: Option<PathBuf>,
     pub key_inputs_base: TrainProfileKeyInputs,
     pub opt_state_to_materialize: &'a [&'a Array],
+    /// Post-backward bytes added to the measured forward/backward peak.
+    pub nonresident_update_reserve: u64,
 }
 
 /// Run Mode-A startup training autotune (cache lookup + live revalidation, or Phase B floor
@@ -181,7 +205,7 @@ pub fn resolve_or_calibrate_train_plan(
     req: TrainAutotuneRequest<'_>,
     ntk_allowed: impl FnMut(usize) -> bool,
     analytical_need: impl FnMut(&LlamaModel, usize, usize, &[bool]) -> Result<(Need, u64)>,
-    phase_b_assess_level: impl FnMut(&LlamaModel, usize, &[bool]) -> Result<Level>,
+    phase_b_assessment: impl FnMut(&LlamaModel, usize, &[bool]) -> Result<(Level, u64)>,
     run_probe_step: impl FnMut(&mut LlamaModel, usize, usize, &ProbeBudget) -> std::result::Result<usize, TrialAbort>,
 ) -> Result<TrainAutotuneResult> {
     let fallback_cpu = facts.cpu;
@@ -200,7 +224,7 @@ pub fn resolve_or_calibrate_train_plan(
         ProbeLiveTelemetry::capture,
         ntk_allowed,
         analytical_need,
-        phase_b_assess_level,
+        phase_b_assessment,
         run_probe_step,
     )
 }
@@ -216,7 +240,7 @@ pub(crate) fn resolve_or_calibrate_train_plan_with_refresh(
     mut capture_step_snap: impl FnMut() -> ProbeLiveTelemetry,
     mut ntk_allowed: impl FnMut(usize) -> bool,
     mut analytical_need: impl FnMut(&LlamaModel, usize, usize, &[bool]) -> Result<(Need, u64)>,
-    mut phase_b_assess_level: impl FnMut(&LlamaModel, usize, &[bool]) -> Result<Level>,
+    mut phase_b_assessment: impl FnMut(&LlamaModel, usize, &[bool]) -> Result<(Level, u64)>,
     mut run_probe_step: impl FnMut(&mut LlamaModel, usize, usize, &ProbeBudget) -> std::result::Result<usize, TrialAbort>,
 ) -> Result<TrainAutotuneResult> {
     let t_total = Instant::now();
@@ -265,7 +289,12 @@ pub(crate) fn resolve_or_calibrate_train_plan_with_refresh(
                     &budget,
                     |count| model.deterministic_checkpoint_mask(count),
                     &mut ntk_allowed,
-                    |b, mask| phase_b_assess_level(model, b, mask),
+                    |b, mask| {
+                        let (level, transient) = phase_b_assessment(model, b, mask)?;
+                        let projected = (req.nonresident_update_reserve > 0)
+                            .then_some((transient, req.nonresident_update_reserve));
+                        Ok((level, projected))
+                    },
                 );
                 match reval {
                     Ok(()) => {
@@ -321,6 +350,7 @@ pub(crate) fn resolve_or_calibrate_train_plan_with_refresh(
         probe_width,
         &mut budget,
         req.explicit_mem_budget,
+        req.nonresident_update_reserve,
         &mut refresh_facts,
         |anchor_n| {
             let (_, _, need, transient) = anchor_plans
@@ -351,7 +381,8 @@ pub(crate) fn resolve_or_calibrate_train_plan_with_refresh(
         },
     )?;
 
-    let floor = PhaseBFloorModel::from_samples(anchor_samples, static_max);
+    let mut floor = PhaseBFloorModel::from_samples(anchor_samples, static_max);
+    floor.nonresident_update_reserve = req.nonresident_update_reserve;
     let (post_b_facts, _) = refresh_facts();
     let finalists = build_phase_c_finalists(
         num_layers,

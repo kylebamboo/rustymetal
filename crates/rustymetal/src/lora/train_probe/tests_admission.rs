@@ -185,6 +185,7 @@ fn phase_b_anchor_admission_and_phase_c_shrink() {
         profile_dir: Some(cache_dir.clone()),
         key_inputs_base: base_key_inputs(None, 64),
         opt_state_to_materialize: &[],
+        nonresident_update_reserve: 0,
     };
     let err = resolve_or_calibrate_train_plan_with_refresh(
         &mut m,
@@ -196,7 +197,7 @@ fn phase_b_anchor_admission_and_phase_c_shrink() {
             let transient = mib(100);
             Ok((Need { base_weight_bytes: mib(900), trainable_state_bytes: 0, activation_bytes: transient, pool_bytes: 0 }, transient))
         },
-        |_, _, _| Ok(Level::Pass),
+        |_, _, _| Ok((Level::Pass, 0)),
         |_, _, _, _| {
             step_calls.fetch_add(1, Ordering::Relaxed);
             Ok(64)
@@ -220,6 +221,7 @@ fn phase_b_anchor_admission_and_phase_c_shrink() {
         profile_dir: Some(cache_dir.clone()),
         key_inputs_base: base_key_inputs(None, 64),
         opt_state_to_materialize: &[],
+        nonresident_update_reserve: 0,
     };
     let err2 = resolve_or_calibrate_train_plan_with_refresh(
         &mut m,
@@ -232,7 +234,7 @@ fn phase_b_anchor_admission_and_phase_c_shrink() {
             let transient = if ck == 2 { mib(40) } else { mib(41) };
             Ok((Need { base_weight_bytes: mib(900), trainable_state_bytes: 0, activation_bytes: transient, pool_bytes: 0 }, transient))
         },
-        |_, _, _| Ok(Level::Pass),
+        |_, _, _| Ok((Level::Pass, 0)),
         |_, _, _, _| {
             step_calls2.fetch_add(1, Ordering::Relaxed);
             Ok(64)

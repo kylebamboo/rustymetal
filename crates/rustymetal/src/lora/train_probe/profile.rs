@@ -190,6 +190,8 @@ pub fn format_ignore_cache_warning(cmd: &str, path: &Path, reason: &str) -> Stri
 
 /// Revalidate a loaded cached profile against current model topology, key identity, batch bounds,
 /// Dynamic-NTK safety, live headroom (`<= 95%`), and fresh Phase B assessment (`!= Refuse`).
+/// For plans with unmeasured update costs, the current projection uses the larger of the measured
+/// delta and analytical transient plus the reserve, within the same 94% cap as fresh admission.
 #[allow(clippy::too_many_arguments)]
 pub fn revalidate_cached_profile(
     profile: &TrainProfileV1,
@@ -199,7 +201,7 @@ pub fn revalidate_cached_profile(
     budget: &ProbeBudget,
     expected_deterministic_mask: impl FnOnce(usize) -> Result<Vec<bool>>,
     ntk_allowed: impl FnOnce(usize) -> bool,
-    phase_b_level: impl FnOnce(usize, &[bool]) -> Result<Level>,
+    phase_b_level: impl FnOnce(usize, &[bool]) -> Result<(Level, Option<(u64, u64)>)>,
 ) -> std::result::Result<(), String> {
     if profile.profile_key != expected_key {
         return Err("profile key mismatch".into());
@@ -247,10 +249,18 @@ pub fn revalidate_cached_profile(
     if gt_frac(adjusted, budget.effective_budget_bytes, LIVE_STOP_CAP_NUM, PCT_DEN) {
         return Err("current static Metal + cached delta exceeds 95% of live budget".into());
     }
-    let level = phase_b_level(profile.batch, &profile.ckpt_mask)
+    let (level, projected) = phase_b_level(profile.batch, &profile.ckpt_mask)
         .map_err(|e| format!("phase B assessment error: {e}"))?;
     if level == Level::Refuse {
         return Err("Phase B assessment refused cached plan".into());
+    }
+    if let Some((transient, update_reserve)) = projected {
+        let peak = budget.m_static_live.max(budget.m_static_metal)
+            .saturating_add(delta.max(transient))
+            .saturating_add(update_reserve);
+        if !budget.projection_admissible(peak) {
+            return Err("current static + cached or analytical transient + update reserve exceeds 94% of live budget".into());
+        }
     }
     Ok(())
 }

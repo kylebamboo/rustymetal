@@ -77,7 +77,7 @@ pub(super) fn load_optimizer_state(
         return Err(Error::Format(format!("{OPTIMIZER_STATE_FILE}: header start mismatch")));
     }
 
-    // Exact file length check: data_start + 2 * sum_k(numel(param_k) * 4).
+    // Exact file length: one F32 buffer per factor for Riemannion, two for AdamW.
     let mut expected_data_bytes = 0usize;
     for (k, shape) in param_shapes.iter().enumerate() {
         let elems = shape
@@ -100,7 +100,7 @@ pub(super) fn load_optimizer_state(
         )));
     }
 
-    // Strict __metadata__ verification: exact 5 keys, no extras.
+    // AdamW has five metadata keys. Riemannion also requires optimizer_kind.
     const META_KEYS: &[&str] = &["format", "version", "checkpoint_id", "completed_steps", "param_count"];
     let mut meta_map: HashMap<&str, &str> = HashMap::with_capacity(metadata.len());
     for (k, v) in &metadata {

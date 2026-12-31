@@ -1,6 +1,10 @@
-use super::train_p2_4a_ema::{build_tiny_ckpt, write_tiny_hf_header_model};
+use super::train_p2_4a_ema::{
+    build_tiny_ckpt, build_tiny_optimizer_ckpt, write_tiny_hf_header_model,
+};
 use crate::{MISSING, TmpPath, run_code};
-use rustymetal::lora::{CONFIG_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
+use rustymetal::lora::{
+    CONFIG_FILE, EmaConfig, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE,
+};
 use rustymetal::{Array, Device};
 use std::{fs, path::Path};
 
@@ -10,6 +14,7 @@ fn refuses(cmd: &str, prefix: &str, model: &str, out: &str, args: &[&str], suffi
     let (code, stdout, stderr) = run_code(&all);
     assert_eq!(code, Some(2), "{all:?}: {stdout}\n{stderr}");
     assert_eq!(stderr, format!("{prefix}: {suffix}\n"), "{all:?}");
+    assert!(!Path::new(out).exists(), "{all:?}");
 }
 
 fn config(dir: &Path, extra: &str) {
@@ -22,9 +27,11 @@ fn config(dir: &Path, extra: &str) {
     .unwrap();
 }
 
-fn factors(dir: &Path, prefix: &str) {
-    let a = Array::from_slice(&[1.0], &[1, 1], Device::Cpu).unwrap();
-    let b = Array::from_slice(&[1.0], &[1, 1], Device::Cpu).unwrap();
+fn factors(dir: &Path, prefix: &str, width: usize) {
+    let mut data = vec![0.0; width];
+    data[0] = 1.0;
+    let a = Array::from_slice(&data, &[1, width], Device::Cpu).unwrap();
+    let b = Array::from_slice(&data, &[width, 1], Device::Cpu).unwrap();
     rustymetal::safetensors::save(
         dir.join(WEIGHTS_FILE),
         &[
@@ -63,8 +70,10 @@ pub(super) fn run_contract() {
     for (cmd, prefix) in [
         ("lora-train", "lora-train"),
         ("lora_train", "lora-train"),
+        ("lora", "lora-train"),
         ("dpo-train", "dpo-train"),
         ("dpo_train", "dpo-train"),
+        ("dpo", "dpo-train"),
     ] {
         refuses(
             cmd,
@@ -130,7 +139,7 @@ pub(super) fn run_contract() {
             ),
         ] {
             config(&init, extra);
-            factors(&init, name);
+            factors(&init, name, 32);
             refuses(cmd, prefix, MISSING, out, &init_arg, &suffix(reason));
         }
         config(&init, r#","use_dora":true,"modules_to_save":["lm_head"]"#);
@@ -172,10 +181,42 @@ pub(super) fn run_contract() {
             &init_arg,
             &suffix("non-resident or looped base layers"),
         );
+        for (name, width) in [
+            ("model.layers.0.self_attn.q_proj", 32),
+            ("base_model.model.model.layers.0.self_attn.unknown_proj", 32),
+            ("base_model.model.model.layers.2.self_attn.q_proj", 32),
+            ("base_model.model.model.layers.0.self_attn.q_proj", 31),
+        ] {
+            factors(&init, name, width);
+            refuses(
+                cmd,
+                prefix,
+                model.to_str().unwrap(),
+                out,
+                &init_arg,
+                "riemannion requires full-rank LoRA factors",
+            );
+        }
+        config(
+            &init,
+            r#","rank_pattern":{"^model.layers.0.self_attn.q_proj":1},"alpha_pattern":{"^model.layers.0.self_attn.q_proj":2}"#,
+        );
+        let config_file = init.join(CONFIG_FILE);
+        let contents = fs::read_to_string(&config_file)
+            .unwrap()
+            .replace("\"r\":1", "\"r\":2");
+        fs::write(&config_file, contents).unwrap();
+        factors(
+            &init,
+            "base_model.model.model.layers.0.self_attn.q_proj",
+            32,
+        );
         let mut args = vec![
             cmd,
             model.to_str().unwrap(),
             "--cpu",
+            "--out",
+            out,
             "--preflight-only",
             "--skip-preflight",
             "--raw",
@@ -186,28 +227,193 @@ pub(super) fn run_contract() {
         args.extend(init_arg);
         let (code, stdout, stderr) = run_code(&args);
         assert_eq!(code, Some(0), "{args:?}: {stdout}\n{stderr}");
+        assert!(!Path::new(out).exists());
     }
-    let manifest = resume.join(TRAINER_STATE_FILE);
-    let flipped = fs::read_to_string(&manifest).unwrap().replace(
-        "\"optimizer_kind\": \"adamw\"",
-        "\"optimizer_kind\": \"riemannion\"",
-    );
-    fs::write(&manifest, flipped).unwrap();
-    for cmd in ["lora-train", "dpo-train"] {
-        let (code, _, stderr) = run_code(&[
-            cmd,
-            MISSING,
-            "--out",
-            out,
-            "--cpu",
-            "--optimizer=adamw",
-            "--resume",
-            resume.to_str().unwrap(),
-        ]);
-        assert_eq!(code, Some(2), "{stderr}");
-        assert!(stderr.starts_with(&format!(
-            "{cmd}: trainer_state.json: checkpoint_id mismatch"
-        )));
-        assert!(!stderr.contains("does not match checkpoint optimizer_kind"));
+    for (cmd, tail, message) in [
+        (
+            "lora-train",
+            vec!["--init-adapter", MISSING],
+            "--resume and --init-adapter are mutually exclusive",
+        ),
+        (
+            "dpo-train",
+            vec!["--init-adapter", MISSING],
+            "--resume and --init-adapter are mutually exclusive",
+        ),
+        (
+            "lora-train",
+            vec!["--rank", "2"],
+            "--resume loads an existing adapter and trainer state and cannot be combined with adapter-creation flags",
+        ),
+        (
+            "dpo-train",
+            vec!["--rank", "2"],
+            "--resume loads an existing adapter and trainer state and cannot be combined with adapter-creation flags",
+        ),
+    ] {
+        let mut args = vec![cmd, MISSING, "--out", out, "--cpu", "--resume", MISSING];
+        args.extend(tail);
+        let (_, _, stderr) = run_code(&args);
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+        assert!(!Path::new(out).exists());
+    }
+    binding_refusals(&tmp, out);
+    gguf_placements(&tmp, &init, out);
+}
+
+fn binding_refusals(tmp: &Path, out: &str) {
+    use rustymetal::json::{self, Json};
+    for ema in [None, Some(EmaConfig::new(0.5, 1).unwrap())] {
+        let load = |riemannion| {
+            let dir = tmp.join(format!("binding-{riemannion}-{}", ema.is_some()));
+            build_tiny_optimizer_ckpt(&dir, 6, ema, riemannion);
+            let path = dir.join(TRAINER_STATE_FILE);
+            let json = json::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+            fs::remove_file(dir.join(OPTIMIZER_STATE_FILE)).unwrap();
+            fs::create_dir(dir.join(OPTIMIZER_STATE_FILE)).unwrap();
+            (dir, path, json)
+        };
+        let adamw = load(false);
+        let riemannion = load(true);
+        for ((dir, path, original), (_, _, replacement)) in
+            [(&adamw, &riemannion), (&riemannion, &adamw)]
+        {
+            for swap_payload in [false, true] {
+                let mut fields = original.as_object().unwrap().to_vec();
+                let tag = replacement.get("optimizer_kind").unwrap();
+                fields.retain(|(key, _)| {
+                    key != "optimizer_kind"
+                        && (!swap_payload || !matches!(key.as_str(), "adamw" | "riemannion"))
+                });
+                fields.push(("optimizer_kind".into(), tag.clone()));
+                if swap_payload {
+                    fields.push(("adamw".into(), replacement.get("adamw").unwrap().clone()));
+                    if let Some(block) = replacement.get("riemannion") {
+                        fields.push(("riemannion".into(), block.clone()));
+                    }
+                }
+                fs::write(path, Json::Object(fields).to_json()).unwrap();
+                for cmd in ["lora-train", "dpo-train"] {
+                    let (code, _, stderr) = run_code(&[
+                        cmd,
+                        MISSING,
+                        "--out",
+                        out,
+                        "--cpu",
+                        "--resume",
+                        dir.to_str().unwrap(),
+                    ]);
+                    assert_eq!(code, Some(2), "{swap_payload} {cmd}: {stderr}");
+                    assert!(
+                        stderr.starts_with(&format!(
+                            "{cmd}: trainer_state.json: checkpoint_id mismatch ("
+                        )),
+                        "{stderr}"
+                    );
+                    assert_eq!(stderr.lines().count(), 1);
+                    assert!(!Path::new(out).exists());
+                }
+            }
+        }
+    }
+}
+
+fn gguf_placements(tmp: &Path, init: &Path, out: &str) {
+    use crate::gguf_writer::{Md, T, build_sparse, strs};
+    use rustymetal::gguf::GgmlType;
+    let tokens: Vec<_> = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?-:'ĊĠ"
+        .chars()
+        .map(|c| c.to_string())
+        .collect();
+    let labels: Vec<_> = tokens.iter().map(String::as_str).collect();
+    let vocab = tokens.len();
+    let metadata = [
+        ("general.architecture", Md::Str("qwen3".into())),
+        ("qwen3.block_count", Md::U32(2)),
+        ("qwen3.context_length", Md::U32(1024)),
+        ("qwen3.embedding_length", Md::U32(32)),
+        ("qwen3.feed_forward_length", Md::U32(64)),
+        ("qwen3.attention.head_count", Md::U32(2)),
+        ("qwen3.attention.head_count_kv", Md::U32(2)),
+        ("qwen3.attention.key_length", Md::U32(16)),
+        ("qwen3.attention.layer_norm_rms_epsilon", Md::F32(1e-6)),
+        ("qwen3.vocab_size", Md::U32(vocab as u32)),
+        ("tokenizer.ggml.model", Md::Str("gpt2".into())),
+        ("tokenizer.ggml.pre", Md::Str("qwen2".into())),
+        ("tokenizer.ggml.tokens", strs(&labels)),
+        ("tokenizer.ggml.merges", strs(&[])),
+    ];
+    let weights = |name: &str| T {
+        name: name.into(),
+        ty: GgmlType::F32,
+        dims: vec![32, vocab as u64],
+        data: vec![0; 32 * vocab * 4],
+    };
+    let write_model = |path: &Path, sparse_rows: u64| {
+        let mut ts = vec![weights("token_embd.weight"), weights("output.weight")];
+        if sparse_rows > 0 {
+            ts.push(T {
+                name: "blk.0.ffn_up.weight".into(),
+                ty: GgmlType::F32,
+                dims: vec![32, sparse_rows],
+                data: Vec::new(),
+            });
+        }
+        let (mut file, spans) = build_sparse(&metadata, &ts, 32, 0);
+        let start = file.len();
+        for (offset, data) in spans {
+            file.resize(start + offset, 0);
+            file.extend(data);
+        }
+        fs::write(path, &file).unwrap();
+        if sparse_rows > 0 {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(file.len() as u64 + sparse_rows * 32 * 4)
+                .unwrap();
+        }
+    };
+    let tiny = tmp.join("resident.gguf");
+    write_model(&tiny, 0);
+    let tail = [
+        "--out",
+        out,
+        "--preflight-only",
+        "--skip-preflight",
+        "--raw",
+        "--optimizer=riemannion",
+        "--init-adapter",
+        init.to_str().unwrap(),
+    ];
+    for (cmd, flags) in [
+        ("lora-train", &["--cpu", "--offload", "none"][..]),
+        ("dpo-train", &["--cpu", "--allow-base-ref"][..]),
+    ] {
+        let args = [&[cmd, tiny.to_str().unwrap()][..], flags, &tail].concat();
+        let (code, stdout, stderr) = run_code(&args);
+        assert_eq!(code, Some(0), "{args:?}: {stdout}\n{stderr}");
+        assert!(!Path::new(out).exists());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let cap = rustymetal::preflight::offload_memory(&rustymetal::preflight::probe())
+            .usable_budget_bytes
+            .unwrap();
+        let path = tmp.join("auto-host-embed.gguf");
+        write_model(&path, cap.div_ceil(128) + 1);
+        for cmd in ["lora-train", "dpo-train"] {
+            let args = [&[cmd, path.to_str().unwrap()][..], &tail].concat();
+            let (code, _, stderr) = run_code(&args);
+            assert_eq!(code, Some(2), "{args:?}: {stderr}");
+            assert_eq!(
+                stderr,
+                format!(
+                    "{cmd}: --optimizer riemannion supports dense 2D LoRA adapters only (refused: non-resident or looped base layers)\n"
+                )
+            );
+            assert!(!Path::new(out).exists());
+        }
     }
 }

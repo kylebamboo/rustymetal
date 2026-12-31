@@ -30,6 +30,7 @@ pub struct PhaseBFloorModel {
     pub gamma_heap: f64,
     pub anchors: Vec<PhaseBAnchorSample>,
     pub m_static_max: u64,
+    pub nonresident_update_reserve: u64,
 }
 
 impl PhaseBFloorModel {
@@ -63,6 +64,7 @@ impl PhaseBFloorModel {
             gamma_heap,
             anchors: samples,
             m_static_max,
+            nonresident_update_reserve: 0,
         }
     }
 
@@ -91,6 +93,7 @@ impl PhaseBFloorModel {
             }
         }
         self.m_static_max.saturating_add(transient_floor)
+            .saturating_add(self.nonresident_update_reserve)
     }
 }
 
@@ -230,6 +233,7 @@ pub fn run_phase_b_anchors(
     probe_width: usize,
     budget: &mut ProbeBudget,
     explicit_mem_budget: Option<u64>,
+    nonresident_update_reserve: u64,
     mut refresh_facts: impl FnMut() -> (Facts, ProbeLiveTelemetry),
     mut analytical_need: impl FnMut(usize) -> Result<(Need, u64)>,
     mut run_anchor_step: impl FnMut(usize, &ProbeBudget) -> std::result::Result<ProbeLiveTelemetry, TrialAbort>,
@@ -245,7 +249,8 @@ pub fn run_phase_b_anchors(
             return Err(live_limit_error(cmd, &reason));
         }
         let (need, analytical_transient) = analytical_need(anchor_n)?;
-        let projected = static_max.saturating_add(analytical_transient);
+        let projected = static_max.saturating_add(analytical_transient)
+            .saturating_add(nonresident_update_reserve);
         if assess(&need, &fresh_facts).level == Level::Refuse
             || !budget.projection_admissible(projected)
         {

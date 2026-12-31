@@ -42,7 +42,7 @@ The initial momentum is positive zero and there is no bias correction.
 Compress the momentum by taking QR of `[U, K_M]` and `[H_M^T, V]`.
 Let `C = R_F R_E^T` and `h = max(abs(DAZ(C)))`. If `h` vanishes, the
 direction is positive zero. Otherwise set `W = C / h` and
-`X = W / sqrt(tree_sum(W * W))`. Perform exactly five iterations of
+`X = W / sqrt(tree_sum(W * W))`. Perform exactly five iterations without epsilon or early stop using
 `X = (1.5 * X) - (0.5 * ((X X^T) X))`. Project the product
 `(Q_F X) Q_E^T` into the original tangent coordinates `(H_D, K_D)`.
 
@@ -62,7 +62,8 @@ committing factors, momentum, counters, and optional EMA. Failed steps
 preserve their previous bits.
 
 CPU and GPU projections, all five Newton–Schulz cores, updated factors
-and momentum, and uninterrupted and resumed states compare at 0 ULP.
+and momentum compare at 0 ULP. Forked and resumed states compare with
+the same learning-rate, accumulation, and dropout schedules at 0 ULP.
 The centered retraction slope fixture uses step size `2^-10` and
 absolute tolerance `2^-10 * max(1, abs(slope))`.
 
@@ -75,6 +76,7 @@ work is charged by the largest pair. The admission estimate also bills
 allocator page tails explicitly. This keeps the logical state size
 independent from Metal's minimum allocation size for individual factors,
 QR columns and rank cores. Auto-probe materializes the momentum before
-the static baseline and adds only the optimizer workspace and its page
-tails to the projected transient. EMA shadows have their own retention
-and serialization costs.
+the static baseline. The measured forward/backward calibration scales the
+activation and logit estimate. Fresh and cached admission add the gradient,
+accumulation, optimizer, and enabled EMA reserves and their allocation page
+tails separately.

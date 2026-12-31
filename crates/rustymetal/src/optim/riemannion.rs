@@ -23,15 +23,17 @@ pub struct RiemannionConfig {
 
 impl RiemannionConfig {
     pub(crate) fn validate(self, lr: f32) -> Result<()> {
-        finite(lr)?;
-        finite(self.weight_decay)?;
-        if let Some(c) = self.grad_clip {
-            finite(c)?;
-            if !c.is_normal() || c <= 0.0 {
-                return Err(Error::InvalidArgument(
-                    "riemannion gradient clip must be positive and normal".into(),
-                ));
-            }
+        if !lr.is_finite() || !self.weight_decay.is_finite() {
+            return Err(Error::InvalidArgument(
+                "riemannion learning rate and weight decay must be finite".into(),
+            ));
+        }
+        if let Some(c) = self.grad_clip
+            && (!c.is_normal() || c <= 0.0)
+        {
+            return Err(Error::InvalidArgument(
+                "riemannion gradient clip must be positive and normal".into(),
+            ));
         }
         if lr < 0.0 || self.weight_decay < 0.0 {
             return Err(Error::InvalidArgument(
@@ -177,20 +179,21 @@ impl Riemannion {
         geometry(params)?;
         check_like(params, grads)?;
         check_like(params, &self.m)?;
+        finite(self.lr)?;
         self.config.validate(self.lr)?;
         let next_step = self
             .steps
             .checked_add(1)
             .ok_or_else(|| Error::Unsupported("more than 2^32 optimizer steps".into()))?;
+        for x in params.iter().chain(grads).chain(&self.m) {
+            super::riemannion_ops::max_abs(x)?;
+        }
         let decay = finite(ops::sub(
             1.0,
             finite(ops::mul(self.lr, self.config.weight_decay))?,
         ))?;
         if decay <= 0.0 {
             return Err(Error::Internal(RIEMANNION_DECAY.into()));
-        }
-        for x in params.iter().chain(grads).chain(&self.m) {
-            super::riemannion_ops::max_abs(x)?;
         }
         let factors = params.as_chunks::<2>().0;
         let gradients = grads.as_chunks::<2>().0;
@@ -261,14 +264,14 @@ impl Riemannion {
                 t.clipped = Some(g);
                 t.momentum = Some(m.clone());
                 t.ns_cores.clear();
-                let d = direction(&u, &v, &m, RIEMANNION_NS_STEPS, |x| {
+                let d = direction(&u, &v, m, RIEMANNION_NS_STEPS, |x| {
                     t.ns_cores.push(x.clone())
                 })?;
                 t.direction = Some(d.clone());
                 d
             } else {
                 drop(g);
-                direction(&u, &v, &m, RIEMANNION_NS_STEPS, |_| {})?
+                direction(&u, &v, m, RIEMANNION_NS_STEPS, |_| {})?
             }
         };
         let ([a_next, b_next], [ma_next, mb_next]) =

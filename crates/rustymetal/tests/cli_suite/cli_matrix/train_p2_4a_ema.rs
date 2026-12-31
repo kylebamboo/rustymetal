@@ -70,6 +70,10 @@ fn assert_reaches_missing_model(args: &[&str], expected_cmd: &str) {
 }
 
 pub(super) fn build_tiny_ckpt(dir: &Path, total_steps: usize, ema: Option<EmaConfig>) {
+    build_tiny_optimizer_ckpt(dir, total_steps, ema, false);
+}
+
+pub(super) fn build_tiny_optimizer_ckpt(dir: &Path, total_steps: usize, ema: Option<EmaConfig>, riemannion: bool) {
     let dev = Device::Cpu;
     let (v, d, inter, layers) = (64usize, 32usize, 64usize, 2usize);
     let cfg_json = format!(
@@ -105,8 +109,24 @@ pub(super) fn build_tiny_ckpt(dir: &Path, total_steps: usize, ema: Option<EmaCon
     put("lm_head.weight".into(), &[v, d], 0.1);
     let mut m = LlamaModel::from_weights(cfg, &Weights::from_arrays(arrays), dev).unwrap();
     let lcfg = LoraConfig { r: 2, alpha: 4.0, ..LoraConfig::all_linear() };
-    LoraAdapter::new(&m, lcfg).unwrap().install_into(&mut m).unwrap();
-    let mut tr = LoraTrainer::new(&m, 1e-3, 0.0).unwrap();
+    let mut ad = LoraAdapter::new(&m, lcfg).unwrap();
+    if riemannion {
+        let params = ad.params().iter().map(|p| {
+            let cols = p.shape()[1];
+            let mut vals = vec![0.0; p.size()];
+            for i in 0..p.shape()[0].min(cols) {
+                vals[i * (cols + 1)] = 1.0;
+            }
+            Array::from_slice(&vals, p.shape(), dev).unwrap()
+        }).collect();
+        ad.set_params(params).unwrap();
+    }
+    ad.install_into(&mut m).unwrap();
+    let mut tr = if riemannion {
+        LoraTrainer::new_riemannion(&m, 1e-3, Default::default()).unwrap()
+    } else {
+        LoraTrainer::new(&m, 1e-3, 0.0).unwrap()
+    };
     if let Some(ec) = ema {
         tr.enable_ema(&m, ec).unwrap();
     }

@@ -1,30 +1,20 @@
 //! Post-load Mode-A autotune runner and detached width helper for `lora-train`.
 
+use rustymetal::Result;
 use rustymetal::lora::checkpoint::model_arch_fingerprint;
 use rustymetal::lora::telemetry::AutoProbeEvent;
-use rustymetal::lora::{
-    DpoMemoryMode, EmaMemoryFootprint, LoraConfig, LoraMemoryEstimate, LoraTrainer,
-    ScheduleTrainShape, estimate_memory_for_schedule_with_optimizer,
-};
-use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
 use rustymetal::lora::train_probe::headers::hash_model_header_and_samples_sha256;
 use rustymetal::lora::train_probe::{
     TrainAutotuneRequest, TrainPlanCliConfig, TrainProfileKeyInputs, TrialAbort,
     default_train_profile_dir, format_adapter_kernel_flags, resolve_or_calibrate_train_plan,
+    training_probe_need,
 };
+use rustymetal::lora::{DpoMemoryMode, EmaMemoryFootprint, LoraConfig, LoraTrainer};
+use rustymetal::nn::LlamaModel;
 use rustymetal::preflight::autotune::CheckpointProfileIdentity;
-use rustymetal::preflight::{Facts, Need, assess};
+use rustymetal::preflight::{Facts, assess};
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::Result;
 use std::path::Path;
-
-fn need_from_est(est: &LoraMemoryEstimate, riemannion: Option<rustymetal::lora::RiemannionMemory>) -> (Need, u64) {
-    let need = est.to_preflight_need();
-    let transient = need.activation_bytes
-        .saturating_add(est.optim_staging_and_workspace_bytes)
-        .saturating_add(riemannion.map_or(0, rustymetal::lora::RiemannionMemory::workspace_padding_bytes));
-    (need, transient)
-}
 
 pub(super) fn estimate_detached_width_lora(
     model_path: &Path,
@@ -32,7 +22,10 @@ pub(super) fn estimate_detached_width_lora(
     raw_mode: bool,
     no_append_eos: bool,
 ) -> Result<usize> {
-    let tok = if model_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+    let tok = if model_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
         let header = rustymetal::gguf::parse_header_from_file(model_path)?;
         Tokenizer::from_gguf_header(&header)?
     } else {
@@ -116,6 +109,8 @@ pub(super) fn run_lora_autotune(
         profile_dir: default_train_profile_dir(),
         key_inputs_base,
         opt_state_to_materialize: &opt_state,
+        nonresident_update_reserve: riemannion
+            .map_or(0, |r| r.nonresident_update_reserve(ema_footprint)),
     };
     let use_accum_nll_sum = accum > 1;
     let res = resolve_or_calibrate_train_plan(
@@ -124,37 +119,29 @@ pub(super) fn run_lora_autotune(
         req,
         |_b| true,
         |m, b, width, mask| {
-            let sched = TrainingCheckpointSchedule::Mask(mask.to_vec());
-            let est = estimate_memory_for_schedule_with_optimizer(
+            training_probe_need(
                 m,
                 active_cfg,
-                &sched,
-                ScheduleTrainShape {
-                    seq_len: width,
-                    batch: b,
-                    dpo: DpoMemoryMode::None,
-                },
+                b,
+                width,
+                mask,
+                DpoMemoryMode::None,
                 ema_footprint,
                 riemannion,
-            )?;
-            Ok(need_from_est(&est, riemannion))
+            )
         },
         |m, b, mask| {
-            let sched = TrainingCheckpointSchedule::Mask(mask.to_vec());
-            let est = estimate_memory_for_schedule_with_optimizer(
+            let (need, transient) = training_probe_need(
                 m,
                 active_cfg,
-                &sched,
-                ScheduleTrainShape {
-                    seq_len: max_width,
-                    batch: b,
-                    dpo: DpoMemoryMode::None,
-                },
+                b,
+                max_width,
+                mask,
+                DpoMemoryMode::None,
                 ema_footprint,
                 riemannion,
             )?;
-            let (need, _) = need_from_est(&est, riemannion);
-            Ok(assess(&need, facts).level)
+            Ok((assess(&need, facts).level, transient))
         },
         |m, b, width, _budget| {
             let metrics = trainer

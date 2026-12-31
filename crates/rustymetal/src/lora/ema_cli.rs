@@ -553,7 +553,7 @@ fn load_header_model_config(
     }
     let raw = read_bounded_input_file(&model_path.join("config.json"), MAX_JSON_BYTES)?;
     let j = json::parse_bytes(&raw)?;
-    let mut c = Config::from_json(&j)?;
+    let c = hf_training_config(&j)?;
     let text = j
         .get("text_config")
         .filter(|v| v.as_object().is_some())
@@ -566,9 +566,6 @@ fn load_header_model_config(
         .to_ascii_lowercase();
     let is_gemma4 = matches!(mt.as_str(), "gemma4" | "gemma4_text");
     let is_muse = matches!(mt.as_str(), "muse_glimmer" | "muse-glimmer");
-    if is_gemma4 {
-        populate_hf_gemma4_layouts(&j, text, &mut c)?;
-    }
     let llama4_qk_norm = if mt == "llama4" {
         let use_qk = text
             .get("use_qk_norm")
@@ -610,6 +607,15 @@ fn load_header_model_config(
         has_untied_lm_head: !c.tie_word_embeddings.unwrap_or(false),
     };
     Ok((c, hints))
+}
+
+pub(super) fn hf_training_config(root: &Json) -> Result<Config> {
+    let mut config = Config::from_json(root)?;
+    if crate::nn::is_gemma4_hf_config(root) {
+        let text = crate::rope::text_config(root)?;
+        populate_hf_gemma4_layouts(root, &text, &mut config)?;
+    }
+    Ok(config)
 }
 
 /// Bounded zero-mmap header-only EMA footprint estimation for fresh or `--init-adapter`

@@ -1,19 +1,27 @@
 //! Shared optimizer parsing and pre-mapping admission for the two adapter training commands.
 
 use crate::lora::checkpoint::peek_trainer_state_for_cli;
-use crate::lora::riemannion_elig::inspect_riemannion_init;
+use crate::lora::riemannion_elig::{PlannedGguf, inspect_riemannion_init};
 use crate::lora::{EmaMemoryFootprint, RiemannionMemory};
 use crate::optim::{
     OptimizerKind, RIEMANNION_DECAY, RIEMANNION_FULL_RANK, RIEMANNION_NONFINITE,
     RIEMANNION_RETRACTION,
 };
-use crate::{Error, Result};
+use crate::{Device, Error, Result};
 use std::path::Path;
 
-#[derive(Clone, Copy)]
 pub struct Selection {
     pub kind: OptimizerKind,
     pub memory: Option<(RiemannionMemory, EmaMemoryFootprint)>,
+    pub gguf: Option<PlannedGguf>,
+}
+
+impl Selection {
+    pub fn planned_base_weight_bytes(&self) -> Option<u64> {
+        self.gguf.as_ref().map(|(plan, placement)| {
+            crate::preflight::planned_gguf_training_weight_bytes(plan, placement)
+        })
+    }
 }
 
 pub fn parse(value: Option<String>) -> Result<OptimizerKind> {
@@ -29,7 +37,8 @@ pub fn select(
     init: Option<&str>,
     ratio: Option<f32>,
     clamp: bool,
-    offload: bool,
+    device: Device,
+    gguf_plan: impl FnOnce(&Path, Device) -> Result<Option<PlannedGguf>>,
     ia3: bool,
     dora: bool,
     saved: bool,
@@ -51,27 +60,29 @@ pub fn select(
         )));
     }
     let kind = explicit.or(saved_kind).unwrap_or_default();
-    let memory = if kind == OptimizerKind::Riemannion {
+    let (memory, gguf) = if kind == OptimizerKind::Riemannion {
         let dir = resume.or(init).ok_or_else(|| {
             Error::InvalidArgument(
                 "--optimizer riemannion requires --init-adapter or --resume".into(),
             )
         })?;
-        let (footprint, ema) = inspect_riemannion_init(
+        let (footprint, ema, gguf) = inspect_riemannion_init(
             model,
             Path::new(dir),
+            resume.is_some(),
+            device,
+            gguf_plan,
             ratio.unwrap_or(1.0),
             clamp,
-            offload,
             ia3,
             dora,
             saved,
         )?;
-        Some((footprint, ema))
+        (Some((footprint, ema)), gguf)
     } else {
-        None
+        (None, None)
     };
-    Ok(Selection { kind, memory })
+    Ok(Selection { kind, memory, gguf })
 }
 
 pub fn exit_message(error: &Error) -> Option<&str> {
@@ -84,14 +95,6 @@ pub fn exit_message(error: &Error) -> Option<&str> {
                 s.as_str(),
                 RIEMANNION_NONFINITE | RIEMANNION_DECAY | RIEMANNION_RETRACTION
             ) =>
-        {
-            Some(s)
-        }
-        // A known tag flip is an optimizer refusal; other corrupt manifests retain the
-        // checkpoint reader's format error boundary.
-        Error::Format(s)
-            if s.starts_with("trainer_state.json: checkpoint_id mismatch")
-                && s.contains("<declared optimizer_kind ") =>
         {
             Some(s)
         }

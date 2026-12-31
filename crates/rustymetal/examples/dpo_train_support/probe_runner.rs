@@ -1,34 +1,23 @@
 //! Post-load Mode-A autotune runner and detached width helper for `dpo-train`.
 
 use rustymetal::dpo::{
-    DpoConfig, DpoTrainer, PreferencePair, check_cached_dynamic_ntk_schedule,
-    requires_sequential_backward_for_active,
+    DpoConfig, DpoProbeShape, DpoTrainer, PreferencePair,
+    check_cached_dynamic_ntk_schedule,
 };
 use rustymetal::lora::checkpoint::{PreferenceReferenceKind, model_arch_fingerprint};
 use rustymetal::lora::telemetry::AutoProbeEvent;
-use rustymetal::lora::{
-    DpoMemoryMode, EmaMemoryFootprint, LoraConfig, LoraMemoryEstimate, ScheduleTrainShape,
-    estimate_memory_for_schedule_with_optimizer,
-};
-use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
 use rustymetal::lora::train_probe::headers::hash_model_header_and_samples_sha256;
 use rustymetal::lora::train_probe::{
     TrainAutotuneRequest, TrainPlanCliConfig, TrainProfileKeyInputs, TrialAbort,
     check_probe_live_boundary, default_train_profile_dir, format_adapter_kernel_flags,
-    resolve_or_calibrate_train_plan,
+    resolve_or_calibrate_train_plan, training_probe_need,
 };
+use rustymetal::lora::{EmaMemoryFootprint, LoraConfig};
+use rustymetal::nn::LlamaModel;
 use rustymetal::preflight::autotune::CheckpointProfileIdentity;
-use rustymetal::preflight::{Facts, Need, assess};
+use rustymetal::preflight::{Facts, assess};
 use rustymetal::{Error, Result};
 use std::path::Path;
-
-fn need_from_est(est: &LoraMemoryEstimate, riemannion: Option<rustymetal::lora::RiemannionMemory>) -> (Need, u64) {
-    let need = est.to_preflight_need();
-    let transient = need.activation_bytes
-        .saturating_add(est.optim_staging_and_workspace_bytes)
-        .saturating_add(riemannion.map_or(0, rustymetal::lora::RiemannionMemory::workspace_padding_bytes));
-    (need, transient)
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_dpo_autotune(
@@ -98,6 +87,11 @@ pub(super) fn run_dpo_autotune(
     }
 
     let needs_online_ref = dpo_cfg.kind.uses_reference_nlls() && !use_ref_cache;
+    let dpo_shape = DpoProbeShape {
+        chosen_width,
+        rejected_width,
+        needs_online_ref,
+    };
     let opt_state = trainer.optimizer().state();
     let req = TrainAutotuneRequest {
         cmd: "dpo-train",
@@ -108,6 +102,8 @@ pub(super) fn run_dpo_autotune(
         profile_dir: default_train_profile_dir(),
         key_inputs_base,
         opt_state_to_materialize: &opt_state,
+        nonresident_update_reserve: riemannion
+            .map_or(0, |r| r.nonresident_update_reserve(ema_footprint)),
     };
     let res = resolve_or_calibrate_train_plan(
         model,
@@ -115,86 +111,44 @@ pub(super) fn run_dpo_autotune(
         req,
         |b| allowed_batches.get(b).copied().unwrap_or(false),
         |m, b, width, mask| {
-            let sched = TrainingCheckpointSchedule::Mask(mask.to_vec());
-            let cw = chosen_width.min(width).max(1);
-            let rw = rejected_width.min(width).max(1);
-            let seq_bwd = requires_sequential_backward_for_active(m, sched.is_active());
-            let dpo_mode = if seq_bwd {
-                DpoMemoryMode::Sequential {
-                    chosen_seq_len: cw,
-                    rejected_seq_len: rw,
-                    retained_grad_bytes: 0,
-                    needs_online_ref,
-                }
-            } else {
-                DpoMemoryMode::Joint {
-                    chosen_seq_len: cw,
-                    rejected_seq_len: rw,
-                }
-            };
-            let est = estimate_memory_for_schedule_with_optimizer(
+            training_probe_need(
                 m,
                 active_cfg,
-                &sched,
-                ScheduleTrainShape {
-                    seq_len: width,
-                    batch: b,
-                    dpo: dpo_mode,
-                },
+                b,
+                width,
+                mask,
+                dpo_shape.memory_mode(m, width, mask),
                 ema_footprint,
                 riemannion,
-            )?;
-            Ok(need_from_est(&est, riemannion))
+            )
         },
         |m, b, mask| {
-            let sched = TrainingCheckpointSchedule::Mask(mask.to_vec());
-            let seq_bwd = requires_sequential_backward_for_active(m, sched.is_active());
-            let dpo_mode = if seq_bwd {
-                DpoMemoryMode::Sequential {
-                    chosen_seq_len: chosen_width,
-                    rejected_seq_len: rejected_width,
-                    retained_grad_bytes: 0,
-                    needs_online_ref,
-                }
-            } else {
-                DpoMemoryMode::Joint {
-                    chosen_seq_len: chosen_width,
-                    rejected_seq_len: rejected_width,
-                }
-            };
-            let est = estimate_memory_for_schedule_with_optimizer(
+            let (need, transient) = training_probe_need(
                 m,
                 active_cfg,
-                &sched,
-                ScheduleTrainShape {
-                    seq_len: max_width,
-                    batch: b,
-                    dpo: dpo_mode,
-                },
+                b,
+                max_width,
+                mask,
+                dpo_shape.memory_mode(m, max_width, mask),
                 ema_footprint,
                 riemannion,
             )?;
-            let (need, _) = need_from_est(&est, riemannion);
-            Ok(assess(&need, facts).level)
+            Ok((assess(&need, facts).level, transient))
         },
         |m, b, width, cur_budget| {
             let cw = chosen_width.min(width).max(1);
             let rw = rejected_width.min(width).max(1);
             let mut live_abort: Option<String> = None;
-            let step_res = trainer.probe_fwd_bwd_step_with_check(
-                m,
-                b,
-                cw,
-                rw,
-                use_ref_cache,
-                &mut || {
-                    if let Err(TrialAbort::LiveLimit(reason)) = check_probe_live_boundary(cur_budget) {
+            let step_res =
+                trainer.probe_fwd_bwd_step_with_check(m, b, cw, rw, use_ref_cache, &mut || {
+                    if let Err(TrialAbort::LiveLimit(reason)) =
+                        check_probe_live_boundary(cur_budget)
+                    {
                         live_abort = Some(reason.clone());
                         return Err(Error::InvalidArgument(reason));
                     }
                     Ok(())
-                },
-            );
+                });
             if let Some(reason) = live_abort {
                 return Err(TrialAbort::LiveLimit(reason));
             }

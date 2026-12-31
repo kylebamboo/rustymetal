@@ -505,12 +505,12 @@ pub fn detached_null_basis_need(
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub fn run_detached_riemannion_preflight(
-    model_path: &Path, device: Device, riemannion: RiemannionMemory, ema_fp: Option<EmaMemoryFootprint>,
+    model_path: &Path, device: Device, base_weight_override: Option<u64>, riemannion: RiemannionMemory, ema_fp: Option<EmaMemoryFootprint>,
     schedule: &TrainingCheckpointSchedule, batch: usize, is_dpo: bool, needs_online_ref: bool,
     widths: (usize, usize), facts: &Facts, skip_preflight: bool,
 ) -> Result<()> {
     let need = detached_phase_b_need(
-        model_path, device, None, false, riemannion.elements, 0, 0, Some(riemannion), ema_fp,
+        model_path, device, base_weight_override, false, riemannion.elements, 0, 0, Some(riemannion), ema_fp,
         schedule, batch, is_dpo, needs_online_ref, widths, Some(facts),
     )?;
     run_with_facts(&need, facts, skip_preflight, true)

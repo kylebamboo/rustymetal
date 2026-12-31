@@ -25,11 +25,14 @@ const CREATION_FLAGS: [&str; 20] = [
 
 const CREATION_FLAGS_LIST: &str = "(--rank, --alpha, --dora, --dora-skip-normed, --ia3, --feedforward-modules, --rslora, --dropout, --seed, --targets, --experts, --expert-mask, --mlp, --linear-attn, --layers, --train-norms, --train-lm-head, --modules-to-save, --rank-pattern, --alpha-pattern)";
 
-pub(crate) fn check_creation_flags(
+pub(crate) fn check_adapter_source_flags(
     resume: bool,
     init_adapter: bool,
     seen_flags: &[String],
 ) -> Result<()> {
+    if resume && init_adapter {
+        return Err(Error::InvalidArgument("--resume and --init-adapter are mutually exclusive".into()));
+    }
     let has = seen_flags.iter().any(|f| CREATION_FLAGS.contains(&f.as_str()));
     if init_adapter && has {
         return Err(Error::InvalidArgument(format!(
@@ -106,6 +109,26 @@ pub(super) fn check_loaded_sac_topology(
         return Err(Error::Unsupported(format!("{cmd}: {ERR_SAC_UNSUPPORTED_MODEL}")));
     }
     Ok(())
+}
+
+pub(super) fn load_training_model(
+    path: &Path,
+    device: Device,
+    optimizer: &rustymetal::lora::train_probe::optimizer_cli::Selection,
+    offload: &OffloadOptions,
+) -> Result<(Tokenizer, LlamaModel)> {
+    use rustymetal::gguf::Gguf;
+    if let Some((plan, placement)) = &optimizer.gguf {
+        let g = Gguf::open_planned(plan, device, placement)?;
+        g.check_arch()?;
+        return Ok((Tokenizer::from_gguf(&g)?, g.load_planned_model(placement, offload)?));
+    }
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) {
+        let g = Gguf::open_with_offload(path, device, offload)?;
+        g.check_arch()?;
+        return Ok((Tokenizer::from_gguf(&g)?, g.load_model_with_offload(Default::default(), offload)?));
+    }
+    Ok((Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?))
 }
 
 #[allow(clippy::too_many_arguments)]

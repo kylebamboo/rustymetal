@@ -282,6 +282,12 @@ pub(super) fn check_trainer_state_not_completed(
 }
 
 fn read_trainer_state(dir: &Path, allow_completed: bool) -> Result<(TrainerState, bool)> {
+    let result = read_trainer_state_unbound(dir, allow_completed)?;
+    result.0.verify_optimizer_tag(true)?;
+    Ok(result)
+}
+
+fn read_trainer_state_unbound(dir: &Path, allow_completed: bool) -> Result<(TrainerState, bool)> {
     check_required_file(dir, TRAINER_STATE_FILE)?;
     let state_path = dir.join(TRAINER_STATE_FILE);
     let bytes = read_capped_regular_file(&state_path, MAX_JSON_BYTES)?;
@@ -296,7 +302,6 @@ fn read_trainer_state(dir: &Path, allow_completed: bool) -> Result<(TrainerState
         )));
     }
     check_trainer_state_not_completed(dir, &state, allow_completed)?;
-    state.verify_optimizer_tag(true)?;
     Ok((state, wsp_patch_digest_present))
 }
 

@@ -6,6 +6,14 @@ use crate::optim::{
 use crate::sha256::Sha256;
 use crate::{Error, Result};
 
+const BETA_BITS: &str = "beta_bits";
+const GRAD_CLIP_BITS: &str = "grad_clip_bits";
+const LR_MULTS_BITS: &str = "lr_mults_bits";
+const MATH_VERSION: &str = "math_version";
+const NS_STEPS: &str = "ns_steps";
+const WD_MULTS_BITS: &str = "wd_mults_bits";
+const WEIGHT_DECAY_BITS: &str = "weight_decay_bits";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RiemannionState {
     pub math_version: usize,
@@ -50,40 +58,37 @@ impl RiemannionState {
 
     pub(super) fn to_json(&self) -> Json {
         Json::Object(vec![
-            ("beta_bits".into(), bits_json(self.beta_bits)),
+            (BETA_BITS.into(), bits_json(self.beta_bits)),
             (
-                "grad_clip_bits".into(),
+                GRAD_CLIP_BITS.into(),
                 self.grad_clip_bits.map_or(Json::Null, bits_json),
             ),
             (
-                "lr_mults_bits".into(),
+                LR_MULTS_BITS.into(),
                 Json::Array(self.lr_mults_bits.iter().copied().map(bits_json).collect()),
             ),
             (
-                "math_version".into(),
+                MATH_VERSION.into(),
                 Json::from_u64(self.math_version as u64),
             ),
-            ("ns_steps".into(), Json::from_u64(self.ns_steps as u64)),
+            (NS_STEPS.into(), Json::from_u64(self.ns_steps as u64)),
             (
-                "wd_mults_bits".into(),
+                WD_MULTS_BITS.into(),
                 Json::Array(self.wd_mults_bits.iter().copied().map(bits_json).collect()),
             ),
-            (
-                "weight_decay_bits".into(),
-                bits_json(self.weight_decay_bits),
-            ),
+            (WEIGHT_DECAY_BITS.into(), bits_json(self.weight_decay_bits)),
         ])
     }
 
     pub(super) fn from_json(j: &Json) -> Result<Self> {
         const KEYS: &[&str] = &[
-            "beta_bits",
-            "grad_clip_bits",
-            "lr_mults_bits",
-            "math_version",
-            "ns_steps",
-            "wd_mults_bits",
-            "weight_decay_bits",
+            BETA_BITS,
+            GRAD_CLIP_BITS,
+            LR_MULTS_BITS,
+            MATH_VERSION,
+            NS_STEPS,
+            WD_MULTS_BITS,
+            WEIGHT_DECAY_BITS,
         ];
         let object = j.as_object().ok_or_else(|| {
             Error::Format("trainer_state.json: riemannion must be an object".into())
@@ -112,10 +117,10 @@ impl RiemannionState {
                     ))
                 })
         };
-        let beta_bits = bits("beta_bits")?;
+        let beta_bits = bits(BETA_BITS)?;
         if beta_bits != RIEMANNION_BETA.to_bits()
-            || req("math_version")?.as_u64() != Some(RIEMANNION_MATH_VERSION as u64)
-            || req("ns_steps")?.as_u64() != Some(RIEMANNION_NS_STEPS as u64)
+            || req(MATH_VERSION)?.as_u64() != Some(RIEMANNION_MATH_VERSION as u64)
+            || req(NS_STEPS)?.as_u64() != Some(RIEMANNION_NS_STEPS as u64)
         {
             return Err(Error::Format(
                 "trainer_state.json: unsupported riemannion math_version, beta_bits, or ns_steps"
@@ -126,14 +131,14 @@ impl RiemannionState {
             beta_bits,
             math_version: RIEMANNION_MATH_VERSION,
             ns_steps: RIEMANNION_NS_STEPS,
-            weight_decay_bits: bits("weight_decay_bits")?,
-            grad_clip_bits: if req("grad_clip_bits")?.is_null() {
+            weight_decay_bits: bits(WEIGHT_DECAY_BITS)?,
+            grad_clip_bits: if req(GRAD_CLIP_BITS)?.is_null() {
                 None
             } else {
-                Some(bits("grad_clip_bits")?)
+                Some(bits(GRAD_CLIP_BITS)?)
             },
-            lr_mults_bits: parse_bits_vec(j, "lr_mults_bits", "riemannion")?,
-            wd_mults_bits: parse_bits_vec(j, "wd_mults_bits", "riemannion")?,
+            lr_mults_bits: parse_bits_vec(j, LR_MULTS_BITS, "riemannion")?,
+            wd_mults_bits: parse_bits_vec(j, WD_MULTS_BITS, "riemannion")?,
         };
         s.config().validate(0.0).map_err(|e| {
             Error::Format(format!(
@@ -186,12 +191,8 @@ impl TrainerState {
         if self.optimizer_kind == payload_kind {
             return Ok(());
         }
-        if check_binding && self.checkpoint_id == compute_checkpoint_id(self) {
-            return Err(Error::Format(format!(
-                "trainer_state.json: checkpoint_id mismatch ({} != <declared optimizer_kind {}>)",
-                short16(&self.checkpoint_id),
-                self.optimizer_kind
-            )));
+        if check_binding && let Some(message) = self.optimizer_tag_binding_error() {
+            return Err(Error::Format(message));
         }
         Err(Error::Format(format!(
             "trainer_state.json: optimizer_kind {} does not match present optimizer block {payload_kind}",
@@ -199,16 +200,32 @@ impl TrainerState {
         )))
     }
 
-    pub(super) fn validate_id(&self) -> Result<()> {
+    fn optimizer_tag_binding_error(&self) -> Option<String> {
+        (self.optimizer_kind != self.payload_kind().as_str()
+            && self.checkpoint_id == compute_checkpoint_id(self))
+        .then(|| {
+            format!(
+                "trainer_state.json: checkpoint_id mismatch ({} != <declared optimizer_kind {}>)",
+                short16(&self.checkpoint_id),
+                self.optimizer_kind,
+            )
+        })
+    }
+
+    fn id_binding_error(&self) -> Option<String> {
         let expected = compute_checkpoint_id(self);
-        if expected != self.checkpoint_id {
-            return Err(Error::Format(format!(
+        (expected != self.checkpoint_id).then(|| {
+            format!(
                 "trainer_state.json: checkpoint_id mismatch ({} != {})",
                 short16(&self.checkpoint_id),
                 short16(&expected),
-            )));
-        }
-        Ok(())
+            )
+        })
+    }
+
+    pub(super) fn validate_id(&self) -> Result<()> {
+        self.id_binding_error()
+            .map_or(Ok(()), |message| Err(Error::Format(message)))
     }
 }
 
@@ -220,24 +237,30 @@ pub(crate) fn peek_trainer_state_for_cli(
     metadata_only: bool,
 ) -> Result<TrainerState> {
     use super::fs::{check_required_files, ensure_safe_existing_dir};
-    use super::{ema_schema::is_ema_schema_error, read_trainer_state};
+    use super::{ema_schema::is_ema_schema_error, read_trainer_state_unbound};
     use crate::lora::{EMA_STATE_FILE, err_resume_invalid_ema};
     ensure_safe_existing_dir(dir)?;
     let invalid_ema = || Error::InvalidArgument(format!("{cmd}: {}", err_resume_invalid_ema(dir)));
-    let (state, _) = read_trainer_state(dir, allow_completed).map_err(|e| {
+    let (state, _) = read_trainer_state_unbound(dir, allow_completed).map_err(|e| {
         if is_ema_schema_error(&e) {
             invalid_ema()
         } else {
             e
         }
     })?;
-    state.validate_id().map_err(|e| {
-        if state.ema.is_none() && dir.join(EMA_STATE_FILE).symlink_metadata().is_ok() {
-            invalid_ema()
-        } else {
-            e
+    let invalid_binding = |message| Error::InvalidArgument(format!("{cmd}: {message}"));
+    if state.optimizer_kind != state.payload_kind().as_str() {
+        if let Some(message) = state.optimizer_tag_binding_error() {
+            return Err(invalid_binding(message));
         }
-    })?;
+        state.verify_optimizer_tag(false)?;
+    }
+    if let Some(message) = state.id_binding_error() {
+        if state.ema.is_none() && dir.join(EMA_STATE_FILE).symlink_metadata().is_ok() {
+            return Err(invalid_ema());
+        }
+        return Err(invalid_binding(message));
+    }
     if !metadata_only {
         check_required_files(dir)?;
     }

@@ -501,32 +501,32 @@ fn profile_atomic_io_and_live_revalidation() {
     let budget = ProbeBudget::initialize("lora-train", &facts, snap, Some(mib(1000))).unwrap();
     let det_mask = |count: usize| Ok((0..4).map(|i| i < count).collect::<Vec<_>>());
     assert!(
-        revalidate_cached_profile(&prof, &k1, 4, None, &budget, det_mask, |_| true, |_, _| Ok(Level::Pass))
+        revalidate_cached_profile(&prof, &k1, 4, None, &budget, det_mask, |_| true, |_, _| Ok((Level::Pass, None)))
             .is_ok()
     );
     // Key mismatch
     assert!(
-        revalidate_cached_profile(&prof, &"0".repeat(64), 4, None, &budget, det_mask, |_| true, |_, _| Ok(Level::Pass))
+        revalidate_cached_profile(&prof, &"0".repeat(64), 4, None, &budget, det_mask, |_| true, |_, _| Ok((Level::Pass, None)))
             .is_err()
     );
     // Layer count mismatch
     assert!(
-        revalidate_cached_profile(&prof, &k1, 6, None, &budget, det_mask, |_| true, |_, _| Ok(Level::Pass))
+        revalidate_cached_profile(&prof, &k1, 6, None, &budget, det_mask, |_| true, |_, _| Ok((Level::Pass, None)))
             .is_err()
     );
     // Pinned batch mismatch
     assert!(
-        revalidate_cached_profile(&prof, &k1, 4, Some(1), &budget, det_mask, |_| true, |_, _| Ok(Level::Pass))
+        revalidate_cached_profile(&prof, &k1, 4, Some(1), &budget, det_mask, |_| true, |_, _| Ok((Level::Pass, None)))
             .is_err()
     );
     // NTK disallowed
     assert!(
-        revalidate_cached_profile(&prof, &k1, 4, None, &budget, det_mask, |_| false, |_, _| Ok(Level::Pass))
+        revalidate_cached_profile(&prof, &k1, 4, None, &budget, det_mask, |_| false, |_, _| Ok((Level::Pass, None)))
             .is_err()
     );
     // Phase B Refuse
     assert!(
-        revalidate_cached_profile(&prof, &k1, 4, None, &budget, det_mask, |_| true, |_, _| Ok(Level::Refuse))
+        revalidate_cached_profile(&prof, &k1, 4, None, &budget, det_mask, |_| true, |_, _| Ok((Level::Refuse, None)))
             .is_err()
     );
     // Static Metal + cached delta > 95% live budget (delta = 400 MiB; static 600 + 400 = 1000 > 950 MiB)
@@ -538,7 +538,7 @@ fn profile_atomic_io_and_live_revalidation() {
     };
     let tighter_b = ProbeBudget::initialize("lora-train", &facts, tighter_snap, Some(mib(1000))).unwrap();
     assert!(
-        revalidate_cached_profile(&prof, &k1, 4, None, &tighter_b, det_mask, |_| true, |_, _| Ok(Level::Pass))
+        revalidate_cached_profile(&prof, &k1, 4, None, &tighter_b, det_mask, |_| true, |_, _| Ok((Level::Pass, None)))
             .is_err()
     );
 
