@@ -249,10 +249,21 @@ fn device_trial(device: Device, gguf: &std::path::Path) -> Result<Vec<Proof>> {
             .iter()
             .any(|tensor| tensor.ty == rustymetal::gguf::GgmlType::Q8_0)
     );
-    let quant = [
-        (vec![0, prime_gguf::EOS], 1),
-        (vec![0, prime_gguf::PAD, 1, prime_gguf::EOS], 1),
-    ];
+    // Width 6 crosses the 16-row Exact cutoff on the triplet trunk (18 rows).
+    // Width 17 retains every target, crossing it in the selected head too.
+    let quant = [(1, 1), (6, 5), (17, 1)].map(|(width, start)| {
+        let ids = (0..width)
+            .map(|pos| {
+                if pos != 0 && pos + 1 == width {
+                    prime_gguf::PAD
+                } else {
+                    pos
+                }
+            })
+            .chain([prime_gguf::EOS])
+            .collect();
+        (ids, start)
+    });
     observed.extend(exercise(open()?, open()?, &quant)?);
     Ok(observed)
 }
@@ -269,7 +280,7 @@ fn exact_triplet_bits() -> Result<()> {
             cpu,
             "CPU/Metal T2 bit parity"
         );
-        assert_eq!(cpu.len(), 6);
+        assert_eq!(cpu.len(), 7);
         Ok(())
     };
     let result = run();

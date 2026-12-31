@@ -455,7 +455,8 @@ Provenance must match the base and tokenizer. Split GGUF and PRM paths
 overlapping training outputs are refused. A resumed run may relocate the
 directory if both PEFT hashes still match. Preflight reports sequential and
 candidate batched peaks, host peaks including staging, and the frozen PRM's
-resident and host staging bytes. CPU runs check Metal limits for model and
+resident and host staging bytes. It reports `unavailable` when a scoring shape
+exceeds an allocation limit. CPU runs check Metal limits for model and
 adapter storage. [PRIME floating-point contract](FP_CONTRACT_RL.md#prime-implicit-prm)
 
 ```bash

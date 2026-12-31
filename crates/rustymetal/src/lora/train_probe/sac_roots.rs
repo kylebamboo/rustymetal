@@ -5,32 +5,24 @@
 //! headers cannot resolve a projection. Trainable dense GGUF models use the embedding activation
 //! dtype for every root.
 
+use crate::Result;
 use crate::lora::SacLayerRootWidths;
 use crate::preflight::autotune::headers::discover_safetensors_shards;
-use kernels::metal::sys::fs::open_read_nonblock;
 use std::collections::HashMap;
 use std::path::Path;
 
-fn parse_safetensors_header_dtypes(dir: &Path) -> Option<HashMap<String, usize>> {
-    let shards = discover_safetensors_shards(dir).ok()?;
-    if shards.is_empty() {
-        return None;
-    }
+fn parse_safetensors_header_dtypes(dir: &Path) -> Result<HashMap<String, usize>> {
+    let shards = discover_safetensors_shards(dir)?;
     let mut dtypes = HashMap::new();
     for shard in &shards {
-        let mut f = open_read_nonblock(shard).ok()?;
-        let fmd = f.metadata().ok()?;
-        if !fmd.is_file() {
-            return None;
-        }
-        let (_, tensors, _) = crate::safetensors::parse_header_from_fd(&mut f, shard).ok()?;
+        let (_, tensors, _) = crate::safetensors::parse_header_from_file(shard)?;
         for t in tensors {
             if let Some(dt) = t.rustymetal_dtype() {
                 dtypes.insert(t.name, dt.size().max(1));
             }
         }
     }
-    Some(dtypes)
+    Ok(dtypes)
 }
 
 /// Resolve `(activation_dtype_bytes, sac_root_widths)` for an admitted dense HF Llama/Qwen2/Qwen3
@@ -40,11 +32,19 @@ pub(super) fn resolve_hf_sac_root_widths(
     dir: &Path,
     num_layers: usize,
     fallback_act_dt: usize,
-) -> (usize, Vec<SacLayerRootWidths>) {
+) -> Result<(usize, Vec<SacLayerRootWidths>)> {
     let fallback_act_dt = fallback_act_dt.max(1);
-    let Some(dtypes) = parse_safetensors_header_dtypes(dir) else {
+    let fallback = || {
         let cons = fallback_act_dt.max(4);
-        return (fallback_act_dt, vec![SacLayerRootWidths::uniform(cons); num_layers]);
+        Ok((
+            fallback_act_dt,
+            vec![SacLayerRootWidths::uniform(cons); num_layers],
+        ))
+    };
+    let dtypes = match parse_safetensors_header_dtypes(dir) {
+        Ok(dtypes) => dtypes,
+        Err(error) if crate::filemap::is_verified_input_change(&error) => return Err(error),
+        Err(_) => return fallback(),
     };
     let embed_name = dtypes
         .keys()
@@ -52,8 +52,7 @@ pub(super) fn resolve_hf_sac_root_widths(
         .min_by_key(|n| n.len())
         .cloned();
     let Some(embed_key) = embed_name else {
-        let cons = fallback_act_dt.max(4);
-        return (fallback_act_dt, vec![SacLayerRootWidths::uniform(cons); num_layers]);
+        return fallback();
     };
     let prefix = embed_key.trim_end_matches("embed_tokens.weight");
     let embed_scales = format!("{prefix}embed_tokens.scales");
@@ -106,7 +105,7 @@ pub(super) fn resolve_hf_sac_root_widths(
             down_dt,
         });
     }
-    (act_dt, out)
+    Ok((act_dt, out))
 }
 
 /// Default loading uses the embedding activation dtype and casts dense projections to it

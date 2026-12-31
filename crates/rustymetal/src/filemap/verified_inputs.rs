@@ -7,8 +7,13 @@ use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
-pub(crate) const INPUT_CHANGED: &str = "model input changed after provenance verification";
+const INPUT_CHANGED: &str = "model input changed after provenance verification";
 pub(crate) type InputStamps = BTreeMap<PathBuf, Option<FileStamp>>;
+
+pub(crate) fn is_verified_input_change(error: &crate::Error) -> bool {
+    matches!(error, crate::Error::Io(message) | crate::Error::Format(message)
+        if message.ends_with(INPUT_CHANGED))
+}
 
 thread_local! {
     static EXPECTED: RefCell<Option<InputStamps>> = const { RefCell::new(None) };

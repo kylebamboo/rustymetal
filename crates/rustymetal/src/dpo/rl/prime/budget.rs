@@ -8,8 +8,10 @@ use crate::preflight::{self, Facts, Level, Need};
 pub struct PrmBudget {
     pub resident_bytes: u64,
     pub staging_bytes: u64,
-    pub sequential_bytes: u64,
-    pub batch_bytes: u64,
+    /// Scorer peak when the sequential shape fits all per-buffer bounds.
+    pub sequential_bytes: Option<u64>,
+    /// Scorer peak when the candidate batched shape fits all per-buffer bounds.
+    pub batch_bytes: Option<u64>,
 }
 
 impl PrmBudget {
@@ -24,40 +26,28 @@ impl PrmBudget {
         // F32 owners and Exact negated-B storage, with room for source leaves at load.
         let resident_bytes = elements.checked_mul(8).ok_or(PrimeError::Memory)?;
         let max_buffer = crate::context()?.max_buffer_length;
-        if usize::try_from(largest_factor)
+        let factors_fit = usize::try_from(largest_factor)
             .ok()
-            .is_none_or(|bytes| !fits_buffer(bytes, max_buffer))
-        {
-            return Err(PrimeError::Memory.into());
-        }
+            .is_some_and(|bytes| fits_buffer(bytes, max_buffer));
         let prm_rank = peft.max_rank();
+        let estimate = |roles, rank| {
+            factors_fit
+                .then(|| score_bytes(memory, width, targets, roles, rank, max_buffer).ok())
+                .flatten()
+        };
         Ok(Self {
             resident_bytes,
             staging_bytes,
-            sequential_bytes: score_bytes(
-                memory,
-                width,
-                targets,
-                1,
-                score_rank(prm_rank, policy_rank, false),
-                max_buffer,
-            )?,
-            batch_bytes: score_bytes(
-                memory,
-                width,
-                targets,
-                3,
-                score_rank(prm_rank, policy_rank, true),
-                max_buffer,
-            )
-            .unwrap_or(u64::MAX),
+            sequential_bytes: estimate(1, score_rank(prm_rank, policy_rank, false)),
+            batch_bytes: estimate(3, score_rank(prm_rank, policy_rank, true)),
         })
     }
 
     pub fn check_startup(&self, need: &Need, facts: &Facts, skip_memory: bool) -> Result<()> {
-        if !skip_memory
-            && preflight::assess_with_host_only(need, self.staging_bytes, facts).level
-                == Level::Refuse
+        if self.sequential_bytes.is_none()
+            || (!skip_memory
+                && preflight::assess_with_host_only(need, self.staging_bytes, facts).level
+                    == Level::Refuse)
         {
             return Err(PrimeError::Memory.into());
         }
@@ -274,11 +264,11 @@ fn prime_budget_accounts_for_batch_and_checks_shape_limits() -> Result<()> {
         wired_limit_bytes: Some(100),
         ..Facts::default()
     };
-    let footprint = PrmBudget {
+    let mut footprint = PrmBudget {
         resident_bytes: 0,
         staging_bytes: 15,
-        sequential_bytes: 80,
-        batch_bytes: 85,
+        sequential_bytes: Some(80),
+        batch_bytes: Some(85),
     };
     let need = Need {
         activation_bytes: 80,
@@ -291,6 +281,8 @@ fn prime_budget_accounts_for_batch_and_checks_shape_limits() -> Result<()> {
     assert!(footprint.check_startup(&need, &facts, false).is_err());
     facts.wired_limit_bytes = Some(100);
     assert!(footprint.check_startup(&need, &facts, false).is_ok());
+    footprint.sequential_bytes = None;
+    assert!(footprint.check_startup(&need, &facts, true).is_err()); // hard buffer cap
     check_headroom(40, &facts, 85, 25, 50)?;
     assert!(check_headroom(40, &facts, 85, 25, 61).is_err()); // live bytes floor
     assert!(check_headroom(41, &facts, 50, 0, 50).is_err()); // current host headroom

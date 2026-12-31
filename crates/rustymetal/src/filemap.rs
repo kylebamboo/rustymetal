@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod verified_inputs;
 pub(crate) use verified_inputs::{
-    INPUT_CHANGED, InputStamps, open_model_input, read_model_input, read_model_input_bounded,
-    verified_inputs_active, with_verified_inputs,
+    InputStamps, is_verified_input_change, open_model_input, read_model_input,
+    read_model_input_bounded, verified_inputs_active, with_verified_inputs,
 };
 
 /// Bounded read limit for an HF safetensors shard index.

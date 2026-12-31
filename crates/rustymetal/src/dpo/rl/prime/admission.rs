@@ -277,14 +277,13 @@ fn open_model_file(path: &Path) -> Result<File> {
 }
 
 fn model_input_error(error: Error) -> Error {
-    match &error {
-        Error::Io(message) | Error::Format(message)
-            if message.ends_with(filemap::INPUT_CHANGED)
-                || message.contains(": file size changed during hashing") =>
-        {
-            PrimeError::BaseIdentity.into()
-        }
-        _ => error,
+    if filemap::is_verified_input_change(&error)
+        || matches!(&error, Error::Io(message) | Error::Format(message)
+            if message.contains(": file size changed during hashing"))
+    {
+        PrimeError::BaseIdentity.into()
+    } else {
+        error
     }
 }
 

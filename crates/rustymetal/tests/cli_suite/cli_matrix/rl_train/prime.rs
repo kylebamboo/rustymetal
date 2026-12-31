@@ -206,11 +206,35 @@ pub(crate) fn pre_mapping_identity() {
         fs::rename(&held, &weight).unwrap();
     }
 
+    // Add and remove a shard inside the verified topology check. Both inventory
+    // snapshots match, so the dtype header open must surface the identity error.
+    use rustymetal::dpo::rl::prime::{DEFAULT_PRM_BETA, PrmInput};
+    use rustymetal::lora::train_probe::headers::inspect_train_header;
+    use rustymetal::{Device, Error};
+    let extra_shard = f.model.join("unexpected.safetensors");
+    let maps = rustymetal::weight_file_mappings_created();
+    let rejected = PrmInput::open_with_model_check(&prm, &f.model, DEFAULT_PRM_BETA, None, || {
+        fs::copy(&weight, &extra_shard).unwrap();
+        let checked = inspect_train_header(&f.model, false).map(|_| ());
+        fs::remove_file(&extra_shard).unwrap();
+        checked
+    });
+    assert!(matches!(rejected, Err(Error::InvalidArgument(msg))
+        if msg == "PRM adapter provenance does not match the base model or tokenizer"));
+    assert_eq!(rustymetal::weight_file_mappings_created(), maps);
+    assert!(!f.log.exists());
+
     let forced = [args.as_slice(), &["--rank=4294967295"]].concat();
     let suffix = "PRM scoring exceeds the available memory budget";
     let forced_output = run_code(&forced);
     assert!(
-        forced_output.1.contains("PRIME sequential_bytes="),
+        forced_output.1.contains("PRIME sequential_bytes=")
+            && forced_output
+                .1
+                .contains("requested_batch_bytes=unavailable")
+            && forced_output
+                .1
+                .contains("requested_batch_host_bytes=unavailable"),
         "{forced_output:?}"
     );
     fail(forced_output, suffix);
@@ -323,8 +347,6 @@ pub(crate) fn pre_mapping_identity() {
     assert!(!f.log.exists());
     assert!(!out.exists());
 
-    use rustymetal::dpo::rl::prime::{DEFAULT_PRM_BETA, PrmInput};
-    use rustymetal::{Device, Error};
     let retained = PrmInput::open(&prm, &f.model, DEFAULT_PRM_BETA, None).unwrap();
     let maps = rustymetal::weight_file_mappings_created();
     let tokenizer = f.model.join("tokenizer.json");

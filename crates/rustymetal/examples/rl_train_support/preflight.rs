@@ -208,19 +208,32 @@ fn preflight(
             .trainable_state_bytes
             .checked_add(budget.resident_bytes)
             .ok_or(PrimeError::Memory)?;
-        need.activation_bytes = training_peak.max(budget.sequential_bytes);
+        if let Some(bytes) = budget.sequential_bytes {
+            need.activation_bytes = training_peak.max(bytes);
+        }
         let verdict = budget.check_startup(&need, &facts, args.flag("--skip-preflight"));
         if args.flag("--preflight-only") || verdict.is_err() {
-            let batch = Need {
-                activation_bytes: training_peak.max(budget.batch_bytes),
-                ..need.clone()
+            let estimate = |score_bytes: Option<u64>| {
+                score_bytes.map(|bytes| {
+                    Need {
+                        activation_bytes: training_peak.max(bytes),
+                        ..need.clone()
+                    }
+                    .total()
+                })
             };
+            let sequential = estimate(budget.sequential_bytes);
+            let batch = estimate(budget.batch_bytes);
+            let display = |bytes: Option<u64>| {
+                bytes.map_or_else(|| "unavailable".to_owned(), |n| n.to_string())
+            };
+            let host = |total: Option<u64>| total.map(|n| n.saturating_add(budget.staging_bytes));
             println!(
                 "PRIME sequential_bytes={} requested_batch_bytes={} sequential_host_bytes={} requested_batch_host_bytes={} prm_resident_bytes={} prm_host_staging_bytes={}",
-                need.total(),
-                batch.total(),
-                need.total().saturating_add(budget.staging_bytes),
-                batch.total().saturating_add(budget.staging_bytes),
+                display(sequential),
+                display(batch),
+                display(host(sequential)),
+                display(host(batch)),
                 budget.resident_bytes,
                 budget.staging_bytes,
             );

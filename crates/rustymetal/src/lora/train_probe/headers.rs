@@ -178,7 +178,7 @@ fn parse_hf_train_topology(dir: &Path, cfg_root: &Json, offload_active: bool) ->
             })
             .collect();
         let (eff_act_dt, sac_root_widths) =
-            super::sac_roots::resolve_hf_sac_root_widths(dir, num_layers, act_dt);
+            super::sac_roots::resolve_hf_sac_root_widths(dir, num_layers, act_dt)?;
         return Ok(TrainHeaderTopology {
             model_arch: mt, num_layers, hidden_size, vocab_size, max_intermediate_size: intermediate,
             hc_count: 1, selective_supported: true, sac_supported: true,
