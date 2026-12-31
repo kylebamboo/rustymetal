@@ -1,8 +1,7 @@
 //! Multi-sequence single-graph paged KV batch write transaction (`PagedBatchWriteTx`).
 
-use super::super::pool_alloc::lock_alloc;
 use super::super::{KvPlane, u32_of};
-use super::{BlockAllocator, PagedKvPool, PagedSeq, PagedSeqView};
+use super::{BlockAllocator, POOL_EXHAUSTED_PREFIX, PagedKvPool, PagedSeq, PagedSeqView, lock_alloc};
 use super::irope::{IropeBatchState, IropeChunkSlot};
 use super::paged_sealed::{self, seal_tx::{RawLayer, SealedPool}};
 use super::swa::{SwaBatchState, SwaRingSlot};
@@ -628,7 +627,7 @@ impl PagedKvPool {
             let total_needed = cow_targets.len().saturating_add(total_extra);
             if total_needed > alloc.num_free() {
                 return Err(Error::Unsupported(format!(
-                    "PagedKvPool exhausted (need {total_needed} blocks, {} free)",
+                    "{POOL_EXHAUSTED_PREFIX} (need {total_needed} blocks, {} free)",
                     alloc.num_free()
                 )));
             }

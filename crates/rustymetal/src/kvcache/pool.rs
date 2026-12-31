@@ -35,7 +35,7 @@ pub(crate) use geom::{
 pub use irope::{IropeChunkSlot, IropeLayerSpec};
 pub use swa::SwaRingSlot;
 
-use super::pool_alloc::lock_alloc;
+pub(crate) use super::pool_alloc::{POOL_EXHAUSTED_PREFIX, is_pool_exhausted_error, lock_alloc};
 use super::tq4::paged_sealed::{self, seal_tx::SealedPool};
 pub use super::pool_alloc::{BlockAllocator, PagedSeq, PagedSeqView, SeqBlocks};
 use super::{KvPlane, KvQuant, u32_of};
@@ -512,7 +512,7 @@ impl PagedKvPool {
             let total_needed = cow_targets.len().saturating_add(extra_blocks);
             if total_needed > alloc.num_free() {
                 return Err(Error::Unsupported(format!(
-                    "PagedKvPool exhausted (need {total_needed} blocks, {} free)",
+                    "{POOL_EXHAUSTED_PREFIX} (need {total_needed} blocks, {} free)",
                     alloc.num_free()
                 )));
             }

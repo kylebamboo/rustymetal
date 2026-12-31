@@ -10,7 +10,7 @@ use super::step::{
 };
 use super::{PagedEngineState, ensure_free_blocks_for_step, late_bind_paged_radix_prefix};
 use crate::grammar::VocabByteTrie;
-use crate::kvcache::PagedSeq;
+use crate::kvcache::{PagedSeq, pool::POOL_EXHAUSTED_PREFIX};
 use crate::serve::batch_prefill::{PiggybackPrefill, PrefillOutcome};
 use crate::serve::batch_sample::{parallel_pre_sample, pre_batch_gpu_sample, sample_for_slot};
 use crate::serve::batch_step::MAX_DECODE_BATCH;
@@ -329,7 +329,7 @@ fn run_paged_decode_chunk(
                     let victim_pos = pick_offending_slot(paged, slots, &group_plans);
                     let victim_pi = g.remove(victim_pos);
                     let v_idx = plans[victim_pi].idx;
-                    let msg = format!("PagedKvPool exhausted (need {need} blocks, {free} free)");
+                    let msg = format!("{POOL_EXHAUSTED_PREFIX} (need {need} blocks, {free} free)");
                     if let Some(act) = slots[v_idx].active.take() {
                         fail_paged_slot_with_code(
                             ctx.sched,

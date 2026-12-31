@@ -7,10 +7,16 @@ use crate::linear::LinearState;
 use crate::{Error, Result};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+pub(crate) const POOL_EXHAUSTED_PREFIX: &str = "PagedKvPool exhausted";
+
 const ERR_RECURRENT_TRUNCATE: &str =
     "paged_kv: cannot truncate recurrent PagedSeq to intermediate prefix";
 const ERR_RECURRENT_FORK: &str =
     "paged_kv: cannot fork recurrent PagedSeq to intermediate prefix";
+
+pub(crate) fn is_pool_exhausted_error(err: &Error) -> bool {
+    matches!(err, Error::Unsupported(msg) if msg.starts_with(POOL_EXHAUSTED_PREFIX))
+}
 
 pub(crate) fn lock_alloc(alloc: &Mutex<BlockAllocator>) -> MutexGuard<'_, BlockAllocator> {
     alloc.lock().unwrap_or_else(|e| e.into_inner())
@@ -73,7 +79,7 @@ impl BlockAllocator {
     pub fn alloc(&mut self) -> Result<u32> {
         let Some(id) = self.free.pop() else {
             return Err(Error::Unsupported(format!(
-                "PagedKvPool exhausted ({} blocks in use)",
+                "{POOL_EXHAUSTED_PREFIX} ({} blocks in use)",
                 self.refs.len()
             )));
         };

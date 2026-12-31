@@ -8,6 +8,7 @@
 use super::{
     PagedEngineState, ensure_free_blocks_for_step, late_bind_paged_radix_prefix, reset_paged_slot,
 };
+use crate::kvcache::pool::{POOL_EXHAUSTED_PREFIX, is_pool_exhausted_error};
 use crate::serve::batch_prefill::PrefillOutcome;
 use crate::serve::engine::tick::{EngineCtx, EngineState};
 use crate::serve::engine::{JobEvent, SharedScheduler};
@@ -45,8 +46,8 @@ pub(super) fn fail_paged_slot_error(
     tx: &std::sync::mpsc::Sender<JobEvent>,
     err: &Error,
 ) {
+    let code = if is_pool_exhausted_error(err) { 503 } else { 500 };
     let msg = err.to_string();
-    let code = if msg.starts_with("PagedKvPool exhausted") { 503 } else { 500 };
     fail_paged_slot_with_code(sched, paged, slot, req_id, tx, code, &msg);
 }
 
@@ -288,7 +289,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
             &[chunk.len()],
             ctx.sched,
         ) {
-            let msg = format!("PagedKvPool exhausted (need {need} blocks, {free} free)");
+            let msg = format!("{POOL_EXHAUSTED_PREFIX} (need {need} blocks, {free} free)");
             fail_paged_slot_with_code(
                 ctx.sched,
                 paged,
@@ -496,7 +497,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
         &[batch_in.len()],
         ctx.sched,
     ) {
-        let msg = format!("PagedKvPool exhausted (need {need} blocks, {free} free)");
+        let msg = format!("{POOL_EXHAUSTED_PREFIX} (need {need} blocks, {free} free)");
         fail_paged_slot_with_code(
             ctx.sched,
             paged,
@@ -582,4 +583,67 @@ pub(in crate::serve) fn step_fallback_slot_paged(
     );
     slot.active = Some(act);
     evaluated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fail_paged_slot_error;
+    use crate::kvcache::{BlockAllocator, KV_BLOCK_SIZE, KvCacheConfig};
+    use crate::serve::chat::ChatRenderConfig;
+    use crate::serve::engine::tick::{EngineCtx, EngineState};
+    use crate::serve::engine::{JobEvent, SharedScheduler};
+    use crate::serve::http_audio_exact::audio_fixture::build_tiny_causal;
+    use crate::serve::loop_guard::tests::build_test_tokenizer;
+    use crate::serve::profile::ServeProfile;
+    use crate::{Device, Error, ExecMode, Result};
+    use std::sync::{Arc, mpsc};
+
+    #[test]
+    fn fail_paged_slot_error_classifies_pool_exhaustion() -> Result<()> {
+        let model = build_tiny_causal(Device::Cpu, None);
+        let tok = build_test_tokenizer(&[], &[])?;
+        let render = Arc::new(ChatRenderConfig::build(&tok, false, false, None, None)?);
+        let sched = SharedScheduler::new(
+            "paged-pool-exhaustion".into(), 2 * KV_BLOCK_SIZE, 1, 8, false, None, false,
+            ExecMode::Exact, render,
+        );
+        sched.set_paged_kv(true);
+        sched.set_paged_kv_test_blocks(Some(1));
+        let ctx = EngineCtx::new(
+            &model, &tok, &sched, KvCacheConfig::default(), KV_BLOCK_SIZE, ServeProfile::Auto,
+            None, 0, 0.0, 0.0,
+        )?;
+        let mut state = EngineState::new(&ctx)?;
+        let Some(paged) = state.paged.as_mut() else { panic!("expected paged KV") };
+        let slot = &mut state.slots[0];
+        let mut seq = paged.pool.new_seq();
+        let tokens = KV_BLOCK_SIZE + 1;
+        let Err(append_err) = paged.pool.begin_append(&mut seq, tokens) else {
+            panic!("single append should exhaust the pool");
+        };
+        let mut seqs = [&mut seq];
+        let Err(batch_err) = paged.pool.begin_batch_append(&mut seqs, &[tokens]) else {
+            panic!("batch append should exhaust the pool");
+        };
+        let allocator_err = BlockAllocator::new(0)?.alloc().unwrap_err();
+        let pool_message = "unsupported: PagedKvPool exhausted (need 2 blocks, 1 free)";
+        for (err, want_code, want_message) in [
+            (allocator_err, 503, "unsupported: PagedKvPool exhausted (0 blocks in use)"),
+            (append_err, 503, pool_message),
+            (batch_err, 503, pool_message),
+            (Error::Unsupported("other reason".into()), 500, "unsupported: other reason"),
+            (
+                Error::Internal("PagedKvPool exhausted (test)".into()),
+                500,
+                "internal error: PagedKvPool exhausted (test)",
+            ),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            fail_paged_slot_error(&sched, paged, slot, 1, &tx, &err);
+            let event = rx.try_recv();
+            assert!(matches!(event, Ok(JobEvent::Error { code, ref message })
+                if code == want_code && message == want_message), "{event:?}");
+        }
+        Ok(())
+    }
 }
