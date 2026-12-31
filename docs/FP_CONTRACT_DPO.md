@@ -168,7 +168,7 @@ Given a batch of $B \ge 1$ preference pairs $(x_b, y_{w,b}, y_{l,b})$ (`b = 0..B
      emit `DpoAccumulationEvent::MicroBatchStart` before evaluation,
      `DpoAccumulationEvent::MicroBatchEnd` (`DpoMicroBatchMetrics`) strictly after each successful
      micro-batch evaluation, and `OptimizerStart` / `OptimizerEnd` bracketing `apply`
-     (`dpo/trainer/mod.rs:594-607,633-646`), adding zero extra `eval` calls (`0-ULP` identical to
+     (`dpo/trainer/mod.rs:617-643,657-682`), adding zero extra `eval` calls (`0-ULP` identical to
      `step_accum` / `step_accum_indexed`, discarding partial accumulation on error).
 
 ---
@@ -302,12 +302,14 @@ init adapter and its saved modules. Both modes include any edits already applied
    `Error::Unsupported` and suggests `--batch 1`.
 
 Tests (`crates/rustymetal/tests/train_suite/dpo.rs`, `crates/rustymetal/src/dpo/ref_cache/tests.rs`,
+`crates/rustymetal/src/dpo/trainer/prefixflow/tests.rs`,
 `crates/rustymetal/tests/train_suite/dpo_ref_cache_and_export_boundaries.rs`,
 `crates/rustymetal/tests/train_suite/dpo_telemetry_trace.rs`,
 `crates/rustymetal/tests/lora_resume/{yield_and_loop_guards,periodic,periodic_forks,train_plan}.rs`,
-`crates/rustymetal/tests/alloc_counters/train_s3_selective_and_probe.rs`, and
+`crates/rustymetal/tests/alloc_counters/{train_s3_selective_and_probe,dpo_prefixflow}.rs`, and
 `crates/rustymetal/tests/cli_suite/{refusals.rs,cli_matrix/{train_s2,train_s3}.rs}`) cover the 0-ULP round trip and CPU/GPU load,
-training parity, auto ref-cache, SFT->DPO anchor guards, 4-file DPO resume/yield, telemetry/kernel-trace
+training parity, opt-in forward-only shared-prefix policy scoring (`DpoTrainer::step_batch_prefixflow_probe`; see
+[sequential DPO backward](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward)), auto ref-cache, SFT->DPO anchor guards, 4-file DPO resume/yield, telemetry/kernel-trace
 0-ULP invariance, cache validation, and CLI create/hit/rewrite/corrupt cases.
 
 ---

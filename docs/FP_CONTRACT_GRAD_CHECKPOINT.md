@@ -405,7 +405,8 @@ backward are evaluated one after the other (neither sequence's head-row activati
 be live while the other's runs). The preference-loss scalars (`r_w`, `r_l`, the smoothed BCE and
 `sum`) are evaluated on the two reduced `[batch]` row vectors exactly as before.
 
-**Sequential trainer backward.** `DpoTrainer::eval_batch_grad` selects this path via
+**Sequential trainer backward.** `DpoTrainer::eval_batch_grad` selects `eval_sequential`
+(`crates/rustymetal/src/dpo/trainer/sequential.rs`) via
 `requires_sequential_backward(model)` when the checkpoint schedule is active (any `true` bit in
 `checkpoint_mask`, or legacy `checkpoint_every > 0`), `nanbeige.loops > 1`, or
 `inkling2.config.loop_cfg.num_passes > 1`. Partial masks always select sequential backward; an
@@ -414,7 +415,9 @@ all-false mask matches interval `0`. Selective activation checkpointing with a p
 refused with `dpo-train: selective activation checkpointing requires a frozen lm_head` (`exit 2`).
 Sequential backward keeps only **one** sequence's `L` checkpoint boundaries live at a time:
 
-1. forward-only `pair_nll_sums` (no tracing, no boundaries saved) + `eval(&[&nll_w, &nll_l])`;
+1. forward-only policy NLL evaluation via `dpo::trainer::prefixflow::policy_nlls` (ordinary
+   `DpoTrainer` calls pass `probe = None`, executing unchanged `pair_nll_sums` +
+   `eval(&[&nll_w, &nll_l])` with no tracing and no saved boundaries);
 2. `value_and_grad` of `terms_from_nlls` with respect to `[nll_w, nll_l]` alone, giving
    `loss_sum`, `(rw, rl)` and the scalar cotangents `(g_w, g_l)` (`F32 [B]` each), `eval`;
 3. `vjp` on the chosen side (`side_nll_sums(..., chosen = true)` under dropout slot `mb * 2`) with
@@ -422,6 +425,47 @@ Sequential backward keeps only **one** sequence's `L` checkpoint boundaries live
 4. `vjp` on the rejected side (dropout slot `mb * 2 + 1`) with `g_l` -> `grads_l`, summed per leaf
    as `l.try_binary(w, Add)` in the same leaf add order as `grad.rs::backward`, evaluated in
    reversed root order, then `widen_saved_grads`.
+
+**Opt-in forward-only shared-prefix policy scoring probe (`PrefixFlow`).** `#[doc(hidden)]`
+`DpoTrainer::step_batch_prefixflow_probe` (`crates/rustymetal/src/dpo/trainer/prefixflow.rs`,
+`DpoPrefixFlowMode::{Stock, Candidate { model_type, expected_bits }}`, `DpoPrefixFlowEvent`)
+exercises shared-prefix native K/V reuse during step 1 of `eval_sequential` without altering
+ordinary `DpoTrainer` calls (which always pass `prefixflow = None`):
+
+- **Admission & model eligibility:** activates only in `Candidate` mode under
+  `PreferenceLossKind::Dpo` when `requires_sequential_backward(model)` selects `eval_sequential`,
+  `admitted_tokens(batch)` matches a singleton pair with `singleton_prompt_len = Some(p)` (`p > 0`,
+  `p < ids.len()`, `counts == [ids.len() - p]`, `!mask[..p]`, `mask[p..]`,
+  `chosen[..p] == rejected[..p]`, passing predictor slices `[&chosen[..len - 1], &rejected[..len - 1]]`),
+  and `LlamaModel::prefixflow_eligible(model_type, widths)` (`crates/rustymetal/src/nn/prefixflow.rs`)
+  holds: explicit `model_type` in `"llama" | "qwen2" | "qwen3"`, `ArchId::Standard`,
+  `ExecMode::Exact`, `effective_matmul() == MatmulImpl::Exact`, `AttnImpl::Exact`,
+  `rope_scaling == Scaling::None`, no `layer_attn`, `attn_temp_scale`, `language_model_prefix`,
+  `moe`, `f32_residual`, `steer`, `media`, or host-offloaded embeddings, non-empty full-depth dense
+  attention layers, `ActiveAdapter::Model` with `dropout == 0.0` and frozen `lm_head`, valid
+  checkpoint schedule and `swa_window()`, and representable flattened/attention shapes for both
+  predictor widths. Any missed admission or `Stock` mode falls back silently to `pair_nll_sums`.
+- **Target validation order, capture, and suffix scoring:** runs inside `grad::without_tracing`.
+  Preserving stock DPO validation order, `policy_nlls` validates chosen targets via
+  `batch_targets(model, &batch.chosen, p - 1)` **before** embedding or capturing the prompt.
+  `LlamaModel::capture_prefix(&chosen[..p], chosen.len())` runs `generic_layer_with_kv` with
+  `GenericKv::Capture` (`crates/rustymetal/src/checkpoint.rs`), cloning contiguous Exact RoPE `K`,
+  materializing an owned `v.try_copy()?`, evaluating `[&next, k, v]` per layer, and evaluating an
+  owned `[1, hidden_size]` `tail` slice of the final prompt row (`PrefixLifetime` records
+  `Weak<Node>` / `Weak<Storage>` handles for all captured roots). Each side runs
+  `forward_prefixflow_suffix` (`GenericKv::Append` concatenating `[prefix_k, k]` and `[prefix_v, v]`
+  on axis `2`, concatenating `[prefix.tail, suffix_x]` on axis `0`, or returning `prefix.tail` when
+  the suffix is empty) followed by `gather_target_rows` -> `target_nlls` -> `sum_segments` -> `eval`
+  (validating rejected targets with `batch_targets(model, &batch.rejected, p - 1)` before scoring
+  the rejected suffix).
+- **Exact bit gate & guaranteed teardown:** after emitting `DpoPrefixFlowEvent::PolicyForwardDone`,
+  `policy_nlls` compares `[chosen_bits, rejected_bits]` against `expected_bits` at **0-ULP**,
+  returning `Error::Internal("prefixflow: Exact DPO parity check failed")` on any mismatch.
+  `prefix` is dropped unconditionally (on success or any post-capture error, including
+  rejected-target validation failure or parity mismatch) and
+  `DpoPrefixFlowEvent::PrefixReleased { all_released: lifetime.released() }` is emitted before
+  entering step 2–4's unchanged sequential side VJPs, leaving model and trainer state untouched on
+  error.
 
 For untied decoder layers this preserves the joint trace's reduction order. With multi-pass looped
 shared-leaf models (`nanbeige.loops > 1` or `inkling2.config.loop_cfg.num_passes > 1`), the

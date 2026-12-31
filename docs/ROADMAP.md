@@ -62,7 +62,7 @@ Details in [CHANGELOG.md](../CHANGELOG.md); numbers in [PERFORMANCE_MATRIX.md](P
   retained-resource drain-or-leak on drop, `CommandState` encoding-close + first-error latch, `RXCU` v1 SHA-256
   symlink-safe `PtxCache` (fail-closed per-user roots on Windows), fail-closed Windows CLI/launch/profile roots +
   `<System32>\curl.exe` resolution, build-time CUDA fatbin embedding (`crates/kernels/build.rs`, `cuda_embed`),
-  Linux/Windows CUDA CLI wheel CI + audit (`pypi.yml`, `scripts/pypi_wheel_audit.py`), and the `eval.rs` fusion guard on
+  Linux/Windows CUDA CLI wheel CI + audit (`pypi.yml`, `scripts/pypi_wheel_audit.py`; gated off `v0.5.*` release tags so `v0.5.*` publishes macOS arm64 only), and the `eval.rs` fusion guard on
   Linux/Windows `--features cuda`. Stream graph capture entry (`begin_capture`/`end_capture`) is disabled in Slice C2
   (`Error::Unsupported`), and CUDA compute kernels plus NVIDIA hardware 0-ULP parity remain deferred to later slices.
   [Developer setup](developing.md#linux-cpu-builds) · [Releasing](RELEASING.md#pypi-binary-wheel-github-actions) · [Fusion contract](fp-contract/fusion-autodiff.md)

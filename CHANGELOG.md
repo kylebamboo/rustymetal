@@ -7,6 +7,21 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Opt-in forward-only Exact DPO shared-prefix policy scoring diagnostic (`#[doc(hidden)]`
+  `DpoTrainer::step_batch_prefixflow_probe`, `DpoPrefixFlowMode`, `DpoPrefixFlowEvent`;
+  `crates/rustymetal/src/dpo/trainer/{prefixflow,sequential,mod}.rs`,
+  `crates/rustymetal/src/nn/prefixflow.rs`, `crates/rustymetal/src/checkpoint.rs`,
+  `crates/rustymetal/src/dpo/loss.rs`, `crates/rustymetal/src/lora/batch.rs`):
+  - Captures owned per-layer native `(K, V)` (`GenericKv::Capture`) and the final prompt hidden row
+    for admitted singleton DPO pairs on eligible Exact dense `llama`/`qwen2`/`qwen3` models
+    (`dropout == 0.0`, frozen `lm_head`, active sequential-backward schedule), validates chosen
+    targets before embedding or capturing the prompt (preserving stock error precedence), scores
+    chosen and rejected suffixes via `GenericKv::Append`, verifies `0-ULP` policy NLL bit equality
+    against `expected_bits`, and drops/verifies release of all captured nodes and buffers
+    (`PrefixLifetime`) before running the unchanged sequential side VJPs (leaving ordinary
+    `DpoTrainer` calls untouched).
+    [Grad checkpoint contract](docs/FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward) ·
+    [DPO contract](docs/FP_CONTRACT_DPO.md)
 - Stage 0 Exact LoRA backward GPU time attribution (`stage0_attribution` in
   `rmx-train-kernel-trace-v1` on selected `lora-train` Metal GPU steps;
   `crates/rustymetal/src/array/train_trace.rs`,
@@ -395,6 +410,11 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- PyPI release workflow (`.github/workflows/pypi.yml`, `scripts/pypi_wheel_audit.py`) now gates
+  `linux-cuda` and `windows-cuda` wheel builds off `refs/tags/v0.5.*` release tags so `v0.5.*`
+  releases verify (`expected_platforms_for_tag`) and publish only the macOS Apple Silicon
+  (`macosx_14_0_arm64`) CLI wheel while rejecting any unexpected wheel artifacts (`workflow_dispatch`
+  and non-`v0.5.*` `v*` tags retain all three wheels). [Releasing](docs/RELEASING.md#pypi-binary-wheel-github-actions)
 - Shared `MAX_INLINE_BYTES = 4096` constant and `assert_inline_bytes_len` helper in
   `crates/metal/src/limits.rs`, unifying the 4 KiB `ComputeEncoder::set_bytes` assertion across
   the Metal encoder (`command.rs`), CPU stub (`linux_stub.rs`), and CUDA encoder (`cuda/command.rs`)
