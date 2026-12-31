@@ -289,19 +289,30 @@ fn vfdpo_optimizer_resume(tmp: &Path) {
     crate::write_tiny_model(&model);
     let config_path = model.join("config.json");
     let base = fs::read_to_string(&config_path).unwrap();
-    fs::write(&config_path, format!("{{\"max_position_embeddings\":64,{}", &base[1..])).unwrap();
+    fs::write(
+        &config_path,
+        format!("{{\"max_position_embeddings\":64,{}", &base[1..]),
+    )
+    .unwrap();
     let init = tmp.join("vfdpo-init");
     fs::create_dir(&init).unwrap();
     config(&init, "");
     factors(&init, Q0, 32);
     let data = tmp.join("vfdpo-pairs.jsonl");
-    fs::write(&data, "{\"prompt\":\"a\",\"chosen\":\"bc\",\"rejected\":\"cd\"}\n").unwrap();
-    let first = tmp.join("vfdpo-first");
-    let second = tmp.join("vfdpo-second");
-    let common = ["dpo-train", "--cpu", "--raw", "--data", data.to_str().unwrap(), model.to_str().unwrap()];
-    let warm_start = [
-        "--loss=vfdpo", "--optimizer=riemannion", "--init-adapter", init.to_str().unwrap(),
-        "--allow-base-ref", "--rollout-max-tokens=2", "--steps=2", "--out", first.to_str().unwrap(),
+    fs::write(
+        &data,
+        "{\"prompt\":\"a\",\"chosen\":\"bc\",\"rejected\":\"cd\"}\n",
+    )
+    .unwrap();
+    let common = [
+        "dpo-train",
+        "--cpu",
+        "--raw",
+        "--low-mem",
+        "--checkpoint-every=0",
+        "--data",
+        data.to_str().unwrap(),
+        model.to_str().unwrap(),
     ];
     let run = |tail: &[&str], extra: &[&str]| {
         let args = [&common[..], tail, extra].concat();
@@ -309,18 +320,142 @@ fn vfdpo_optimizer_resume(tmp: &Path) {
         assert_eq!(code, Some(0), "{args:?}: {stderr}");
         stderr
     };
-    let report = run(&warm_start, &["--preflight-only"]);
-    assert!(report.contains("online bytes (exact-cacheless-prefix-v1)"), "{report}");
-    assert!(!first.exists());
-    run(&warm_start, &["--max-steps-this-run=1"]);
-    run(&["--resume", first.to_str().unwrap(), "--out", second.to_str().unwrap()], &[]);
-    let first = peek_trainer_state_metadata(&first).unwrap();
-    let second = peek_trainer_state_metadata(&second).unwrap();
-    assert_eq!(second.completed_steps, 2);
-    assert_eq!(second.optimizer_kind, "riemannion");
-    assert!(second.riemannion.is_some());
-    assert!(matches!(second.preference_objective, Some(PreferenceObjective::Vfdpo { .. })));
-    assert_eq!(second.preference_objective, first.preference_objective);
+    for (ema, ema_flags) in [(false, &[][..]), (true, &["--ema-decay=0.5"][..])] {
+        let first = tmp.join(format!("vfdpo-first-{ema}"));
+        let second = tmp.join(format!("vfdpo-second-{ema}"));
+        let warm_start = [
+            "--loss=vfdpo",
+            "--optimizer=riemannion",
+            "--init-adapter",
+            init.to_str().unwrap(),
+            "--allow-base-ref",
+            "--rollout-max-tokens=2",
+            "--steps=2",
+            "--out",
+            first.to_str().unwrap(),
+        ];
+        let warm_start = [&warm_start[..], ema_flags].concat();
+        check_vfdpo_preflight(&model, ema, || {
+            let report = run(&warm_start, &["--preflight-only"]);
+            assert!(
+                !first.exists(),
+                "warm-start preflight created its output (EMA={ema})"
+            );
+            report
+        });
+        run(&warm_start, &["--max-steps-this-run=1"]);
+        let saved = peek_trainer_state_metadata(&first).unwrap();
+        assert_eq!(saved.completed_steps, 1);
+        assert_eq!(saved.ema.is_some(), ema);
+
+        let resume = ["--resume", first.to_str().unwrap()];
+        fs::create_dir(&second).unwrap();
+        let marker = second.join("marker");
+        let marker_bytes = b"preflight output marker\n";
+        fs::write(&marker, marker_bytes).unwrap();
+        let resume = [&resume[..], &["--out", second.to_str().unwrap()]].concat();
+        check_vfdpo_preflight(&model, ema, || {
+            // Omit the EMA flag so this must resolve EMA from the saved checkpoint.
+            let report = run(&resume, &["--preflight-only"]);
+            let entries = fs::read_dir(&second)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>();
+            assert_eq!(entries.as_slice(), std::slice::from_ref(&marker));
+            assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
+            report
+        });
+        fs::remove_file(marker).unwrap();
+        fs::remove_dir(&second).unwrap();
+        run(&resume, &[]);
+        let second = peek_trainer_state_metadata(&second).unwrap();
+        assert_eq!(second.completed_steps, 2);
+        assert_eq!(second.optimizer_kind, "riemannion");
+        assert!(second.riemannion.is_some());
+        assert_eq!(second.ema.is_some(), ema);
+        assert!(matches!(
+            second.preference_objective,
+            Some(PreferenceObjective::Vfdpo { .. })
+        ));
+        assert_eq!(second.preference_objective, saved.preference_objective);
+    }
+}
+
+fn check_vfdpo_preflight(model: &Path, ema: bool, preflight: impl Fn() -> String) {
+    use rustymetal::lora::{EmaMemoryFootprint, RiemannionMemory};
+    use rustymetal::preflight::{estimate_weight_bytes_with, multiplier_for};
+    use std::io::Write;
+
+    const GIB: u64 = 1 << 30;
+    const POOL_BYTES: u64 = 256 << 20; // --low-mem
+    let shapes: [&[usize]; 2] = [&[1, 32], &[32, 1]];
+    let elements = 64;
+    let memory = RiemannionMemory::from_shapes(shapes, false).unwrap();
+    let master_bytes = 4 * elements;
+    let tangent_bytes = 4 * elements;
+    let shadow_bytes = if ema { 4 * elements } else { 0 };
+    let trainable = master_bytes
+        + tangent_bytes
+        + 8 * elements
+        + memory.staging_and_workspace_bytes
+        + memory.allocation_padding_bytes(ema)
+        + shadow_bytes;
+
+    let report = preflight();
+    let online_report = report
+        .lines()
+        .find_map(|line| line.strip_prefix("vfDPO preflight "))
+        .unwrap_or_else(|| panic!("missing detached vfDPO report (EMA={ema}): {report}"));
+    let (offline, online) = online_report.split_once(" offline bytes, ").unwrap();
+    let online = online
+        .strip_suffix(" online bytes (exact-cacheless-prefix-v1)")
+        .unwrap();
+    let ema_scratch = if ema {
+        EmaMemoryFootprint::from_param_specs(&[(32, false), (32, false)], false).peak_scratch_bytes
+    } else {
+        0
+    };
+    let activation = offline
+        .parse::<u64>()
+        .unwrap()
+        .max(online.parse().unwrap())
+        .max(ema_scratch);
+    let multiplier = multiplier_for(true, metal::sys::vm_page_size());
+    let weight_bytes = estimate_weight_bytes_with(model, true).unwrap() * multiplier;
+    let unpadded_peak = weight_bytes + trainable + activation + POOL_BYTES;
+    let trainable_field = format!(" + trainable/AdamW {:.1} + ", trainable as f64 / GIB as f64);
+
+    // Bracket the 0.35 GiB rounding boundary using a sparse weight shard. A missing
+    // term or a duplicate EMA shadow charge moves one of the two printed peaks.
+    let first_rounded_up = (7 * GIB).div_ceil(20);
+    let padding_below = (first_rounded_up - 1 - unpadded_peak) / multiplier;
+    let shard = model.join("preflight-padding.safetensors");
+    for (padding, rounded_peak) in [(padding_below, "0.3"), (padding_below + 1, "0.4")] {
+        let header = format!(
+            r#"{{"padding":{{"dtype":"U8","shape":[{padding}],"data_offsets":[0,{padding}]}}}}"#
+        );
+        let mut file = fs::File::create(&shard).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header.as_bytes()).unwrap();
+        file.set_len(8 + header.len() as u64 + padding).unwrap();
+        drop(file);
+
+        let report = preflight();
+        let peak = report
+            .lines()
+            .find(|line| line.starts_with("preflight: estimated peak "))
+            .unwrap();
+        assert!(
+            peak.contains(&trainable_field),
+            "expected {trainable} trainable bytes (EMA={ema}): {report}"
+        );
+        assert!(
+            peak.starts_with(&format!("preflight: estimated peak {rounded_peak} GiB = ")),
+            "expected {trainable} trainable bytes at {padding} sparse weight bytes (EMA={ema}): {report}"
+        );
+    }
+    fs::remove_file(shard).unwrap();
 }
 
 fn binding_refusals(tmp: &Path, out: &str) {

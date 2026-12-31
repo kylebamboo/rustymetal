@@ -1,14 +1,14 @@
 use super::{D, build_pref_model};
 use reference::{ops, reduce};
 use rustymetal::dpo::{
-    DpoConfig, DpoTrainer, PreferenceBatch, PreferencePair, RolloutSchedule, VfdpoRolloutSpec,
-    VfdpoStepMetrics, compute_ref_nlls, vfdpo_test_support,
+    DpoConfig, DpoStepStats, DpoTrainer, PreferenceBatch, PreferencePair, RolloutSchedule,
+    VfdpoRolloutSpec, VfdpoStepMetrics, compute_ref_nlls, vfdpo_test_support,
 };
 use rustymetal::lora::checkpoint::{
     ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceObjective, ResumeExpectations, TrainerCheckpointMeta,
 };
 use rustymetal::lora::{LOSS_CHUNK_ROWS_FORCE, LoraAdapter, LoraConfig};
-use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
+use rustymetal::nn::{LlamaModel, SacDecoderFamily, TrainingCheckpointSchedule};
 use rustymetal::optim::{LrSchedule, LrScheduleKind, grad_norm};
 use rustymetal::random::{Key, categorical};
 use rustymetal::{Array, AttnImpl, BinaryOp, Device, Dtype, Error, ExecMode, MatmulImpl};
@@ -327,6 +327,7 @@ fn offline_and_online_oracle(
 
 fn compare_metrics(actual: VfdpoStepMetrics, expected: VfdpoStepMetrics) {
     assert_eq!(actual, expected);
+    assert_eq!(actual.temperature.to_bits(), expected.temperature.to_bits());
     assert_eq!(
         actual.kl_t1_t2_est.to_bits(),
         expected.kl_t1_t2_est.to_bits()
@@ -350,6 +351,37 @@ fn assert_runtime_mismatch<T>(result: rustymetal::Result<T>) {
     ));
 }
 
+fn cancel_fast_rollout(model: &mut LlamaModel, trainer: &mut DpoTrainer, batch: &PreferenceBatch) {
+    let schedule = model.training_checkpoint_schedule();
+    let before = snapshot(model, trainer);
+    let live_before = rustymetal::alloc::live_bytes();
+    let mut visited = Vec::new();
+    let err = trainer
+        .step_batch_indexed_with_rollout_cancel(model, batch, &[0, 1], |slot, h| {
+            visited.push((slot, h));
+            (slot, h) == (1, 1)
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(s) if s == "dpo-train: non-finite or empty vfDPO rollout")
+    );
+    assert_eq!(visited, [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1)]);
+    assert_eq!(rustymetal::alloc::live_bytes(), live_before);
+    assert_eq!(model.exec_mode, ExecMode::Exact);
+    assert_eq!(model.attn_impl, AttnImpl::Exact);
+    assert_eq!(model.matmul_impl, MatmulImpl::Exact);
+    assert_eq!(
+        model.training_checkpoint_schedule(),
+        schedule,
+        "after cancellation"
+    );
+    assert_eq!(
+        snapshot(model, trainer),
+        before,
+        "cancelled step changed trainer state"
+    );
+}
+
 fn check_schedule(dev: Device, spec: &VfdpoRolloutSpec, root: &std::path::Path) -> Vec<Vec<u32>> {
     let mut model = new_model(dev, true);
     let refs = compute_ref_nlls(&mut model, &rows(), 0).unwrap();
@@ -368,24 +400,8 @@ fn check_schedule(dev: Device, spec: &VfdpoRolloutSpec, root: &std::path::Path) 
             );
         }
         assert_eq!(before, snapshot(&model, &trainer));
-        let live_before = rustymetal::alloc::live_bytes();
-        let mut visited = Vec::new();
-        let err = trainer
-            .step_batch_indexed_with_rollout_cancel(&mut model, &batch, &[0, 1], |slot, h| {
-                visited.push((slot, h));
-                (slot, h) == (1, 1)
-            })
-            .unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidArgument(s) if s == "dpo-train: non-finite or empty vfDPO rollout")
-        );
-        assert_eq!(visited, [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1)]);
-        assert_eq!(rustymetal::alloc::live_bytes(), live_before);
-        assert_eq!(model.exec_mode, ExecMode::Exact);
-        assert_eq!(model.attn_impl, AttnImpl::Exact);
-        assert_eq!(model.matmul_impl, MatmulImpl::Exact);
         assert_eq!(model.training_checkpoint_schedule(), original_schedule);
-        assert_eq!(before, snapshot(&model, &trainer));
+        cancel_fast_rollout(&mut model, &mut trainer, &batch);
     }
 
     let slots = sample_slots(&mut model, spec, 0);
@@ -505,6 +521,18 @@ fn check_schedule(dev: Device, spec: &VfdpoRolloutSpec, root: &std::path::Path) 
         ));
         assert_eq!(snapshot(&model, &trainer), committed);
         assert_eq!(model.training_checkpoint_schedule(), original_schedule);
+    } else {
+        // The synthetic Qwen3 models come from in-memory weights, so tag their decoder family.
+        model = model.with_sac_family(SacDecoderFamily::Qwen3);
+        resumed_model = resumed_model.with_sac_family(SacDecoderFamily::Qwen3);
+        for model in [&mut model, &mut resumed_model] {
+            assert!(model.supports_sac());
+            model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Sac).unwrap();
+            assert_eq!(model.training_checkpoint_schedule(), TrainingCheckpointSchedule::Sac);
+        }
+        assert_eq!((resumed.optimizer().steps(), resumed.dropout_step()), (1, 1));
+        assert!(!resumed.optimizer().state().is_empty());
+        cancel_fast_rollout(&mut resumed_model, &mut resumed, &batch);
     }
     let uninterrupted = trainer
         .step_batch_indexed(&mut model, &batch, &[0, 1])
@@ -518,6 +546,18 @@ fn check_schedule(dev: Device, spec: &VfdpoRolloutSpec, root: &std::path::Path) 
         snapshot(&resumed_model, &resumed)
     );
     if spec.schedule == RolloutSchedule::Fast {
+        let stats_bits = |stats: &DpoStepStats| {
+            [
+                stats.grad_norm, stats.chosen_reward, stats.rejected_reward, stats.margin,
+                stats.reward_acc, stats.max_lora_frob, stats.max_lora_rms_frob,
+            ].map(f32::to_bits)
+        };
+        assert_eq!(stats_bits(&continued), stats_bits(&uninterrupted));
+        assert_eq!(continued.pairs, uninterrupted.pairs);
+        assert_eq!(continued.clamped_lora_modules, uninterrupted.clamped_lora_modules);
+        compare_metrics(continued.vfdpo.unwrap(), uninterrupted.vfdpo.unwrap());
+        assert_eq!((resumed.optimizer().steps(), resumed.dropout_step()), (2, 2));
+        assert_eq!(resumed_model.training_checkpoint_schedule(), TrainingCheckpointSchedule::Sac);
         return expected.2;
     }
     let mut accumulated_model = new_model(dev, true);
