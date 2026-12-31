@@ -473,6 +473,18 @@ impl Router {
         let Some(target) = self.get_handle(alias) else {
             return Err((404, "model_not_found", format!("unknown model {alias:?}")));
         };
+        let res = self.load_model_attempt(&target, alias);
+        if res.is_err() {
+            super::loader::emit_router_load_refusal(&target.cfg);
+        }
+        res
+    }
+
+    fn load_model_attempt(
+        self: &Arc<Self>,
+        target: &Arc<ModelHandle>,
+        alias: &str,
+    ) -> std::result::Result<u64, (u16, &'static str, String)> {
         let _guard = self
             .admission_lock
             .lock()
@@ -482,7 +494,7 @@ impl Router {
             ModelState::Ready => return Ok(target.memory_bytes()),
             ModelState::Loading { .. } => {
                 drop(_guard);
-                let _ = self.acquire_ready(&target)?;
+                let _ = self.acquire_ready(target)?;
                 return Ok(target.memory_bytes());
             }
             ModelState::Draining { .. } => {
@@ -643,7 +655,7 @@ impl Router {
             ticket,
             reply: tx,
         });
-        self.await_attach(&target, ticket, &rx).map(|()| actual_bytes)
+        self.await_attach(target, ticket, &rx).map(|()| actual_bytes)
     }
 
     /// Wait for the coordinator to attach the load holding `ticket`, giving up on shutdown, when

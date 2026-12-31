@@ -11,6 +11,7 @@ use crate::win32_abi::{
     compute_windows_swap, image_path_basename, windows_proc_name_matches,
 };
 use core::ffi::c_void;
+pub use crate::cuda::caps as probe;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {

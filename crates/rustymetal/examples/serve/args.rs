@@ -106,8 +106,20 @@ pub(super) fn precheck_resident_nemochonk(
         let user_limit = offload.mem_budget_mib.map(|mib| mib.saturating_mul(1 << 20));
         let slots = if cfg.embeddings_only { 0 } else if explicit.slots_auto { 1 } else { cfg.slots.max(1) };
         eprintln!("{}", plan.ledger(slots));
-        if let Some(limit) = host_limit.into_iter().chain(user_limit).min() {
-            plan.check(slots, limit)?;
+        if let Some(limit) = host_limit.into_iter().chain(user_limit).min()
+            && let Err(e) = plan.check(slots, limit)
+        {
+            rustymetal::preflight::check::hook::emit_on_load_refusal(
+                &rustymetal::preflight::check::hook::ModelLoadHookContext {
+                    path,
+                    device,
+                    exec_mode: rustymetal::ExecMode::Fast,
+                    ctx_tokens: Some(cfg.ctx_size),
+                    kv_quant: cfg.kv_config.quant,
+                    slots: slots.max(1),
+                },
+            );
+            return Err(e);
         }
     }
     Ok(())
@@ -184,37 +196,52 @@ pub(super) fn check_contiguous_startup(
     tq4_protect_explicit: bool,
     elapsed: std::time::Duration,
 ) -> rustymetal::Result<()> {
-    resolve_contiguous_kv_and_slots(
-        model, cfg, path, weight_bytes as u64, sparse_kv, slots_auto, tq4_protect_explicit,
-    )?;
-    let _ = model.new_cache_with(cfg.kv_config)?;
-    let est = model.kv_estimate(
-        cfg.prefill_chunk.min(cfg.ctx_size),
-        cfg.ctx_size,
-        &cfg.kv_config,
-        rustymetal::kvcache::KvUse::MultiTurn,
-    );
-    if cfg.slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
-        return Err(rustymetal::Error::Unsupported(
-            "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
-        ));
+    let res = (|| -> rustymetal::Result<()> {
+        resolve_contiguous_kv_and_slots(
+            model, cfg, path, weight_bytes as u64, sparse_kv, slots_auto, tq4_protect_explicit,
+        )?;
+        let _ = model.new_cache_with(cfg.kv_config)?;
+        let est = model.kv_estimate(
+            cfg.prefill_chunk.min(cfg.ctx_size),
+            cfg.ctx_size,
+            &cfg.kv_config,
+            rustymetal::kvcache::KvUse::MultiTurn,
+        );
+        if cfg.slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+            return Err(rustymetal::Error::Unsupported(
+                "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
+            ));
+        }
+        let other_slots_kv = est.bytes.saturating_mul(cfg.slots.saturating_sub(1));
+        rustymetal::kvcache::check_memory(weight_bytes.saturating_add(other_slots_kv), &est)?;
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        eprintln!(
+            "loaded {} in {:.2?} ({} layers, {:?}, weights {:.2} GiB, per-slot KV @ {} ctx = {:.2} GiB x {} slots)",
+            path.display(),
+            elapsed,
+            model.config.num_layers,
+            model.device,
+            weight_bytes as f64 / gib,
+            cfg.ctx_size,
+            est.bytes as f64 / gib,
+            cfg.slots,
+        );
+        warm_gpu_pipelines(model, cfg);
+        Ok(())
+    })();
+    if res.is_err() {
+        rustymetal::preflight::check::hook::emit_on_load_refusal(
+            &rustymetal::preflight::check::hook::ModelLoadHookContext {
+                path,
+                device: model.device,
+                exec_mode: model.exec_mode,
+                ctx_tokens: Some(cfg.ctx_size),
+                kv_quant: cfg.kv_config.quant,
+                slots: cfg.slots.max(1),
+            },
+        );
     }
-    let other_slots_kv = est.bytes.saturating_mul(cfg.slots.saturating_sub(1));
-    rustymetal::kvcache::check_memory(weight_bytes.saturating_add(other_slots_kv), &est)?;
-    let gib = 1024.0 * 1024.0 * 1024.0;
-    eprintln!(
-        "loaded {} in {:.2?} ({} layers, {:?}, weights {:.2} GiB, per-slot KV @ {} ctx = {:.2} GiB x {} slots)",
-        path.display(),
-        elapsed,
-        model.config.num_layers,
-        model.device,
-        weight_bytes as f64 / gib,
-        cfg.ctx_size,
-        est.bytes as f64 / gib,
-        cfg.slots,
-    );
-    warm_gpu_pipelines(model, cfg);
-    Ok(())
+    res
 }
 
 /// Warm prefill and decode pipelines on a throwaway cache before serving requests.
@@ -285,7 +312,19 @@ pub(super) fn precheck_fuse_adapter_cli(
             eprintln!("{msg}");
             std::process::exit(2);
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            rustymetal::preflight::check::hook::emit_on_load_refusal(
+                &rustymetal::preflight::check::hook::ModelLoadHookContext {
+                    path,
+                    device: rustymetal::Device::Gpu,
+                    exec_mode: rustymetal::ExecMode::Fast,
+                    ctx_tokens: None,
+                    kv_quant: None,
+                    slots: 1,
+                },
+            );
+            Err(e)
+        }
     }
 }
 
@@ -300,7 +339,19 @@ pub(super) fn read_gguf_startup(
             eprintln!("{msg}");
             std::process::exit(2);
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            rustymetal::preflight::check::hook::emit_on_load_refusal(
+                &rustymetal::preflight::check::hook::ModelLoadHookContext {
+                    path,
+                    device: rustymetal::Device::Gpu,
+                    exec_mode: rustymetal::ExecMode::Fast,
+                    ctx_tokens: None,
+                    kv_quant: None,
+                    slots: 1,
+                },
+            );
+            Err(e)
+        }
     }
 }
 
@@ -358,7 +409,7 @@ pub(super) fn load_single_model(
     extra_fds: u64,
     est_core_fds: u64,
 ) -> rustymetal::Result<(rustymetal::tokenizer::Tokenizer, rustymetal::nn::LlamaModel, u64)> {
-    if let Some((header, placement)) = planned {
+    let res = if let Some((header, placement)) = planned {
         let g = rustymetal::gguf::Gguf::open_planned(header, device, &placement)?;
         g.check_arch()?;
         let gguf_fds = (g.shard_paths().count() as u64).max(1).saturating_add(extra_fds);
@@ -379,7 +430,20 @@ pub(super) fn load_single_model(
             rustymetal::nn::LlamaModel::load(path, device)?,
             est_core_fds,
         ))
+    };
+    if res.is_err() {
+        rustymetal::preflight::check::hook::emit_on_load_refusal(
+            &rustymetal::preflight::check::hook::ModelLoadHookContext {
+                path,
+                device,
+                exec_mode: rustymetal::ExecMode::Fast,
+                ctx_tokens: None,
+                kv_quant: None,
+                slots: 1,
+            },
+        );
     }
+    res
 }
 
 pub(super) fn apply_low_mem_defaults(
@@ -494,7 +558,19 @@ pub(super) fn load_router_config_cli(path: &std::path::Path) -> rustymetal::Resu
             eprintln!("{m}");
             std::process::exit(2);
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            rustymetal::preflight::check::hook::emit_on_load_refusal(
+                &rustymetal::preflight::check::hook::ModelLoadHookContext {
+                    path,
+                    device: rustymetal::Device::Gpu,
+                    exec_mode: rustymetal::ExecMode::Fast,
+                    ctx_tokens: None,
+                    kv_quant: None,
+                    slots: 1,
+                },
+            );
+            Err(e)
+        }
     }
 }
 

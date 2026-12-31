@@ -60,6 +60,24 @@ impl RouterAdmissionPlan {
     }
 }
 
+/// Emit one fail-open supplementary diagnostic line after a final routed model-load refusal
+/// (invoked strictly outside the router admission mutex; preserves original HTTP status/body).
+pub(crate) fn emit_router_load_refusal(cfg: &ModelEntryConfig) {
+    let Some(path) = cfg.path.as_deref() else {
+        return;
+    };
+    crate::preflight::check::hook::emit_on_load_refusal(
+        &crate::preflight::check::hook::ModelLoadHookContext {
+            path,
+            device: cfg.device,
+            exec_mode: cfg.exec_mode,
+            ctx_tokens: Some(cfg.serve.ctx_size),
+            kv_quant: cfg.serve.kv_config.quant,
+            slots: cfg.serve.slots.max(1),
+        },
+    );
+}
+
 /// Estimate total resident unified memory (`weights + slots * kv`) **without** mapping or
 /// allocating model weights, so loads that exceed `memory_budget_bytes` are refused before
 /// macOS starts swapping. Return the validated tune entry used for the reservation so the

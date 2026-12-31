@@ -265,7 +265,7 @@ pub(crate) fn parse_gguf_split_shard1_parts(path: &Path, count: usize) -> Result
     Ok((dir, stem.to_string(), ext.to_string()))
 }
 
-fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
+pub(in crate::preflight) fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
     let arch = gguf_str(&h.metadata, ARCHITECTURE)
         .unwrap_or("unknown")
         .to_string();
@@ -546,7 +546,7 @@ fn gguf_glm5_kda_schedule(arch: &str, value: &GgufValue, layers: usize) -> Resul
     Ok(kinds)
 }
 
-fn is_gguf_routed_expert(name: &str) -> bool {
+pub(in crate::preflight) fn is_gguf_routed_expert(name: &str) -> bool {
     if name.contains("_shexp.") || name.contains("shared_expert") {
         return false;
     }
@@ -555,7 +555,7 @@ fn is_gguf_routed_expert(name: &str) -> bool {
 
 
 
-fn extract_gguf_blk_index(name: &str) -> Option<usize> {
+pub(in crate::preflight) fn extract_gguf_blk_index(name: &str) -> Option<usize> {
     let rest = name.strip_prefix("blk.")?;
     let end = rest.find('.')?;
     rest[..end].parse::<usize>().ok()

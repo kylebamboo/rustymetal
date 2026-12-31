@@ -40,6 +40,7 @@ compile_error!("supported targets: macOS, glibc Linux (x86_64/aarch64), and Wind
 
 #[cfg(target_os = "macos")]
 mod block;
+mod checkpoint_dir;
 #[cfg(target_os = "macos")]
 mod clonefile;
 pub mod cuda;
@@ -61,6 +62,8 @@ pub mod host;
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 #[path = "host_windows.rs"]
 pub mod host;
+#[cfg(target_os = "macos")]
+mod iokit_probe;
 pub mod limits;
 mod neon;
 #[cfg(target_os = "macos")]
@@ -83,7 +86,10 @@ pub mod sys;
 pub mod sys;
 #[cfg(any(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"), test))]
 mod win32_abi;
+#[cfg(any(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"), test))]
+mod win32_dir_abi;
 
+pub use cuda::CudaArchCaps;
 pub use neon::xor_popcount;
 pub use sys::{FileLock, FileLockKind, nofile_limit};
 #[cfg(target_os = "macos")]

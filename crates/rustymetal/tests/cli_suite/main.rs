@@ -23,6 +23,7 @@ mod cli {
 }
 
 mod bench_matrix_auto;
+mod check;
 mod checkpoint_cli;
 mod cli_config_precedence;
 mod cli_matrix;

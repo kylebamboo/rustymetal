@@ -280,14 +280,25 @@ pub(crate) fn open_header_file(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 pub(crate) fn parse_header_from_fd(f: &mut std::fs::File, path: &Path) -> Result<Header> {
-    use std::io::Read as _;
+    parse_header_from_fd_with_len(f, path).map(|(h, _)| h)
+}
+
+/// Parse only the safetensors header from an already-open file descriptor, returning both the
+/// validated header and the file length from that same descriptor.
+pub(crate) fn parse_header_from_fd_with_len(
+    f: &mut std::fs::File,
+    path: &Path,
+) -> Result<(Header, u64)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let meta = f.metadata().map_err(io)?;
     if !meta.is_file() {
         return Err(Error::Format(format!("{}: expected a regular safetensors file", path.display())));
     }
-    let total = usize::try_from(meta.len())
+    let len_u64 = meta.len();
+    let total = usize::try_from(len_u64)
         .map_err(|_| Error::Format(format!("{}: file length overflows usize", path.display())))?;
+    f.seek(SeekFrom::Start(0)).map_err(io)?;
     let mut n8 = [0u8; 8];
     f.read_exact(&mut n8).map_err(|e| {
         if e.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -311,7 +322,9 @@ pub(crate) fn parse_header_from_fd(f: &mut std::fs::File, path: &Path) -> Result
     let mut buf = vec![0u8; data_start];
     buf[..8].copy_from_slice(&n8);
     f.read_exact(&mut buf[8..]).map_err(io)?;
-    parse_header(&buf, total).map_err(|m| Error::Format(format!("{}: {m}", path.display())))
+    let header =
+        parse_header(&buf, total).map_err(|m| Error::Format(format!("{}: {m}", path.display())))?;
+    Ok((header, len_u64))
 }
 
 /// Parse and validate the header of a file image (or prefix of length `<= total`). Returns (data

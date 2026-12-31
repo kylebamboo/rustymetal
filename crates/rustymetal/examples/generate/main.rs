@@ -119,7 +119,22 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         eprintln!("error: {msg}");
         std::process::exit(2);
     }
-    let header = read_gguf_startup(dir, &parsed.offload)?;
+    let header = match read_gguf_startup(dir, &parsed.offload) {
+        Ok(h) => h,
+        Err(e) => {
+            rustymetal::preflight::check::hook::emit_on_load_refusal(
+                &rustymetal::preflight::check::hook::ModelLoadHookContext {
+                    path: dir,
+                    device,
+                    exec_mode,
+                    ctx_tokens: None,
+                    kv_quant: parsed.kv.quant,
+                    slots: 1,
+                },
+            );
+            return Err(e);
+        }
+    };
     if let Some(passes) = parsed.loop_passes
         && let Err(Error::InvalidArgument(msg) | Error::Unsupported(msg)) =
             rustymetal::nn::precheck_loop_passes_path(dir, passes)
@@ -157,28 +172,50 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if parsed.low_mem {
         rustymetal::alloc::set_max_cached_bytes(256 << 20);
     }
-    let (tok, mut model, core_fds) = if let Some(header) = &header {
-        let load = rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp };
-        let placement = header.placement(device, load, &parsed.offload, None, None)?;
-        if placement.load.skip_mtp && parsed.mtp_model.is_none() {
-            parsed.mtp_draft_k = Some(0);
+    let load_res = (|| -> Result<(Tokenizer, LlamaModel, u64)> {
+        if let Some(header) = &header {
+            let load = rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp };
+            let placement = header.placement(device, load, &parsed.offload, None, None)?;
+            if placement.load.skip_mtp && parsed.mtp_model.is_none() {
+                parsed.mtp_draft_k = Some(0);
+            }
+            let g = rustymetal::gguf::Gguf::open_planned(header, device, &placement)?;
+            g.check_arch()?;
+            let gguf_fds = (g.shard_paths().count() as u64).max(1).saturating_add(extra_fds);
+            Ok((
+                Tokenizer::from_gguf(&g)?,
+                g.load_planned_model(&placement, &parsed.offload)?,
+                gguf_fds,
+            ))
+        } else {
+            if f32_residual {
+                return Err(Error::Unsupported("--f32-residual applies to .gguf files only".into()));
+            }
+            if !parsed.offload.is_default() {
+                return Err(Error::Unsupported("offload flags apply to .gguf files only".into()));
+            }
+            Ok((
+                Tokenizer::from_file(dir.join("tokenizer.json"))?,
+                LlamaModel::load(dir, device)?,
+                est_core_fds,
+            ))
         }
-        let g = rustymetal::gguf::Gguf::open_planned(header, device, &placement)?;
-        g.check_arch()?;
-        let gguf_fds = (g.shard_paths().count() as u64).max(1).saturating_add(extra_fds);
-        (
-            Tokenizer::from_gguf(&g)?,
-            g.load_planned_model(&placement, &parsed.offload)?,
-            gguf_fds,
-        )
-    } else {
-        if f32_residual {
-            return Err(Error::Unsupported("--f32-residual applies to .gguf files only".into()));
+    })();
+    let (tok, mut model, core_fds) = match load_res {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            rustymetal::preflight::check::hook::emit_on_load_refusal(
+                &rustymetal::preflight::check::hook::ModelLoadHookContext {
+                    path: dir,
+                    device,
+                    exec_mode,
+                    ctx_tokens: None,
+                    kv_quant: parsed.kv.quant,
+                    slots: 1,
+                },
+            );
+            return Err(e);
         }
-        if !parsed.offload.is_default() {
-            return Err(Error::Unsupported("offload flags apply to .gguf files only".into()));
-        }
-        (Tokenizer::from_file(dir.join("tokenizer.json"))?, LlamaModel::load(dir, device)?, est_core_fds)
     };
     if let Some(passes) = parsed.loop_passes
         && let Err(e) = model.set_loop_passes(passes)
@@ -429,17 +466,35 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let _keep_media = (&pending, &pending_audio);
     let stop = collect_stop_ids(&tok);
 
-    parsed.kv = rustymetal::offload::cli::resolve_kv_at_load(
-        "generate", &model, parsed.kv, Some(dir), ids.len().saturating_add(parsed.max_new), 1,
-        parsed.explicit_tune_overrides.contains(ExplicitServeOverrides::TQ4_BOUNDARIES),
-    )?;
-    let mut cache = rustymetal::offload::cli::reserve_and_check_generate_kv(
-        &model,
-        &parsed.kv,
-        weight_bytes,
-        ids.len(),
-        parsed.max_new,
-    )?;
+    let gen_ctx = ids.len().saturating_add(parsed.max_new);
+    let mut cache = match (|| -> Result<rustymetal::kvcache::KvCache> {
+        parsed.kv = rustymetal::offload::cli::resolve_kv_at_load(
+            "generate", &model, parsed.kv, Some(dir), gen_ctx, 1,
+            parsed.explicit_tune_overrides.contains(ExplicitServeOverrides::TQ4_BOUNDARIES),
+        )?;
+        rustymetal::offload::cli::reserve_and_check_generate_kv(
+            &model,
+            &parsed.kv,
+            weight_bytes,
+            ids.len(),
+            parsed.max_new,
+        )
+    })() {
+        Ok(c) => c,
+        Err(e) => {
+            rustymetal::preflight::check::hook::emit_on_load_refusal(
+                &rustymetal::preflight::check::hook::ModelLoadHookContext {
+                    path: dir,
+                    device,
+                    exec_mode,
+                    ctx_tokens: Some(gen_ctx),
+                    kv_quant: parsed.kv.quant,
+                    slots: 1,
+                },
+            );
+            return Err(e);
+        }
+    };
 
     let sidecar = parsed.draft_head_path.as_ref().map(|path| {
         if let Err(e) = SidecarDraftHead::validate_target(&model, cache.config()) {

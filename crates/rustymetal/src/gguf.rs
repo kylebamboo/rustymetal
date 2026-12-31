@@ -74,7 +74,9 @@ mod qwen4;
 mod repack;
 mod sampling_arch;
 mod scale;
-pub(crate) use scale::nvfp4_scale_base;
+pub(crate) use scale::{
+    Nvfp4ScaleError, check_nvfp4_scale_header, nvfp4_loader_refuses, nvfp4_scale_base,
+};
 mod split;
 mod tensor_load;
 
@@ -83,7 +85,10 @@ pub use config::{Arch, GgufLoadOptions, ModelConfig, RopeScaling};
 pub use model::{hf_name, hf_name_for, unpermute_rows};
 pub(crate) use names::projection_header_shapes;
 pub use sampling_arch::SamplingArch;
-pub(crate) use split::{open_split_files_unmapped, read_split_tensor_header, validate_split_headers};
+pub(crate) use split::{
+    open_split_files_unmapped, read_split_tensor_header, read_split_tensor_header_strict_hooked,
+    validate_split_headers,
+};
 use parse::parse;
 
 /// Deepest nesting of array values accepted (an array of arrays is depth 2).

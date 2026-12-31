@@ -11,8 +11,37 @@ use crate::{Error, Result};
 use std::path::Path;
 
 pub mod autotune;
+pub mod check;
+pub mod drafter_budget;
 pub mod extent;
 mod trace;
+
+/// Runtime memory/driver backend kind used to gate OS-specific preflight guidance.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BackendKind {
+    MetalUma,
+    CudaLinux,
+    CudaWindowsWddm,
+    Unknown,
+}
+
+impl BackendKind {
+    /// Derive host backend kind for legacy [`Facts`] guidance gating.
+    pub fn from_facts(facts: &Facts) -> Self {
+        if facts.cpu {
+            return Self::Unknown;
+        }
+        if cfg!(target_os = "macos") {
+            Self::MetalUma
+        } else if cfg!(all(target_os = "windows", feature = "cuda")) {
+            Self::CudaWindowsWddm
+        } else if cfg!(all(target_os = "linux", feature = "cuda")) {
+            Self::CudaLinux
+        } else {
+            Self::Unknown
+        }
+    }
+}
 
 pub use trace::{MemorySample, PeakMemTrace, PeakMemTracer};
 
@@ -163,9 +192,15 @@ fn limits_line(f: &Facts) -> String {
 
 /// Fix/also/reduce lines rendered after the verdict; empty for `Pass`.
 fn guidance_for(level: Level, need: &Need, facts: &Facts) -> String {
+    guidance_for_backend(level, need, facts, BackendKind::from_facts(facts))
+}
+
+/// [`guidance_for`] with explicit [`BackendKind`]: `sudo sysctl iogpu.wired_limit_mb=...`
+/// is emitted strictly on [`BackendKind::MetalUma`].
+pub fn guidance_for_backend(level: Level, need: &Need, facts: &Facts, backend: BackendKind) -> String {
     let n = need.total();
     let mut s = String::new();
-    if level != Level::Pass && !facts.cpu
+    if level != Level::Pass && !facts.cpu && backend == BackendKind::MetalUma
         && let Some(ram) = facts.physical_memory
         && ram > 0
     {

@@ -3,6 +3,7 @@
 //! Mirrors [`crate::host`] on glibc Linux (`x86_64` and `aarch64`).
 
 use core::ffi::c_int;
+pub use crate::cuda::caps as probe;
 
 unsafe extern "C" {
     fn kill(pid: c_int, sig: c_int) -> c_int;

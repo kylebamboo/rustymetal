@@ -11,6 +11,35 @@ pub(super) fn check_paged_startup(
     mem_budget_mib: Option<u64>,
     elapsed: std::time::Duration,
 ) -> rustymetal::Result<()> {
+    let res = check_paged_startup_inner(
+        model, cfg, path, tq4_protect_explicit, weight_bytes, slots_auto, mem_budget_mib, elapsed,
+    );
+    if res.is_err() {
+        rustymetal::preflight::check::hook::emit_on_load_refusal(
+            &rustymetal::preflight::check::hook::ModelLoadHookContext {
+                path,
+                device: model.device,
+                exec_mode: model.exec_mode,
+                ctx_tokens: Some(cfg.ctx_size),
+                kv_quant: cfg.kv_config.quant,
+                slots: cfg.slots.max(1),
+            },
+        );
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_paged_startup_inner(
+    model: &rustymetal::nn::LlamaModel,
+    cfg: &mut rustymetal::serve::ServeConfig,
+    path: &std::path::Path,
+    tq4_protect_explicit: bool,
+    weight_bytes: u64,
+    slots_auto: bool,
+    mem_budget_mib: Option<u64>,
+    elapsed: std::time::Duration,
+) -> rustymetal::Result<()> {
     use rustymetal::{kvcache::PagedKvPool, serve::paged};
     let enforce_mem_budget = matches!(
         model.arch_id(),

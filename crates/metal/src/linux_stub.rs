@@ -97,6 +97,11 @@ stub_drop!(
 const MAX_STUB_BUFFER_LEN: usize = 1usize << 32;
 
 impl Device {
+    /// Context-free hardware metadata probe (`Unavailable` on CPU stub).
+    pub fn probe_props(_ordinal: i32) -> crate::cuda::DeviceProbeProps {
+        crate::cuda::DeviceProbeProps::Unavailable
+    }
+
     pub fn system_default() -> Result<Device> {
         Ok(Device)
     }

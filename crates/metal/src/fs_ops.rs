@@ -8,6 +8,9 @@
 //! zero `std::os::{unix,fd}` imports in production code.
 
 use crate::{Error, Result};
+pub use crate::checkpoint_dir::{
+    CheckpointDir, DirEntryInfo, DirEntryKind, validate_single_component,
+};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::Path;

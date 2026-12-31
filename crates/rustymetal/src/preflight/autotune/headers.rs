@@ -282,31 +282,31 @@ pub(crate) fn discover_safetensors_shards(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 #[derive(Default)]
-pub(super) struct ParsedArchMeta {
-    pub(super) arch: String,
-    pub(super) caps: ArchTuneCaps,
-    pub(super) subkind: String,
-    pub(super) hidden: u64,
-    pub(super) phys_layers: usize,
-    pub(super) logical_layers: usize,
-    pub(super) loop_range: Option<(usize, usize)>,
-    pub(super) loop_cycles: usize,
-    pub(super) n_experts: usize,
-    pub(super) top_k: usize,
-    pub(super) tie_embeddings: Option<bool>,
-    pub(super) num_hybrid_layers: usize,
-    pub(super) hybrid_state_bytes_per_slot_snapshot: u64,
-    pub(super) global_f16_kv_bpt: u64,
-    pub(super) swa_f16_kv_bpt: u64,
-    pub(super) dsa_index_bpt: u64,
-    pub(super) dsa_top_k: Option<usize>,
-    pub(super) tq4_kv_bpt: u64,
-    pub(super) has_mtp_cfg: bool,
-    pub(super) is_mla: bool,
+pub(in crate::preflight) struct ParsedArchMeta {
+    pub(in crate::preflight) arch: String,
+    pub(in crate::preflight) caps: ArchTuneCaps,
+    pub(in crate::preflight) subkind: String,
+    pub(in crate::preflight) hidden: u64,
+    pub(in crate::preflight) phys_layers: usize,
+    pub(in crate::preflight) logical_layers: usize,
+    pub(in crate::preflight) loop_range: Option<(usize, usize)>,
+    pub(in crate::preflight) loop_cycles: usize,
+    pub(in crate::preflight) n_experts: usize,
+    pub(in crate::preflight) top_k: usize,
+    pub(in crate::preflight) tie_embeddings: Option<bool>,
+    pub(in crate::preflight) num_hybrid_layers: usize,
+    pub(in crate::preflight) hybrid_state_bytes_per_slot_snapshot: u64,
+    pub(in crate::preflight) global_f16_kv_bpt: u64,
+    pub(in crate::preflight) swa_f16_kv_bpt: u64,
+    pub(in crate::preflight) dsa_index_bpt: u64,
+    pub(in crate::preflight) dsa_top_k: Option<usize>,
+    pub(in crate::preflight) tq4_kv_bpt: u64,
+    pub(in crate::preflight) has_mtp_cfg: bool,
+    pub(in crate::preflight) is_mla: bool,
 }
 
 impl ParsedArchMeta {
-    pub(super) fn finish_inventory(&self, inv: &mut ModelByteInventory, weights: &BTreeMap<String, u64>) {
+    pub(in crate::preflight) fn finish_inventory(&self, inv: &mut ModelByteInventory, weights: &BTreeMap<String, u64>) {
         let arch_id = HeaderArch::from_tag(&self.arch);
         let arch = match arch_id {
             HeaderArch::GEMMA4 => "gemma4",
@@ -383,7 +383,7 @@ pub(super) fn checked_logical_layers(
     }
 }
 
-fn extract_hf_model_type(root: &Json) -> Option<String> {
+pub(in crate::preflight) fn extract_hf_model_type(root: &Json) -> Option<String> {
     root.get("text_config")
         .and_then(|t| t.get("model_type"))
         .and_then(Json::as_str)
@@ -391,7 +391,7 @@ fn extract_hf_model_type(root: &Json) -> Option<String> {
         .map(str::to_string)
 }
 
-fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
+pub(in crate::preflight) fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
     let text = root.get("text_config").unwrap_or(root);
     let get_u64 = |k: &str| text.get(k).or_else(|| root.get(k)).and_then(Json::as_u64);
     let to_usize = |k: &str, v: u64| -> Result<usize> {
@@ -639,7 +639,7 @@ pub(super) fn add_tensor_to_region(r: &mut RegionWeightBytes, nbytes: u64, is_ro
     }
 }
 
-fn is_hf_embed(name: &str) -> bool {
+pub(in crate::preflight) fn is_hf_embed(name: &str) -> bool {
     matches!(
         name,
         "model.embed_tokens.weight"
@@ -649,25 +649,25 @@ fn is_hf_embed(name: &str) -> bool {
     )
 }
 
-fn is_hf_lm_head(name: &str) -> bool {
+pub(in crate::preflight) fn is_hf_lm_head(name: &str) -> bool {
     matches!(name, "lm_head.weight" | "language_model.lm_head.weight")
 }
 
-fn is_hf_routed_expert(name: &str) -> bool {
+pub(in crate::preflight) fn is_hf_routed_expert(name: &str) -> bool {
     if name.contains("shared_expert") {
         return false;
     }
     name.contains(".experts.") || name.contains(".experts_") || name.contains(".switch_mlp.")
 }
 
-fn is_hf_mtp(name: &str, phys_layers: usize) -> bool {
+pub(in crate::preflight) fn is_hf_mtp(name: &str, phys_layers: usize) -> bool {
     if name.starts_with("mtp.") || name.starts_with("model.mtp.") {
         return true;
     }
     phys_layers > 0 && extract_layer_index(name).is_some_and(|l| l >= phys_layers)
 }
 
-fn extract_layer_index(name: &str) -> Option<usize> {
+pub(in crate::preflight) fn extract_layer_index(name: &str) -> Option<usize> {
     let idx = name.find("layers.")?;
     let rest = &name[idx + "layers.".len()..];
     let end = rest.find('.')?;

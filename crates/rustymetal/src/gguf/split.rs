@@ -2,7 +2,7 @@
 //! checkpoints and absent/overridden PLE-only split shards (`--ple`).
 
 use super::parse::parse_with;
-use super::{Gguf, Header, header_usize, parse_header_from_file};
+use super::{Gguf, Header, header_usize};
 use crate::filemap::FileImage;
 use crate::offload::OffloadOptions;
 use crate::{Device, Error, Result};
@@ -291,12 +291,37 @@ pub(super) fn open_gguf_inner(
 /// Read the primary header and validate the split set without mapping any tensor files.
 /// Keep only the names of sibling tensors across reads, with a fixed budget for that index.
 pub(crate) fn validate_split_headers(path: &Path) -> Result<Header> {
-    read_split_headers(path, false)
+    let mut open_legacy = |_name: &str, full: &Path| {
+        crate::filemap::open_file_nonblocking(full)
+            .map_err(|e| Error::Io(format!("{}: {e}", full.display())))
+    };
+    read_split_headers_with_opener(path, false, &mut open_legacy, None)
 }
 
-/// Read and validate the tensor directory of every shard without mapping the file.
+/// Read and validate the tensor directory of every shard without mapping the file, using one
+/// pinned parent directory handle (`CheckpointDir`) and no-follow regular-file opens throughout.
 pub(crate) fn read_split_tensor_header(path: &Path) -> Result<Header> {
-    read_split_headers(path, true)
+    read_split_tensor_header_strict_hooked(path, None)
+}
+
+/// Strict pinned-parent [`read_split_tensor_header`] with an optional deterministic callback invoked
+/// immediately after reading the primary shard (used by confinement replacement tests).
+pub(crate) fn read_split_tensor_header_strict_hooked(
+    path: &Path,
+    after_primary: Option<&mut dyn FnMut()>,
+) -> Result<Header> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pinned = kernels::metal::sys::fs::CheckpointDir::open(parent)
+        .map_err(|e| Error::Io(format!("{}: {e}", parent.display())))?;
+    let mut open_pinned = |name: &str, full: &Path| {
+        pinned
+            .open_regular(name)
+            .map_err(|e| Error::Io(format!("{}: {e}", full.display())))
+    };
+    read_split_headers_with_opener(path, true, &mut open_pinned, after_primary)
 }
 
 /// Unmapped single- or multi-shard GGUF handle returned by [`open_split_files_unmapped`].
@@ -357,10 +382,76 @@ pub(crate) fn open_split_files_unmapped(path: &Path) -> Result<UnmappedSplitGguf
     Ok(UnmappedSplitGguf { header, files, locations })
 }
 
-fn read_split_headers(path: &Path, include_sibling_tensors: bool) -> Result<Header> {
-    let mut header = parse_header_from_file(path)?;
-    let (count, mut total) = primary_split_meta(path, &header)?;
-    let count = count.unwrap_or(1);
+fn infer_zero_tensor_split_count_with_opener(
+    path: &Path,
+    open_shard: &mut dyn FnMut(&str, &Path) -> Result<std::fs::File>,
+) -> Option<usize> {
+    let fname = path.file_name()?.to_str()?;
+    let (base, ext) = fname.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("gguf") {
+        return None;
+    }
+    let idx = base.rfind("-00001-of-")?;
+    if idx == 0 {
+        return None;
+    }
+    let count: usize = base[idx + "-00001-of-".len()..].parse().ok()?;
+    if count <= 1 {
+        return None;
+    }
+    let stem = &base[..idx];
+    let dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let sib2_name = format!("{stem}-00002-of-{count:05}.{ext}");
+    let sib2_path = dir.join(&sib2_name);
+    open_shard(&sib2_name, &sib2_path).ok().map(|_| count)
+}
+
+fn read_split_headers_with_opener(
+    path: &Path,
+    include_sibling_tensors: bool,
+    open_shard: &mut dyn FnMut(&str, &Path) -> Result<std::fs::File>,
+    after_primary: Option<&mut dyn FnMut()>,
+) -> Result<Header> {
+    let primary_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::Format(format!("non-UTF-8 GGUF filename: {}", path.display())))?;
+    let mut primary_file = open_shard(primary_name, path)?;
+    let (mut header, _) =
+        parse_header_from_open_file_bounded(&mut primary_file, path, MAX_GGUF_HEADER_BYTES)?;
+    if let Some(cb) = after_primary {
+        cb();
+    }
+    let split_no = header_usize(&header, "split.no")?;
+    let mut count_opt = header_usize(&header, "split.count")?;
+    let mut total = header_usize(&header, "split.tensors.count")?;
+    if count_opt == Some(0) {
+        return Err(Error::Format("GGUF metadata: split.count must be positive".into()));
+    }
+    if let Some(no) = split_no.filter(|&n| n > 0) {
+        let shard = (no as u128) + 1;
+        let msg = match count_opt {
+            Some(c) if no < c => format!(
+                "GGUF split shard {shard} of {c}: open shard 1 (*-00001-of-{c:05}.gguf) instead"
+            ),
+            Some(c) => {
+                return Err(Error::Format(format!(
+                    "GGUF metadata: split.no {no} >= split.count {c}"
+                )));
+            }
+            None => format!("GGUF split shard {shard}: open shard 1 instead"),
+        };
+        return Err(Error::InvalidArgument(msg));
+    }
+    if count_opt.is_none() && header.tensors.is_empty() {
+        count_opt = infer_zero_tensor_split_count_with_opener(path, open_shard);
+    }
+    let count = count_opt.unwrap_or(1);
+    if count > MAX_PRECHECK_SPLIT_SHARDS {
+        return Err(Error::Format(format!(
+            "GGUF metadata: split.count {count} exceeds {MAX_PRECHECK_SPLIT_SHARDS} shard limit"
+        )));
+    }
     if count == 1 {
         check_split_total(total, header.tensors.len(), 1)?;
         return Ok(header);
@@ -371,11 +462,21 @@ fn read_split_headers(path: &Path, include_sibling_tensors: bool) -> Result<Head
     for tensor in &header.tensors {
         insert_split_name(&mut names, &mut index_bytes, tensor.name.clone())?;
     }
-    for (s, sib_path) in split_siblings(path, count)? {
-        if !sib_path.is_file() {
-            return Err(missing_shard(&sib_path, s, count));
-        }
-        let sibling = parse_header_from_file(&sib_path)?;
+    let (dir, stem, ext) = split_shard1_parts(path, count)?;
+    for s in 1..count {
+        let sib_name = format!("{stem}-{:05}-of-{count:05}.{ext}", s + 1);
+        let sib_path = dir.join(&sib_name);
+        let mut sib_file = open_shard(&sib_name, &sib_path).map_err(|e| match e {
+            Error::Io(ref msg) if msg.contains("No such file") || msg.contains("not found") => {
+                missing_shard(&sib_path, s, count)
+            }
+            other => other,
+        })?;
+        let (sibling, _) = parse_header_from_open_file_bounded(
+            &mut sib_file,
+            &sib_path,
+            MAX_GGUF_HEADER_BYTES,
+        )?;
         validate_sibling_split_meta(&sib_path, &sibling, s, count, &mut total)?;
         for tensor in sibling.tensors {
             if include_sibling_tensors {

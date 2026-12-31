@@ -7,6 +7,11 @@ use crate::buffer::MemKind;
 use crate::objc::{Id, NSInteger, NSUInteger, NIL, id, msg, nserror_description};
 
 impl Device {
+    /// Context-free hardware metadata probe (read-only IOKit + sysctl; zero `MTLDevice` init).
+    pub fn probe_props(ordinal: i32) -> crate::cuda::DeviceProbeProps {
+        crate::iokit_probe::probe_metal_props(ordinal)
+    }
+
     pub fn system_default() -> Result<Device> {
         // SAFETY: MTLCreateSystemDefaultDevice has no preconditions and returns +1 or nil.
         unsafe { Id::from_owned(MTLCreateSystemDefaultDevice()) }.map(Device).ok_or(Error::NoDevice)

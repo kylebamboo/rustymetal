@@ -91,6 +91,7 @@ Quantize & Prune:
   prune                          Structural model pruning (strip-vision, reap-collect, reap-slice, width-ridge)
 
 Bench & Diagnostics:
+  check                          Header-only model diagnostics, SM capability & VRAM budget check
   doctor                         Host hardware, Metal wired limit, swap & header-only local model check
   device-info   (device_info)    Print Metal GPU limits, working set, RAM, and buffer-pool cap
   bench                          Consumer ScoreCard, throughput benchmark, Exact eval-v1 gates & optional --share
@@ -137,6 +138,10 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
         "abliterate" => abliterate::run_cli(rest),
         "wsp" => wsp::run_cli(rest),
         "device-info" | "device_info" | "info" => device_info::run_cli(rest),
+        "check" => {
+            cli::check::run_cli(rest);
+            Ok(())
+        }
         "doctor" => {
             cli::doctor::run_cli(rest);
             Ok(())

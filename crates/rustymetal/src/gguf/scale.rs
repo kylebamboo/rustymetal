@@ -4,7 +4,7 @@
 //! does not do, so it is not read). The weight scale is required (the reference refuses an NVFP4 tensor without one) and is baked into
 //! the repacked planes ([`crate::GgufWeight::from_blocks_scaled`]).
 
-use super::{Gguf, GgmlType};
+use super::{Gguf, GgmlType, TensorInfo};
 use crate::{Error, Result};
 
 fn base(weight: &str) -> Option<&str> {
@@ -13,6 +13,103 @@ fn base(weight: &str) -> Option<&str> {
 
 pub(crate) fn nvfp4_scale_base(name: &str) -> Option<&str> {
     name.strip_suffix(".input_scale").or_else(|| name.strip_suffix(".scale"))
+}
+
+/// True when the GGUF loader refuses to apply an NVFP4 companion scale to `name` on `arch`
+/// (shared between `gguf_quantize::nvfp4` and header-only `preflight::check`).
+pub(crate) fn nvfp4_loader_refuses(name: &str, arch: &str) -> bool {
+    let Some((layer, suffix)) = name.strip_prefix("blk.").and_then(|s| s.split_once('.')) else {
+        return false;
+    };
+    if layer.parse::<usize>().is_err() {
+        return false;
+    }
+    let split_expert = suffix
+        .strip_suffix(".weight")
+        .and_then(|s| s.split_once('.'))
+        .is_some_and(|(part, expert)| {
+            matches!(part, "ffn_gate" | "ffn_up" | "ffn_down") && expert.parse::<usize>().is_ok()
+        });
+    split_expert
+        || (arch == "minicpm5_moe" && matches!(suffix, "attn_q.weight" | "attn_gate.weight"))
+        || (suffix == "ffn_gate_up_exps.weight"
+            && matches!(
+                arch,
+                "gemma4" | "deepseek2" | "kimi_k2" | "glm4_moe_lite" | "glm_moe_dsa"
+            ))
+        || (arch == "gemma4" && suffix == "ffn_down_exps.weight")
+}
+
+/// Header-only NVFP4 companion scale validation error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Nvfp4ScaleError {
+    LoaderRefused { tensor: String, arch: String },
+    MissingScale { tensor: String, expected_scale: String },
+    InvalidScale { tensor: String, detail: String },
+}
+
+/// Validate an NVFP4 GGUF weight tensor and its optional companion `<base>.scale` from headers only.
+pub(crate) fn check_nvfp4_scale_header(
+    weight: &TensorInfo,
+    scale: Option<&TensorInfo>,
+    arch: &str,
+) -> core::result::Result<(), Nvfp4ScaleError> {
+    if weight.ty != GgmlType::NVFP4 {
+        return Ok(());
+    }
+    if nvfp4_loader_refuses(&weight.name, arch) {
+        return Err(Nvfp4ScaleError::LoaderRefused {
+            tensor: weight.name.clone(),
+            arch: arch.to_string(),
+        });
+    }
+    let Some(stem) = base(&weight.name) else {
+        return Err(Nvfp4ScaleError::InvalidScale {
+            tensor: weight.name.clone(),
+            detail: "NVFP4 tensor name must end with \".weight\"".into(),
+        });
+    };
+    let expected_scale = format!("{stem}.scale");
+    let Some(sc) = scale else {
+        return Err(Nvfp4ScaleError::MissingScale {
+            tensor: weight.name.clone(),
+            expected_scale,
+        });
+    };
+    if !matches!(weight.dims.len(), 2 | 3) || weight.dims.contains(&0) {
+        return Err(Nvfp4ScaleError::InvalidScale {
+            tensor: weight.name.clone(),
+            detail: format!("unsupported NVFP4 weight shape {:?}", weight.dims),
+        });
+    }
+    let k = weight.dims[0];
+    if k == 0 || !k.is_multiple_of(64) {
+        return Err(Nvfp4ScaleError::InvalidScale {
+            tensor: weight.name.clone(),
+            detail: format!("NVFP4 inner dimension K={k} is not a positive multiple of 64"),
+        });
+    }
+    let rows = weight.dims[1];
+    let lead = weight.dims.get(2).copied().unwrap_or(1);
+    let total_rows = rows.checked_mul(lead).ok_or_else(|| Nvfp4ScaleError::InvalidScale {
+        tensor: weight.name.clone(),
+        detail: "NVFP4 row count overflow".into(),
+    })?;
+    let scale_elems = sc.dims.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d));
+    if sc.ty != GgmlType::F32
+        || !scale_elems.is_some_and(|n| n == 1 || n == rows || n == lead || n == total_rows)
+    {
+        return Err(Nvfp4ScaleError::InvalidScale {
+            tensor: weight.name.clone(),
+            detail: format!(
+                "companion scale {:?} has type {} and shape {:?} (expected F32 length 1, {rows}, or {lead})",
+                sc.name,
+                sc.ty.name(),
+                sc.dims
+            ),
+        });
+    }
+    Ok(())
 }
 
 impl Gguf {

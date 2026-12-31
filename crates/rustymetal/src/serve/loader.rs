@@ -6,7 +6,8 @@ mod kv_est;
 #[cfg(test)]
 use admission::{estimate_model_bytes, estimate_model_bytes_for_budget};
 pub(crate) use admission::{
-    RouterAdmissionPlan, RouterGgufLoad, RouterPagedLoadReserve, estimate_model_bytes_for_router_budget, prepare_model_admission,
+    RouterAdmissionPlan, RouterGgufLoad, RouterPagedLoadReserve, emit_router_load_refusal,
+    estimate_model_bytes_for_router_budget, prepare_model_admission,
     prepare_model_admission_with_header,
 };
 

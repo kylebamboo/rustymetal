@@ -832,9 +832,36 @@ Each attempted layer reports its variance, KL increase, cumulative KL and
 acceptance or rollback. The CLI uses GPU on macOS and CPU elsewhere.
 [Gate folding and KL contract](FP_CONTRACT_PRUNE.md#6-attention-gate-folding-and-exact-kl-ratchet).
 
-## 9. Host diagnostics, model management & persistent configuration (`doctor`, `models`, `config`)
+## 9. Host diagnostics, model management & persistent configuration (`check`, `doctor`, `models`, `config`)
 
 `rustymetal status` and `rustymetal bench` are [§9.4](#94-rustymetal-status) and [§9.5](#95-rustymetal-bench). `rustymetal daemon` (`up`, `down`), `launch` / `disconnect`, and `setup` are [§9.6](#96-rustymetal-daemon-up-down), [§9.7](#97-rustymetal-launch--rustymetal-disconnect), and [§9.8](#98-rustymetal-setup).
+
+### 9.0 `rustymetal check`
+
+Header-only, zero-`mmap`, context-free (`0 MTLDevice` / `0 CUcontext`) preflight diagnostic for local `.gguf` (single or split), HF Safetensors, and Sushi multi-shard packs. Reads zero Layers 2–6 config, environment, `models-config`, daemon, or `tune_profile.json` files.
+
+```sh
+rustymetal check <path> [--device auto|metal|sm_90|sm_100|sm_120] [-c|--ctx-size|--ctx N] [--kv-quant MODE] [--json] [-h|--help]
+rustymetal check -m|--model <PATH> [options]
+rustymetal help check
+```
+
+| Flag | Default | Guidance |
+|---|---|---|
+| `-m, --model <PATH>` (or positional `<path>`) | Required (unless `-h`/`--help`) | Local `.gguf`, `.safetensors`, or safetensors/Sushi directory (`--` permits a dash-leading positional path). |
+| `--device <TARGET>` | `auto` | `auto` performs context-free metadata discovery (`Device::probe_props`). Explicit `metal`, `sm_90`, `sm_100`, or `sm_120` skips GPU probing, sets unavailable host/VRAM fields to `null`, `fit: "unknown"`, and emits `W_TARGET_UNVERIFIED` (`SUBOPTIMAL_FALLBACK`, exit `0`). |
+| `-c, --ctx-size <N>` (alias `--ctx <N>`) | `32768` | Context tokens for single-slot KV sizing (integer `usize >= 2`; never silently clamped). |
+| `--kv-quant <MODE>` | `none` | Shared canonical KV vocabulary: `auto`, `none`, `q8`, `q4`, `tq4`, `tq-k8v4`, `tq-k4v2`, `tq-k3v2`. Refuses `q8_0` with exit `2` (`use q8 for KV cache quantisation`). |
+| `--json` | Off | Emit one RFC 8259 schema-v1 JSON object + LF on `stdout` with empty `stderr` (for both exit `0` and exit `1`). |
+| `-h, --help` | Off | Print help text on `stdout` and exit `0` with zero filesystem or device I/O. |
+
+- **Exit codes:** `0` (`AUTO_TUNED` or `SUBOPTIMAL_FALLBACK`), `1` (`BLOCKED`), `2` (usage error: 1 LF-terminated line on `stderr`, empty `stdout` even with `--json`).
+- **Stable diagnostic codes:**
+  - `AUTO_TUNED`: `AUTO_SM90_WGMMA`, `AUTO_SM100_TCGEN05`, `AUTO_SM120_MMA_SYNC`, `AUTO_METAL_M5_TENSOR`, `AUTO_METAL_SIMDGROUP`, `AUTO_CUDA_PORTABLE`.
+  - `SUBOPTIMAL_FALLBACK`: `E_FP4_EMULATED_ON_SM90`, `E_FP8_EMULATED_ON_METAL`, `E_UNQUANT_HEADROOM_AVAILABLE`, `W_TARGET_UNVERIFIED`, `W_KV_ESTIMATE_UNAVAILABLE`, `E_DRAFTER_VRAM_SQUEEZE` (WDDM companion alongside `E_VRAM_WDDM_SPILL`).
+  - `BLOCKED`: `E_MODEL_HEADER`, `E_DEVICE_UNAVAILABLE`, `E_KV_UNSUPPORTED`, `E_VRAM_WDDM_SPILL`, `E_CUDA_PTX_FLOOR`, `E_UNSUPPORTED_ARCH`, `E_MISSING_SCALE_TENSOR`, `E_DRAFTER_VRAM_SQUEEZE` (CUDA Linux / Metal UMA when inline MTP causes VRAM overflow).
+- **JSON v1 schema (`--json`):** Fixed key order `schema_version` (`1`), `status`, `path`, `format` (`"gguf"|"safetensors"|null`), `arch` (`string|null`), `device` (`requested`, `resolved`, `source`, `driver_version`, `ptx_version`), `ctx_tokens`, `kv_quant` (`requested`, `resolved`), `memory` (`weight_bytes`, `kv_bytes`, `scratch_bytes`, `total_bytes`, `usable_bytes`, `fit`, `mtp_weight_bytes`), `diagnostics` (`[{severity, code, message, recommendation}]`, sorted `BLOCKED > SUBOPTIMAL_FALLBACK > AUTO_TUNED`, then `code`, `message`). Host-only PLE/Engram shards (`ngram-*`, `engram*`) are excluded from GPU `weight_bytes`; `mtp_weight_bytes` reports the inline MTP subset of `weight_bytes` (`0` when absent).
+- **Scope limits:** Does not accept `--draft-head`, `--draft-model`, or `--no-mtp`; does not run NVRTC/PTX compilation or runtime autotuning.
 
 ### 9.1 `rustymetal doctor`
 

@@ -16,26 +16,7 @@ pub(super) struct Companion {
 }
 
 fn loader_refuses(name: &str, arch: &str) -> bool {
-    let Some((layer, suffix)) = name.strip_prefix("blk.").and_then(|s| s.split_once('.')) else {
-        return false;
-    };
-    if layer.parse::<usize>().is_err() {
-        return false;
-    }
-    let split_expert = suffix
-        .strip_suffix(".weight")
-        .and_then(|s| s.split_once('.'))
-        .is_some_and(|(part, expert)| {
-            matches!(part, "ffn_gate" | "ffn_up" | "ffn_down") && expert.parse::<usize>().is_ok()
-        });
-    split_expert
-        || (arch == "minicpm5_moe" && matches!(suffix, "attn_q.weight" | "attn_gate.weight"))
-        || (suffix == "ffn_gate_up_exps.weight"
-            && matches!(
-                arch,
-                "gemma4" | "deepseek2" | "kimi_k2" | "glm4_moe_lite" | "glm_moe_dsa"
-            ))
-        || (arch == "gemma4" && suffix == "ffn_down_exps.weight")
+    crate::gguf::nvfp4_loader_refuses(name, arch)
 }
 
 pub(super) fn validate_nvfp4_plan(

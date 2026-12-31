@@ -88,6 +88,16 @@ impl core::fmt::Debug for Device {
 }
 
 impl Device {
+    /// Context-free CUDA metadata discovery (`cuInit`, `cuDeviceGet`, attribute queries only;
+    /// zero primary-context retain, zero `cuMemGetInfo`, zero allocations, zero compiler).
+    pub fn probe_props(ordinal: i32) -> super::caps::DeviceProbeProps {
+        let Ok(api) = driver() else {
+            return super::caps::DeviceProbeProps::Unavailable;
+        };
+        let mut src = LiveCudaMetadataSource { api };
+        super::caps::probe_cuda_props_with(&mut src, ordinal)
+    }
+
     /// Returns `true` iff `libcuda.so.1` loads, initializes, and reports at least one GPU.
     pub fn is_available() -> bool {
         matches!(Self::count(), Ok(n) if n > 0)
@@ -574,5 +584,63 @@ fn query_device_props(api: &CudaDriverApi, dev: CUdevice, ordinal: i32) -> CudaD
             attr(CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z).max(0) as u32,
         ),
         driver_version,
+    }
+}
+
+struct LiveCudaMetadataSource {
+    api: &'static CudaDriverApi,
+}
+
+impl super::caps::CudaMetadataSource for LiveCudaMetadataSource {
+    fn device_count(&mut self) -> Option<i32> {
+        let mut n: c_int = 0;
+        // SAFETY: `n` is a valid writable `c_int` out-pointer.
+        let rc = unsafe { (self.api.cu_device_get_count)(&raw mut n) };
+        (rc == CUDA_SUCCESS).then_some(n)
+    }
+
+    fn device_get(&mut self, ordinal: i32) -> Option<i32> {
+        let mut dev: CUdevice = 0;
+        // SAFETY: `dev` is a valid out-pointer; `ordinal` was bounds-checked by caller.
+        let rc = unsafe { (self.api.cu_device_get)(&raw mut dev, ordinal) };
+        (rc == CUDA_SUCCESS).then_some(dev)
+    }
+
+    fn device_name(&mut self, dev: i32) -> Option<String> {
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is a 256-byte writable buffer; `dev` is a valid `CUdevice`.
+        let rc = unsafe {
+            (self.api.cu_device_get_name)(buf.as_mut_ptr().cast::<c_char>(), buf.len() as c_int, dev)
+        };
+        if rc != CUDA_SUCCESS {
+            return None;
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..nul]).into_owned())
+    }
+
+    fn device_total_mem(&mut self, dev: i32) -> Option<u64> {
+        let mut total = 0usize;
+        // SAFETY: `total` is a valid out-pointer; `dev` is valid.
+        let rc = unsafe { (self.api.cu_device_total_mem)(&raw mut total, dev) };
+        (rc == CUDA_SUCCESS).then_some(total as u64)
+    }
+
+    fn driver_version(&mut self) -> Option<i32> {
+        let mut ver: c_int = 0;
+        // SAFETY: `ver` is a valid out-pointer.
+        let rc = unsafe { (self.api.cu_driver_get_version)(&raw mut ver) };
+        (rc == CUDA_SUCCESS).then_some(ver)
+    }
+
+    fn device_attribute(&mut self, dev: i32, attr: i32) -> Option<i32> {
+        let mut val: c_int = 0;
+        // SAFETY: `val` is a valid out-pointer; `dev` is valid.
+        let rc = unsafe { (self.api.cu_device_get_attribute)(&raw mut val, attr, dev) };
+        (rc == CUDA_SUCCESS).then_some(val)
+    }
+
+    fn is_windows(&self) -> bool {
+        cfg!(target_os = "windows")
     }
 }

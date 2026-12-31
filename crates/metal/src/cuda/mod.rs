@@ -19,6 +19,7 @@
 //! - [`CudaGraph`] and [`CudaGraphExec`] are `Send` and intentionally `!Sync`.
 
 pub mod cache;
+pub mod caps;
 pub mod capture_state;
 pub mod command;
 pub mod compile;
@@ -60,6 +61,11 @@ pub use compile::{CompileOptions, ComputePipeline, Function, Library, NvrtcCompi
 pub use device::{BinaryArchive, Device, PipelineArchive};
 
 pub use cache::{CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_VERSION, PtxCache, PtxCacheKey};
+pub use caps::{
+    CudaArchCaps, CudaDriverModel, CudaFloorStatus, CudaMetadataSource, CudaMmaFamily,
+    CudaProbeProps, CudaRouteKind, DeviceProbeProps, MetalProbeProps, ModeRoutePolicy,
+    probe_cuda_props_with,
+};
 pub use capture_state::{
     BufferFlags, CaptureNoAllocGuard, ContextAdmission, ERR_CAPTURE_DYNAMIC_NTK,
     ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC, ERR_CAPTURE_MODE_THREAD_LOCAL, GraphExecLifecycle,
