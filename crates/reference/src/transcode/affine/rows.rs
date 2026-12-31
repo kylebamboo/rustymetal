@@ -127,7 +127,7 @@ pub fn mlx4_to_q4_0_row(
             dst_bias_dt: None,
             allow_f16_offset_rounding: false,
         };
-        let rep = certify_affine_group(src, dst, &used, &meta, Dtype::F16, requested)?;
+        let rep = certify_affine_group(src, dst, &used, &meta, src_dt, requested)?;
         let qs = swizzle_pair_to_split32(&pair);
         let blk = &mut out_q4_0[b * 18..(b + 1) * 18];
         blk[0..2].copy_from_slice(&d_h.to_le_bytes());
@@ -245,7 +245,7 @@ pub fn mlx4_to_q4_1_row(
             d_f32: Dtype::F16.load(d_bits),
             m_f32: Dtype::F16.load(m_bits),
         };
-        let rep = certify_affine_group(src, dst, &used, &meta, Dtype::F16, requested)?;
+        let rep = certify_affine_group(src, dst, &used, &meta, src_dt, requested)?;
         let qs = swizzle_pair_to_split32(&pair);
         let blk = &mut out_q4_1[b * 20..(b + 1) * 20];
         blk[0..2].copy_from_slice(&(d_bits as u16).to_le_bytes());
@@ -358,7 +358,7 @@ pub fn mlx8_to_q8_0_row(
             dst_bias_dt: None,
             allow_f16_offset_rounding: false,
         };
-        let rep = certify_affine_group(src, dst, &used, &meta, Dtype::F16, requested)?;
+        let rep = certify_affine_group(src, dst, &used, &meta, src_dt, requested)?;
         let qs = mlx_u32_to_q8_0_block(&blk_words);
         let blk = &mut out_q8_0[b * 34..(b + 1) * 34];
         blk[0..2].copy_from_slice(&d_h.to_le_bytes());

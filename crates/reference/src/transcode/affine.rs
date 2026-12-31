@@ -50,6 +50,33 @@ impl UsedCodes {
         (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
     }
 
+    /// Validate that `self` is non-empty and contains no code exceeding `max_code`.
+    pub fn validate_domain(&self, max_code: u8) -> Result<(), TranscodeError> {
+        if self.is_empty() {
+            return Err(TranscodeError::unsupported_layout(
+                "used_codes mask must be non-empty",
+            ));
+        }
+        if max_code < 255 {
+            let max_word = (max_code >> 6) as usize;
+            let max_bit = (max_code & 63) as u32;
+            let allowed = if max_bit == 63 { u64::MAX } else { (1u64 << (max_bit + 1)) - 1 };
+            if (self.0[max_word] & !allowed) != 0 {
+                return Err(TranscodeError::unsupported_layout(format!(
+                    "used_codes contains code exceeding max_code={max_code}"
+                )));
+            }
+            for &word in &self.0[(max_word + 1)..] {
+                if word != 0 {
+                    return Err(TranscodeError::unsupported_layout(format!(
+                        "used_codes contains code exceeding max_code={max_code}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Collect all used 4-bit nibbles from adjacent-pair packed bytes.
     pub fn from_pair_u4_bytes(bytes: &[u8]) -> Self {
         let mut out = Self::empty();
@@ -98,6 +125,26 @@ impl AffineGraph {
             Self::Centered { .. } | Self::Q41AddMul { .. } => 15,
             Self::MlxFma { .. } => 255,
         }
+    }
+
+    #[inline]
+    pub const fn scale(&self) -> f32 {
+        match *self {
+            Self::Centered { d_f32, .. } | Self::Q41AddMul { d_f32, .. } => d_f32,
+            Self::MlxFma { s_f32, .. } => s_f32,
+        }
+    }
+
+    #[inline]
+    pub fn validate(&self) -> Result<(), TranscodeError> {
+        if let Self::Centered { bits, z, .. } = *self
+            && (!matches!(bits, 4 | 8) || u32::from(z) > (1u32 << bits))
+        {
+            return Err(TranscodeError::unsupported_layout(format!(
+                "invalid centered affine graph params bits={bits} z={z}"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -169,9 +216,192 @@ pub fn certify_metadata_exact(
     Ok((s_bits, b_bits_opt, bias_rounded))
 }
 
+/// Bind and certify scale/bias metadata directly from `(src, dst)` and `meta`.
+///
+/// Returns `true` ONLY when `(src, dst)` is a genuine `Centered -> MlxFma` conversion whose
+/// scale bits are unchanged and whose non-zero exact offset rounds finitely in `Dtype::F16`
+/// under `meta.allow_f16_offset_rounding`.
+fn verify_graph_metadata(
+    src: AffineGraph,
+    dst: AffineGraph,
+    meta: &MetadataWidenCheck,
+) -> Result<bool, TranscodeError> {
+    require_float_dtype(meta.dst_scale_dt, "destination scale")?;
+    if let Some(b_dt) = meta.dst_bias_dt {
+        require_float_dtype(b_dt, "destination bias")?;
+    }
+    if meta.src_bias_f32.is_some() != meta.dst_bias_dt.is_some() {
+        return Err(TranscodeError::unsupported_layout(
+            "metadata check requires src_bias_f32 and dst_bias_dt together",
+        ));
+    }
+
+    let src_scale = src.scale();
+    if !src_scale.is_finite() {
+        return Err(TranscodeError::invalid_scale("non-finite source scale"));
+    }
+    let s_bits = meta.dst_scale_dt.store(src_scale);
+    let s_back = meta.dst_scale_dt.load(s_bits);
+    if !s_back.is_finite() || s_back.to_bits() != src_scale.to_bits() {
+        return Err(TranscodeError::requires_requant(format!(
+            "source scale {src_scale} does not widen back bit-identically in {}",
+            meta.dst_scale_dt.name()
+        )));
+    }
+    let dst_scale = dst.scale();
+    if !dst_scale.is_finite() || dst_scale.to_bits() != s_back.to_bits() {
+        return Err(TranscodeError::requires_requant(
+            "destination graph scale does not match verified stored scale bits",
+        ));
+    }
+    if meta.src_scale_f32.to_bits() != src_scale.to_bits() {
+        return Err(TranscodeError::unsupported_layout(
+            "metadata src_scale_f32 does not match source graph scale",
+        ));
+    }
+
+    match (src, dst) {
+        (AffineGraph::Centered { z, d_f32, .. }, AffineGraph::MlxFma { b_f32: dst_b, .. }) => {
+            let Some(b_dt) = meta.dst_bias_dt else {
+                return Err(TranscodeError::unsupported_layout(
+                    "MLX destination graph requires dst_bias_dt metadata",
+                ));
+            };
+            let b_exact = -(f64::from(z)) * f64::from(d_f32);
+            if !b_exact.is_finite() || !dst_b.is_finite() {
+                return Err(TranscodeError::requires_requant("non-finite centered offset"));
+            }
+            if b_exact == 0.0 {
+                if dst_b != 0.0 {
+                    return Err(TranscodeError::requires_requant(
+                        "zero centered offset requires zero destination bias",
+                    ));
+                }
+                let b_back = b_dt.load(b_dt.store(dst_b));
+                if !b_back.is_finite() || b_back.to_bits() != dst_b.to_bits() {
+                    return Err(TranscodeError::requires_requant(
+                        "zero destination bias did not widen back identically",
+                    ));
+                }
+                if meta.src_bias_f32.is_none_or(|mb| mb.to_bits() != dst_b.to_bits()) {
+                    return Err(TranscodeError::unsupported_layout(
+                        "metadata src_bias_f32 does not match zero centered offset",
+                    ));
+                }
+                Ok(false)
+            } else {
+                let b_cand = b_exact as f32;
+                if !b_cand.is_finite() {
+                    return Err(TranscodeError::requires_requant("centered offset overflows f32"));
+                }
+                let b_back = b_dt.load(b_dt.store(b_cand));
+                if !b_back.is_finite() {
+                    return Err(TranscodeError::requires_requant(format!(
+                        "centered offset overflows {}",
+                        b_dt.name()
+                    )));
+                }
+                if dst_b.to_bits() != b_back.to_bits() {
+                    return Err(TranscodeError::requires_requant(
+                        "destination bias does not match verified stored centered offset",
+                    ));
+                }
+                if meta.src_bias_f32.is_none_or(|mb| {
+                    !mb.is_finite()
+                        || (mb.to_bits() != b_cand.to_bits() && mb.to_bits() != b_back.to_bits())
+                }) {
+                    return Err(TranscodeError::unsupported_layout(
+                        "metadata src_bias_f32 does not match centered offset",
+                    ));
+                }
+                if f64::from(b_back).to_bits() == b_exact.to_bits() {
+                    Ok(false)
+                } else if meta.allow_f16_offset_rounding && b_dt == Dtype::F16 {
+                    Ok(true)
+                } else {
+                    Err(TranscodeError::requires_requant(format!(
+                        "centered offset {b_exact} is not exact in {}",
+                        b_dt.name()
+                    )))
+                }
+            }
+        }
+        (AffineGraph::Centered { z, d_f32, .. }, AffineGraph::Q41AddMul { m_f32: dst_b, .. }) => {
+            let Some(b_dt) = meta.dst_bias_dt else {
+                return Err(TranscodeError::unsupported_layout(
+                    "Q4_1 destination graph requires dst_bias_dt metadata",
+                ));
+            };
+            let b_exact = -(f64::from(z)) * f64::from(d_f32);
+            if !b_exact.is_finite() || !dst_b.is_finite() {
+                return Err(TranscodeError::requires_requant("non-finite centered offset"));
+            }
+            let b_cand = if b_exact == 0.0 { dst_b } else { b_exact as f32 };
+            if (b_exact == 0.0 && dst_b != 0.0) || !b_cand.is_finite() {
+                return Err(TranscodeError::requires_requant("invalid Q4_1 centered offset"));
+            }
+            let b_back = b_dt.load(b_dt.store(b_cand));
+            if !b_back.is_finite()
+                || dst_b.to_bits() != b_back.to_bits()
+                || (b_exact != 0.0 && f64::from(b_back).to_bits() != b_exact.to_bits())
+            {
+                return Err(TranscodeError::requires_requant(
+                    "Q4_1 min does not match exact centered offset",
+                ));
+            }
+            if meta.src_bias_f32.is_none_or(|mb| mb.to_bits() != b_cand.to_bits()) {
+                return Err(TranscodeError::unsupported_layout(
+                    "metadata src_bias_f32 does not match centered offset",
+                ));
+            }
+            Ok(false)
+        }
+        (
+            AffineGraph::Q41AddMul { m_f32: src_b, .. } | AffineGraph::MlxFma { b_f32: src_b, .. },
+            AffineGraph::Q41AddMul { m_f32: dst_b, .. } | AffineGraph::MlxFma { b_f32: dst_b, .. },
+        ) => {
+            let Some(b_dt) = meta.dst_bias_dt else {
+                return Err(TranscodeError::unsupported_layout(
+                    "destination bias graph requires dst_bias_dt metadata",
+                ));
+            };
+            if !src_b.is_finite() {
+                return Err(TranscodeError::invalid_scale("non-finite source bias"));
+            }
+            let b_back = b_dt.load(b_dt.store(src_b));
+            if !b_back.is_finite() || b_back.to_bits() != src_b.to_bits() {
+                return Err(TranscodeError::requires_requant(format!(
+                    "source bias {src_b} does not widen back bit-identically in {}",
+                    b_dt.name()
+                )));
+            }
+            if !dst_b.is_finite() || dst_b.to_bits() != b_back.to_bits() {
+                return Err(TranscodeError::requires_requant(
+                    "destination graph bias does not match verified stored bias bits",
+                ));
+            }
+            if meta.src_bias_f32.is_none_or(|mb| mb.to_bits() != src_b.to_bits()) {
+                return Err(TranscodeError::unsupported_layout(
+                    "metadata src_bias_f32 does not match source graph bias",
+                ));
+            }
+            Ok(false)
+        }
+        (_, AffineGraph::Centered { .. }) => {
+            if meta.dst_bias_dt.is_some() {
+                return Err(TranscodeError::unsupported_layout(
+                    "centered destination graph must not specify dst_bias_dt",
+                ));
+            }
+            Ok(false)
+        }
+    }
+}
+
 /// Certify one affine group conversion across all used codes.
 ///
-/// Runs independent metadata widen-back first, then audits every active code in `used`.
+/// Validates code domain and graph-bound metadata widen-back first, then audits every active
+/// code in `used`.
 pub fn certify_affine_group(
     src: AffineGraph,
     dst: AffineGraph,
@@ -181,10 +411,13 @@ pub fn certify_affine_group(
     requested: FidelityClass,
 ) -> Result<FidelityReport, TranscodeError> {
     require_float_dtype(store_dt, "affine store dtype")?;
-    let (_, _, bias_rounded) = certify_metadata_exact(meta)?;
+    src.validate()?;
+    dst.validate()?;
     let max_q = src.max_code().min(dst.max_code());
+    used.validate_domain(max_q)?;
+    let bias_rounded = verify_graph_metadata(src, dst, meta)?;
     let mut lossless_ok = !bias_rounded;
-    let mut bounded_ok = meta.allow_f16_offset_rounding && meta.dst_bias_dt == Some(Dtype::F16);
+    let mut bounded_ok = bias_rounded;
     let mut max_abs_err = 0.0_f64;
     let mut max_f16_steps = 0u64;
 
@@ -285,6 +518,7 @@ pub fn centered_to_mlx_group(
         )));
     }
     require_float_dtype(dst_dt, "MLX destination")?;
+    used.validate_domain(if bits == 8 { 255 } else { 15 })?;
     if !d_f32.is_finite() {
         return Err(TranscodeError::invalid_scale("centered scale is non-finite"));
     }
@@ -359,6 +593,7 @@ pub fn q4_1_to_w4a16_centered_group(
     requested: FidelityClass,
 ) -> Result<(u8, u32, FidelityReport), TranscodeError> {
     require_float_dtype(dst_dt, "W4A16 destination")?;
+    used.validate_domain(15)?;
     let d_f32 = f16_to_f32(d_h);
     let m_f32 = f16_to_f32(m_h);
     if !d_f32.is_finite() || !m_f32.is_finite() {

@@ -54,49 +54,63 @@ impl MarlinVariant {
     }
 }
 
-/// Exact `perm[1024]` bijection for one Marlin `16x64` tile (`bits in {4, 8}`).
-pub fn marlin_weight_perm(bits: u32) -> Result<[u16; 1024], TranscodeError> {
-    if !matches!(bits, 4 | 8) {
-        return Err(TranscodeError::unsupported_layout(format!(
-            "Marlin supports bits in {{4, 8}}, got {bits}"
-        )));
-    }
-    let mut base = [0u16; 1024];
-    let mut idx = 0usize;
-    for i in 0..32usize {
+const fn build_marlin_weight_perm(bits: u32) -> [u16; 1024] {
+    let mut perm = [0u16; 1024];
+    let mut i = 0usize;
+    while i < 32 {
         let col = i / 4;
         let r0 = i % 4;
         let rows = [2 * r0, 2 * r0 + 1, 2 * (r0 + 4), 2 * (r0 + 4) + 1];
         let mut p1 = [0u16; 8];
-        let mut p_idx = 0usize;
-        for blk in 0..2usize {
-            for &r in &rows {
-                p1[p_idx] = (16 * r + col + 8 * blk) as u16;
-                p_idx += 1;
+        let mut blk = 0usize;
+        while blk < 2 {
+            let mut ri = 0usize;
+            while ri < 4 {
+                p1[blk * 4 + ri] = (16 * rows[ri] + col + 8 * blk) as u16;
+                ri += 1;
             }
+            blk += 1;
         }
-        for j in 0..4usize {
-            for &p in &p1 {
-                base[idx] = p + (256 * j) as u16;
-                idx += 1;
+        let mut j = 0usize;
+        while j < 4 {
+            let idx = 32 * i + 8 * j;
+            let offset = (256 * j) as u16;
+            if bits == 4 {
+                let mut s = 0usize;
+                while s < 8 {
+                    perm[idx + s] = p1[MARLIN_INTERLEAVE_4[s]] + offset;
+                    s += 1;
+                }
+            } else {
+                let mut half = 0usize;
+                while half < 2 {
+                    let mut s = 0usize;
+                    while s < 4 {
+                        perm[idx + half * 4 + s] = p1[half * 4 + MARLIN_INTERLEAVE_8[s]] + offset;
+                        s += 1;
+                    }
+                    half += 1;
+                }
             }
+            j += 1;
         }
+        i += 1;
     }
-    let mut perm = [0u16; 1024];
-    if bits == 4 {
-        for w in 0..128usize {
-            for (s, &inter) in MARLIN_INTERLEAVE_4.iter().enumerate() {
-                perm[8 * w + s] = base[8 * w + inter];
-            }
-        }
-    } else {
-        for w in 0..256usize {
-            for (s, &inter) in MARLIN_INTERLEAVE_8.iter().enumerate() {
-                perm[4 * w + s] = base[4 * w + inter];
-            }
-        }
+    perm
+}
+
+static MARLIN_PERM_4: [u16; 1024] = build_marlin_weight_perm(4);
+static MARLIN_PERM_8: [u16; 1024] = build_marlin_weight_perm(8);
+
+/// Exact `perm[1024]` bijection for one Marlin `16x64` tile (`bits in {4, 8}`).
+pub fn marlin_weight_perm(bits: u32) -> Result<[u16; 1024], TranscodeError> {
+    match bits {
+        4 => Ok(MARLIN_PERM_4),
+        8 => Ok(MARLIN_PERM_8),
+        _ => Err(TranscodeError::unsupported_layout(format!(
+            "Marlin supports bits in {{4, 8}}, got {bits}"
+        ))),
     }
-    Ok(perm)
 }
 
 /// Marlin grouped `scale_perm` (64-element block): `scale_perm[8*i + j] = i + 8*j`.
@@ -168,7 +182,7 @@ pub fn unshuffle_marlin_k_strip(
         return Err(TranscodeError::unsupported_layout("Marlin strip buffer length mismatch"));
     }
 
-    let perm = marlin_weight_perm(variant.bits)?;
+    let perm: &[u16; 1024] = if variant.bits == 4 { &MARLIN_PERM_4 } else { &MARLIN_PERM_8 };
     let mask = (1u32 << variant.bits) - 1;
     let words_per_k16 = 16 / pack;
     let mut q_tile = [[0u8; 16]; 64];

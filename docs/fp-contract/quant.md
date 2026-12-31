@@ -729,8 +729,9 @@ arithmetic routes through `reference::ops` (no raw float math methods even on `f
     signed-zero aware) and exact finite `store_dt.store(w)` equality on every used code in the
     group.
   - Signed-zero witness: centered `Q4_0`/`Q8_0` with `d = -1.0, q = z` produces `-0.0`
-    (`mul(0.0, -1.0)`), whereas MLX affine `fma(-1.0, z, z)` produces `+0.0`; `LosslessRepack`
-    refuses this mismatch (`FidelityMismatch`).
+    (`mul(0.0, -1.0)`), whereas MLX affine `fma(-1.0, z, z)` produces `+0.0`; both certificates
+    refuse this mismatch (`RequiresRequant`, since zero signs disagree and neither certificate
+    holds).
   - Independent metadata widen-back witness: `Q4_1 -> MLX BF16` with `d = half(0x3c01)`,
     `m = +0.0`, and all `q = 0` decodes `+0.0` in both graphs, yet `BF16` rounds `d` to `1.0`;
     metadata widen-back rejects this before code auditing (`RequiresRequant`), while `d = half(0x3c00)`
@@ -800,9 +801,11 @@ arithmetic routes through `reference::ops` (no raw float math methods even on `f
   subnormal, or non-finite outer operands/results, UE4M3 `0x7f` or `>= 0x80`, and E8M0 `0xff`
   (`InvalidScale`, even on all-zero blocks). Permit UE4M3 block `+0.0` (`0x00`). Audit E2M1
   code `8` (`-0.0` vs `+0.0`) under explicit `E2m1ZeroPolicy`.
-- **MLX `nvfp4` folding:** folds `UE4M3(d) * s2` into single-level MLX `UE4M3FN` only when the
-  exact `f64` product lands on the `UE4M3FN` grid (`2^-9..=448.0`) and post-fold decoded `f32`
-  bits match on every used nibble.
+- **MLX `nvfp4` folding:** folds `UE4M3(d) * s2` into single-level MLX `UE4M3FN` when the
+  exact `f64` product lands on the `UE4M3FN` grid (`2^-9..=448.0`), or folds to byte `0x00` when
+  `d == 0x00` or all used nibbles in the 16-weight block have zero magnitude (`(q & 0x07) == 0`);
+  in every case post-fold decoded `f32` bits (including E2M1 code `8` signed-zero policy) must
+  match on every used nibble.
 - **`MXFP4 <-> NVFP4`:** rejects `E8M0 0xff` in both directions. For live `p_min..=p_max`
   (`p = e - 127`), selects the highest admissible `k` in `[p_max - 8, p_min + 9]` intersected
   with `[-126, 127]` (or `[-126, 126]` when reciprocal must be normal), sets `k' = p - k`,

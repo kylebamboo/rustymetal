@@ -119,6 +119,96 @@ pub(super) fn run_affine_exact_killer() {
     assert_eq!(rep_ctrl.achieved, FidelityClass::LosslessRepack);
     assert_eq!(rep_ctrl.max_abs_err, 0.0);
 
+    // 2b. Direct certify_affine_group metadata binding & bounded-class forgery witnesses.
+    let mut q0_only = UsedCodes::empty();
+    q0_only.insert(0);
+    let mut q1_only = UsedCodes::empty();
+    q1_only.insert(1);
+    let fake_bf16_meta = MetadataWidenCheck {
+        src_scale_f32: 1.0,
+        dst_scale_dt: Dtype::BF16,
+        src_bias_f32: Some(0.0),
+        dst_bias_dt: Some(Dtype::BF16),
+        allow_f16_offset_rounding: false,
+    };
+    assert_requires_requant(
+        certify_affine_group(
+            AffineGraph::Q41AddMul { d_f32: f16_to_f32(0x3c01), m_f32: 0.0 },
+            AffineGraph::MlxFma { s_f32: 1.0, b_f32: 0.0 },
+            &q0_only,
+            &fake_bf16_meta,
+            Dtype::BF16,
+            FidelityClass::LosslessRepack,
+        ),
+        "direct certify_affine_group BF16 scale change at q=0 with forged meta",
+    );
+    let rep_direct_ctrl = must_ok(
+        certify_affine_group(
+            AffineGraph::Q41AddMul { d_f32: f16_to_f32(0x3c00), m_f32: 0.0 },
+            AffineGraph::MlxFma { s_f32: 1.0, b_f32: 0.0 },
+            &q0_only,
+            &fake_bf16_meta,
+            Dtype::BF16,
+            FidelityClass::LosslessRepack,
+        ),
+        "direct certify_affine_group exact BF16 control",
+    );
+    assert_eq!(rep_direct_ctrl.achieved, FidelityClass::LosslessRepack);
+    let meta_changed_scale = MetadataWidenCheck {
+        src_scale_f32: 1.0,
+        dst_scale_dt: Dtype::F16,
+        src_bias_f32: Some(0.0),
+        dst_bias_dt: Some(Dtype::F16),
+        allow_f16_offset_rounding: true,
+    };
+    assert_requires_requant(
+        certify_affine_group(
+            AffineGraph::Centered { bits: 4, z: 0, d_f32: 1.0 },
+            AffineGraph::MlxFma { s_f32: f16_to_f32(0x3c01), b_f32: 0.0 },
+            &q1_only,
+            &meta_changed_scale,
+            Dtype::F16,
+            FidelityClass::ExactNibblesFp16Offset,
+        ),
+        "changed scale with exact offset under allow_f16_offset_rounding=true",
+    );
+
+    // 2c. UsedCodes domain validation: empty, {16}, {0,16} rejected; 4b/8b endpoints pass.
+    let empty_u = UsedCodes::empty();
+    let mut only16 = UsedCodes::empty();
+    only16.insert(16);
+    let mut zero_and_16 = UsedCodes::empty();
+    zero_and_16.insert(0);
+    zero_and_16.insert(16);
+    for (mask, lbl) in [(empty_u, "empty"), (only16, "{16}"), (zero_and_16, "{0,16}")] {
+        assert_unsupported(
+            centered_to_mlx_group(4, 8, -1.0, &mask, Dtype::F16, FidelityClass::LosslessRepack),
+            lbl,
+        );
+        assert_unsupported(
+            centered_to_mlx_group(4, 8, 1.0, &mask, Dtype::F16, FidelityClass::LosslessRepack),
+            lbl,
+        );
+    }
+    assert_unsupported(
+        centered_to_mlx_group(8, 128, 1.0, &empty_u, Dtype::F16, FidelityClass::LosslessRepack),
+        "8b empty mask",
+    );
+    let mut end4 = UsedCodes::empty();
+    end4.insert(0);
+    end4.insert(15);
+    must_ok(
+        centered_to_mlx_group(4, 8, 1.0, &end4, Dtype::F16, FidelityClass::LosslessRepack),
+        "4b valid endpoints {0,15}",
+    );
+    let mut end8 = UsedCodes::empty();
+    end8.insert(0);
+    end8.insert(255);
+    must_ok(
+        centered_to_mlx_group(8, 128, 1.0, &end8, Dtype::F16, FidelityClass::LosslessRepack),
+        "8b valid endpoints {0,255}",
+    );
+
     // 3. Dtype::U32 guard on dense cast and affine metadata.
     assert_unsupported(certify_dense_cast_lossless(Dtype::U32, Dtype::F32, 0), "dense src U32");
     assert_unsupported(certify_dense_cast_lossless(Dtype::F32, Dtype::U32, 0), "dense dst U32");
@@ -251,6 +341,32 @@ pub(super) fn run_affine_exact_killer() {
         mlx8_to_q8_0_row(&w8, &s8, &[Dtype::F16.store(-100.0)], 32, Dtype::F16, FidelityClass::LosslessRepack, &mut q80_back),
         "asymmetric affine-8 -> Q8_0",
     );
+
+    // 7b. BF16 lossless roundtrips with |w| > 65504 (Q4_0 d=0x7000, Q8_0 d=0x6000, Q4_1 d=0x7000).
+    let mut q40_big = q40;
+    q40_big[0..2].copy_from_slice(&0x7000u16.to_le_bytes());
+    let mut q40_big_rt = [0u8; 18];
+    must_ok(q4_0_to_mlx4_row(&q40_big, 32, Dtype::BF16, FidelityClass::LosslessRepack, &mut w_out, &mut s_out, &mut b_out), "Q4_0 d=0x7000 -> BF16");
+    must_ok(mlx4_to_q4_0_row(&w_out, &s_out, &b_out, 32, Dtype::BF16, FidelityClass::LosslessRepack, &mut q40_big_rt), "BF16 -> Q4_0 d=0x7000");
+    assert_eq!(q40_big_rt, q40_big);
+
+    let mut q80_big = [0u8; 34];
+    q80_big[0..2].copy_from_slice(&0x6000u16.to_le_bytes());
+    for i in 0..32 {
+        q80_big[2 + i] = (((i as i32) * 8 - 128) as i8) as u8;
+    }
+    let mut q80_big_rt = [0u8; 34];
+    must_ok(q8_0_to_mlx8_row(&q80_big, 32, Dtype::BF16, FidelityClass::LosslessRepack, &mut w8, &mut s8, &mut b8), "Q8_0 d=0x6000 -> BF16");
+    must_ok(mlx8_to_q8_0_row(&w8, &s8, &b8, 32, Dtype::BF16, FidelityClass::LosslessRepack, &mut q80_big_rt), "BF16 -> Q8_0 d=0x6000");
+    assert_eq!(q80_big_rt, q80_big);
+
+    let mut q41_big = q41;
+    q41_big[0..2].copy_from_slice(&0x7000u16.to_le_bytes());
+    q41_big[2..4].copy_from_slice(&0x0000u16.to_le_bytes());
+    let mut q41_big_rt = [0u8; 20];
+    must_ok(q4_1_to_mlx4_row(&q41_big, 32, Dtype::BF16, FidelityClass::LosslessRepack, &mut w_out, &mut s_out, &mut b_out), "Q4_1 d=0x7000 -> BF16");
+    must_ok(mlx4_to_q4_1_row(&w_out, &s_out, &b_out, 32, Dtype::BF16, FidelityClass::LosslessRepack, &mut q41_big_rt), "BF16 -> Q4_1 d=0x7000");
+    assert_eq!(q41_big_rt, q41_big);
 
     // 8. MLX group split & coalesce (identical, differing, K=96 -> RequiresRequant).
     let (mut sp_s, mut sp_b) = ([0u32; 4], [0u32; 4]);
@@ -460,10 +576,26 @@ pub(super) fn run_microscale_exact_killer() {
 
     assert_eq!(must_ok(choose_mxfp4_to_nvfp4_k(127, 127, false), "k max 127"), 127);
     assert_eq!(must_ok(choose_mxfp4_to_nvfp4_k(127, 127, true), "k max 126 reciprocal"), 126);
+    assert_eq!(must_ok(choose_mxfp4_to_nvfp4_k(-127, -127, false), "k min -127"), -118);
+    assert_requires_requant(choose_mxfp4_to_nvfp4_k(-127, 127, false), "full E8M0 span requant");
+    for bad_p in [i32::MIN, -128, 128, i32::MAX] {
+        assert_unsupported(choose_mxfp4_to_nvfp4_k(bad_p, bad_p, false), "out-of-domain E8M0 exp");
+    }
     assert_eq!(must_ok(resolve_nvfp4_outer_scale(Nvfp4OuterScale::CompressedTensorsReciprocal(4.0)), "CT 1/4"), 0.25);
     let mut u2 = UsedCodes::empty();
     u2.insert(2);
     assert_eq!(must_ok(certify_ct_reciprocal_export(0.25, &[0x38], &[u2], E2m1ZeroPolicy::GgufCollapsedPlusZero), "CT exact recip"), 4.0);
+    let mut u16_bad = UsedCodes::empty();
+    u16_bad.insert(16);
+    let mut u0_16_bad = UsedCodes::empty();
+    u0_16_bad.insert(0);
+    u0_16_bad.insert(16);
+    for (bad_u, lbl) in [(UsedCodes::empty(), "CT empty mask"), (u16_bad, "CT {16}"), (u0_16_bad, "CT {0,16}")] {
+        assert_unsupported(
+            certify_ct_reciprocal_export(0.25, &[0x38], &[bad_u], E2m1ZeroPolicy::GgufCollapsedPlusZero),
+            lbl,
+        );
+    }
     assert_requires_requant(
         certify_ct_reciprocal_export(f32::from_bits(254 << 23), &[0x38], &[u2], E2m1ZeroPolicy::GgufCollapsedPlusZero),
         "CT reciprocal of 2^127",
@@ -472,6 +604,66 @@ pub(super) fn run_microscale_exact_killer() {
         certify_ct_reciprocal_export(f32::from_bits(0x3fff_ffff), &[0x38], &[u2], E2m1ZeroPolicy::GgufCollapsedPlusZero),
         "CT reciprocal 1/(1/s2) != s2 on 0x3fff_ffff",
     );
+
+    // Reverse NVFP4 -> MXFP4 witness mapping finite weights to reserved E8M0 0xff -> InvalidScale.
+    let mut nv_to_eff = [0u8; 36];
+    nv_to_eff[0..4].fill(0x40);
+    nv_to_eff[4..36].fill(0x11);
+    let s2_pow127 = [f32::from_bits(254 << 23)];
+    assert_invalid_scale(
+        transcode_nvfp4_to_mxfp4_rows(
+            &nv_to_eff, &s2_pow127, 1, 64,
+            E2m1ZeroPolicy::GgufCollapsedPlusZero, E2m1ZeroPolicy::GgufCollapsedPlusZero,
+            &mut mx_rt,
+        ),
+        "reverse NVFP4 -> MXFP4 d=0x40 s2=2^127 maps to reserved E8M0 0xff",
+    );
+
+    // O(1) extrema scratch across N=524,289, K=64 (would exceed 4 MiB with Vec<i32> extrema).
+    let n_big = 524_289usize;
+    let mut mx_big = vec![0u8; n_big * 34];
+    for r in 0..n_big {
+        let e = if r == n_big - 1 { 130 } else { 127 };
+        mx_big[r * 34] = e;
+        mx_big[r * 34 + 1] = 0x22;
+        mx_big[r * 34 + 17] = e;
+        mx_big[r * 34 + 18] = 0x22;
+    }
+    let mut nv_big = vec![0u8; n_big * 36];
+    let mut s2_big = vec![0.0_f32; n_big];
+    must_ok(
+        transcode_mxfp4_to_nvfp4_rows(
+            &mx_big, n_big, 64, false, false,
+            E2m1ZeroPolicy::GgufCollapsedPlusZero, E2m1ZeroPolicy::GgufCollapsedPlusZero,
+            &mut nv_big, &mut s2_big,
+        ),
+        "N=524289 shared s2 O(1) extrema scratch",
+    );
+    assert_eq!(s2_big[0], 512.0);
+    assert_eq!(s2_big[n_big - 1], 512.0);
+    must_ok(
+        transcode_mxfp4_to_nvfp4_rows(
+            &mx_big, n_big, 64, true, false,
+            E2m1ZeroPolicy::GgufCollapsedPlusZero, E2m1ZeroPolicy::GgufCollapsedPlusZero,
+            &mut nv_big, &mut s2_big,
+        ),
+        "N=524289 per-row s2 O(1) extrema scratch",
+    );
+    assert_eq!(s2_big[0], 512.0);
+    assert_eq!(s2_big[n_big - 1], 4096.0);
+    // Reserved 0xff on an all-zero block in the final row must still fail closed in both modes.
+    mx_big[(n_big - 1) * 34 + 17] = 0xff;
+    mx_big[(n_big - 1) * 34 + 18] = 0x00;
+    for per_row in [false, true] {
+        assert_invalid_scale(
+            transcode_mxfp4_to_nvfp4_rows(
+                &mx_big, n_big, 64, per_row, false,
+                E2m1ZeroPolicy::GgufCollapsedPlusZero, E2m1ZeroPolicy::GgufCollapsedPlusZero,
+                &mut nv_big, &mut s2_big,
+            ),
+            "N=524289 trailing zero-block 0xff rejected",
+        );
+    }
 
     let mut mx_2r = [0u8; 68];
     mx_2r[0..17].copy_from_slice(&make_mxfp4_block(2, 2));

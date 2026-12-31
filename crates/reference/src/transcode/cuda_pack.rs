@@ -360,6 +360,27 @@ pub fn validate_gptq_g_idx(
     Ok(())
 }
 
+#[inline]
+fn unpack_gptq_qzero_slot(
+    word: i32,
+    slot: usize,
+    bits: u32,
+    version: GptqVersion,
+) -> Result<u8, TranscodeError> {
+    let mask = (1u32 << bits) - 1;
+    let stored = ((word as u32) >> ((slot as u32) * bits)) & mask;
+    let z = match version {
+        GptqVersion::V1 => stored + 1,
+        GptqVersion::V2 => stored,
+    };
+    if z > mask {
+        return Err(TranscodeError::invalid_scale(format!(
+            "GPTQ {version:?} zero point {z} exceeds {bits}-bit max {mask} at slot {slot}"
+        )));
+    }
+    Ok(z as u8)
+}
+
 /// Carry-safe per-field unpack of one GPTQ `qzeros` word (`V1`: `z = stored + 1`, never
 /// `+ 0x1111_1111`; refuses `z > (1 << bits) - 1` with `InvalidScale`).
 pub fn unpack_gptq_qzeros_word(
@@ -380,20 +401,8 @@ pub fn unpack_gptq_qzeros_word(
             out.len()
         )));
     }
-    let mask = (1u32 << bits) - 1;
-    let w = word as u32;
     for (slot, dst) in out.iter_mut().enumerate() {
-        let stored = (w >> ((slot as u32) * bits)) & mask;
-        let z = match version {
-            GptqVersion::V1 => stored + 1,
-            GptqVersion::V2 => stored,
-        };
-        if z > mask {
-            return Err(TranscodeError::invalid_scale(format!(
-                "GPTQ {version:?} zero point {z} exceeds {bits}-bit max {mask} at slot {slot}"
-            )));
-        }
-        *dst = z as u8;
+        *dst = unpack_gptq_qzero_slot(word, slot, bits, version)?;
     }
     Ok(())
 }
@@ -453,12 +462,14 @@ pub fn unshuffle_gptq_strip(
         if qz.len() != exp_qz {
             return Err(TranscodeError::unsupported_layout("GPTQ qzeros length mismatch"));
         }
-        let mut scratch = [0u8; 8];
         let zw_start = n_start / pack;
         let zw_count = n_tile / pack;
         for g in 0..n_groups {
             for lw in 0..zw_count {
-                unpack_gptq_qzeros_word(qz[g * n_z_words + zw_start + lw], bits, version, &mut scratch[..pack])?;
+                let word = qz[g * n_z_words + zw_start + lw];
+                for slot in 0..pack {
+                    let _ = unpack_gptq_qzero_slot(word, slot, bits, version)?;
+                }
             }
         }
     }
@@ -482,16 +493,11 @@ pub fn unshuffle_gptq_strip(
             let n_z_words = n / pack;
             let zw_start = n_start / pack;
             let zw_count = n_tile / pack;
-            let mut unpacked = [0u8; 8];
             for g in 0..n_groups {
                 for lw in 0..zw_count {
-                    unpack_gptq_qzeros_word(
-                        qz[g * n_z_words + zw_start + lw],
-                        bits,
-                        version,
-                        &mut unpacked[..pack],
-                    )?;
-                    for (slot, &z) in unpacked[..pack].iter().enumerate() {
+                    let word = qz[g * n_z_words + zw_start + lw];
+                    for slot in 0..pack {
+                        let z = unpack_gptq_qzero_slot(word, slot, bits, version)?;
                         out_qzeros[(lw * pack + slot) * n_groups + g] = z;
                     }
                 }

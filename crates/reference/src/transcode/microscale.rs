@@ -115,8 +115,11 @@ pub fn certify_ct_reciprocal_export(
     policy: E2m1ZeroPolicy,
 ) -> Result<f32, TranscodeError> {
     let s2 = require_positive_normal_f32(s2, "NVFP4 s2")?;
-    if block_scales.len() != block_used.len() {
+    if block_scales.is_empty() || block_scales.len() != block_used.len() {
         return Err(TranscodeError::unsupported_layout("CT reciprocal block_scales/used mismatch"));
+    }
+    for used in block_used {
+        used.validate_domain(15)?;
     }
     for &d in block_scales {
         validate_ue4m3_scale(d)?;
@@ -229,8 +232,10 @@ pub fn choose_mxfp4_to_nvfp4_k(
     p_max: i32,
     require_normal_reciprocal: bool,
 ) -> Result<i32, TranscodeError> {
-    if p_min > p_max {
-        return Err(TranscodeError::unsupported_layout("invalid exponent range p_min > p_max"));
+    if p_min > p_max || !(-127..=127).contains(&p_min) || !(-127..=127).contains(&p_max) {
+        return Err(TranscodeError::unsupported_layout(format!(
+            "invalid E8M0 exponent range [{p_min}, {p_max}] (expected -127 <= p_min <= p_max <= 127)"
+        )));
     }
     let lo_grid = p_max - 8;
     let hi_grid = p_min + 9;
@@ -277,12 +282,13 @@ pub fn transcode_mxfp4_to_nvfp4_rows(
         return Err(TranscodeError::unsupported_layout("MXFP4 -> NVFP4 buffer length mismatch"));
     }
 
-    let mut row_p_min = vec![i32::MAX; n];
-    let mut row_p_max = vec![i32::MIN; n];
+    // Pass 1 (O(1) stack scratch): fail-closed validation of every E8M0 scale byte (including
+    // all-zero blocks) and global/per-row exponent-span feasibility before touching outputs.
     let mut global_p_min = i32::MAX;
     let mut global_p_max = i32::MIN;
-
     for r in 0..n {
+        let mut row_p_min = i32::MAX;
+        let mut row_p_max = i32::MIN;
         for b in 0..mx_bpr {
             let off = (r * mx_bpr + b) * 17;
             let e = mxfp4_bytes[off];
@@ -292,10 +298,16 @@ pub fn transcode_mxfp4_to_nvfp4_rows(
                 .any(|&byte| (byte & 0x07) != 0 || ((byte >> 4) & 0x07) != 0);
             if live {
                 let p = i32::from(e) - 127;
-                row_p_min[r] = row_p_min[r].min(p);
-                row_p_max[r] = row_p_max[r].max(p);
-                global_p_min = global_p_min.min(p);
-                global_p_max = global_p_max.max(p);
+                row_p_min = row_p_min.min(p);
+                row_p_max = row_p_max.max(p);
+            }
+        }
+        if row_p_min <= row_p_max {
+            if per_row_s2 {
+                let _ = choose_mxfp4_to_nvfp4_k(row_p_min, row_p_max, require_normal_reciprocal)?;
+            } else {
+                global_p_min = global_p_min.min(row_p_min);
+                global_p_max = global_p_max.max(row_p_max);
             }
         }
     }
@@ -308,8 +320,21 @@ pub fn transcode_mxfp4_to_nvfp4_rows(
 
     for r in 0..n {
         let k_exp = if per_row_s2 {
-            if row_p_min[r] <= row_p_max[r] {
-                choose_mxfp4_to_nvfp4_k(row_p_min[r], row_p_max[r], require_normal_reciprocal)?
+            let mut row_p_min = i32::MAX;
+            let mut row_p_max = i32::MIN;
+            for b in 0..mx_bpr {
+                let off = (r * mx_bpr + b) * 17;
+                let live = mxfp4_bytes[off + 1..off + 17]
+                    .iter()
+                    .any(|&byte| (byte & 0x07) != 0 || ((byte >> 4) & 0x07) != 0);
+                if live {
+                    let p = i32::from(mxfp4_bytes[off]) - 127;
+                    row_p_min = row_p_min.min(p);
+                    row_p_max = row_p_max.max(p);
+                }
+            }
+            if row_p_min <= row_p_max {
+                choose_mxfp4_to_nvfp4_k(row_p_min, row_p_max, require_normal_reciprocal)?
             } else {
                 0
             }
@@ -374,19 +399,30 @@ pub fn transcode_mxfp4_to_nvfp4_rows(
 }
 
 #[inline]
-fn exact_f64_pow2_e8m0(val: f64) -> Option<u8> {
+fn exact_f64_pow2_e8m0(val: f64, ctx: &str) -> Result<u8, TranscodeError> {
     if !val.is_normal() || val <= 0.0 {
-        return None;
+        return Err(TranscodeError::requires_requant(format!(
+            "{ctx} scale is not a positive normal E8M0 power"
+        )));
     }
     let bits = val.to_bits();
     if (bits & ((1u64 << 52) - 1)) != 0 {
-        return None;
+        return Err(TranscodeError::requires_requant(format!(
+            "{ctx} scale is not an exact E8M0 power of two"
+        )));
     }
     let p = ((bits >> 52) as i32) - 1023;
-    if !(-127..=127).contains(&p) {
-        return None;
+    if p == 128 {
+        return Err(TranscodeError::invalid_scale(format!(
+            "{ctx} scale 2^128 maps to reserved E8M0 NaN byte 0xff"
+        )));
     }
-    Some((p + 127) as u8)
+    if !(-127..=127).contains(&p) {
+        return Err(TranscodeError::requires_requant(format!(
+            "{ctx} scale exponent {p} is outside E8M0 range [-127, 127]"
+        )));
+    }
+    Ok((p + 127) as u8)
 }
 
 /// Transcode GGUF `NVFP4` rows (`36 B / 64`) into GGUF `MXFP4` rows (`17 B / 32`).
@@ -443,19 +479,11 @@ pub fn transcode_nvfp4_to_mxfp4_rows(
 
                 let e_byte = match (live_a && d_a != 0, live_b && d_b != 0) {
                     (false, false) => 127u8,
-                    (true, false) => exact_f64_pow2_e8m0(eff_a).ok_or_else(|| {
-                        TranscodeError::requires_requant("NVFP4 scale is not an exact E8M0 power")
-                    })?,
-                    (false, true) => exact_f64_pow2_e8m0(eff_b).ok_or_else(|| {
-                        TranscodeError::requires_requant("NVFP4 scale is not an exact E8M0 power")
-                    })?,
+                    (true, false) => exact_f64_pow2_e8m0(eff_a, "NVFP4 half-0")?,
+                    (false, true) => exact_f64_pow2_e8m0(eff_b, "NVFP4 half-1")?,
                     (true, true) => {
-                        let ea = exact_f64_pow2_e8m0(eff_a).ok_or_else(|| {
-                            TranscodeError::requires_requant("NVFP4 half-0 scale not E8M0 power")
-                        })?;
-                        let eb = exact_f64_pow2_e8m0(eff_b).ok_or_else(|| {
-                            TranscodeError::requires_requant("NVFP4 half-1 scale not E8M0 power")
-                        })?;
+                        let ea = exact_f64_pow2_e8m0(eff_a, "NVFP4 half-0")?;
+                        let eb = exact_f64_pow2_e8m0(eff_b, "NVFP4 half-1")?;
                         if ea != eb {
                             return Err(TranscodeError::requires_requant(
                                 "NVFP4 live halves have differing E8M0 scales",

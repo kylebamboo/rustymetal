@@ -4,9 +4,9 @@ use super::{
     assert_invalid_scale, assert_non_finite, assert_requires_requant, assert_unsupported, must_ok,
 };
 use crate::transcode::cuda_pack::{
-    AWQ_SHIFT, GptqVersion, GptqZeros, MARLIN_TILE_SCRATCH_BYTES, MAX_UNSHUFFLE_SCRATCH_BYTES,
-    MarlinVariant, StripTile, choose_strip_n_tile, choose_strip_tile, marlin_scale_perm,
-    marlin_scale_perm_single, marlin_weight_perm, unpack_gptq_qzeros_word,
+    AWQ_SHIFT, GPTQ_TILE_SCRATCH_BYTES, GptqVersion, GptqZeros, MARLIN_TILE_SCRATCH_BYTES,
+    MAX_UNSHUFFLE_SCRATCH_BYTES, MarlinVariant, StripTile, choose_strip_n_tile, choose_strip_tile,
+    marlin_scale_perm, marlin_scale_perm_single, marlin_weight_perm, unpack_gptq_qzeros_word,
     unpermute_marlin_qzeros, unpermute_marlin_scales, unshuffle_awq_gemm_strip,
     unshuffle_gptq_strip, unshuffle_marlin_k_strip, unshuffle_marlin_strip, validate_gptq_g_idx,
 };
@@ -19,10 +19,7 @@ use crate::transcode::swizzle::{
     swizzle_split16_to_pair, swizzle_split16_to_pair_block64, swizzle_split32_to_pair,
     validate_ct_zero_point_pad, validate_gguf_nvfp4_k, validate_pair_bytes,
 };
-use crate::transcode::{
-    CtFormat, ERR_FIDELITY_MISMATCH, ERR_INVALID_SCALE, ERR_NON_FINITE_VALUE, ERR_REQUIRES_REQUANT,
-    ERR_UNSUPPORTED_LAYOUT, PackedCarrier, TranscodeError,
-};
+use crate::transcode::{CtFormat, PackedCarrier, TranscodeError};
 
 pub(in crate::transcode) fn run_layout_killer() {
     // 1. Split32 non-involutive vector.
@@ -168,6 +165,52 @@ pub(in crate::transcode) fn run_layout_killer() {
         "GPTQ 8b sym n_start=8",
     );
     assert_eq!(g_out_qz8, [128u8; 8]);
+
+    // 5b. Asymmetric GPTQ 8b exact 1 MiB fit (K=8192, N=128) + late V1 overflow sentinel check.
+    assert_eq!(
+        must_ok(choose_strip_n_tile(128, 8192, 8, 8, GPTQ_TILE_SCRATCH_BYTES, MAX_UNSHUFFLE_SCRATCH_BYTES), "GPTQ 8b exact 1 MiB"),
+        128
+    );
+    let (k_lim, n_lim, g_lim) = (8192usize, 128usize, 128usize);
+    let ng_lim = k_lim / g_lim;
+    let kw_lim = k_lim / 4;
+    let qw_lim = vec![0x0102_0304i32; kw_lim * n_lim];
+    let qz_lim = vec![0x0403_0201i32; ng_lim * (n_lim / 4)];
+    let sc_lim = vec![0x3c00u16; ng_lim * n_lim];
+    let mut out_qw_lim = vec![0u32; n_lim * kw_lim];
+    let mut out_qz_lim = vec![0u8; n_lim * ng_lim];
+    let mut out_sc_lim = vec![0u16; n_lim * ng_lim];
+    let asym_lim = must_ok(GptqZeros::from_metadata(false, Some(&qz_lim), k_lim, n_lim, g_lim, 8), "asym8 1MiB");
+    must_ok(
+        unshuffle_gptq_strip(
+            GptqVersion::V1, 8, k_lim, n_lim, g_lim, 0, n_lim, &qw_lim, asym_lim, &sc_lim, None,
+            &mut out_qw_lim, &mut out_qz_lim, &mut out_sc_lim,
+        ),
+        "GPTQ asym 8b exact 1 MiB strip",
+    );
+    assert_eq!(out_qz_lim[0], 2);
+    assert_eq!(out_qz_lim[ng_lim], 3);
+    assert_eq!(out_qz_lim[2 * ng_lim], 4);
+    assert_eq!(out_qz_lim[3 * ng_lim], 5);
+
+    let mut qz_late = vec![0x7777_7777i32; 2 * 2];
+    qz_late[3] = 0x7777_777f;
+    let qw_late = vec![0x1234_5678i32; 8 * 16];
+    let sc_late = vec![0x3c00u16; 2 * 16];
+    let mut sent_qw = vec![0xdead_beefu32; 8 * 8];
+    let mut sent_qz = vec![0xaau8; 8 * 2];
+    let mut sent_sc = vec![0xbeefu16; 8 * 2];
+    let asym_late = must_ok(GptqZeros::from_metadata(false, Some(&qz_late), 64, 16, 32, 4), "asym4 late");
+    assert_invalid_scale(
+        unshuffle_gptq_strip(
+            GptqVersion::V1, 4, 64, 16, 32, 8, 8, &qw_late, asym_late, &sc_late, None,
+            &mut sent_qw, &mut sent_qz, &mut sent_sc,
+        ),
+        "GPTQ V1 late overflow must fail closed",
+    );
+    assert!(sent_qw.iter().all(|&v| v == 0xdead_beef), "GPTQ late V1 overflow touched out_qweight");
+    assert!(sent_qz.iter().all(|&v| v == 0xaa), "GPTQ late V1 overflow touched out_qzeros");
+    assert!(sent_sc.iter().all(|&v| v == 0xbeef), "GPTQ late V1 overflow touched out_scales");
 
     // 6. Marlin 16x64 bijection, impulse, scale_perm/scale_perm_single, qzeros, exact 1 MiB & overflow.
     for bits in [4u32, 8] {
@@ -318,13 +361,16 @@ pub(in crate::transcode) fn run_layout_killer() {
     assert_eq!(&ink_gguf[4..36], &swizzle_pair_to_split16_block64(&pair64));
     assert_eq!(&ink_gguf[2 * 36..2 * 36 + 4], &[0x40; 4]);
 
-    // 8. All 5 TranscodeError Display verbatim §4 strings with separate non-empty detail().
+    // 8. All 5 TranscodeError Display verbatim §4 strings pinned as independent literals.
     let cases = [
-        (TranscodeError::unsupported_layout("ctx-layout"), ERR_UNSUPPORTED_LAYOUT),
-        (TranscodeError::invalid_scale("ctx-scale"), ERR_INVALID_SCALE),
-        (TranscodeError::non_finite_value("ctx-nan"), ERR_NON_FINITE_VALUE),
-        (TranscodeError::requires_requant("ctx-requant"), ERR_REQUIRES_REQUANT),
-        (TranscodeError::fidelity_mismatch("ctx-fidelity"), ERR_FIDELITY_MISMATCH),
+        (TranscodeError::unsupported_layout("ctx-layout"), "unsupported quantized layout"),
+        (TranscodeError::invalid_scale("ctx-scale"), "invalid quantization scale"),
+        (TranscodeError::non_finite_value("ctx-nan"), "non-finite decoded value"),
+        (TranscodeError::requires_requant("ctx-requant"), "conversion requires requantization"),
+        (
+            TranscodeError::fidelity_mismatch("ctx-fidelity"),
+            "requested fidelity cannot preserve decoded weights",
+        ),
     ];
     for (err, expected) in cases {
         assert_eq!(err.to_string(), expected);
