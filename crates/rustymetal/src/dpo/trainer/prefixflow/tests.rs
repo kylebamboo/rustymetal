@@ -554,13 +554,44 @@ fn check_schedule_rollback() -> Result<()> {
         ));
     }
 
+    let (rw, rl) = ref_pair_nll_sums(&mut model, &batch)?;
+    let mut trainer = trainer.with_ref_cache(rw, rl)?;
+    let expected = format!("target token id {0} >= vocabulary size {0}", fixture::VOCAB);
+
+    let mut combined = fixture::pair(P, 262, 259)?;
+    let bad_prompt = fixture::VOCAB as u32 + 1;
+    combined.chosen_tokens[0] = bad_prompt;
+    combined.rejected_tokens[0] = bad_prompt;
+    let last = combined.chosen_tokens.len() - 1;
+    combined.chosen_tokens[last] = fixture::VOCAB as u32;
+    let combined = PreferenceBatch::single(combined)?;
+    assert!(
+        matches!(trainer.step_batch_indexed(&mut model, &combined, &[0]),
+        Err(Error::InvalidArgument(s)) if s == expected)
+    );
+    let mut events = Vec::new();
+    let result = trainer.step_batch_prefixflow_probe(
+        &mut model,
+        &combined,
+        Some(&[0]),
+        DpoPrefixFlowMode::Candidate {
+            model_type: Some(&family),
+            expected_bits: [0, 0],
+        },
+        &mut |event| events.push(event),
+    );
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(s)) if s == &expected),
+        "expected {expected}, got {result:?}"
+    );
+    assert_eq!(events, [DpoPrefixFlowEvent::PolicyForwardStart]);
+    assert_eq!(snapshot(&model, &trainer)?, before);
+    assert_eq!(model.training_checkpoint_schedule(), schedule);
+
     let mut invalid = fixture::pair(P, 262, 259)?;
     let last = invalid.rejected_tokens.len() - 1;
     invalid.rejected_tokens[last] = fixture::VOCAB as u32;
     let invalid = PreferenceBatch::single(invalid)?;
-    let (rw, rl) = ref_pair_nll_sums(&mut model, &batch)?;
-    let mut trainer = trainer.with_ref_cache(rw, rl)?;
-    let expected = format!("target token id {0} >= vocabulary size {0}", fixture::VOCAB);
     assert!(
         matches!(trainer.step_batch_indexed(&mut model, &invalid, &[0]),
         Err(Error::InvalidArgument(s)) if s == expected)

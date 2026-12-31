@@ -3,7 +3,7 @@
 use super::{DpoTrainer, PreferenceBatch, PreferenceLossKind};
 use crate::dpo::DpoStepStats;
 use crate::dpo::loss::{batch_targets, gather_target_rows, pair_nll_sums, sum_segments};
-use crate::lora::{Batch, scalar_value, target_nlls};
+use crate::lora::{scalar_value, target_nlls};
 use crate::nn::LlamaModel;
 use crate::nn::prefixflow::CapturedPrefix;
 use crate::{Array, Error, Result};
@@ -118,13 +118,12 @@ fn admitted_tokens(batch: &PreferenceBatch) -> Option<(usize, [&[u32]; 2])> {
 fn score_side(
     model: &LlamaModel,
     prefix: &CapturedPrefix,
-    p: usize,
-    tokens: &[u32],
-    batch: &Batch,
+    suffix: &[u32],
+    targets: (Vec<u32>, Vec<u32>),
     counts: &[usize],
 ) -> Result<Array> {
-    let (rows, ids) = batch_targets(model, batch, p - 1)?;
-    let hidden = model.forward_prefixflow_suffix(prefix, &tokens[p..])?;
+    let (rows, ids) = targets;
+    let hidden = model.forward_prefixflow_suffix(prefix, suffix)?;
     let gathered = gather_target_rows(&hidden, &rows)?;
     let nlls = target_nlls(model, &gathered, &ids)?;
     let sum = sum_segments(&nlls, 0, counts)?;
@@ -169,23 +168,24 @@ pub(super) fn policy_nlls(
         && model.prefixflow_eligible(model_type, [chosen.len(), rejected.len()])
     {
         return crate::grad::without_tracing(|| {
+            // Stock DPO validates the chosen targets before embedding any prompt tokens.
+            let chosen_targets = batch_targets(model, &batch.chosen, p - 1)?;
             let prefix = model.capture_prefix(&chosen[..p], chosen.len())?;
             let lifetime = prefix.lifetime()?;
             let sums = (|| {
                 let w = score_side(
                     model,
                     &prefix,
-                    p,
-                    chosen,
-                    &batch.chosen,
+                    &chosen[p..],
+                    chosen_targets,
                     &batch.chosen_counts,
                 )?;
+                let rejected_targets = batch_targets(model, &batch.rejected, p - 1)?;
                 let l = score_side(
                     model,
                     &prefix,
-                    p,
-                    rejected,
-                    &batch.rejected,
+                    &rejected[p..],
+                    rejected_targets,
                     &batch.rejected_counts,
                 )?;
                 let sums = (w, l);
