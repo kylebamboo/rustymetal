@@ -67,6 +67,21 @@ pub(super) fn check_writable_paths(
         run(&candidate, &flags, true);
     }
 
+    // Preflight must reserve these aliases even before the output tree exists.
+    let case_variant_out = out.with_file_name(out.file_name().unwrap().to_ascii_uppercase());
+    assert_ne!(out, case_variant_out);
+    assert!(!out.exists());
+    for candidate in [
+        out.join("Trainer_State.json"),
+        out.join("Checkpoints/ref.safetensors"),
+        out.join("Ema/ref.safetensors"),
+        case_variant_out.join("trainer_state.json"),
+        case_variant_out.clone(),
+    ] {
+        assert!(!candidate.exists());
+        run(&candidate, &[], true);
+    }
+
     let alias = work.join("pairs_alias.safetensors");
     let original = fs::read(data).unwrap();
     fs::hard_link(data, &alias).unwrap();
@@ -75,8 +90,8 @@ pub(super) fn check_writable_paths(
     assert_eq!(fs::read(alias).unwrap(), original);
 
     // A cache can be created below --out without aliasing a checkpoint artifact.
-    let cache = out.join("custom/refs.safetensors");
-    run(&cache, &[], false);
+    run(&out.join("custom/refs.safetensors"), &[], false);
+    run(&case_variant_out.join("Checkpoints-custom/refs.safetensors"), &[], false);
     assert!(!out.exists());
 }
 

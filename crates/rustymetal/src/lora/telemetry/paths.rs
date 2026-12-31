@@ -401,6 +401,15 @@ where
     }
 }
 
+fn starts_with_ascii_case_insensitive(path: &Path, prefix: &Path) -> bool {
+    let mut parts = path.components();
+    prefix.components().all(|expected| {
+        parts.next().is_some_and(|actual| {
+            actual.as_os_str().eq_ignore_ascii_case(expected.as_os_str())
+        })
+    })
+}
+
 /// Validate an explicit DPO reference cache writer against training paths and the checkpoint
 /// namespace. Custom cache files beneath the output directory are permitted.
 pub fn validate_ref_cache_destination(
@@ -430,12 +439,21 @@ pub fn validate_ref_cache_destination(
     if !out.as_os_str().is_empty() {
         let resolved_cache = normalize_resolved_path(cache)?;
         let resolved_out = normalize_resolved_path(out)?;
-        if resolved_out.starts_with(&resolved_cache) || same_file_identity(cache, out)? {
+        // Canonicalization preserves the spelling of missing components. Reserve ASCII case
+        // variants so callers get the same checkpoint namespace before the output tree exists.
+        if starts_with_ascii_case_insensitive(&resolved_out, &resolved_cache)
+            || same_file_identity(cache, out)?
+        {
             return Err(overlap());
         }
-        for name in RESERVED_ADAPTER_FILES.into_iter().chain([CHECKPOINTS_DIR, crate::lora::EMA_EXPORT_DIR]) {
+        for name in RESERVED_ADAPTER_FILES
+            .into_iter()
+            .chain([CHECKPOINTS_DIR, crate::lora::EMA_EXPORT_DIR])
+        {
             let artifact = out.join(name);
-            if paths_overlap(cache, &artifact)? {
+            if starts_with_ascii_case_insensitive(&resolved_cache, &resolved_out.join(name))
+                || paths_overlap(cache, &artifact)?
+            {
                 return Err(overlap());
             }
             if name == crate::lora::EMA_EXPORT_DIR {
