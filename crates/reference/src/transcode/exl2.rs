@@ -14,8 +14,8 @@ use crate::ops::half::{f16_mul_rn, i16_to_f16_exact, is_finite_f16};
 use crate::transcode::TranscodeError;
 
 pub use layout::{
-    EXL2_MAX_K, EXL2_PRESCALE_F16, Exl2GroupDtype, Exl2PermDtype, Exl2PermView, Exl2Profile,
-    Exl2ScaleMaxDtype, Exl2WordDtype, Group,
+    EXL2_MAX_GROUP_DECODED_ROWS, EXL2_MAX_K, EXL2_PRESCALE_F16, Exl2GroupDtype, Exl2PermDtype,
+    Exl2PermView, Exl2Profile, Exl2ScaleMaxDtype, Exl2WordDtype, Group,
 };
 
 use layout::{
@@ -61,13 +61,18 @@ pub struct Exl2Decoder<'a> {
 
 /// Compute the per-column, per-group binary16 scale `s = RN16(((nibble + 1)^2) * h)`.
 #[inline]
-pub fn decode_scale(
+pub(crate) fn decode_scale(
     q_scale: &[u8],
     n_pad: usize,
     group_idx: usize,
     h_f16: u16,
     col: usize,
 ) -> Result<u16, TranscodeError> {
+    if n_pad == 0 || !n_pad.is_multiple_of(8) || col >= n_pad {
+        return Err(TranscodeError::invalid_exl2_tensor_layout(format!(
+            "EXL2 decode_scale invalid col={col} for n_pad={n_pad}"
+        )));
+    }
     let words_per_group = n_pad / 8;
     let row_off = checked_mul(group_idx, words_per_group, "q_scale row offset")?;
     let word_idx = row_off
@@ -88,23 +93,41 @@ pub fn decode_scale(
 
 /// Unpack the `b`-bit unsigned code at group-local decoded row `j` and output column `col`.
 #[inline]
-pub fn unpack_code(
+pub(crate) fn unpack_code(
     q_weight: &[u8],
     n_pad: usize,
     group: &Group,
     local_row: usize,
     col: usize,
 ) -> Result<u16, TranscodeError> {
-    if local_row >= group.decoded_rows || col >= n_pad {
+    if !matches!(group.bits(), 2 | 3 | 4 | 5 | 6 | 8) {
+        return Err(TranscodeError::invalid_exl2_tensor_layout(format!(
+            "EXL2 unpack_code illegal group bit-width {}",
+            group.bits()
+        )));
+    }
+    if n_pad == 0
+        || group.packed_start() >= group.packed_end()
+        || local_row >= group.decoded_rows()
+        || col >= n_pad
+    {
         return Err(TranscodeError::invalid_exl2_tensor_layout(
             "EXL2 unpack_code coordinates out of bounds",
         ));
     }
-    let b = usize::from(group.bits);
+    let b = usize::from(group.bits());
     let bit_pos = checked_mul(local_row, b, "bit position")?;
     let word_rel = bit_pos / 32;
     let bit_off = bit_pos % 32;
-    let packed_row = group.packed_start + word_rel;
+    let packed_row = group
+        .packed_start()
+        .checked_add(word_rel)
+        .ok_or_else(|| TranscodeError::invalid_exl2_tensor_layout("EXL2 packed_row overflow"))?;
+    if packed_row >= group.packed_end() {
+        return Err(TranscodeError::invalid_exl2_tensor_layout(
+            "EXL2 unpack_code first word exceeds group packed_end",
+        ));
+    }
     let idx0 = checked_mul(packed_row, n_pad, "q_weight row stride")?
         .checked_add(col)
         .ok_or_else(|| TranscodeError::invalid_exl2_tensor_layout("EXL2 q_weight idx overflow"))?;
@@ -113,8 +136,10 @@ pub fn unpack_code(
     let code = if bit_off + b <= 32 {
         (w0 >> bit_off) & mask
     } else {
-        let next_row = packed_row + 1;
-        if next_row >= group.packed_end {
+        let next_row = packed_row.checked_add(1).ok_or_else(|| {
+            TranscodeError::invalid_exl2_tensor_layout("EXL2 packed_row next overflow")
+        })?;
+        if next_row >= group.packed_end() {
             return Err(TranscodeError::invalid_exl2_tensor_layout(
                 "EXL2 unpack_code crossed past group packed_end",
             ));
@@ -282,19 +307,19 @@ impl<'a> Exl2Decoder<'a> {
             let col = n_start + local_c;
             let dst_col = &mut out[local_c * self.k..(local_c + 1) * self.k];
             for group in &self.groups {
-                let s = decode_scale(self.q_scale, self.n_pad, group.index, group.h_f16, col)?;
-                let half_center = 1i16 << (group.bits - 1);
-                for j in 0..group.decoded_rows {
+                let s = decode_scale(self.q_scale, self.n_pad, group.index(), group.h_f16(), col)?;
+                let half_center = 1i16 << (group.bits() - 1);
+                for j in 0..group.decoded_rows() {
                     let code = unpack_code(self.q_weight, self.n_pad, group, j, col)?;
                     let centered = i16_to_f16_exact((code as i16) - half_center);
                     let v = f16_mul_rn(centered, s);
                     if !is_finite_f16(v) {
                         return Err(TranscodeError::non_finite_decoded_weight_or_scale(format!(
                             "EXL2 non-finite decoded weight at col {col}, group {}, row {j}: v={v:#06x}",
-                            group.index
+                            group.index()
                         )));
                     }
-                    let logical_k = usize::from(self.packed_to_logical[group.decoded_start + j]);
+                    let logical_k = usize::from(self.packed_to_logical[group.decoded_start() + j]);
                     dst_col[logical_k] = v;
                 }
             }

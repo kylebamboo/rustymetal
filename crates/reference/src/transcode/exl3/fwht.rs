@@ -76,8 +76,8 @@ pub fn fwht_128_norm(v: &mut [u16; 128], right_axis: bool) {
 /// finite before touching `out_nk`, then transpose `[K=128, N=128] -> [N=128, K=128]`.
 pub(super) fn transform_and_scale_tile(
     tile: &mut [u16; 128 * 128],
-    suh: &[u16],
-    svh: &[u16],
+    suh_tile: &[u16; 128],
+    svh_tile: &[u16; 128],
     k_start: usize,
     n_start: usize,
     out_nk: &mut [u16],
@@ -99,10 +99,10 @@ pub(super) fn transform_and_scale_tile(
     }
     // 3. Stage final scaled values inside `tile` and verify finiteness before writing `out_nk`.
     for (r, row) in tile.as_chunks_mut::<128>().0.iter_mut().enumerate() {
-        let sk = suh[k_start + r];
+        let sk = suh_tile[r];
         for (c, cell) in row.iter_mut().enumerate() {
             let v1 = f16_mul_rn(*cell, sk);
-            let v2 = f16_mul_rn(v1, svh[n_start + c]);
+            let v2 = f16_mul_rn(v1, svh_tile[c]);
             if !is_finite_f16(v1) || !is_finite_f16(v2) {
                 return Err(TranscodeError::non_finite_decoded_weight_or_scale(format!(
                     "non-finite EXL3 decoded weight at ({}, {}): v1={v1:#06x}, v2={v2:#06x}",

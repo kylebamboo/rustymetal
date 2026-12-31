@@ -7,7 +7,7 @@ Companion to [FP_CONTRACT.md](FP_CONTRACT.md) and [fp-contract/quant.md](fp-cont
   - Codebooks: `exllamav3/exllamav3_ext/quant/codebook.cuh:69-102`
   - Ring unpack & lane bijection: `exllamav3/exllamav3_ext/quant/pack.cu:28-56,121-135`, `exl3_dq.cuh:15-29,267-319`
   - Dense `128 × 128` scalar Hadamard reconstruction: `exllamav3/exllamav3_ext/quant/reconstruct.cu:622-752` (`reconstruct_had_tile` **scalar fallback branch**), `hadamard_inner.cuh:164-174`
-- **Oracle scope:** This contract pins the **scalar fallback** branch of `reconstruct_had_tile`, NOT SM80+ tensor-core/WMMA fused paths or Python `get_weight_tensor` (which use different rounding schedules and carry a `< 2e-3` relative error tolerance upstream). Native GPU EXL3 kernels (`convert-s6`) and STQ (`convert-s3b`) are governed by separate slices/contracts.
+- **Oracle scope:** This contract pins the **scalar fallback** branch of `reconstruct_had_tile`, NOT SM80+ tensor-core/WMMA fused paths or Python `get_weight_tensor` (which use different rounding schedules and carry a `< 2e-3` relative error tolerance upstream). Native GPU EXL3 kernels (`convert-s6`) and STQ (`convert-s3b`) are governed by separate slices/contracts. Under the 2026-12-31 Design Lock Amendment, Gate #1 parity on Apple Silicon (no local CUDA GPU) is certified by the checked-in reproducible dual-oracle harnesses (ARMv8.2-A `FEAT_FP16` C + Python 3 exact `fractions.Fraction`) against these pinned equations, with live NVIDIA CUDA cross-verification explicitly deferred to the `v0.6.0` CUDA CI track.
 
 ---
 
@@ -75,7 +75,7 @@ Each supported codebook builds one immutable `[u16; 65_536]` table in ascending 
    - Compute `v = f16_mul_rn(f16_mul_rn(tile[rk][rn], suh[k_start + rk]), svh[n_start + rn])`.
    - Validate every element in the `128 × 128` tile is finite before writing caller output (`NonFiniteDecodedWeightOrScale` leaves caller buffer untouched).
    - Publish in transposed `[N_local = 128, K_local = 128]` row-major order (`out[rn * 128 + rk] = v`).
-   - Scratch budget stays well under `64 MiB` (`32 KiB` tile + `< 1 KiB` butterfly scratch + `<= 384 KiB` resident LUTs).
+   - Scratch budget stays well under `64 MiB` (`32 KiB` tile + `< 1 KiB` butterfly & active-128-scale stack buffers + `<= 384 KiB` resident LUTs; both axis scale vectors remain borrowed zero-copy views with zero `O(K + N)` heap expansion).
 
 ---
 
@@ -87,4 +87,4 @@ Each supported codebook builds one immutable `[u16; 65_536]` table in ascending 
   - `InvalidExl3TensorLayout`: `"invalid EXL3 tensor layout"`
   - `NonFiniteDecodedWeightOrScale`: `"non-finite decoded weight or scale"`
 - **Killer test:** `cargo test -p rustymetal-reference transcode::exl3::exact_killer` (covers all 3 LUTs bit-for-bit + FNV-1a-64, FMA double-rounding witness `(0x2401, 0x27fe, 0x3c01)`, all 27 `(codebook, rate)` combinations, `256 × 256` nonzero offset + legacy packed scales, mutation divergence tests, and typed refusal/untouched-output checks).
-- **Oracle provenance:** Frozen fixtures and independent dual-oracle verification notes (ARM64 hardware `FEAT_FP16` + Python exact `fractions.Fraction`) live in `crates/reference/tests/fixtures/transcode/exl3/PROVENANCE.md`.
+- **Oracle provenance:** Frozen fixtures, checked-in reproducible dual-oracle harnesses (`oracle_hw_fp16.c` ARMv8.2-A `FEAT_FP16` + `oracle_py_exact.py` Python 3 exact `fractions.Fraction`), verbatim CLI verification commands, and deferred `v0.6.0` CUDA CI tracking live in `crates/reference/tests/fixtures/transcode/exl3/PROVENANCE.md`.

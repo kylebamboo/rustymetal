@@ -845,8 +845,11 @@ binary16 arithmetic (`reference::ops::half`).
   - `q_weight`: LE `I32 [K', Npad]` (pre-shuffle, LSB-first at fixed output column `c`).
   - `q_groups`: LE `U16` or raw `I16` `[2 * G]` pairs `(b, start)` with `b in {8, 6, 5, 4, 3, 2}`
     (nonincreasing, no `7`), `start[0] == 0`, strictly increasing `start[g] < K'`, implicit final
-    end `K'`, `(end - start) * 32 % b == 0`, positive group decoded length divisible by `32`, and
-    decoded lengths summing to `K`.
+    end `K'`, `(end - start) * 32 % b == 0`, positive group decoded length divisible by `32` and
+    `<= 65_504` (`EXL2_MAX_GROUP_DECODED_ROWS`, matching stock ExLlamaV2's 16-bit remaining-row
+    counter in `ext_qmatrix.cpp:341-360` / `q_matrix.cu:389-401`, where a single `65_536`-row group
+    narrows to `0`), and decoded lengths summing to `K` (aggregate `K <= 65_536`, so `K = 65_536`
+    requires `>= 2` groups).
   - `q_scale`: LE `I32 [G, Npad / 8]` (column `c` nibble at bit `4 * (c % 8)`).
   - `q_scale_max`: LE `F16 [G]` (every entry must be finite; else `NonFiniteDecodedWeightOrScale`).
   - `q_invperm`: `[K]` bijective indices in LE `I32` (nonnegative), `U16`, or raw `I16` (`0..K`,
@@ -868,7 +871,10 @@ binary16 arithmetic (`reference::ops::half`).
   no buffer on error.
 - **Tolerance & killer test:** `0-ULP` bit equality (including `-0.0`, `max_abs_err == 0.0` over
   finite outputs widened to `f64`). Killer test: `cargo test -p rustymetal-reference transcode::exl2::exact_killer`.
-  Oracle provenance: `crates/reference/tests/fixtures/transcode/exl2/PROVENANCE.md`.
+  Oracle provenance: checked-in reproducible dual-oracle harnesses (`oracle_hw_fp16.c` ARMv8.2-A
+  `FEAT_FP16` + `oracle_py_exact.py` Python 3 exact `fractions.Fraction`, approved under the
+  2026-12-31 Design Lock Amendment, with live NVIDIA CUDA cross-verification deferred to the
+  `v0.6.0` CUDA CI track) and manifest in `crates/reference/tests/fixtures/transcode/exl2/PROVENANCE.md`.
 
 ### Pinned `TranscodeError` strings
 

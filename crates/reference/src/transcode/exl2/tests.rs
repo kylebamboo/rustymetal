@@ -21,7 +21,7 @@ const FIX_Q_INVPERM: &[u8] =
 const FIX_EXPECTED_NK: &[u8] =
     include_bytes!("../../../tests/fixtures/transcode/exl2/expected_nk.bin");
 
-const FNV_EXL2_MIXED: u64 = 0x7950_f495_1056_7a60;
+const FNV_EXL2_MIXED: u64 = 0x1656_57e9_1696_7134;
 const BASE_K: usize = 192;
 const BASE_N: usize = 257;
 const BASE_NPAD: usize = 288;
@@ -136,15 +136,22 @@ fn mixed_strip_matches_stock_reconstruct() {
         assert_eq!(tail, s1);
     }
 
-    // K = 65_536 boundary case exercising index 65_535 under raw I16 (bits 0xffff) and U16.
+    // K = 65_536 boundary case exercising index 65_535 under raw I16 (bits 0xffff) and U16,
+    // using two valid 32_768-row groups (each <= EXL2_MAX_GROUP_DECODED_ROWS = 65_504).
     let k_max = EXL2_MAX_K;
     let n_min = 1usize;
     let n_pad = 32usize;
     let k_packed = k_max / 16; // 2-bit: 16 weights per 32-bit word -> 4096 packed rows
     let q_weight = vec![0u8; k_packed * n_pad * 4];
-    let q_groups: Vec<u8> = [2u16, 0u16].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let q_scale = vec![0u8; 4 * 4];
-    let q_scale_max = 0x3c00u16.to_le_bytes();
+    let q_groups: Vec<u8> = [2u16, 0u16, 2u16, 2048u16]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let q_scale = vec![0u8; 2 * 4 * 4];
+    let q_scale_max: Vec<u8> = [0x3c00u16, 0x3c00u16]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
     // Reverse permutation so logical row 0 maps to packed row 65_535 (0xffff).
     let mut inv_65k = Vec::with_capacity(k_max * 2);
     for k in 0..k_max {
@@ -158,13 +165,13 @@ fn mixed_strip_matches_stock_reconstruct() {
             q_weight_shape: [k_packed, n_pad],
             q_weight_dtype: Exl2WordDtype::I32,
             q_weight: &q_weight,
-            q_groups_len: 2,
+            q_groups_len: 4,
             q_groups_dtype: Exl2GroupDtype::U16,
             q_groups: &q_groups,
-            q_scale_shape: [1, 4],
+            q_scale_shape: [2, 4],
             q_scale_dtype: Exl2WordDtype::I32,
             q_scale: &q_scale,
-            q_scale_max_len: 1,
+            q_scale_max_len: 2,
             q_scale_max_dtype: Exl2ScaleMaxDtype::F16,
             q_scale_max: &q_scale_max,
             q_invperm: Exl2PermView { dtype: dt, len: k_max, bytes: &inv_65k },
@@ -232,6 +239,23 @@ fn scale_rounding_and_seams() {
     assert_eq!(f16_mul_rn(i16_to_f16_exact(0), s_neg), 0x8000);
     assert_eq!(f16_mul_rn(i16_to_f16_exact(0), s_pos), 0x0000);
 
+    // Retain full-decoder tie-to-zero witness (raw q_scale_max = 0x0080 -> h = 0x0000 -> ±0.0).
+    let mut zero_tie_max = FIX_Q_SCALE_MAX.to_vec();
+    zero_tie_max[4..6].copy_from_slice(&0x0080u16.to_le_bytes());
+    let mut zero_tie_inp = base_input();
+    zero_tie_inp.q_scale_max = &zero_tie_max;
+    let zero_tie_dec = match Exl2Decoder::try_new(zero_tie_inp) {
+        Ok(d) => d,
+        Err(e) => panic!("tie-to-zero decoder failed: {e:?}"),
+    };
+    assert_eq!(zero_tie_dec.groups()[2].h_f16(), 0x0000);
+    let (_, zt_c0) = match zero_tie_dec.try_decode_strip(0, BASE_K * 2) {
+        Ok(v) => v,
+        Err(e) => panic!("tie-to-zero decode failed: {e:?}"),
+    };
+    // Group 2, local row 19 (packed row 83 -> logical row 142): centered=-2 * +0.0 -> -0.0 (0x8000).
+    assert_eq!(zt_c0[142], 0x8000);
+
     // Verify 3-, 5-, and 6-bit word-seam crossings directly against unpack_code.
     let dec = match Exl2Decoder::try_new(base_input()) {
         Ok(d) => d,
@@ -239,14 +263,14 @@ fn scale_rounding_and_seams() {
     };
     for (g_idx, seam_j, b) in [(1usize, 5usize, 6u8), (2, 6, 5), (4, 10, 3)] {
         let g = &dec.groups()[g_idx];
-        assert_eq!(g.bits, b);
+        assert_eq!(g.bits(), b);
         let c = 17usize;
         let got = match unpack_code(FIX_Q_WEIGHT, BASE_NPAD, g, seam_j, c) {
             Ok(v) => v,
             Err(e) => panic!("unpack_code seam b={b} failed: {e:?}"),
         };
         let bp = seam_j * usize::from(b);
-        let r0 = g.packed_start + bp / 32;
+        let r0 = g.packed_start() + bp / 32;
         let bo = bp % 32;
         assert!(bo + usize::from(b) > 32, "seam_j={seam_j} for b={b} must cross word boundary");
         let o0 = (r0 * BASE_NPAD + c) * 4;
@@ -275,6 +299,29 @@ fn scale_rounding_and_seams() {
         ]);
         assert_ne!(bad_w0, w0, "wrong same-column stride mutant must diverge");
     }
+
+    // 5-bit seam mutation check at (group=2, local_row=19, col=0 -> logical_k=142):
+    // bp=95 crosses word 16 bit 31 into word 17 bits 0..4; nonzero scale exposes carry-bit loss.
+    let g5 = &dec.groups()[2];
+    assert_eq!(g5.bits(), 5);
+    assert_ne!(g5.h_f16(), 0x0000, "5-bit golden group must have nonzero scale");
+    let seam_code = match unpack_code(FIX_Q_WEIGHT, BASE_NPAD, g5, 19, 0) {
+        Ok(v) => v,
+        Err(e) => panic!("5-bit seam (19,0) unpack failed: {e:?}"),
+    };
+    assert_eq!(seam_code, 14);
+    let s5 = match decode_scale(FIX_Q_SCALE, BASE_NPAD, g5.index(), g5.h_f16(), 0) {
+        Ok(v) => v,
+        Err(e) => panic!("5-bit seam scale decode failed: {e:?}"),
+    };
+    let v_exact = f16_mul_rn(i16_to_f16_exact(seam_code as i16 - 16), s5);
+    let v_drop_low_carry = f16_mul_rn(i16_to_f16_exact(12 - 16), s5);
+    let v_drop_next_word = f16_mul_rn(i16_to_f16_exact(-16), s5);
+    let golden_142 = u16::from_le_bytes([FIX_EXPECTED_NK[142 * 2], FIX_EXPECTED_NK[142 * 2 + 1]]);
+    assert_eq!(v_exact, 0xb801);
+    assert_eq!(v_exact, golden_142);
+    assert_ne!(v_drop_low_carry, v_exact, "dropping 5-bit low carry bit at (19,0) must diverge");
+    assert_ne!(v_drop_next_word, v_exact, "dropping 5-bit next word at (19,0) must diverge");
 
     // Wrong permutation direction mutant (using q_perm in place of q_invperm) diverges.
     let mut perm_i32 = vec![0i32; BASE_K];
@@ -542,6 +589,73 @@ fn typed_refusals() {
             ERR_NON_FINITE_DECODED_WEIGHT_OR_SCALE,
             is_nf,
             "finite_scale_weight_overflow",
+        );
+    }
+
+    // Single 65_536-row group exceeds EXL2_MAX_GROUP_DECODED_ROWS (65_504) and must be refused.
+    {
+        let k_max = EXL2_MAX_K;
+        let k_packed = k_max / 16; // 4096 packed rows for 2-bit
+        let q_weight = vec![0u8; k_packed * 32 * 4];
+        let q_groups: Vec<u8> = [2u16, 0u16].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let q_scale = vec![0u8; 4 * 4];
+        let q_scale_max = 0x3c00u16.to_le_bytes();
+        let inv: Vec<u8> = (0..k_max).flat_map(|i| (i as u16).to_le_bytes()).collect();
+        assert_err_display(
+            Exl2Decoder::try_new(Exl2Input {
+                profile: Exl2Profile::RawSerialized,
+                k: k_max,
+                n: 1,
+                q_weight_shape: [k_packed, 32],
+                q_weight_dtype: Exl2WordDtype::I32,
+                q_weight: &q_weight,
+                q_groups_len: 2,
+                q_groups_dtype: Exl2GroupDtype::U16,
+                q_groups: &q_groups,
+                q_scale_shape: [1, 4],
+                q_scale_dtype: Exl2WordDtype::I32,
+                q_scale: &q_scale,
+                q_scale_max_len: 1,
+                q_scale_max_dtype: Exl2ScaleMaxDtype::F16,
+                q_scale_max: &q_scale_max,
+                q_invperm: Exl2PermView { dtype: Exl2PermDtype::U16, len: k_max, bytes: &inv },
+                q_perm: None,
+            }),
+            ERR_INVALID_EXL2_TENSOR_LAYOUT,
+            is_lay,
+            "single_65536_row_group",
+        );
+    }
+
+    // Defense-in-depth on pub(crate) helpers: forged 32-bit / out-of-range group & col == n_pad.
+    {
+        let zeros = [0u8; 128];
+        let forged_32 = Group::forged_for_test(0, 32, 0, 1, 0, 1, 0x1c00);
+        assert_err_display(
+            unpack_code(&zeros, 32, &forged_32, 0, 0),
+            ERR_INVALID_EXL2_TENSOR_LAYOUT,
+            is_lay,
+            "forged_32bit_group",
+        );
+        let forged_oob_word = Group::forged_for_test(0, 8, 0, 1, 0, 8, 0x1c00);
+        assert_err_display(
+            unpack_code(&zeros, 32, &forged_oob_word, 4, 0),
+            ERR_INVALID_EXL2_TENSOR_LAYOUT,
+            is_lay,
+            "forged_first_word_oob",
+        );
+        let two_group_scales = [0u8; 2 * 4 * 4];
+        assert_err_display(
+            decode_scale(&two_group_scales, 32, 0, 0x1c00, 32),
+            ERR_INVALID_EXL2_TENSOR_LAYOUT,
+            is_lay,
+            "decode_scale_col_eq_npad",
+        );
+        assert_err_display(
+            decode_scale(&two_group_scales, 30, 0, 0x1c00, 0),
+            ERR_INVALID_EXL2_TENSOR_LAYOUT,
+            is_lay,
+            "decode_scale_npad_not_mul8",
         );
     }
 }

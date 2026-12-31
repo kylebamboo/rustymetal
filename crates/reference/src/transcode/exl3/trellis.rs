@@ -5,25 +5,30 @@
 
 use crate::transcode::TranscodeError;
 
-/// Validated EXL3 trellis bit-rate derived from the third dimension `W` of `.trellis`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Rate {
+enum RateKind {
     /// Integer rate `b in 1..=8` (`W = 16 * b`, `two_k = 2 * b`).
     Integer(u8),
     /// Alternating fractional rate `a + 0.5` for `a in 1..=3` (`W = 16 * a + 8`, `two_k = 2 * a + 1`).
     Fractional(u8),
 }
 
+/// Validated, opaque EXL3 trellis bit-rate derived from the third dimension `W` of `.trellis`.
+///
+/// Constructible only via [`Rate::try_from_width`] so out-of-range or zero rates cannot exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rate(RateKind);
+
 impl Rate {
     /// Parse a `.trellis` last-axis width `W` (in `i16` elements) into an admitted rate.
     pub fn try_from_width(w: usize) -> Result<Self, TranscodeError> {
         if (16..=128).contains(&w) && w.is_multiple_of(16) {
-            return Ok(Self::Integer((w / 16) as u8));
+            return Ok(Self(RateKind::Integer((w / 16) as u8)));
         }
         match w {
-            24 => Ok(Self::Fractional(1)),
-            40 => Ok(Self::Fractional(2)),
-            56 => Ok(Self::Fractional(3)),
+            24 => Ok(Self(RateKind::Fractional(1))),
+            40 => Ok(Self(RateKind::Fractional(2))),
+            56 => Ok(Self(RateKind::Fractional(3))),
             _ => Err(TranscodeError::invalid_exl3_tensor_layout(format!(
                 "unsupported EXL3 trellis width W={w}"
             ))),
@@ -33,25 +38,25 @@ impl Rate {
     /// Width `W` in 16-bit halfwords per `16 × 16` subtile (`2 * W` bytes).
     #[inline]
     pub const fn width(self) -> usize {
-        match self {
-            Self::Integer(b) => 16 * (b as usize),
-            Self::Fractional(a) => 16 * (a as usize) + 8,
+        match self.0 {
+            RateKind::Integer(b) => 16 * (b as usize),
+            RateKind::Fractional(a) => 16 * (a as usize) + 8,
         }
     }
 
     /// Doubled bits-per-weight (`2 * b` for integer, `2 * a + 1` for fractional).
     #[inline]
     pub const fn two_k_bits(self) -> u8 {
-        match self {
-            Self::Integer(b) => 2 * b,
-            Self::Fractional(a) => 2 * a + 1,
+        match self.0 {
+            RateKind::Integer(b) => 2 * b,
+            RateKind::Fractional(a) => 2 * a + 1,
         }
     }
 
     /// Returns `true` for fractional rates `1.5`, `2.5`, `3.5` (strictly `Mul1`-only).
     #[inline]
     pub const fn is_fractional(self) -> bool {
-        matches!(self, Self::Fractional(_))
+        matches!(self.0, RateKind::Fractional(_))
     }
 
     /// Circular ring period in bits (`16 * W`) for one `16 × 16` subtile.
@@ -101,7 +106,7 @@ fn read_le_u32(bytes: &[u8], word_idx: usize) -> u32 {
 ///
 /// Reads LE `u32` words MSB-first (matching upstream `pack.cu`'s adjacent-`u16` swap) and wraps
 /// bits `[e - 16, e)` modulo `16 * W` strictly within the subtile.
-pub fn state_at(tile_bytes: &[u8], rate: Rate, i: usize) -> Result<u16, TranscodeError> {
+pub(crate) fn state_at(tile_bytes: &[u8], rate: Rate, i: usize) -> Result<u16, TranscodeError> {
     if tile_bytes.len() != rate.tile_bytes() || i >= 256 {
         return Err(TranscodeError::invalid_exl3_tensor_layout(format!(
             "EXL3 subtile state_at out of bounds (len={}, expected={}, i={i})",
@@ -111,9 +116,9 @@ pub fn state_at(tile_bytes: &[u8], rate: Rate, i: usize) -> Result<u16, Transcod
     }
     let period = rate.bit_period();
     let word_count = rate.width() / 2;
-    let end = match rate {
-        Rate::Integer(b) => (i + 1) * usize::from(b),
-        Rate::Fractional(a) => (i + 1) * usize::from(a) + i.div_ceil(2),
+    let end = match rate.0 {
+        RateKind::Integer(b) => (i + 1) * usize::from(b),
+        RateKind::Fractional(a) => (i + 1) * usize::from(a) + i.div_ceil(2),
     };
     let start = (period + end - 16) % period;
     let word_idx = start / 32;

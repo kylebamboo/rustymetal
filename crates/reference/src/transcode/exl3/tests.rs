@@ -326,7 +326,10 @@ fn nonzero_offsets_and_legacy_scales() {
 
 fn mutations_diverge() {
     let (trellis, suh, svh, w) = synth_tile_case(Codebook::Mul1, 5);
-    let rate = Rate::Fractional(2);
+    let rate = match Rate::try_from_width(w) {
+        Ok(r) => r,
+        Err(e) => panic!("Rate::try_from_width({w}) failed: {e:?}"),
+    };
     let lut = lut_for(Codebook::Mul1);
     let dec = match Exl3Decoder::try_new(Exl3Input {
         k: 128,
@@ -504,8 +507,16 @@ fn typed_refusals_and_untouched_output() {
         assert_err_display(Exl3Decoder::try_new(inp), ERR_UNSUPPORTED_EXL3_CODEBOOK, is_cb, label);
     }
 
-    // InvalidExl3TensorLayout cases.
+    // InvalidExl3TensorLayout cases, starting with direct public Rate::try_from_width boundary.
     let is_lay = |e: &TranscodeError| matches!(e, TranscodeError::InvalidExl3TensorLayout { .. });
+    for bad_w in [0usize, 1, 8, 15, 25, 72, 136, 144, 255 * 16, usize::MAX] {
+        assert_err_display(
+            Rate::try_from_width(bad_w),
+            ERR_INVALID_EXL3_TENSOR_LAYOUT,
+            is_lay,
+            "rate_try_from_width",
+        );
+    }
     for bad_w in [0usize, 8, 15, 72, 136, 144] {
         let mut inp = base_input();
         inp.trellis_shape = [8, 8, bad_w];
@@ -611,6 +622,146 @@ fn typed_refusals_and_untouched_output() {
     assert!(short_out.iter().all(|&x| x == 0xbeef), "short_out sentinel mutated");
 }
 
+fn bounded_zero_copy_scales_and_late_poison() {
+    // (a) Wide legacy carrier (K=128, N=65_536, W=16): decoder holds borrowed views only
+    //     (zero O(K+N) scale heap expansion) and decodes absolute-indexed final tile (0, 65_408).
+    assert!(
+        std::mem::size_of::<Exl3Decoder<'_>>() <= 128,
+        "Exl3Decoder must hold borrowed views, not owned scale buffers"
+    );
+    let (k, n, w) = (128usize, 65_536usize, 16usize);
+    let n_tiles = n / 16; // 4096
+    let sub_bytes = 2 * w; // 32
+    let mut wide_trellis = vec![0u8; 8 * n_tiles * sub_bytes];
+    let mut rng = 0x51DE_1E6A_C700_0001u64;
+    let last_n_tile = n_tiles - 8;
+    let mut single_trellis = vec![0u8; 64 * sub_bytes];
+    for tr in 0..8 {
+        for tc in 0..8 {
+            let wide_off = (tr * n_tiles + last_n_tile + tc) * sub_bytes;
+            let single_off = (tr * 8 + tc) * sub_bytes;
+            for b in 0..sub_bytes {
+                let byte = (splitmix64(&mut rng) & 0xff) as u8;
+                wide_trellis[wide_off + b] = byte;
+                single_trellis[single_off + b] = byte;
+            }
+        }
+    }
+    let su_bytes: Vec<u8> = (0..8).flat_map(|_| (splitmix64(&mut rng) as u16).to_le_bytes()).collect();
+    let mut sv_words = vec![0u16; n / 16];
+    let tail_word_start = (n - 128) / 16;
+    for w_slot in &mut sv_words[tail_word_start..tail_word_start + 8] {
+        *w_slot = splitmix64(&mut rng) as u16;
+    }
+    let sv_bytes: Vec<u8> = sv_words.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let tail_sv_bytes: Vec<u8> =
+        sv_words[tail_word_start..tail_word_start + 8].iter().flat_map(|x| x.to_le_bytes()).collect();
+
+    fn build_wide<'a>(
+        k: usize,
+        n: usize,
+        w: usize,
+        trellis: &'a [u8],
+        su_bytes: &'a [u8],
+        sv_slice: &'a [u8],
+    ) -> Result<Exl3Decoder<'a>, TranscodeError> {
+        Exl3Decoder::try_new(Exl3Input {
+            k,
+            n,
+            trellis_shape: [k / 16, n / 16, w],
+            trellis_dtype: TrellisDtype::I16,
+            trellis,
+            markers: CodebookMarkers::default(),
+            suh: None,
+            su: Some(LegacySignView { dtype: LegacySignDtype::U16, len: k / 16, bytes: su_bytes }),
+            svh: None,
+            sv: Some(LegacySignView { dtype: LegacySignDtype::I16, len: n / 16, bytes: sv_slice }),
+        })
+    }
+    let wide_dec = match build_wide(k, n, w, &wide_trellis, &su_bytes, &sv_bytes) {
+        Ok(d) => d,
+        Err(e) => panic!("wide legacy decoder failed: {e:?}"),
+    };
+    let single_dec = match build_wide(128, 128, w, &single_trellis, &su_bytes, &tail_sv_bytes) {
+        Ok(d) => d,
+        Err(e) => panic!("single tail decoder failed: {e:?}"),
+    };
+    let mut wide_out = vec![0u16; EXL3_TILE_ELEMS];
+    let mut single_out = vec![0u16; EXL3_TILE_ELEMS];
+    assert!(wide_dec.try_decode_tile(0, n - 128, &mut wide_out).is_ok());
+    assert!(single_dec.try_decode_tile(0, 0, &mut single_out).is_ok());
+    assert_eq!(wide_out, single_out, "wide legacy absolute-indexed tile must match standalone tile");
+
+    // Mutating inactive word 0 must not change tile (0, n - 128); flipping active tail word bit 0 must.
+    let mut sv_inact = sv_bytes.clone();
+    sv_inact[0] ^= 0xff;
+    let dec_inact = match build_wide(k, n, w, &wide_trellis, &su_bytes, &sv_inact) {
+        Ok(d) => d,
+        Err(e) => panic!("inactive-mut wide decoder failed: {e:?}"),
+    };
+    let mut out_inact = vec![0u16; EXL3_TILE_ELEMS];
+    assert!(dec_inact.try_decode_tile(0, n - 128, &mut out_inact).is_ok());
+    assert_eq!(out_inact, wide_out, "inactive early sign word must not affect tail tile");
+
+    let mut sv_act = sv_bytes;
+    sv_act[tail_word_start * 2] ^= 0x01;
+    let dec_act = match build_wide(k, n, w, &wide_trellis, &su_bytes, &sv_act) {
+        Ok(d) => d,
+        Err(e) => panic!("active-mut wide decoder failed: {e:?}"),
+    };
+    let mut out_act = vec![0u16; EXL3_TILE_ELEMS];
+    assert!(dec_act.try_decode_tile(0, n - 128, &mut out_act).is_ok());
+    assert_ne!(out_act, wide_out, "active tail sign bit flip must alter decoded tail tile");
+
+    // (b) Full-vector preflight rejects a late poisoned modern F16 scale at index `dim - 1`
+    //     on both suh and svh during try_new without decoding that tile.
+    let is_nf =
+        |e: &TranscodeError| matches!(e, TranscodeError::NonFiniteDecodedWeightOrScale { .. });
+    let (pk, pn) = (256usize, 4096usize);
+    let p_trellis = vec![0u8; (pk / 16) * (pn / 16) * sub_bytes];
+    let ok_suh: Vec<u8> = (0..pk).flat_map(|_| 0x3c00u16.to_le_bytes()).collect();
+    let ok_svh: Vec<u8> = (0..pn).flat_map(|_| 0x3c00u16.to_le_bytes()).collect();
+    fn try_modern<'a>(
+        pk: usize,
+        pn: usize,
+        w: usize,
+        trellis: &'a [u8],
+        suh_b: &'a [u8],
+        svh_b: &'a [u8],
+    ) -> Result<Exl3Decoder<'a>, TranscodeError> {
+        Exl3Decoder::try_new(Exl3Input {
+            k: pk,
+            n: pn,
+            trellis_shape: [pk / 16, pn / 16, w],
+            trellis_dtype: TrellisDtype::I16,
+            trellis,
+            markers: CodebookMarkers::default(),
+            suh: Some(ScaleF16View { dtype: ScaleF16Dtype::F16, len: pk, bytes: suh_b }),
+            su: None,
+            svh: Some(ScaleF16View { dtype: ScaleF16Dtype::F16, len: pn, bytes: svh_b }),
+            sv: None,
+        })
+    }
+
+    let mut late_svh = ok_svh.clone();
+    late_svh[(pn - 1) * 2..pn * 2].copy_from_slice(&0x7e00u16.to_le_bytes());
+    assert_err_display(
+        try_modern(pk, pn, w, &p_trellis, &ok_suh, &late_svh),
+        ERR_NON_FINITE_DECODED_WEIGHT_OR_SCALE,
+        is_nf,
+        "late_poison_svh_dim_minus_1",
+    );
+
+    let mut late_suh = ok_suh;
+    late_suh[(pk - 1) * 2..pk * 2].copy_from_slice(&0xfc00u16.to_le_bytes());
+    assert_err_display(
+        try_modern(pk, pn, w, &p_trellis, &late_suh, &ok_svh),
+        ERR_NON_FINITE_DECODED_WEIGHT_OR_SCALE,
+        is_nf,
+        "late_poison_suh_dim_minus_1",
+    );
+}
+
 pub(super) fn run_exact_killer() {
     lut_upstream_bits_and_fnv();
     half_dyadic_edges_and_fma_witness();
@@ -618,4 +769,5 @@ pub(super) fn run_exact_killer() {
     nonzero_offsets_and_legacy_scales();
     mutations_diverge();
     typed_refusals_and_untouched_output();
+    bounded_zero_copy_scales_and_late_poison();
 }

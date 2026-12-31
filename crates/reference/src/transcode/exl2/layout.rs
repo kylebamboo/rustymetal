@@ -6,8 +6,12 @@
 use crate::ops::half::{f16_mul_rn, is_finite_f16};
 use crate::transcode::TranscodeError;
 
-/// Maximum supported logical input dimension `K` (`u16` index space `0..=65_535`).
+/// Maximum supported aggregate logical input dimension `K` (`u16` index space `0..=65_535`).
 pub const EXL2_MAX_K: usize = 65_536;
+/// Maximum supported decoded rows for a single EXL2 group: largest multiple of `32` fitting in
+/// stock ExLlamaV2's nonzero 16-bit `q_group_map` remaining-row counter (`ext_qmatrix.cpp:341-360`,
+/// `q_matrix.cu:389-401`, where `65_536` narrows to `0`).
+pub const EXL2_MAX_GROUP_DECODED_ROWS: usize = 65_504;
 /// Binary16 constant `2^-8` (`0x1c00`) used for raw EXL2 group prescaling (`h = RN16(max * 2^-8)`).
 pub const EXL2_PRESCALE_F16: u16 = 0x1c00;
 
@@ -59,17 +63,67 @@ pub struct Exl2PermView<'a> {
     pub bytes: &'a [u8],
 }
 
-/// One validated EXL2 quantization group.
+/// One validated, opaque EXL2 quantization group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Group {
-    pub index: usize,
-    pub bits: u8,
-    pub packed_start: usize,
-    pub packed_end: usize,
-    pub decoded_start: usize,
-    pub decoded_rows: usize,
+    index: usize,
+    bits: u8,
+    packed_start: usize,
+    packed_end: usize,
+    decoded_start: usize,
+    decoded_rows: usize,
     /// Precomputed `h = RN16(raw_max * 2^-8)` (subnormals preserved).
-    pub h_f16: u16,
+    h_f16: u16,
+}
+
+impl Group {
+    #[inline]
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+
+    #[inline]
+    pub const fn bits(&self) -> u8 {
+        self.bits
+    }
+
+    #[inline]
+    pub const fn packed_start(&self) -> usize {
+        self.packed_start
+    }
+
+    #[inline]
+    pub const fn packed_end(&self) -> usize {
+        self.packed_end
+    }
+
+    #[inline]
+    pub const fn decoded_start(&self) -> usize {
+        self.decoded_start
+    }
+
+    #[inline]
+    pub const fn decoded_rows(&self) -> usize {
+        self.decoded_rows
+    }
+
+    #[inline]
+    pub const fn h_f16(&self) -> u16 {
+        self.h_f16
+    }
+
+    #[cfg(test)]
+    pub(super) const fn forged_for_test(
+        index: usize,
+        bits: u8,
+        packed_start: usize,
+        packed_end: usize,
+        decoded_start: usize,
+        decoded_rows: usize,
+        h_f16: u16,
+    ) -> Self {
+        Self { index, bits, packed_start, packed_end, decoded_start, decoded_rows, h_f16 }
+    }
 }
 
 pub(super) fn checked_mul(a: usize, b: usize, what: &str) -> Result<usize, TranscodeError> {
@@ -214,9 +268,12 @@ pub(super) fn validate_groups(
             )));
         }
         let decoded_rows = span_bits / b_us;
-        if decoded_rows == 0 || !decoded_rows.is_multiple_of(32) {
+        if decoded_rows == 0
+            || !decoded_rows.is_multiple_of(32)
+            || decoded_rows > EXL2_MAX_GROUP_DECODED_ROWS
+        {
             return Err(TranscodeError::invalid_exl2_tensor_layout(format!(
-                "EXL2 group {g} decoded length {decoded_rows} must be a positive multiple of 32"
+                "EXL2 group {g} decoded length {decoded_rows} must be a positive multiple of 32 <= {EXL2_MAX_GROUP_DECODED_ROWS}"
             )));
         }
         let next_acc = decoded_acc.checked_add(decoded_rows).ok_or_else(|| {

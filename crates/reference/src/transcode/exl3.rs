@@ -15,7 +15,9 @@ use crate::transcode::TranscodeError;
 
 pub use codebook::{Codebook, CodebookMarkers, build_lut, lut_for, try_select_codebook};
 pub use fwht::{INV_SQRT_128_F16, fwht_128_norm};
-pub use trellis::{LANE_PERM, Rate, build_lane_perm, state_at};
+pub use trellis::{LANE_PERM, Rate, build_lane_perm};
+#[cfg(test)]
+use trellis::state_at;
 
 /// Number of elements along each axis of one EXL3 dense Hadamard macro-tile.
 pub const EXL3_TILE_DIM: usize = 128;
@@ -75,7 +77,59 @@ pub struct Exl3Input<'a> {
     pub sv: Option<LegacySignView<'a>>,
 }
 
-/// Validated EXL3 dense-plane decoder holding borrowed trellis bytes and decoded finite axis scales.
+/// Borrowed, preflight-validated scale carrier for one EXL3 axis (`suh`/`su` or `svh`/`sv`).
+///
+/// Stores zero heap copies: modern F16 vectors are scanned in-place during construction and only
+/// the active `128` scales for a tile are materialized onto the stack in `try_decode_tile`.
+#[derive(Clone, Copy, Debug)]
+enum AxisScaleView<'a> {
+    ModernF16(&'a [u8]),
+    LegacySign(&'a [u8]),
+}
+
+impl<'a> AxisScaleView<'a> {
+    fn load_tile_scales(
+        self,
+        start: usize,
+        dst: &mut [u16; EXL3_TILE_DIM],
+    ) -> Result<(), TranscodeError> {
+        match self {
+            Self::ModernF16(bytes) => {
+                let off = checked_mul(start, 2, "modern scale byte offset")?;
+                let end = off.checked_add(EXL3_TILE_DIM * 2).ok_or_else(|| {
+                    TranscodeError::invalid_exl3_tensor_layout("EXL3 modern scale end overflow")
+                })?;
+                let window = bytes.get(off..end).ok_or_else(|| {
+                    TranscodeError::invalid_exl3_tensor_layout("EXL3 modern scale slice out of bounds")
+                })?;
+                for (slot, chunk) in dst.iter_mut().zip(window.as_chunks::<2>().0.iter()) {
+                    *slot = u16::from_le_bytes(*chunk);
+                }
+                Ok(())
+            }
+            Self::LegacySign(bytes) => {
+                let word_start = start / 16;
+                let off = checked_mul(word_start, 2, "legacy sign byte offset")?;
+                let end = off.checked_add((EXL3_TILE_DIM / 16) * 2).ok_or_else(|| {
+                    TranscodeError::invalid_exl3_tensor_layout("EXL3 legacy sign end overflow")
+                })?;
+                let window = bytes.get(off..end).ok_or_else(|| {
+                    TranscodeError::invalid_exl3_tensor_layout("EXL3 legacy sign slice out of bounds")
+                })?;
+                for (w_idx, chunk) in window.as_chunks::<2>().0.iter().enumerate() {
+                    let word = u16::from_le_bytes(*chunk);
+                    let base = w_idx * 16;
+                    for bit in 0..16 {
+                        dst[base + bit] = if ((word >> bit) & 1) != 0 { 0xbc00 } else { 0x3c00 };
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Validated EXL3 dense-plane decoder holding borrowed trellis and axis scale views.
 #[derive(Debug)]
 pub struct Exl3Decoder<'a> {
     k: usize,
@@ -84,8 +138,8 @@ pub struct Exl3Decoder<'a> {
     codebook: Codebook,
     lut: &'static [u16; 65_536],
     trellis: &'a [u8],
-    suh: Vec<u16>,
-    svh: Vec<u16>,
+    suh: AxisScaleView<'a>,
+    svh: AxisScaleView<'a>,
 }
 
 fn checked_mul(a: usize, b: usize, what: &str) -> Result<usize, TranscodeError> {
@@ -93,12 +147,12 @@ fn checked_mul(a: usize, b: usize, what: &str) -> Result<usize, TranscodeError> 
         .ok_or_else(|| TranscodeError::invalid_exl3_tensor_layout(format!("EXL3 {what} overflow")))
 }
 
-fn validate_axis_scales(
+fn validate_axis_scales<'a>(
     axis_name: &str,
     dim: usize,
-    modern: Option<ScaleF16View<'_>>,
-    legacy: Option<LegacySignView<'_>>,
-) -> Result<Vec<u16>, TranscodeError> {
+    modern: Option<ScaleF16View<'a>>,
+    legacy: Option<LegacySignView<'a>>,
+) -> Result<AxisScaleView<'a>, TranscodeError> {
     match (modern, legacy) {
         (Some(_), Some(_)) => Err(TranscodeError::invalid_exl3_tensor_layout(format!(
             "EXL3 {axis_name} axis provides both modern F16 and legacy sign carriers"
@@ -120,7 +174,6 @@ fn validate_axis_scales(
                     view.bytes.len()
                 )));
             }
-            let mut out = Vec::with_capacity(dim);
             for (idx, chunk) in view.bytes.as_chunks::<2>().0.iter().enumerate() {
                 let bits = u16::from_le_bytes(*chunk);
                 if !is_finite_f16(bits) {
@@ -128,9 +181,8 @@ fn validate_axis_scales(
                         "EXL3 {axis_name} scale[{idx}] is non-finite ({bits:#06x})"
                     )));
                 }
-                out.push(bits);
             }
-            Ok(out)
+            Ok(AxisScaleView::ModernF16(view.bytes))
         }
         (None, Some(view)) => {
             if !matches!(view.dtype, LegacySignDtype::I16 | LegacySignDtype::U16) {
@@ -147,15 +199,7 @@ fn validate_axis_scales(
                     view.bytes.len()
                 )));
             }
-            let mut out = Vec::with_capacity(dim);
-            for chunk in view.bytes.as_chunks::<2>().0 {
-                let word = u16::from_le_bytes(*chunk);
-                for bit in 0..16 {
-                    let sign_bit = (word >> bit) & 1;
-                    out.push(if sign_bit != 0 { 0xbc00 } else { 0x3c00 });
-                }
-            }
-            Ok(out)
+            Ok(AxisScaleView::LegacySign(view.bytes))
         }
     }
 }
@@ -288,7 +332,11 @@ impl<'a> Exl3Decoder<'a> {
                 trellis::unpack_subtile(sub_slice, self.rate, self.lut, &mut tile, tr * 16, tc * 16)?;
             }
         }
-        fwht::transform_and_scale_tile(&mut tile, &self.suh, &self.svh, k_start, n_start, out_nk)
+        let mut suh_tile = [0u16; EXL3_TILE_DIM];
+        let mut svh_tile = [0u16; EXL3_TILE_DIM];
+        self.suh.load_tile_scales(k_start, &mut suh_tile)?;
+        self.svh.load_tile_scales(n_start, &mut svh_tile)?;
+        fwht::transform_and_scale_tile(&mut tile, &suh_tile, &svh_tile, k_start, n_start, out_nk)
     }
 
     /// Stream one `[128, N]` macro-strip (`[8, N/16]` subtiles) across `128`-column windows,
