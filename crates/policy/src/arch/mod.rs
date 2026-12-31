@@ -36,6 +36,8 @@ pub const CRATE_LAYERS: &[LayerDef] = &[
     LayerDef { id: 3, code: "C3", name: "C11 ABI", peers: PeerPolicy::Isolated, members: &["capi"] },
 ];
 
+const FIRST_RESTRICTED_LAYER: u8 = 7;
+
 /// Intra-`rustymetal` module layers (`M0..M8`), verified 1:1 against `crates/rustymetal/src/lib.rs` + `bin`.
 pub const MODULE_LAYERS: &[LayerDef] = &[
     LayerDef { id: 0, code: "M0", name: "Host & Memory Substrate", peers: PeerPolicy::Shared, members: &["alloc", "filemap", "json", "layout", "sha256", "transport"] },
@@ -45,7 +47,7 @@ pub const MODULE_LAYERS: &[LayerDef] = &[
     LayerDef { id: 4, code: "M4", name: "Model Architectures", peers: PeerPolicy::Isolated, members: &["bert", "deepseek2", "deepseek41", "gemma4", "glm5", "gpt_oss", "inkling2", "lfm2", "llama4", "muse", "nanbeige", "nemochonk", "nemotron_h", "qwen4", "t5"] },
     LayerDef { id: 5, code: "M5", name: "Composite Runners, Checkpointing & Adapters", peers: PeerPolicy::Shared, members: &["checkpoint", "embed", "encoder", "extent", "gemma_embed", "lora", "optim", "preflight", "spec"] },
     LayerDef { id: 6, code: "M6", name: "Offline Training, Surgery & Conversion", peers: PeerPolicy::Isolated, members: &["abliterate", "dpo", "finetune", "gguf_quantize", "hf_to_gguf", "imatrix", "prune", "steer", "wsp"] },
-    LayerDef { id: 7, code: "M7", name: "HTTP Serving Engine", peers: PeerPolicy::Isolated, members: &["serve"] },
+    LayerDef { id: FIRST_RESTRICTED_LAYER, code: "M7", name: "HTTP Serving Engine", peers: PeerPolicy::Isolated, members: &["serve"] },
     LayerDef { id: 8, code: "M8", name: "CLI Binaries", peers: PeerPolicy::Isolated, members: &["bin"] },
 ];
 
@@ -236,7 +238,7 @@ pub fn analyze_in_memory(ws: &InMemoryWorkspace) -> ArchReport {
             module_edges.entry((from_mod.to_string(), to_mod.to_string())).or_insert_with(|| site.clone());
 
             let Some(&to_layer) = mod_layers.get(to_mod) else { continue };
-            if from_layer.id < to_layer.id && to_layer.id >= 7 {
+            if from_layer.id < to_layer.id && to_layer.id >= FIRST_RESTRICTED_LAYER {
                 hard_violations.push(format!(
                     "M7/M8 isolation ({}:{}): `{from_mod}` ({}) must not import `{to_mod}` ({}): HTTP serving (M7) and CLI binaries (M8) may never be imported from lower layers",
                     site.file, site.line, from_layer.code, to_layer.code

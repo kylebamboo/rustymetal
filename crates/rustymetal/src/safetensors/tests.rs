@@ -51,6 +51,58 @@ fn header_validation() {
 }
 
 #[test]
+fn data_offsets_wire_key_matches_safetensors_and_patched_export() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::finetune::export::{
+        PatchOpts, PatchSource, PatchTensor, read_patched_source_tensor_dtype,
+        save_patched_safetensors_with_metadata,
+    };
+
+    assert_eq!(keys::DATA_OFFSETS, "data_offsets");
+    let src = crate::tmp_path::TmpPath::dir("rmx_data_offsets", "src");
+    let shard = src.join("model.safetensors");
+    let header = r#"{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let padded = format!("{header:width$}", width = header.len().next_multiple_of(8));
+    let zero = 0.0f32.to_le_bytes();
+    let expected = file(&padded, &zero);
+    let (_, tensors, _) = parse_header(&expected, expected.len())?;
+    assert_eq!((tensors[0].begin, tensors[0].end), (0, 4));
+
+    let array = Array::from_slice(&[0.0], &[1], Device::Cpu)?;
+    save(&shard, &[("a", &array)], &[])?;
+    assert_eq!(std::fs::read(&shard)?, expected);
+    assert_eq!(encode_raw_safetensors(&[("a", "F32", &[1], &zero)], &[])?, expected);
+    let rewritten = src.join("rewritten.safetensors");
+    rewrite_file_streaming(&shard, &rewritten, &HashMap::new())?;
+    assert_eq!(std::fs::read(&rewritten)?, expected);
+    assert_eq!(read_patched_source_tensor_dtype(&src, "a")?.as_deref(), Some("F32"));
+
+    let out = crate::tmp_path::TmpPath::new("rmx_data_offsets", "patched");
+    let replacement = Array::from_slice(&[1.0], &[1], Device::Cpu)?;
+    replacement.eval()?;
+    save_patched_safetensors_with_metadata(
+        &src,
+        &out,
+        &[PatchTensor { name: "a".into(), source: PatchSource::Whole(replacement) }],
+        &PatchOpts::default(),
+        &[("format", "pt")],
+    )?;
+    let header = r#"{"__metadata__":{"format":"pt"},"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let padded = format!("{header:width$}", width = header.len().next_multiple_of(8));
+    let patched = std::fs::read(out.join("model.safetensors"))?;
+    assert_eq!(patched, file(&padded, &1.0f32.to_le_bytes()));
+    assert_eq!(read_patched_source_tensor_dtype(&out, "a")?.as_deref(), Some("F32"));
+
+    let missing = file(r#"{"a":{"dtype":"F32","shape":[1]}}"#, &zero);
+    assert_eq!(parse_header(&missing, missing.len()), Err("a: missing data_offsets".into()));
+    std::fs::write(&shard, missing)?;
+    assert_eq!(
+        read_patched_source_tensor_dtype(&src, "a"),
+        Err(Error::Format(format!("{}: a: missing data_offsets", shard.display())))
+    );
+    Ok(())
+}
+
+#[test]
 fn multimodal_open_excluding_skips_vision_pages_and_no_mmap_reads_while_default_open_preserves_them() {
     use crate::alloc::fault::GPU_COUNTERS as SERIAL;
     use crate::filemap::{map_weight_files, set_map_weight_files};

@@ -3,13 +3,19 @@
 use super::config::{Arch, ModelConfig, RopeScaling};
 use crate::{Array, Error, Result};
 
+const YARN_DEFAULT_CONTEXT: u64 = 4096;
+
 /// Resolve GGUF YaRN RoPE scaling metadata into [`crate::rope::Scaling`].
 pub(super) fn resolve_rope_scaling(arch: Arch, rs: &RopeScaling, context_length: Option<u64>) -> crate::rope::Scaling {
     if rs.kind.as_deref() == Some("yarn")
         && let Some(factor) = rs.factor.filter(|&f| f.is_finite() && f > 1.0)
     {
         // a missing original length is the training context, as in the GGUF reference
-        let orig = rs.original_context_length.filter(|&n| n > 0).or(context_length.filter(|&n| n > 0)).unwrap_or(4096) as f64;
+        let orig = rs
+            .original_context_length
+            .filter(|&n| n > 0)
+            .or(context_length.filter(|&n| n > 0))
+            .unwrap_or(YARN_DEFAULT_CONTEXT) as f64;
         let beta_fast = rs.yarn_beta_fast.filter(|&b| b.is_finite() && b > 0.0).unwrap_or(32.0);
         let beta_slow = rs.yarn_beta_slow.filter(|&b| b.is_finite() && b > 0.0).unwrap_or(1.0);
         let attention_factor = if matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next | Arch::DeepSeek41) {
@@ -164,4 +170,35 @@ pub(super) fn llama_rope_divisors(g: &super::Gguf, mc: &ModelConfig) -> Result<O
     let v: Vec<f32> = g.array("rope_freqs.weight")?.to_vec()?;
     crate::rope::check_dims(&crate::rope::Scaling::FreqDivisors { divisors: v.clone() }, mc.config.head_dim)?;
     Ok(Some(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yarn_context_uses_default_only_when_both_metadata_lengths_are_missing_or_zero() {
+        use crate::rope::Scaling;
+
+        let mut rs = RopeScaling {
+            kind: Some("yarn".into()),
+            factor: Some(2.0),
+            ..RopeScaling::default()
+        };
+        for (original, expected) in [
+            (None, [4096.0_f64, 4096.0, 8192.0]),
+            (Some(0), [4096.0, 4096.0, 8192.0]),
+            (Some(2048), [2048.0, 2048.0, 2048.0]),
+        ] {
+            rs.original_context_length = original;
+            for (context, want) in [None, Some(0), Some(8192)].into_iter().zip(expected) {
+                let Scaling::Yarn { original_max_position_embeddings, .. } =
+                    resolve_rope_scaling(Arch::Llama, &rs, context)
+                else {
+                    panic!("expected YaRN scaling for {original:?}, {context:?}");
+                };
+                assert_eq!(original_max_position_embeddings.to_bits(), want.to_bits());
+            }
+        }
+    }
 }

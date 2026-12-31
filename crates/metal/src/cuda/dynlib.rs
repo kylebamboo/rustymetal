@@ -32,7 +32,8 @@ impl DynLib {
     }
 
     pub(crate) fn open_cuda_driver() -> Option<Self> {
-        Self::open(c"libcuda.so.1")
+        const DRIVER_SONAME: &CStr = c"libcuda.so.1";
+        Self::open(DRIVER_SONAME)
     }
 
     pub(super) fn open_nvrtc_candidate(path: &Path) -> Option<Self> {

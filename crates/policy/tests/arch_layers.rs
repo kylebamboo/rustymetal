@@ -5,7 +5,7 @@
 //! bridges or adding legal downward edges; `make arch-graph-check` runs `--check --strict`.
 
 use policy::arch::{
-    RatchetKey, analyze_in_memory, analyze_workspace, downward_path_cap, format_ratchet,
+    MODULE_LAYERS, RatchetKey, analyze_in_memory, analyze_workspace, downward_path_cap, format_ratchet,
     load_ratchet, load_workspace_snapshot, render_markdown, verify_against_ratchet,
 };
 use std::fs;
@@ -140,6 +140,10 @@ fn arch_gate_catches_all_traps_and_hard_rules() {
     // 5. `M7 serve` and `M8 bin` isolation hard-blocked from lower layers (`serve -> bin`,
     //    `kvcache -> serve`), while downward `M8 bin -> M7 serve` remains permitted.
     {
+        assert_eq!(
+            MODULE_LAYERS.iter().find(|layer| layer.members.contains(&"serve")).map(|layer| layer.id),
+            Some(7)
+        );
         assert!(
             base_rep.module_edges.contains_key(&("bin".to_string(), "serve".to_string())),
             "expected live workspace to have downward bin -> serve edge"
@@ -163,7 +167,7 @@ fn arch_gate_catches_all_traps_and_hard_rules() {
         );
         let rep_serve = analyze_in_memory(&ws_serve);
         assert!(
-            rep_serve.hard_violations.iter().any(|v| v.contains("HTTP serving (M7) and CLI binaries (M8) may never be imported from lower layers") && v.contains("kvcache") && v.contains("serve")),
+            rep_serve.hard_violations.iter().any(|v| v == "M7/M8 isolation (crates/rustymetal/src/kvcache/bad_serve.rs:1): `kvcache` (M2) must not import `serve` (M7): HTTP serving (M7) and CLI binaries (M8) may never be imported from lower layers"),
             "M2 kvcache -> M7 serve was not hard-blocked: {:?}",
             rep_serve.hard_violations
         );

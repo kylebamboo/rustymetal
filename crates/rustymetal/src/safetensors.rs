@@ -18,6 +18,8 @@
 //! fields. A tensor of a dtype rustymetal cannot compute with (e.g. I64) is listed but
 //! [`SafeTensors::get`] refuses it.
 
+pub(crate) mod keys;
+
 #[cfg(not(target_endian = "little"))]
 compile_error!("safetensors data is little-endian; big-endian targets would need byte swapping");
 
@@ -336,7 +338,7 @@ pub(crate) fn parse_header(file: &[u8], total: usize) -> std::result::Result<Hea
 
 fn parse_entry(name: &str, v: &Json, data_len: usize) -> std::result::Result<TensorInfo, String> {
     let fields = v.as_object().ok_or_else(|| format!("{name}: entry is not an object"))?;
-    if let Some((k, _)) = fields.iter().find(|(k, _)| !matches!(k.as_str(), "dtype" | "shape" | "data_offsets")) {
+    if let Some((k, _)) = fields.iter().find(|(k, _)| !matches!(k.as_str(), "dtype" | "shape" | keys::DATA_OFFSETS)) {
         return Err(format!("{name}: unknown field {k:?}"));
     }
     let dtype = v.get("dtype").and_then(Json::as_str).ok_or_else(|| format!("{name}: missing dtype"))?.to_string();
@@ -349,7 +351,7 @@ fn parse_entry(name: &str, v: &Json, data_len: usize) -> std::result::Result<Ten
         .iter()
         .map(|d| as_usize(d).ok_or_else(|| format!("{name}: shape entries must be non-negative integers")))
         .collect::<std::result::Result<_, _>>()?;
-    let offs = v.get("data_offsets").and_then(Json::as_array).ok_or_else(|| format!("{name}: missing data_offsets"))?;
+    let offs = v.get(keys::DATA_OFFSETS).and_then(Json::as_array).ok_or_else(|| format!("{name}: missing data_offsets"))?;
     let [b, e] = offs else { return Err(format!("{name}: data_offsets must have two entries")) };
     let (begin, end) = (as_usize(b), as_usize(e));
     let (Some(begin), Some(end)) = (begin, end) else { return Err(format!("{name}: data_offsets must be non-negative integers")) };
@@ -386,7 +388,7 @@ pub fn save(path: impl AsRef<Path>, tensors: &[(&str, &Array)], metadata: &[(&st
         let entry = vec![
             ("dtype".to_string(), Json::String(dtype_name(a.dtype()).into())),
             ("shape".to_string(), Json::Array(a.shape().iter().map(|&d| Json::from_u64(d as u64)).collect())),
-            ("data_offsets".to_string(), Json::Array(vec![Json::from_u64(begin as u64), Json::from_u64(data.len() as u64)])),
+            (keys::DATA_OFFSETS.to_string(), Json::Array(vec![Json::from_u64(begin as u64), Json::from_u64(data.len() as u64)])),
         ];
         header.push((name.to_string(), Json::Object(entry)));
     }
@@ -487,7 +489,7 @@ pub fn encode_raw_safetensors(
         let entry = vec![
             ("dtype".to_string(), Json::String(dtype.to_string())),
             ("shape".to_string(), Json::Array(shape.iter().map(|&d| Json::from_u64(d as u64)).collect())),
-            ("data_offsets".to_string(), Json::Array(vec![Json::from_u64(offset as u64), Json::from_u64(end as u64)])),
+            (keys::DATA_OFFSETS.to_string(), Json::Array(vec![Json::from_u64(offset as u64), Json::from_u64(end as u64)])),
         ];
         header.push((name.to_string(), Json::Object(entry)));
         offset = end;
@@ -548,7 +550,7 @@ pub fn rewrite_file_streaming(
         let entry = vec![
             ("dtype".to_string(), Json::String(t.dtype.clone())),
             ("shape".to_string(), Json::Array(t.shape.iter().map(|&d| Json::from_u64(d as u64)).collect())),
-            ("data_offsets".to_string(), Json::Array(vec![Json::from_u64(out_offset), Json::from_u64(end)])),
+            (keys::DATA_OFFSETS.to_string(), Json::Array(vec![Json::from_u64(out_offset), Json::from_u64(end)])),
         ];
         header.push((t.name.clone(), Json::Object(entry)));
         out_offset = end;

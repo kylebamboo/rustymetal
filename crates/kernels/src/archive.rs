@@ -4,6 +4,8 @@ use metal::{Device, PipelineArchive};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+const FLUSH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
+
 fn fnv1a_128(parts: &[&[u8]]) -> u128 {
     let mut h1 = 0xcbf2_9ce4_8422_2325u64;
     let mut h2 = 0x8422_2325_cbf2_9ce4u64;
@@ -52,7 +54,7 @@ pub(crate) fn schedule_background_archive_flush() {
                     loop {
                         let snap = *seq;
                         let (next, _) = cvar
-                            .wait_timeout(seq, std::time::Duration::from_millis(200))
+                            .wait_timeout(seq, FLUSH_DEBOUNCE)
                             .unwrap_or_else(|e| e.into_inner());
                         seq = next;
                         if *seq == snap {

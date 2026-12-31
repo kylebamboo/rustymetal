@@ -111,6 +111,8 @@ fn open_adapter_dir_nofollow(dir: &Path) -> Result<()> {
 /// Open a required regular file inside a verified adapter directory via
 /// [`open_nofollow_regular`], preserving exact §2 pinned error strings.
 fn open_adapter_regular_file(dir: &Path, file_name: &str) -> Result<File> {
+    const MISSING_FILE_TEXT: &str = "No such file";
+
     let path = dir.join(file_name);
     if let Err(e) = std::fs::symlink_metadata(&path)
         && e.kind() == ErrorKind::NotFound
@@ -125,7 +127,7 @@ fn open_adapter_regular_file(dir: &Path, file_name: &str) -> Result<File> {
             "--fuse-adapter: refusing symlink or non-regular file '{}'",
             path.display()
         )),
-        Error::Io(msg) if msg.contains("No such file") => Error::InvalidArgument(format!(
+        Error::Io(msg) if msg.contains(MISSING_FILE_TEXT) => Error::InvalidArgument(format!(
             "--fuse-adapter: missing {file_name} in '{}'",
             dir.display()
         )),

@@ -5,6 +5,7 @@ use super::super::writer::INDEX_FILE;
 use super::{PatchSource, PatchTensor};
 use crate::alloc::Storage;
 use crate::json::{self, Json};
+use crate::safetensors::keys;
 use crate::{Dtype, Error, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -238,7 +239,7 @@ pub(crate) fn parse_shard_header(path: &Path) -> Result<ParsedShardHeader> {
             .ok_or_else(|| fmt(format!("{name}: entry is not an object")))?;
         if let Some((k, _)) = fields
             .iter()
-            .find(|(k, _)| !matches!(k.as_str(), "dtype" | "shape" | "data_offsets"))
+            .find(|(k, _)| !matches!(k.as_str(), "dtype" | "shape" | keys::DATA_OFFSETS))
         {
             return Err(fmt(format!("{name}: unknown field {k:?}")));
         }
@@ -262,7 +263,7 @@ pub(crate) fn parse_shard_header(path: &Path) -> Result<ParsedShardHeader> {
             })
             .collect::<Result<_>>()?;
         let offs = v
-            .get("data_offsets")
+            .get(keys::DATA_OFFSETS)
             .and_then(Json::as_array)
             .ok_or_else(|| fmt(format!("{name}: missing data_offsets")))?;
         let [b, e] = offs else {
