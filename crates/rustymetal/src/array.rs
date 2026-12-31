@@ -219,6 +219,7 @@ impl Array {
 
     /// Copy f32 `data` into a new row-major f32 array of `shape` on `device`.
     pub fn from_slice(data: &[f32], shape: &[usize], device: Device) -> Result<Array> {
+        kernels::metal::check_capture_no_alloc()?;
         if data.len() != validate_shape(shape)? {
             return Err(invalid(format!("data length {} != element count of {shape:?}", data.len())));
         }
@@ -229,6 +230,7 @@ impl Array {
 
     /// Copy raw 16-bit element bits into a new row-major f16 or bf16 array.
     pub fn from_bits16(data: &[u16], shape: &[usize], dtype: Dtype, device: Device) -> Result<Array> {
+        kernels::metal::check_capture_no_alloc()?;
         if dtype.size() != 2 {
             return Err(invalid(format!("from_bits16 needs a 16-bit dtype, got {dtype:?}")));
         }
@@ -242,6 +244,7 @@ impl Array {
 
     /// Copy u32 `data` (indices) into a new row-major `U32` array.
     pub fn from_indices(data: &[u32], shape: &[usize], device: Device) -> Result<Array> {
+        kernels::metal::check_capture_no_alloc()?;
         if data.len() != validate_shape(shape)? {
             return Err(invalid(format!("data length {} != element count of {shape:?}", data.len())));
         }
@@ -252,6 +255,7 @@ impl Array {
 
     /// Zero-copy array over page-aligned host memory (row-major f32).
     pub fn from_host_mem(mem: HostMem, shape: &[usize], device: Device) -> Result<Array> {
+        kernels::metal::check_capture_no_alloc()?;
         if mem.len() / 4 < validate_shape(shape)? {
             return Err(invalid(format!("host memory ({} bytes) too small for {shape:?}", mem.len())));
         }

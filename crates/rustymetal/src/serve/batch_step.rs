@@ -570,10 +570,12 @@ pub(super) fn step_ready_decode_batch(
             }
         };
         // A chunked (window) cache takes at most `chunk` tokens per batched forward: the sampled
-        // token plus at most `chunk - 1` forced ones.
+        // token plus at most `chunk - 1` forced ones. Under active graph capture, a `1..=8`-token
+        // `LoopGuard` close drains 1 token per `[B, 1]` tick instead of forming a ragged chunk.
         let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
         let max_run = slots[idx].cache.config_chunk().map_or(rem_budget, |c| rem_budget.min(c.saturating_sub(1)));
-        let forced_run = match act.forced_run(vocab_trie, max_run) {
+        let capture_active = super::loop_guard::graph_capture_decode_active();
+        let forced_run = match act.forced_run_with_capture(vocab_trie, max_run, capture_active) {
             Ok(run) => run,
             Err(e) => {
                 fail_slot(model, kv_cfg, sched, &mut slots[idx], act.job.req_id, &act.job.tx, &e);

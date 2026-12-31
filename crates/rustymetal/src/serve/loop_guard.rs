@@ -6,9 +6,14 @@
 //! Pure, zero-external-dependency, zero-`unsafe` core module. When disabled (`Option::None` on
 //! the engine job), this module performs zero allocations and zero mutations.
 
+mod capture;
 mod cycle;
 mod history;
 mod request;
+pub use capture::MAX_CAPTURE_FORCED_CLOSE_LEN;
+pub(super) use capture::graph_capture_decode_active;
+#[cfg(test)]
+pub(in crate::serve) use capture::ForceGraphCaptureDecodeGuard;
 pub use request::GuardRequest;
 pub(super) use request::Wire;
 
@@ -441,6 +446,7 @@ pub struct LoopGuardState {
     last_trigger: Option<LoopGuardTrigger>,
     status: Option<GuardStatus>,
     hard_stop: bool,
+    eager_close_latched: bool,
 }
 
 impl LoopGuardState {
@@ -498,6 +504,7 @@ impl LoopGuardState {
             last_trigger: None,
             status: None,
             hard_stop: false,
+            eager_close_latched: false,
         })
     }
 
@@ -529,6 +536,7 @@ impl LoopGuardState {
         debug_assert_eq!(queue.front().copied(), Some(sampled));
         queue.pop_front();
         if queue.is_empty() {
+            self.eager_close_latched = false;
             self.phase = GuardPhase::AnswerOnly {
                 reason: reason.clone(),
                 ban_open_ids: self.protocol_tokens.ban_open_ids.clone(),
@@ -667,6 +675,8 @@ impl LoopGuardState {
                 ban_open_ids: self.protocol_tokens.ban_open_ids.clone(),
             };
         } else {
+            self.eager_close_latched =
+                self.protocol_tokens.close_seq.len() > MAX_CAPTURE_FORCED_CLOSE_LEN;
             self.phase = GuardPhase::InjectingClose {
                 queue: self.protocol_tokens.close_seq.iter().copied().collect(),
                 reason,
@@ -702,6 +712,7 @@ impl LoopGuardState {
             _ => None,
         };
         if let Some(reason) = finished_reason {
+            self.eager_close_latched = false;
             self.phase = GuardPhase::AnswerOnly {
                 reason,
                 ban_open_ids: self.protocol_tokens.ban_open_ids.clone(),
@@ -721,5 +732,7 @@ impl LoopGuardState {
     }
 }
 
+#[cfg(test)]
+mod capture_tests;
 #[cfg(test)]
 pub(in crate::serve) mod tests;

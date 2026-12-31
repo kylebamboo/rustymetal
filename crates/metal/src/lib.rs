@@ -341,6 +341,7 @@ handle!(/// `id<MTLCommandQueue>`
 pub struct Buffer {
     pub(crate) id: Id,
     pub(crate) read_only: bool,
+    pub(crate) flags: std::sync::Arc<cuda::BufferFlags>,
 }
 
 #[cfg(target_os = "macos")]
@@ -459,6 +460,10 @@ mod device;
 mod linux_stub;
 
 pub use buffer::{HOSTMEM_LIVE, HOSTMEM_MAPPED_LIVE, HostMem, ReadOnlyMap};
+pub use cuda::{
+    BufferFlags, CaptureNoAllocGuard, capture_no_alloc_active, check_capture_no_alloc,
+    enter_capture_no_alloc,
+};
 #[cfg(target_os = "macos")]
 pub use device::PipelineArchive;
 #[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]

@@ -57,7 +57,10 @@ pub(super) fn encode(
     };
     let params = [input as u32, output as u32, rank as u32, inputs[2].shape()[0] as u32, dtype];
     let bytes: [u8; 20] = core::array::from_fn(|i| params[i / 4].to_le_bytes()[i % 4]);
-    let hidden = Arc::new(Storage::alloc(extents.scratch_bytes)?);
+    let hidden = match super::decode_arena::active_lora_scratch(extents.scratch_bytes) {
+        Some(arena_scratch) => arena_scratch,
+        None => Arc::new(Storage::alloc(extents.scratch_bytes)?),
+    };
     let offset = |i: usize| inputs[i].offset() * inputs[i].dtype().size();
 
     let tag = inputs[2].dtype().name();

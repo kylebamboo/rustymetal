@@ -34,6 +34,8 @@ mod argmax;
 mod argsort;
 mod attention;
 pub(crate) mod cuda_exact;
+pub mod cuda_graph;
+pub mod decode_arena;
 pub(crate) mod fast_attn_batch;
 pub(crate) mod fast_radix_trunk;
 mod cpu;
@@ -651,6 +653,7 @@ fn commit(node: &Array, resolved: &mut Resolved) -> Result<()> {
 /// Pipelined backpressure flush: waits ONLY on the oldest committed command buffer, and only while a
 /// newer one is queued behind it, so its intermediate buffers return to the pool while the GPU keeps running.
 fn flush_oldest(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
+    kernels::metal::check_capture_no_alloc()?;
     while batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
         // Wait for the oldest command buffer only while a newer one stays queued behind it: waiting
         // for the only one drains the GPU, and its successor then pays the driver's scheduling

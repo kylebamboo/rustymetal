@@ -21,6 +21,8 @@ mod darwin_nocache;
 pub(crate) mod linux_abi;
 #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod linux_uring;
+#[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod linux_uring_wave;
 mod pread_pool;
 mod slab_lease;
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
@@ -37,15 +39,18 @@ pub use darwin_nocache::{
 #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use linux_uring::IoUringScatter;
 pub use slab_lease::{
-    AlignedBounceSlab, RegisteredSlab, RegisteredSlabHandle, SlabConsumerLease,
+    AlignedBounceSlab, RegisteredSlab, RegisteredSlabHandle, RegisteredSlabSet, SlabConsumerLease,
+    SlabDmaLease,
 };
 #[cfg(any(not(target_os = "macos"), test))]
 pub(crate) use slab_lease::drain_or_leak_resources;
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-    test
-))]
-pub(crate) use slab_lease::{RegisteredSlabSet, quarantine_slab_slice};
+#[allow(unused_imports)]
+pub(crate) use slab_lease::quarantine_slab_slice;
+
+/// Maximum per-SQE length (`4 MiB`) for registered-slab `io_uring` transfers.
+pub const MAX_REGISTERED_SQE_BYTES: usize = 4 << 20;
+/// Maximum queue depth (`32`) for registered-slab `io_uring` transfers.
+pub const MAX_REGISTERED_QD: usize = 32;
 
 /// Logical block alignment required for `O_DIRECT` / `FILE_FLAG_NO_BUFFERING` scatter I/O (`4 KiB`).
 pub const DIRECT_ALIGN: usize = 4096;

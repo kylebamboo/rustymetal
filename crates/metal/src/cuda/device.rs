@@ -2,6 +2,7 @@
 
 use super::buffer::{Buffer, PinnedHostBuf, RegisteredHostMem};
 use super::cache::{PtxCache, PtxCacheKey};
+use super::capture_state::{ContextAdmission, check_capture_no_alloc};
 use super::command::{CommandQueue, CudaEvent, CudaGraph};
 use super::compile::{CompileOptions, ComputePipeline, Function, Library, NvrtcCompiler};
 use super::ffi::{
@@ -34,6 +35,7 @@ pub(crate) struct DeviceInner {
     pub ctx: CUcontext,
     pub props: CudaDeviceProps,
     pub allocated_bytes: AtomicU64,
+    pub admission: Arc<ContextAdmission>,
 }
 
 impl DeviceInner {
@@ -122,6 +124,7 @@ impl Device {
             ctx,
             props,
             allocated_bytes: AtomicU64::new(0),
+            admission: ContextAdmission::new(),
         });
         inner.make_current()?;
         Ok(Self { inner })
@@ -174,8 +177,9 @@ impl Device {
     }
 
     pub fn synchronize(&self) -> Result<()> {
+        let _permit = self.inner.admission.try_acquire_sync()?;
         self.inner.make_current()?;
-        // SAFETY: Primary context is current on this thread.
+        // SAFETY: Primary context is current and `_permit` verifies no active capture on this context.
         let rc = unsafe { (self.inner.api.cu_ctx_synchronize)() };
         check_cuda(rc, "cuCtxSynchronize")
     }
@@ -200,6 +204,7 @@ impl Device {
     }
 
     pub fn new_buffer(&self, len: usize, _options: ResourceOptions) -> Result<Buffer> {
+        check_capture_no_alloc()?;
         let max = self.max_buffer_length();
         if max > 0 && len > max {
             return Err(Error::InvalidArgument(format!(
@@ -237,6 +242,7 @@ impl Device {
     /// Wrap page-aligned [`HostMem`] via `cuMemHostRegister_v2` (falling back to VRAM upload if
     /// host registration or device-mapping is unsupported for the region).
     pub fn new_buffer_no_copy(&self, mem: HostMem) -> Result<Buffer> {
+        check_capture_no_alloc()?;
         let len = mem.len();
         let read_only = mem.is_read_only();
         let max = self.max_buffer_length();
@@ -250,7 +256,10 @@ impl Device {
                 if let Some(dev_ptr) = reg.device_ptr() {
                     return Ok(Buffer::from_registered(reg, dev_ptr, read_only));
                 }
-                let mut buf = self.new_buffer_with_data(reg.mem.as_slice::<u8>(), ResourceOptions::SHARED)?;
+                let bytes = reg.as_bytes_slice().ok_or_else(|| {
+                    Error::Internal("registered host memory missing backing bytes".into())
+                })?;
+                let mut buf = self.new_buffer_with_data(bytes, ResourceOptions::SHARED)?;
                 if read_only {
                     buf.mark_read_only();
                 }
@@ -269,6 +278,7 @@ impl Device {
 
     /// Upload a shared read-only `Arc<HostMem>` into a read-only device buffer.
     pub fn new_buffer_no_copy_shared(&self, mem: Arc<HostMem>) -> Result<Buffer> {
+        check_capture_no_alloc()?;
         if !mem.is_read_only() {
             return Err(Error::InvalidArgument(
                 "new_buffer_no_copy_shared requires HostMem::protect_read_only()".into(),
@@ -281,6 +291,7 @@ impl Device {
 
     /// Allocate `bytes` of page-locked host memory (`cuMemAllocHost_v2`) for async DMA.
     pub fn alloc_pinned(&self, bytes: usize) -> Result<PinnedHostBuf> {
+        check_capture_no_alloc()?;
         self.inner.make_current()?;
         let alloc_len = bytes.max(1);
         let mut ptr: *mut c_void = core::ptr::null_mut();
@@ -302,6 +313,7 @@ impl Device {
 
     /// Pin an existing page-aligned [`HostMem`] allocation with CUDA (`cuMemHostRegister_v2`).
     pub fn register_host_mem(&self, mem: HostMem) -> Result<RegisteredHostMem> {
+        check_capture_no_alloc()?;
         self.try_register_host_mem(mem).map_err(|(_, e)| e)
     }
 

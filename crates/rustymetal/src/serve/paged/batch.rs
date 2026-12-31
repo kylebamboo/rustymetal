@@ -580,7 +580,8 @@ pub(in crate::serve) fn step_ready_decode_batch_paged(
         if let Some(cap) = paged.pool.max_swa_append_tokens() {
             rem_budget = rem_budget.min(cap.saturating_sub(1));
         }
-        let forced_run = match act.forced_run(st.vocab_trie.as_ref(), rem_budget) {
+        let capture_active = crate::serve::loop_guard::graph_capture_decode_active();
+        let forced_run = match act.forced_run_with_capture(st.vocab_trie.as_ref(), rem_budget, capture_active) {
             Ok(run) => run,
             Err(e) => {
                 fail_paged_slot_error(

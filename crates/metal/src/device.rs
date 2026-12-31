@@ -56,6 +56,7 @@ impl Device {
 
     /// Device buffer of at least one byte. Contents are unspecified: treat as uninitialised.
     pub fn new_buffer(&self, len: usize, options: ResourceOptions) -> Result<Buffer> {
+        crate::check_capture_no_alloc()?;
         let max = self.max_buffer_length();
         if len > max {
             return Err(Error::InvalidArgument(format!("buffer length {len} exceeds device max_buffer_length ({max})")));
@@ -65,11 +66,12 @@ impl Device {
             owned(msg!(id; self.as_ptr(), "newBufferWithLength:options:",
                 len.max(1) => NSUInteger, options.0 => NSUInteger), "newBufferWithLength:options:")
         }
-        .map(|id| Buffer { id, read_only: false })
+        .map(|id| Buffer { id, read_only: false, flags: std::sync::Arc::new(crate::BufferFlags::new()) })
     }
 
     /// Buffer initialised with a copy of `data`.
     pub fn new_buffer_with_data<T: Pod>(&self, data: &[T], options: ResourceOptions) -> Result<Buffer> {
+        crate::check_capture_no_alloc()?;
         let bytes = core::mem::size_of_val(data);
         if bytes == 0 {
             return self.new_buffer(1, options);
@@ -85,13 +87,14 @@ impl Device {
                 data.as_ptr() as *const c_void => *const c_void, bytes => NSUInteger, options.0 => NSUInteger),
                 "newBufferWithBytes:length:options:")
         }
-        .map(|id| Buffer { id, read_only: false })
+        .map(|id| Buffer { id, read_only: false, flags: std::sync::Arc::new(crate::BufferFlags::new()) })
     }
 
     /// Zero-copy wrap of page-aligned host memory. Ownership of `mem` moves to Metal: it is
     /// freed by a deallocator block when the last reference to the buffer (including
     /// in-flight command buffers) is released.
     pub fn new_buffer_no_copy(&self, mem: HostMem) -> Result<Buffer> {
+        crate::check_capture_no_alloc()?;
         let (ptr, len, read_only) = (mem.ptr, mem.len, mem.read_only);
         let max = self.max_buffer_length();
         if len > max {
@@ -115,7 +118,7 @@ impl Device {
         // Success: the deallocator block now owns the allocation. (On failure we returned
         // above and `mem` is freed normally by its Drop.)
         core::mem::forget(mem);
-        Ok(Buffer { id: buf, read_only })
+        Ok(Buffer { id: buf, read_only, flags: std::sync::Arc::new(crate::BufferFlags::new()) })
     }
 
     /// Zero-copy wrap of shared page-aligned host memory (`Arc<HostMem>`). Metal retains one
@@ -124,6 +127,7 @@ impl Device {
     /// backing allocation without copying. Requires [`HostMem::protect_read_only`] so the
     /// returned buffer is strictly read-only.
     pub fn new_buffer_no_copy_shared(&self, mem: std::sync::Arc<HostMem>) -> Result<Buffer> {
+        crate::check_capture_no_alloc()?;
         if !mem.is_read_only() {
             return Err(Error::InvalidArgument(
                 "new_buffer_no_copy_shared requires HostMem::protect_read_only()".into(),
@@ -148,7 +152,7 @@ impl Device {
                 "newBufferWithBytesNoCopy")
         };
         match res {
-            Ok(buf) => Ok(Buffer { id: buf, read_only: true }),
+            Ok(buf) => Ok(Buffer { id: buf, read_only: true, flags: std::sync::Arc::new(crate::BufferFlags::new()) }),
             Err(e) => {
                 block::unregister_shared_hostmem(ptr);
                 Err(e)

@@ -14,11 +14,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod backends;
-pub use backends::{
-    StagedPinnedRingTransport, TmpfsDirectDmaTransport, UmaCoherentTransport, create_transport,
-};
+mod ring;
+mod staged;
+mod ticket;
+mod tmpfs;
+mod uma;
+pub use backends::create_transport;
+pub use staged::{MAX_COMPAT_BATCH_BUDGET_BYTES, StagedPinnedRingTransport};
+pub use ticket::{FutureTensor, FutureWeight, PinnedBatchGuard, TransferTicket};
+pub use tmpfs::TmpfsDirectDmaTransport;
+pub use uma::UmaCoherentTransport;
 pub use kernels::metal::sys::scatter::DirectReadWindow;
 
+#[cfg(test)]
+mod staged_tests;
 #[cfg(test)]
 mod tests;
 
@@ -419,12 +428,15 @@ pub trait WeightShard: Send + Sync {
     fn read_exact_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<()>;
     fn read_only_map(&self) -> Option<&Arc<ReadOnlyMap>>;
     fn file(&self) -> Option<&File>;
+    fn file_arc(&self) -> Option<Arc<File>> {
+        None
+    }
 }
 
 /// Standard OS file-backed [`WeightShard`] (non-blocking open, fd-based `fstatfs` probe).
 pub struct OsWeightShard {
     path: PathBuf,
-    file: File,
+    file: Arc<File>,
     byte_len: u64,
     ram_backed: bool,
     ro_map: Option<Arc<ReadOnlyMap>>,
@@ -451,7 +463,7 @@ impl OsWeightShard {
         } else {
             None
         };
-        Ok(Self { path: path.to_path_buf(), file, byte_len, ram_backed, ro_map })
+        Ok(Self { path: path.to_path_buf(), file: Arc::new(file), byte_len, ram_backed, ro_map })
     }
 }
 
@@ -490,6 +502,9 @@ impl WeightShard for OsWeightShard {
     fn file(&self) -> Option<&File> {
         Some(&self.file)
     }
+    fn file_arc(&self) -> Option<Arc<File>> {
+        Some(Arc::clone(&self.file))
+    }
 }
 
 /// One scatter-read request for [`WeightTransport::read_batch_pinned`].
@@ -497,150 +512,6 @@ pub struct BatchReadOp<'a> {
     pub shard: &'a dyn WeightShard,
     pub file_offset: u64,
     pub byte_len: usize,
-}
-
-/// Guard owning staged batch-read buffers (releases ring accounting on drop).
-pub struct PinnedBatchGuard {
-    buffers: Vec<Vec<u8>>,
-    _lease: Option<backends::RingSlotLease>,
-}
-
-impl PinnedBatchGuard {
-    fn new(buffers: Vec<Vec<u8>>, lease: Option<backends::RingSlotLease>) -> Self {
-        Self { buffers, _lease: lease }
-    }
-
-    /// Staged read slices in the exact caller-requested order.
-    pub fn slices(&self) -> &[Vec<u8>] {
-        &self.buffers
-    }
-}
-
-/// Pending synchronization/drain hook held by [`FutureTensor`] or [`TransferTicket`].
-struct PendingDrain {
-    drain: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
-    _lease: Option<backends::RingSlotLease>,
-}
-
-impl PendingDrain {
-    fn complete(&mut self) -> Result<()> {
-        let res = match self.drain.take() {
-            Some(f) => f(),
-            None => Ok(()),
-        };
-        self._lease = None;
-        res
-    }
-}
-
-impl Drop for PendingDrain {
-    fn drop(&mut self) {
-        if let Some(f) = self.drain.take() {
-            let _ = f();
-        }
-        self._lease = None;
-    }
-}
-
-/// Completion handle for an asynchronously staged tensor (`FutureTensor` semantics).
-///
-/// Dropping a `FutureTensor` before [`FutureTensor::wait`] synchronously drains its pending
-/// transfer before freeing destination [`Storage`] or releasing any pinned ring slab.
-#[must_use = "call wait(), wait_planes(), or bind_to_compute_stream() before consuming the tensor storage"]
-pub struct FutureTensor {
-    // Field drop order is significant: `pending` MUST be declared before `qs`/`meta` so Rust
-    // synchronously drains any in-flight transfer before dropping destination `Storage`.
-    pending: Option<PendingDrain>,
-    qs: Option<Arc<Storage>>,
-    meta: Option<Arc<Storage>>,
-}
-
-/// Alias matching the master plan's `FutureWeight` name.
-pub type FutureWeight = FutureTensor;
-
-impl FutureTensor {
-    fn ready(qs: Arc<Storage>, meta: Option<Arc<Storage>>) -> Self {
-        Self { pending: None, qs: Some(qs), meta }
-    }
-
-    /// Construct a `FutureTensor` with a deferred completion hook (exercises DMA-safe drop).
-    pub fn with_pending_drain(
-        qs: Arc<Storage>,
-        meta: Option<Arc<Storage>>,
-        drain: impl FnOnce() -> Result<()> + Send + 'static,
-    ) -> Self {
-        Self {
-            pending: Some(PendingDrain { drain: Some(Box::new(drain)), _lease: None }),
-            qs: Some(qs),
-            meta,
-        }
-    }
-
-    #[cfg(test)]
-    fn with_lease_and_drain(
-        qs: Arc<Storage>,
-        lease: backends::RingSlotLease,
-        drain: impl FnOnce() -> Result<()> + Send + 'static,
-    ) -> Self {
-        Self {
-            pending: Some(PendingDrain { drain: Some(Box::new(drain)), _lease: Some(lease) }),
-            qs: Some(qs),
-            meta: None,
-        }
-    }
-
-    /// Block until disk I/O + device copy complete and return ready `Storage`.
-    pub fn wait(mut self) -> Result<Arc<Storage>> {
-        if let Some(mut p) = self.pending.take() {
-            p.complete()?;
-        }
-        self.qs.take().ok_or_else(|| Error::Internal("FutureTensor already consumed".into()))
-    }
-
-    /// For split-plane repacked weights `(qs, meta)`: await both planes.
-    pub fn wait_planes(mut self) -> Result<(Arc<Storage>, Option<Arc<Storage>>)> {
-        if let Some(mut p) = self.pending.take() {
-            p.complete()?;
-        }
-        let qs = self.qs.take().ok_or_else(|| Error::Internal("FutureTensor already consumed".into()))?;
-        Ok((qs, self.meta.take()))
-    }
-
-    /// Bind completion to the compute stream (immediate drain on UMA & CPU-stub).
-    pub fn bind_to_compute_stream(self) -> Result<Arc<Storage>> {
-        self.wait()
-    }
-}
-
-/// Completion handle for [`WeightTransport::stream_into_storage_async`].
-/// Dropping before [`TransferTicket::wait`] synchronously drains any in-flight transfer.
-#[must_use = "call wait() or bind_to_compute_stream() before reading written storage"]
-pub struct TransferTicket {
-    pending: Option<PendingDrain>,
-}
-
-impl TransferTicket {
-    fn ready() -> Self {
-        Self { pending: None }
-    }
-
-    /// Construct a `TransferTicket` with a deferred drain hook.
-    pub fn with_pending_drain(drain: impl FnOnce() -> Result<()> + Send + 'static) -> Self {
-        Self { pending: Some(PendingDrain { drain: Some(Box::new(drain)), _lease: None }) }
-    }
-
-    /// Block until the transfer into destination `Storage` completes.
-    pub fn wait(mut self) -> Result<()> {
-        if let Some(mut p) = self.pending.take() {
-            p.complete()?;
-        }
-        Ok(())
-    }
-
-    /// Bind completion to the compute stream (immediate drain on UMA & CPU-stub).
-    pub fn bind_to_compute_stream(self) -> Result<()> {
-        self.wait()
-    }
 }
 
 /// Backend-agnostic weight & offload transport interface.

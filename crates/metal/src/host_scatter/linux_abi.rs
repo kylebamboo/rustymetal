@@ -395,8 +395,32 @@ pub(crate) fn probe_io_uring_available() -> bool {
 #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) struct LinuxShard {
     pub file: std::fs::File,
+    pub buffered: Option<std::fs::File>,
     pub len: u64,
     pub direct_io: bool,
+    pub direct_fallback_logged: bool,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+impl LinuxShard {
+    pub(crate) fn buffered_file(&self) -> &std::fs::File {
+        self.buffered.as_ref().unwrap_or(&self.file)
+    }
+
+    pub(crate) fn downgrade_direct_to_buffered(&mut self, errno: i32) {
+        if self.direct_io {
+            self.direct_io = false;
+            if let Some(buf) = self.buffered.take() {
+                self.file = buf;
+            }
+            if !self.direct_fallback_logged {
+                self.direct_fallback_logged = true;
+                eprintln!(
+                    "weight_transport: info: O_DIRECT unsupported on shard ({errno}); using buffered fd"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -421,7 +445,13 @@ pub(crate) fn open_linux_shard(path: &std::path::Path) -> io::Result<LinuxShard>
     let len = meta.len();
     let probe_id = fs_ops::file_id(&probe)?;
     if crate::sys::is_tmpfs_or_ramfs(&probe).unwrap_or(false) {
-        return Ok(LinuxShard { file: probe, len, direct_io: false });
+        return Ok(LinuxShard {
+            file: probe,
+            buffered: None,
+            len,
+            direct_io: false,
+            direct_fallback_logged: false,
+        });
     }
     match OpenOptions::new()
         .read(true)
@@ -433,11 +463,27 @@ pub(crate) fn open_linux_shard(path: &std::path::Path) -> io::Result<LinuxShard>
             if !dm.is_file() || fs_ops::file_id(&direct)? != probe_id {
                 return Err(nofollow_refusal());
             }
-            Ok(LinuxShard { file: direct, len, direct_io: true })
+            Ok(LinuxShard {
+                file: direct,
+                buffered: Some(probe),
+                len,
+                direct_io: true,
+                direct_fallback_logged: false,
+            })
         }
         Err(e) if is_nofollow_err(&e) => Err(nofollow_refusal()),
         Err(e) if matches!(e.raw_os_error(), Some(ERRNO_EINVAL | ERRNO_ENOTSUP | ERRNO_EPERM)) => {
-            Ok(LinuxShard { file: probe, len, direct_io: false })
+            eprintln!(
+                "weight_transport: info: O_DIRECT unsupported on shard ({}); using buffered fd",
+                e.raw_os_error().unwrap_or(ERRNO_EINVAL)
+            );
+            Ok(LinuxShard {
+                file: probe,
+                buffered: None,
+                len,
+                direct_io: false,
+                direct_fallback_logged: true,
+            })
         }
         Err(e) => Err(e),
     }

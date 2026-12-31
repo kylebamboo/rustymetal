@@ -15,6 +15,10 @@ pub use crate::eval::timeline::CbRecord;
 pub use kernels::metal::sys::host_time;
 
 mod diag;
+#[cfg(not(test))]
+mod fault;
+#[cfg(test)]
+pub(crate) mod fault;
 pub use diag::*;
 #[cfg(test)]
 mod pin_tests;
@@ -308,6 +312,7 @@ pub struct Storage {
 
 impl Storage {
     pub(crate) fn alloc(bytes: usize) -> Result<Storage> {
+        kernels::metal::check_capture_no_alloc()?;
         let size = bucket(bytes);
         check_buffer_bytes(size)?; // the size Metal is actually asked for
         fault::check()?;
@@ -326,6 +331,7 @@ impl Storage {
     /// `bypass_pool = true`) so large streaming ring slots never enter or evict the idle pool and
     /// return straight to Metal on `Drop`.
     pub(crate) fn alloc_unpooled(bytes: usize) -> Result<Storage> {
+        kernels::metal::check_capture_no_alloc()?;
         let size = bucket(bytes);
         check_buffer_bytes(size)?;
         fault::check()?;
@@ -340,6 +346,7 @@ impl Storage {
     /// When the requested page size changes (e.g. across growing chunks), any previous buffer is
     /// dropped before the new buffer is allocated so two multi-GiB scratches never overlap.
     pub(crate) fn alloc_prefill_scratch(bytes: usize) -> Result<Storage> {
+        kernels::metal::check_capture_no_alloc()?;
         let size = bucket(bytes);
         check_buffer_bytes(size)?;
         fault::check()?;
@@ -364,6 +371,7 @@ impl Storage {
 
     /// Zero-copy wrap of host memory (ownership moves to Metal).
     pub(crate) fn from_host_mem(mem: HostMem) -> Result<Storage> {
+        kernels::metal::check_capture_no_alloc()?;
         // HostMem is page-aligned by construction (its only constructors guarantee it), so
         // the size is the one thing Metal could still refuse
         check_buffer_bytes(mem.len())?; // HostMem lengths are whole pages
@@ -377,6 +385,7 @@ impl Storage {
     /// and `FileImage`). Counted under owned bytes (`is_mapped_file() == false`) and strictly
     /// immutable (`is_immutable_backing() == true`).
     pub(crate) fn from_shared_host_mem(mem: std::sync::Arc<HostMem>) -> Result<Storage> {
+        kernels::metal::check_capture_no_alloc()?;
         check_buffer_bytes(mem.len())?;
         let buf = context()?.device.new_buffer_no_copy_shared(mem)?;
         LIVE.fetch_add(1, Ordering::Relaxed);
@@ -392,6 +401,7 @@ impl Storage {
     /// its bytes are counted in [`mapped_bytes`] (still part of [`live_bytes`]), not in
     /// [`owned_bytes`].
     pub(crate) fn from_mapped_file(mem: HostMem) -> Result<Storage> {
+        kernels::metal::check_capture_no_alloc()?;
         check_buffer_bytes(mem.len())?;
         let buf = context()?.device.new_buffer_no_copy(mem)?;
         LIVE.fetch_add(1, Ordering::Relaxed);
@@ -416,6 +426,35 @@ impl Storage {
         self.bypass_pool.store(true, Ordering::Release);
     }
 
+    /// Permanently exclude this storage's backing from both `POOL` and `PREFILL_SCRATCH` reuse.
+    #[allow(dead_code)]
+    pub(crate) fn mark_non_recyclable(&self) {
+        self.buffer().mark_non_recyclable();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_non_recyclable(&self) -> bool {
+        self.buffer().is_non_recyclable()
+    }
+
+    /// Permanently poison this storage's backing (also marks non-recyclable) after an unconfirmed
+    /// async DMA drain failure.
+    #[allow(dead_code)]
+    pub(crate) fn mark_poisoned(&self) {
+        self.buffer().mark_poisoned();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.buffer().is_poisoned()
+    }
+
+    /// Checked GPU address extraction refusing poisoned backings.
+    #[allow(dead_code)]
+    pub(crate) fn checked_gpu_address(&self) -> Result<u64> {
+        self.buffer().checked_gpu_address()
+    }
+
     pub(crate) fn buffer(&self) -> &Buffer {
         // Invariant: `buf` is Some for the whole life of a Storage (taken only in Drop).
         match &self.buf {
@@ -433,6 +472,20 @@ impl Storage {
         }
         match &mut self.buf {
             Some(b) => b.write(offset, src),
+            None => unreachable!("Storage buffer taken before drop"),
+        }
+    }
+
+    /// Mutable access to the underlying `Buffer` for uniquely-owned writable storage.
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    pub(crate) fn buffer_mut(&mut self) -> Result<&mut Buffer> {
+        if self.is_immutable_backing() {
+            return Err(kernels::metal::Error::Unsupported(
+                "cannot write to read-only weight backing storage".into(),
+            ));
+        }
+        match &mut self.buf {
+            Some(b) => Ok(b),
             None => unreachable!("Storage buffer taken before drop"),
         }
     }
@@ -508,7 +561,7 @@ impl Drop for Storage {
         match self.kind {
             StorageKind::Unpooled | StorageKind::Mapped | StorageKind::SharedHostReadOnly => {}
             StorageKind::Pooled => {
-                if self.bypass_pool.load(Ordering::Acquire) {
+                if self.bypass_pool.load(Ordering::Acquire) || buf.is_non_recyclable() {
                     drop(buf);
                 } else {
                     let released = pool().put(buf, max_cached_bytes());
@@ -516,7 +569,7 @@ impl Drop for Storage {
                 }
             }
             StorageKind::PrefillScratch => {
-                if max_cached_bytes() == 0 {
+                if max_cached_bytes() == 0 || buf.is_non_recyclable() {
                     drop(buf);
                     return;
                 }
@@ -684,56 +737,4 @@ pub fn clear_cache() {
     };
     drop(lists); // released outside the lock
     clear_prefill_scratch_force();
-}
-
-/// No fault injection outside unit tests.
-#[cfg(not(test))]
-mod fault {
-    pub(super) fn check() -> super::Result<()> {
-        Ok(())
-    }
-}
-
-/// Unit tests only: deterministic allocation failure on the calling thread (eval allocates
-/// on the thread that calls it), e.g. an out-of-memory in the middle of a forward.
-#[cfg(test)]
-pub(crate) mod fault {
-    use std::cell::Cell;
-
-    /// Unit tests that count process-wide command buffers, dispatches or barriers, or run
-    /// many evaluations, take this lock so they never overlap.
-    pub(crate) static GPU_COUNTERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    thread_local! {
-        /// Allocations still allowed before every one fails; `None`: no limit.
-        static LEFT: Cell<Option<usize>> = const { Cell::new(None) };
-        static COUNT: Cell<usize> = const { Cell::new(0) };
-    }
-
-    /// Let `n` more allocations on this thread succeed, then fail every one (persistently,
-    /// as a real out-of-memory would on a retry) until [`clear`].
-    pub(crate) fn fail_after(n: usize) {
-        LEFT.set(Some(n));
-    }
-
-    pub(crate) fn clear() {
-        LEFT.set(None);
-    }
-
-    /// Allocations on this thread so far.
-    pub(crate) fn count() -> usize {
-        COUNT.get()
-    }
-
-    pub(super) fn check() -> super::Result<()> {
-        COUNT.set(COUNT.get() + 1);
-        match LEFT.get() {
-            Some(0) => Err(kernels::metal::Error::Unsupported("injected allocation failure".into())),
-            Some(n) => {
-                LEFT.set(Some(n - 1));
-                Ok(())
-            }
-            None => Ok(()),
-        }
-    }
 }

@@ -20,6 +20,7 @@ pub(super) fn sample_for_slot(
     if let Some(t) = act.pending_token.take() {
         return Ok(Some(t));
     }
+    let was_pending_close = act.has_pending_close();
     let s = if let Some(s) = pre_sampled {
         act.next_logits = None;
         s
@@ -27,6 +28,9 @@ pub(super) fn sample_for_slot(
         let logits = act.next_logits.take().ok_or_else(|| Error::Internal("decode step missing next_logits".into()))?;
         act.select_token(tok, vocab_trie, &logits)?
     };
+    if was_pending_close {
+        act.record_forced_run_token();
+    }
     if emit_verified_token(tok, stop_ids, vocab_trie, act.job.prompt_tokens.len(), act, s, metrics)? {
         flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
         return Ok(None);

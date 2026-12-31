@@ -36,6 +36,27 @@ impl Buffer {
         self.len() == 0
     }
 
+    pub fn is_non_recyclable(&self) -> bool {
+        self.flags.is_non_recyclable()
+    }
+
+    pub fn mark_non_recyclable(&self) {
+        self.flags.mark_non_recyclable();
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.flags.is_poisoned()
+    }
+
+    pub fn mark_poisoned(&self) {
+        self.flags.mark_poisoned();
+    }
+
+    pub fn checked_gpu_address(&self) -> Result<u64> {
+        self.flags.check_usable()?;
+        Ok(self.gpu_address())
+    }
+
     fn check(&self, byte_offset: usize, bytes: usize) -> Result<()> {
         let cap = self.len();
         match byte_offset.checked_add(bytes) {
@@ -48,6 +69,8 @@ impl Buffer {
     /// Values written by GPU work that has not completed are unspecified (never UB:
     /// see the crate-level thread-safety notes).
     pub fn read<T: Pod>(&self, offset: usize, dst: &mut [T]) -> Result<()> {
+        crate::check_capture_no_alloc()?;
+        self.flags.check_usable()?;
         let bytes = core::mem::size_of_val(dst);
         let off = offset.checked_mul(size_of::<T>()).ok_or(Error::OutOfBounds { offset, len: bytes, capacity: self.len() })?;
         self.check(off, bytes)?;
@@ -72,6 +95,8 @@ impl Buffer {
     /// access; GPU work still in flight on this buffer must be awaited by the caller first
     /// (see the crate-level thread-safety notes).
     pub fn write<T: Pod>(&mut self, offset: usize, src: &[T]) -> Result<()> {
+        crate::check_capture_no_alloc()?;
+        self.flags.check_usable()?;
         if self.read_only {
             return Err(Error::Unsupported("cannot write to shared read-only host buffer".into()));
         }
@@ -99,6 +124,8 @@ impl Buffer {
         file_off: u64,
         len: usize,
     ) -> Result<()> {
+        crate::check_capture_no_alloc()?;
+        self.flags.check_usable()?;
         if self.read_only {
             return Err(Error::Unsupported("cannot write to shared read-only host buffer".into()));
         }

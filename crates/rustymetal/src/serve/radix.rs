@@ -112,13 +112,27 @@ impl ActiveJob {
     }
 
     pub(super) fn forced_run(&mut self, trie: Option<&VocabByteTrie>, limit: usize) -> Result<Vec<u32>> {
+        self.forced_run_with_capture(trie, limit, false)
+    }
+
+    /// Plan the bulk forced run for this tick; when `graph_capture_active` is `true` and a
+    /// `1..=8`-token `LoopGuard` close is pending, returns empty so each close token drains 1-per-step
+    /// on `[B, 1]` captured steps instead of forming a ragged chunk.
+    pub(super) fn forced_run_with_capture(
+        &mut self,
+        trie: Option<&VocabByteTrie>,
+        limit: usize,
+        graph_capture_active: bool,
+    ) -> Result<Vec<u32>> {
         let remaining = self.job.max_new.saturating_sub(self.completion_tokens);
         let limit = limit.min(remaining);
         if self.has_pending_close() {
             if self.grammar_engaged() {
                 return Err(Error::Internal("a loop guard close reached an engaged grammar".into()));
             }
-            return Ok(self.loop_guard.as_mut().map_or_else(Vec::new, |g| g.close_run(remaining, limit)));
+            return Ok(self.loop_guard.as_mut().map_or_else(Vec::new, |g| {
+                g.close_run_for_decode(remaining, limit, graph_capture_active)
+            }));
         }
         // Opener suppression must check each singleton against its evaluated row.
         if limit == 0 || !self.job.stop_strings.is_empty() || !self.ban_open_ids().is_empty() {

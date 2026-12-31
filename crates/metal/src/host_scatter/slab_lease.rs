@@ -2,20 +2,13 @@
 //! bounce slab, and fail-safe `drain_or_leak_resources` for host scatter I/O.
 
 use super::DIRECT_ALIGN;
+use core::ops::Range;
+use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-    test
-))]
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 const STATE_IDLE: u8 = 0;
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-    test
-))]
 const STATE_DMA_IN_FLIGHT: u8 = 1;
 const STATE_CONSUMER_ACTIVE: u8 = 2;
 const STATE_QUARANTINED: u8 = 3;
@@ -196,6 +189,10 @@ impl RegisteredSlabHandle {
         self.inner.access_state.load(Ordering::Acquire) == STATE_QUARANTINED
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.inner.access_state.load(Ordering::Acquire) == STATE_IDLE
+    }
+
     pub fn is_ring_attached(&self) -> bool {
         self.inner.ring_attached.load(Ordering::Acquire)
     }
@@ -211,7 +208,7 @@ impl RegisteredSlabHandle {
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => Ok(SlabConsumerLease { inner: Arc::clone(&self.inner) }),
+            Ok(_) => Ok(SlabConsumerLease { inner: Arc::clone(&self.inner), active: true }),
             Err(STATE_QUARANTINED) => Err(io::Error::new(
                 ErrorKind::BrokenPipe,
                 "registered slab is permanently quarantined after unconfirmed DMA drain",
@@ -224,10 +221,7 @@ impl RegisteredSlabHandle {
     }
 
     /// Transition `Idle -> DmaInFlight` before submitting any kernel DMA targeting this slab.
-    #[cfg(any(
-        all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-        test
-    ))]
+    #[allow(dead_code)]
     pub(crate) fn try_begin_dma(&self) -> io::Result<SlabDmaGuard> {
         match self.inner.access_state.compare_exchange(
             STATE_IDLE,
@@ -248,18 +242,37 @@ impl RegisteredSlabHandle {
     }
 
     /// Permanently transition this handle into the absorbing `Quarantined` state.
-    #[cfg(any(
-        all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-        test
-    ))]
+    #[allow(dead_code)]
     pub(crate) fn mark_quarantined(&self) {
         self.inner.access_state.store(STATE_QUARANTINED, Ordering::Release);
     }
 }
 
-/// Scoped CPU/GPU consumer lease preventing overlapping kernel DMA while held.
+/// Permanently quarantine one `RegisteredSlabInner`, locking its `[start, end)` interval in
+/// `REGISTERED_SLAB_REGISTRY`, keeping `ring_attached = true`, and leaking an owning `Arc` clone
+/// so its backing allocation stays pinned forever.
+fn quarantine_single_inner(inner: Arc<RegisteredSlabInner>) {
+    inner.access_state.store(STATE_QUARANTINED, Ordering::Release);
+    inner.ring_attached.store(true, Ordering::Release);
+    let mut reg = REGISTERED_SLAB_REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut found = false;
+    for rec in reg.iter_mut() {
+        if rec.start == inner.start && rec.end == inner.end {
+            rec.quarantined = true;
+            found = true;
+        }
+    }
+    if !found {
+        reg.push(SlabRangeRecord { start: inner.start, end: inner.end, quarantined: true });
+    }
+    drop(reg);
+    core::mem::forget(inner);
+}
+
+/// Scoped CPU-exclusive consumer lease preventing overlapping kernel or GPU DMA while held.
 pub struct SlabConsumerLease {
     inner: Arc<RegisteredSlabInner>,
+    active: bool,
 }
 
 impl SlabConsumerLease {
@@ -271,16 +284,118 @@ impl SlabConsumerLease {
         self.inner.end - self.inner.start
     }
 
+    pub fn is_quarantined(&self) -> bool {
+        self.inner.access_state.load(Ordering::Acquire) == STATE_QUARANTINED
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: `RegisteredSlab` guarantees a single stable, readable, fully initialized
         // allocation of `byte_len <= isize::MAX` bytes for the lifetime of `self.inner`;
         // `SlabConsumerLease` was acquired via `Idle -> ConsumerActive`, excluding concurrent DMA.
         unsafe { core::slice::from_raw_parts(self.as_ptr(), self.byte_len()) }
     }
+
+    /// Scoped bounds-checked immutable byte view tied strictly to `&self` so no slice can
+    /// escape into a subsequent GPU DMA handoff.
+    pub fn with_exclusive_bytes<R>(
+        &self,
+        range: Range<usize>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> io::Result<R> {
+        let len = self.byte_len();
+        if range.start > range.end || range.end > len {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("slab byte range {}..{} out of bounds (len {len})", range.start, range.end),
+            ));
+        }
+        // SAFETY: `[range.start, range.end)` is bounds-checked within `self.byte_len()`;
+        // `ConsumerActive` excludes kernel/GPU DMA and `&self` prevents concurrent mutable borrows.
+        let slice = unsafe {
+            core::slice::from_raw_parts(
+                self.inner.base.add(range.start).cast_const(),
+                range.end - range.start,
+            )
+        };
+        Ok(f(slice))
+    }
+
+    /// Scoped bounds-checked mutable byte view tied strictly to `&mut self` (CPU repack or
+    /// bounded fallback staging) so no mutable slice can outlive the closure.
+    pub fn with_exclusive_bytes_mut<R>(
+        &mut self,
+        range: Range<usize>,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> io::Result<R> {
+        let len = self.byte_len();
+        if range.start > range.end || range.end > len {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("slab byte range {}..{} out of bounds (len {len})", range.start, range.end),
+            ));
+        }
+        // SAFETY: `[range.start, range.end)` is bounds-checked within `self.byte_len()`;
+        // `ConsumerActive` excludes kernel/GPU DMA and `&mut self` guarantees exclusive CPU access.
+        let slice = unsafe {
+            core::slice::from_raw_parts_mut(
+                self.inner.base.add(range.start),
+                range.end - range.start,
+            )
+        };
+        Ok(f(slice))
+    }
+
+    /// Bounded positional read (`crate::sys::fs::read_at`) directly into `[dst_off, dst_off + len)`
+    /// under exclusive `ConsumerActive` ownership. The temporary `&mut [u8]` never escapes `metal`.
+    pub fn read_from_file_at(
+        &mut self,
+        dst_off: usize,
+        len: usize,
+        file: &File,
+        file_off: u64,
+    ) -> io::Result<usize> {
+        let end = dst_off.checked_add(len).ok_or_else(|| {
+            io::Error::new(ErrorKind::InvalidInput, "slab read_from_file_at range overflow")
+        })?;
+        if end > self.byte_len() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "slab read range [{dst_off}, {end}) out of bounds (len {})",
+                    self.byte_len()
+                ),
+            ));
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        // SAFETY: `[dst_off, end)` is within `self.byte_len()`; `ConsumerActive` excludes kernel
+        // and GPU DMA, `&mut self` guarantees exclusive CPU access, and the slice is dropped before return.
+        let dst = unsafe { core::slice::from_raw_parts_mut(self.inner.base.add(dst_off), len) };
+        crate::sys::fs::read_at(file, dst, file_off)
+    }
+
+    /// Transition by value into a slice-free [`SlabDmaLease`] for async GPU H2D DMA.
+    ///
+    /// Moving `self` by value statically guarantees zero `&[u8]`/`&mut [u8]` CPU slices remain
+    /// live when GPU DMA starts while keeping `access_state == ConsumerActive`.
+    pub fn into_dma_lease(mut self) -> SlabDmaLease {
+        self.active = false;
+        SlabDmaLease { inner: Arc::clone(&self.inner), active: true }
+    }
+
+    /// Permanently quarantine this slab (never returning to `Idle`) and leak its backing.
+    pub fn quarantine(mut self) {
+        self.active = false;
+        quarantine_single_inner(Arc::clone(&self.inner));
+    }
 }
 
 impl Drop for SlabConsumerLease {
     fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
         // Conditional CAS (`ConsumerActive -> Idle`) strictly preserves ring-wide `Quarantined`
         // if another slab in the same ring failed to drain while this lease was active.
         let _ = self.inner.access_state.compare_exchange(
@@ -292,21 +407,69 @@ impl Drop for SlabConsumerLease {
     }
 }
 
+/// Slice-free GPU DMA lease created by [`SlabConsumerLease::into_dma_lease`].
+///
+/// Exposes zero CPU slice accessors. Returning to `Idle` is strictly gated by verified DMA
+/// completion inside `crates/metal` (`finish_drained`); dropping an unconfirmed lease or calling
+/// [`Self::quarantine`] permanently quarantines the slab and leaks its backing.
+pub struct SlabDmaLease {
+    inner: Arc<RegisteredSlabInner>,
+    active: bool,
+}
+
+impl SlabDmaLease {
+    pub fn as_ptr(&self) -> *const u8 {
+        self.inner.base.cast_const()
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.inner.end - self.inner.start
+    }
+
+    pub fn is_quarantined(&self) -> bool {
+        self.inner.access_state.load(Ordering::Acquire) == STATE_QUARANTINED
+    }
+
+    /// Release `ConsumerActive -> Idle` ONLY after verified GPU DMA completion inside `metal`.
+    /// Uses conditional CAS so ring-wide `Quarantined` is never overwritten.
+    #[allow(dead_code)]
+    pub(crate) fn finish_drained(mut self) {
+        self.active = false;
+        let _ = self.inner.access_state.compare_exchange(
+            STATE_CONSUMER_ACTIVE,
+            STATE_IDLE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Permanently quarantine this slab on unconfirmed DMA drain (`ConsumerActive -> Quarantined`),
+    /// locking its registry interval and leaking its owning backing `Arc`.
+    pub fn quarantine(mut self) {
+        self.active = false;
+        quarantine_single_inner(Arc::clone(&self.inner));
+    }
+}
+
+impl Drop for SlabDmaLease {
+    fn drop(&mut self) {
+        if self.active {
+            // Fail closed: dropping an unconfirmed DMA lease quarantines and leaks its backing.
+            self.active = false;
+            quarantine_single_inner(Arc::clone(&self.inner));
+        }
+    }
+}
+
 /// RAII guard for an active `DmaInFlight` transition; releases back to `Idle` ONLY when
 /// [`Self::release_clean`] is called after confirmed `inflight == 0`.
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-    test
-))]
+#[allow(dead_code)]
 pub(crate) struct SlabDmaGuard {
     inner: Arc<RegisteredSlabInner>,
     active: bool,
 }
 
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-    test
-))]
+#[allow(dead_code)]
 impl SlabDmaGuard {
     /// Release `DmaInFlight -> Idle` after confirming zero in-flight kernel operations.
     pub(crate) fn release_clean(mut self) {
@@ -326,10 +489,6 @@ impl SlabDmaGuard {
     }
 }
 
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-    test
-))]
 impl Drop for SlabDmaGuard {
     fn drop(&mut self) {
         if self.active {
@@ -339,10 +498,6 @@ impl Drop for SlabDmaGuard {
     }
 }
 
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-    test
-))]
 #[derive(Copy, Clone, Debug)]
 struct SlabRangeRecord {
     start: usize,
@@ -350,37 +505,21 @@ struct SlabRangeRecord {
     quarantined: bool,
 }
 
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-    test
-))]
 static REGISTERED_SLAB_REGISTRY: Mutex<Vec<SlabRangeRecord>> = Mutex::new(Vec::new());
 
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-    test
-))]
 fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
     a_start < b_end && b_start < a_end
 }
 
-/// Ring-owned attachment guard enforcing process-wide non-overlapping `[start, end)` intervals
-/// and permanent range retention on quarantine.
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-    test
-))]
-pub(crate) struct RegisteredSlabSet {
+/// Ring- or fallback-owned attachment guard enforcing process-wide non-overlapping `[start, end)`
+/// intervals and permanent range retention on quarantine.
+pub struct RegisteredSlabSet {
     slabs: Vec<RegisteredSlabHandle>,
     quarantined: bool,
 }
 
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-    test
-))]
 impl RegisteredSlabSet {
-    pub(crate) fn attach(slabs: Vec<RegisteredSlabHandle>) -> io::Result<Self> {
+    pub fn attach(slabs: Vec<RegisteredSlabHandle>) -> io::Result<Self> {
         if slabs.is_empty() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -448,65 +587,85 @@ impl RegisteredSlabSet {
         Ok(Self { slabs, quarantined: false })
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn slabs(&self) -> &[RegisteredSlabHandle] {
+    pub fn slabs(&self) -> &[RegisteredSlabHandle] {
         &self.slabs
     }
 
-    /// Detach all non-quarantined ranges cleanly when `inflight == 0`.
+    /// Detach all idle ranges cleanly when `inflight == 0`; any quarantined or non-idle handle
+    /// preserves `ring_attached = true` and its permanent registry record.
     #[allow(dead_code)]
     pub(crate) fn detach_clean(mut self) {
         if self.quarantined {
             return;
         }
-        detach_slab_slice(&self.slabs);
-        self.slabs.clear();
+        detach_slab_slice(&mut self.slabs);
     }
 
     /// Extract the inner handles for `drain_or_leak_resources` after setting quarantine.
+    #[allow(dead_code)]
     pub(crate) fn into_handles_for_leak(mut self) -> Vec<RegisteredSlabHandle> {
         self.quarantined = true;
         core::mem::take(&mut self.slabs)
     }
 }
 
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-    test
-))]
 impl Drop for RegisteredSlabSet {
     fn drop(&mut self) {
         if !self.quarantined && !self.slabs.is_empty() {
-            detach_slab_slice(&self.slabs);
+            detach_slab_slice(&mut self.slabs);
         }
     }
 }
 
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-    test
-))]
+#[allow(dead_code)]
 pub(crate) fn quarantine_slab_slice(slabs: &[RegisteredSlabHandle]) {
     let mut reg = REGISTERED_SLAB_REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
     for s in slabs {
         s.mark_quarantined();
+        s.inner.ring_attached.store(true, Ordering::Release);
+        let mut found = false;
         for rec in reg.iter_mut() {
             if rec.start == s.inner.start && rec.end == s.inner.end {
                 rec.quarantined = true;
+                found = true;
             }
+        }
+        if !found {
+            reg.push(SlabRangeRecord {
+                start: s.inner.start,
+                end: s.inner.end,
+                quarantined: true,
+            });
         }
     }
 }
 
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
-    test
-))]
-fn detach_slab_slice(slabs: &[RegisteredSlabHandle]) {
+fn detach_slab_slice(slabs: &mut Vec<RegisteredSlabHandle>) {
     let mut reg = REGISTERED_SLAB_REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
-    for s in slabs {
-        reg.retain(|rec| rec.quarantined || rec.start != s.inner.start || rec.end != s.inner.end);
-        s.inner.ring_attached.store(false, Ordering::Release);
+    for s in core::mem::take(slabs) {
+        let state = s.inner.access_state.load(Ordering::Acquire);
+        if state == STATE_IDLE {
+            reg.retain(|rec| rec.quarantined || rec.start != s.inner.start || rec.end != s.inner.end);
+            s.inner.ring_attached.store(false, Ordering::Release);
+        } else {
+            s.inner.access_state.store(STATE_QUARANTINED, Ordering::Release);
+            s.inner.ring_attached.store(true, Ordering::Release);
+            let mut found = false;
+            for rec in reg.iter_mut() {
+                if rec.start == s.inner.start && rec.end == s.inner.end {
+                    rec.quarantined = true;
+                    found = true;
+                }
+            }
+            if !found {
+                reg.push(SlabRangeRecord {
+                    start: s.inner.start,
+                    end: s.inner.end,
+                    quarantined: true,
+                });
+            }
+            core::mem::forget(s);
+        }
     }
 }
 

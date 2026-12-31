@@ -1,16 +1,17 @@
-//! CUDA `Buffer`, `PinnedHostBuf`, and `RegisteredHostMem` matching the `metal::Buffer` surface.
-//!
-//! [`Buffer`] wraps its backing allocation in `Arc<BufferBacking>` so [`super::command::CommandBuffer`]
-//! can retain bound buffers until GPU completion/drop. [`PinnedHostBuf`] and [`RegisteredHostMem`]
-//! expose raw-pointer [`Pod`] read/write access only (never Rust `&[u8]` / `&mut [u8]` slices over
-//! DMA-accessible memory, matching `crates/metal/src/lib.rs:23-25`) and synchronize any in-flight
-//! async DMA before freeing or unregistering host pages in `Drop`.
+//! CUDA `Buffer` matching the `metal::Buffer` surface, with `BufferFlags` non-recyclable /
+//! poisoned latches, `CAPTURE_NO_ALLOC` sync/alloc guards, and `drain_or_leak` cleanup.
 
+pub mod host;
+pub use host::{PinnedHostBuf, PinnedHostSlab, RegisteredHostMem, RegisteredSlabTransfer};
+pub(crate) use host::{PinnedHostBufInner, RegisteredHostMemInner};
+
+use super::capture_state::{BufferFlags, check_capture_no_alloc};
 use super::command::CommandQueue;
 use super::device::DeviceInner;
-use super::ffi::{CUdeviceptr, check_cuda};
+use super::ffi::{CUDA_SUCCESS, CUdeviceptr, check_cuda};
 use super::{check_range, checked_elem_range};
-use crate::{Error, HostMem, Pod, Result};
+use crate::host_scatter::SlabDmaLease;
+use crate::{Error, Pod, Result};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -23,45 +24,69 @@ pub(crate) enum BufferBacking {
         ptr: CUdeviceptr,
         alloc_len: usize,
         dma_in_flight: AtomicBool,
+        flags: Arc<BufferFlags>,
         inner: Arc<DeviceInner>,
     },
     Registered {
         reg: RegisteredHostMem,
         dev_ptr: CUdeviceptr,
+        flags: Arc<BufferFlags>,
     },
 }
 
 impl Drop for BufferBacking {
     fn drop(&mut self) {
-        if let Self::Device { ptr, alloc_len, dma_in_flight, inner } = self
+        if let Self::Device { ptr, alloc_len, dma_in_flight, inner, .. } = self
             && *ptr != 0
         {
-            if inner.make_current().is_ok() {
-                if dma_in_flight.load(Ordering::Acquire) {
-                    // SAFETY: Context is current; drains any in-flight async DMA referencing
-                    // `*ptr` across all streams before freeing device memory.
-                    let _ = unsafe { (inner.api.cu_ctx_synchronize)() };
-                }
-                // SAFETY: `*ptr` was allocated by `cuMemAlloc_v2` in `inner.ctx` and is freed once.
+            let needs_drain = dma_in_flight.load(Ordering::Acquire);
+            let can_free = if inner.make_current().is_err() {
+                false
+            } else if needs_drain {
+                // SAFETY: Context is current; drains any in-flight async DMA referencing `*ptr`
+                // across all streams before freeing device memory.
+                unsafe { (inner.api.cu_ctx_synchronize)() == CUDA_SUCCESS }
+            } else {
+                true
+            };
+            if can_free {
+                // SAFETY: `*ptr` was allocated by `cuMemAlloc_v2` in `inner.ctx` and DMA drained.
                 let _ = unsafe { (inner.api.cu_mem_free)(*ptr) };
+                inner.allocated_bytes.fetch_sub(*alloc_len as u64, Ordering::Relaxed);
+                *ptr = 0;
+            } else {
+                // Fail closed: keep `allocated_bytes` honest and retain primary context so live
+                // DMA never frees or corrupts in-use device memory.
+                core::mem::forget(Arc::clone(inner));
             }
-            inner.allocated_bytes.fetch_sub(*alloc_len as u64, Ordering::Relaxed);
-            *ptr = 0;
         }
     }
 }
 
 // SAFETY: `BufferBacking` holds a `CUdeviceptr` or `RegisteredHostMem` plus `Arc<DeviceInner>`,
-// and any interior mutation is restricted to `AtomicBool` DMA fencing.
+// and any interior mutation is restricted to atomic DMA / non-recyclable / poison flags.
 unsafe impl Send for BufferBacking {}
 // SAFETY: Same as `Send`.
 unsafe impl Sync for BufferBacking {}
 
 impl BufferBacking {
-    fn mark_dma_in_flight(&self) {
+    pub(crate) fn mark_dma_in_flight(&self) {
         match self {
             Self::Device { dma_in_flight, .. } => dma_in_flight.store(true, Ordering::Release),
             Self::Registered { reg, .. } => reg.mark_dma_in_flight(),
+        }
+    }
+
+    pub(crate) fn flags(&self) -> &Arc<BufferFlags> {
+        match self {
+            Self::Device { flags, .. } | Self::Registered { flags, .. } => flags,
+        }
+    }
+
+    pub(crate) fn registered_inner(&self) -> Option<Arc<RegisteredHostMemInner>> {
+        match self {
+            Self::Device { .. } => None,
+            Self::Registered { reg, .. } => Some(reg.inner_arc()),
         }
     }
 }
@@ -101,6 +126,7 @@ impl Buffer {
                 ptr,
                 alloc_len,
                 dma_in_flight: AtomicBool::new(false),
+                flags: Arc::new(BufferFlags::new()),
                 inner,
             }),
             len,
@@ -114,7 +140,15 @@ impl Buffer {
         read_only: bool,
     ) -> Self {
         let len = reg.len();
-        Self { backing: Arc::new(BufferBacking::Registered { reg, dev_ptr }), len, read_only }
+        Self {
+            backing: Arc::new(BufferBacking::Registered {
+                reg,
+                dev_ptr,
+                flags: Arc::new(BufferFlags::new()),
+            }),
+            len,
+            read_only,
+        }
     }
 
     pub(crate) fn backing_arc(&self) -> Arc<BufferBacking> {
@@ -125,10 +159,33 @@ impl Buffer {
         self.read_only = true;
     }
 
+    pub fn is_non_recyclable(&self) -> bool {
+        self.backing.flags().is_non_recyclable()
+    }
+
+    pub fn mark_non_recyclable(&self) {
+        self.backing.flags().mark_non_recyclable();
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.backing.flags().is_poisoned()
+    }
+
+    pub fn mark_poisoned(&self) {
+        self.backing.flags().mark_poisoned();
+    }
+
     fn device_inner(&self) -> &DeviceInner {
         match self.backing.as_ref() {
             BufferBacking::Device { inner, .. } => inner,
-            BufferBacking::Registered { reg, .. } => &reg.inner,
+            BufferBacking::Registered { reg, .. } => reg.device_inner(),
+        }
+    }
+
+    fn device_inner_arc(&self) -> Arc<DeviceInner> {
+        match self.backing.as_ref() {
+            BufferBacking::Device { inner, .. } => Arc::clone(inner),
+            BufferBacking::Registered { reg, .. } => Arc::clone(&reg.inner.inner),
         }
     }
 
@@ -148,8 +205,16 @@ impl Buffer {
         }
     }
 
+    /// Checked 64-bit device address extraction refusing poisoned backings.
+    pub fn checked_gpu_address(&self) -> Result<u64> {
+        self.backing.flags().check_usable()?;
+        Ok(self.gpu_address())
+    }
+
     /// Copy `dst.len()` elements from device memory starting at element `offset` (`cuMemcpyDtoH_v2`).
     pub fn read<T: Pod>(&self, offset: usize, dst: &mut [T]) -> Result<()> {
+        check_capture_no_alloc()?;
+        self.backing.flags().check_usable()?;
         let (byte_off, bytes) = checked_elem_range::<T>(offset, dst.len(), self.len)?;
         if bytes == 0 {
             return Ok(());
@@ -170,6 +235,7 @@ impl Buffer {
 
     /// Read `len` elements starting at element `offset` into a new `Vec<T>`.
     pub fn to_vec<T: Pod + Default>(&self, offset: usize, len: usize) -> Result<Vec<T>> {
+        check_capture_no_alloc()?;
         let mut v = vec![T::default(); len];
         self.read(offset, &mut v)?;
         Ok(v)
@@ -177,6 +243,8 @@ impl Buffer {
 
     /// Copy `src` into device memory starting at element `offset` (`cuMemcpyHtoD_v2`).
     pub fn write<T: Pod>(&mut self, offset: usize, src: &[T]) -> Result<()> {
+        check_capture_no_alloc()?;
+        self.backing.flags().check_usable()?;
         if self.read_only {
             return Err(Error::Unsupported("cannot write to shared read-only host buffer".into()));
         }
@@ -199,7 +267,7 @@ impl Buffer {
     }
 
     /// Read `len` bytes from `file` at `file_off` into device memory at `dst_off` via bounded
-    /// chunked `pread` + `cuMemcpyHtoD_v2`.
+    /// chunked `sys::fs::read_exact_at` + `cuMemcpyHtoD_v2`.
     pub fn read_exact_from_file_at(
         &mut self,
         dst_off: usize,
@@ -207,6 +275,8 @@ impl Buffer {
         file_off: u64,
         len: usize,
     ) -> Result<()> {
+        check_capture_no_alloc()?;
+        self.backing.flags().check_usable()?;
         if self.read_only {
             return Err(Error::Unsupported("cannot write to shared read-only host buffer".into()));
         }
@@ -239,30 +309,58 @@ impl Buffer {
         bytes: usize,
         queue: &CommandQueue,
     ) -> Result<()> {
+        self.backing.flags().check_usable()?;
         if self.read_only {
             return Err(Error::Unsupported("cannot write to shared read-only host buffer".into()));
         }
         check_range(dst_byte_offset, bytes, self.len)?;
-        check_range(src_byte_offset, bytes, src.len)?;
+        check_range(src_byte_offset, bytes, src.len())?;
         if bytes == 0 {
             return Ok(());
         }
+        let permit = queue.acquire_ordinary_permit()?;
         let inner = self.device_inner();
         inner.make_current()?;
-        // Mark both buffers dirty before enqueueing so any Drop synchronizes before free.
         self.backing.mark_dma_in_flight();
         src.mark_dma_in_flight();
-        // SAFETY: Both byte ranges are bounds-checked; `src` is page-locked host memory whose
-        // `Drop` drains all context DMA before freeing host pages.
+        // SAFETY: Ranges validated above; `permit` excludes stream capture; `src` drains DMA in `Drop`.
         let rc = unsafe {
             (inner.api.cu_memcpy_htod_async)(
                 self.gpu_address() + dst_byte_offset as u64,
-                src.ptr.add(src_byte_offset).cast::<c_void>(),
+                src.ptr().add(src_byte_offset).cast::<c_void>(),
                 bytes,
-                queue.raw_stream(),
+                queue.raw_stream_with_permit(&permit),
             )
         };
         check_cuda(rc, "cuMemcpyHtoDAsync_v2")
+    }
+
+    /// Enqueue an asynchronous H2D copy from an exclusively-leased `SlabDmaLease` into `self`
+    /// and return a verified-drain [`RegisteredSlabTransfer`].
+    pub fn copy_from_registered_slab_async(
+        &mut self,
+        dst_byte_offset: usize,
+        slab: SlabDmaLease,
+        src_byte_offset: usize,
+        bytes: usize,
+        queue: &CommandQueue,
+    ) -> Result<RegisteredSlabTransfer> {
+        if self.read_only {
+            slab.finish_drained();
+            return Err(Error::Unsupported("cannot write to shared read-only host buffer".into()));
+        }
+        host::enqueue_registered_slab_h2d(
+            Arc::clone(&self.backing),
+            Arc::clone(self.backing.flags()),
+            self.gpu_address(),
+            self.len,
+            dst_byte_offset,
+            slab,
+            src_byte_offset,
+            bytes,
+            queue,
+            self.device_inner_arc(),
+        )
     }
 
     /// Enqueue an asynchronous D2H DMA copy into `dst` (`PinnedHostBuf`) on `queue`.
@@ -274,23 +372,24 @@ impl Buffer {
         bytes: usize,
         queue: &CommandQueue,
     ) -> Result<()> {
+        self.backing.flags().check_usable()?;
         check_range(src_byte_offset, bytes, self.len)?;
-        check_range(dst_byte_offset, bytes, dst.len)?;
+        check_range(dst_byte_offset, bytes, dst.len())?;
         if bytes == 0 {
             return Ok(());
         }
+        let permit = queue.acquire_ordinary_permit()?;
         let inner = self.device_inner();
         inner.make_current()?;
         self.backing.mark_dma_in_flight();
         dst.mark_dma_in_flight();
-        // SAFETY: Both byte ranges are bounds-checked; `dst` is uniquely borrowed pinned host
-        // memory that never hands out Rust slices and drains DMA before freeing in `Drop`.
+        // SAFETY: Ranges validated above; `permit` excludes stream capture.
         let rc = unsafe {
             (inner.api.cu_memcpy_dtoh_async)(
-                dst.ptr.add(dst_byte_offset).cast::<c_void>(),
+                dst.ptr().add(dst_byte_offset).cast::<c_void>(),
                 self.gpu_address() + src_byte_offset as u64,
                 bytes,
-                queue.raw_stream(),
+                queue.raw_stream_with_permit(&permit),
             )
         };
         check_cuda(rc, "cuMemcpyDtoHAsync_v2")
@@ -305,6 +404,7 @@ impl Buffer {
         bytes: usize,
         queue: &CommandQueue,
     ) -> Result<()> {
+        self.backing.flags().check_usable()?;
         if self.read_only {
             return Err(Error::Unsupported("cannot write to shared read-only host buffer".into()));
         }
@@ -313,18 +413,18 @@ impl Buffer {
         if bytes == 0 {
             return Ok(());
         }
+        let permit = queue.acquire_ordinary_permit()?;
         let inner = self.device_inner();
         inner.make_current()?;
         self.backing.mark_dma_in_flight();
         src.mark_dma_in_flight();
-        // SAFETY: Both byte ranges are bounds-checked; `src.mem` is registered pinned memory whose
-        // `Drop` drains all context DMA before unregistering and unmapping.
+        // SAFETY: Ranges validated above; `permit` excludes stream capture.
         let rc = unsafe {
             (inner.api.cu_memcpy_htod_async)(
                 self.gpu_address() + dst_byte_offset as u64,
-                src.mem.ptr.add(src_byte_offset).cast::<c_void>(),
+                src.ptr().add(src_byte_offset).cast::<c_void>(),
                 bytes,
-                queue.raw_stream(),
+                queue.raw_stream_with_permit(&permit),
             )
         };
         check_cuda(rc, "cuMemcpyHtoDAsync_v2")
@@ -339,6 +439,8 @@ impl Buffer {
         bytes: usize,
         queue: &CommandQueue,
     ) -> Result<()> {
+        self.backing.flags().check_usable()?;
+        src.backing.flags().check_usable()?;
         if self.read_only {
             return Err(Error::Unsupported("cannot write to shared read-only host buffer".into()));
         }
@@ -347,17 +449,18 @@ impl Buffer {
         if bytes == 0 {
             return Ok(());
         }
+        let permit = queue.acquire_ordinary_permit()?;
         let inner = self.device_inner();
         inner.make_current()?;
         self.backing.mark_dma_in_flight();
         src.backing.mark_dma_in_flight();
-        // SAFETY: Both device byte ranges are bounds-checked above.
+        // SAFETY: Both device byte ranges are bounds-checked above; `permit` excludes capture.
         let rc = unsafe {
             (inner.api.cu_memcpy_dtod_async)(
                 self.gpu_address() + dst_byte_offset as u64,
                 src.gpu_address() + src_byte_offset as u64,
                 bytes,
-                queue.raw_stream(),
+                queue.raw_stream_with_permit(&permit),
             )
         };
         check_cuda(rc, "cuMemcpyDtoDAsync_v2")
@@ -365,201 +468,59 @@ impl Buffer {
 
     /// Asynchronously zero-fill this device buffer on `queue` (`cuMemsetD8Async`).
     pub fn memset_zero_async(&mut self, queue: &CommandQueue) -> Result<()> {
+        self.backing.flags().check_usable()?;
         if self.read_only {
             return Err(Error::Unsupported("cannot write to shared read-only host buffer".into()));
         }
         if self.len == 0 {
             return Ok(());
         }
+        let permit = queue.acquire_ordinary_permit()?;
         let inner = self.device_inner();
         inner.make_current()?;
         self.backing.mark_dma_in_flight();
-        // SAFETY: `self.gpu_address()` is valid for `self.len` device bytes on `inner.ctx`.
+        // SAFETY: `self.gpu_address()` is valid for `self.len` device bytes; `permit` excludes capture.
         let rc = unsafe {
-            (inner.api.cu_memset_d8_async)(self.gpu_address(), 0, self.len, queue.raw_stream())
+            (inner.api.cu_memset_d8_async)(
+                self.gpu_address(),
+                0,
+                self.len,
+                queue.raw_stream_with_permit(&permit),
+            )
         };
         check_cuda(rc, "cuMemsetD8Async")
     }
-}
 
-// ---------------------------------------------------------------------------------------
-// PinnedHostBuf & RegisteredHostMem
-
-/// Safe RAII page-locked host buffer (`cuMemAllocHost_v2` / `cuMemFreeHost`).
-///
-/// Matches `crates/metal/src/lib.rs:23-25`: accesses copy [`Pod`] bytes through raw pointers
-/// without ever vending Rust `&[u8]` / `&mut [u8]` slices over DMA-mutable memory, and `Drop`
-/// drains any in-flight async DMA via `cuCtxSynchronize` before freeing host pages.
-pub struct PinnedHostBuf {
-    ptr: *mut u8,
-    len: usize,
-    dma_in_flight: AtomicBool,
-    inner: Arc<DeviceInner>,
-}
-
-impl core::fmt::Debug for PinnedHostBuf {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PinnedHostBuf").field("len", &self.len).finish()
-    }
-}
-
-impl Drop for PinnedHostBuf {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() && self.inner.make_current().is_ok() {
-            if self.dma_in_flight.load(Ordering::Acquire) {
-                // SAFETY: Context is current; drains any in-flight async DMA targeting `self.ptr`
-                // across all streams before freeing the pinned host allocation.
-                let _ = unsafe { (self.inner.api.cu_ctx_synchronize)() };
-            }
-            // SAFETY: `self.ptr` was allocated by `cuMemAllocHost_v2`, all DMA has drained, and
-            // `self.ptr` is freed once.
-            let _ = unsafe { (self.inner.api.cu_mem_free_host)(self.ptr.cast::<c_void>()) };
+    /// Attempt a verbatim single-plane GPUDirect Storage (`cuFileRead`) directly into `self`
+    /// starting at `dst_off` using `gds`. Returns `Completed` only when the full byte count was
+    /// transferred; on error or short read, `gds` permanently disables GDS (warning once) and
+    /// deregisters/quarantines handles so the caller can replay through `StagedPinnedRing`.
+    #[cfg(target_os = "linux")]
+    pub fn try_gds_read_verbatim(
+        &mut self,
+        dst_off: usize,
+        file: Arc<std::fs::File>,
+        file_off: u64,
+        byte_len: usize,
+        gds: &super::gds::GdsController,
+        allow_gds: bool,
+    ) -> super::gds::GdsAttemptOutcome {
+        if self.read_only || self.backing.flags().check_usable().is_err() {
+            return super::gds::GdsAttemptOutcome::IneligibleOrDisabled;
         }
-    }
-}
-
-// SAFETY: `PinnedHostBuf` uniquely owns its allocation; `&self` only reads raw `Pod` bytes and
-// sets the atomic DMA fence, while host writes require `&mut self`.
-unsafe impl Send for PinnedHostBuf {}
-// SAFETY: Same as `Send`; interior mutability is limited to `AtomicBool`.
-unsafe impl Sync for PinnedHostBuf {}
-
-impl PinnedHostBuf {
-    pub(crate) fn from_raw(ptr: *mut u8, len: usize, inner: Arc<DeviceInner>) -> Self {
-        Self { ptr, len, dma_in_flight: AtomicBool::new(false), inner }
-    }
-
-    pub(crate) fn mark_dma_in_flight(&self) {
-        self.dma_in_flight.store(true, Ordering::Release);
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn read<T: Pod>(&self, elem_offset: usize, dst: &mut [T]) -> Result<()> {
-        let (byte_off, bytes) = checked_elem_range::<T>(elem_offset, dst.len(), self.len)?;
-        if bytes == 0 {
-            return Ok(());
-        }
-        // SAFETY: Bounds checked above; `T: Pod` permits any bit pattern; raw-pointer copy avoids
-        // creating Rust slice references over DMA-accessible memory.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                self.ptr.add(byte_off),
-                dst.as_mut_ptr().cast::<u8>(),
-                bytes,
-            );
-        }
-        Ok(())
-    }
-
-    pub fn write<T: Pod>(&mut self, elem_offset: usize, src: &[T]) -> Result<()> {
-        let (byte_off, bytes) = checked_elem_range::<T>(elem_offset, src.len(), self.len)?;
-        if bytes == 0 {
-            return Ok(());
-        }
-        // SAFETY: Bounds checked above; `T: Pod` has no padding; `&mut self` prevents Rust races.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                src.as_ptr().cast::<u8>(),
-                self.ptr.add(byte_off),
-                bytes,
-            );
-        }
-        Ok(())
-    }
-}
-
-/// Safe RAII wrapper around a [`HostMem`] region pinned with `cuMemHostRegister_v2`.
-///
-/// Drains any in-flight async DMA via `cuCtxSynchronize` before unregistering and dropping `mem`.
-pub struct RegisteredHostMem {
-    pub(crate) mem: HostMem,
-    device_ptr: Option<CUdeviceptr>,
-    dma_in_flight: AtomicBool,
-    pub(crate) inner: Arc<DeviceInner>,
-}
-
-impl core::fmt::Debug for RegisteredHostMem {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("RegisteredHostMem")
-            .field("len", &self.mem.len())
-            .field("read_only", &self.mem.is_read_only())
-            .field("device_ptr", &self.device_ptr)
-            .finish()
-    }
-}
-
-impl Drop for RegisteredHostMem {
-    fn drop(&mut self) {
-        if self.inner.make_current().is_ok() {
-            if self.dma_in_flight.load(Ordering::Acquire) {
-                // SAFETY: Context is current; drains any in-flight async DMA referencing
-                // `self.mem.ptr` across all streams before unregistering and unmapping.
-                let _ = unsafe { (self.inner.api.cu_ctx_synchronize)() };
-            }
-            // SAFETY: `self.mem.ptr` was registered with `cuMemHostRegister_v2`, all DMA has
-            // drained, and it is unregistered here strictly before `self.mem` is dropped.
-            let _ = unsafe { (self.inner.api.cu_mem_host_unregister)(self.mem.ptr.cast::<c_void>()) };
-        }
-    }
-}
-
-// SAFETY: `HostMem`, `AtomicBool`, and `Arc<DeviceInner>` are `Send + Sync`, and `Drop` drains DMA
-// and unregisters before `HostMem` unmaps.
-unsafe impl Send for RegisteredHostMem {}
-// SAFETY: Same as `Send`; interior mutability is limited to `AtomicBool`.
-unsafe impl Sync for RegisteredHostMem {}
-
-impl RegisteredHostMem {
-    pub(crate) fn from_parts(
-        mem: HostMem,
-        device_ptr: Option<CUdeviceptr>,
-        inner: Arc<DeviceInner>,
-    ) -> Self {
-        Self { mem, device_ptr, dma_in_flight: AtomicBool::new(false), inner }
-    }
-
-    pub(crate) fn mark_dma_in_flight(&self) {
-        self.dma_in_flight.store(true, Ordering::Release);
-    }
-
-    pub fn len(&self) -> usize {
-        self.mem.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.mem.is_empty()
-    }
-
-    pub fn is_read_only(&self) -> bool {
-        self.mem.is_read_only()
-    }
-
-    pub fn device_ptr(&self) -> Option<CUdeviceptr> {
-        self.device_ptr
-    }
-
-    /// Copy `dst.len()` `Pod` elements out of registered host memory via raw pointers.
-    pub fn read<T: Pod>(&self, elem_offset: usize, dst: &mut [T]) -> Result<()> {
-        let (byte_off, bytes) = checked_elem_range::<T>(elem_offset, dst.len(), self.mem.len())?;
-        if bytes == 0 {
-            return Ok(());
-        }
-        // SAFETY: Bounds checked above; `T: Pod` permits any bit pattern; raw-pointer copy avoids
-        // vending Rust slices over DMA-registered memory.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                self.mem.ptr.add(byte_off),
-                dst.as_mut_ptr().cast::<u8>(),
-                bytes,
-            );
-        }
-        Ok(())
+        let mut ops = super::gds::LinuxCuFileOps::new();
+        gds.try_read_with_ops(
+            allow_gds,
+            true,
+            true,
+            file,
+            Arc::clone(&self.backing),
+            file_off,
+            byte_len,
+            self.gpu_address(),
+            dst_off,
+            self.len,
+            &mut ops,
+        )
     }
 }

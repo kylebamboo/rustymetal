@@ -786,3 +786,6 @@ fn darwin_single_span_wave_runs_on_caller_without_wakeups() {
     drop(pool);
     assert_eq!(alive.load(Ordering::Acquire), 0);
 }
+
+#[path = "tests/slab_bridge.rs"]
+mod slab_bridge;

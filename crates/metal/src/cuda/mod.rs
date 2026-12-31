@@ -19,11 +19,13 @@
 //! - [`CudaGraph`] and [`CudaGraphExec`] are `Send` and intentionally `!Sync`.
 
 pub mod cache;
+pub mod capture_state;
 pub mod command;
 pub mod compile;
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub(crate) mod dynlib;
 pub mod ffi;
+pub mod gds;
 pub mod slot;
 
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
@@ -36,14 +38,16 @@ mod graph;
 mod nvrtc;
 
 #[cfg(test)]
+mod capture_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-pub use buffer::{Buffer, PinnedHostBuf, RegisteredHostMem};
+pub use buffer::{Buffer, PinnedHostBuf, PinnedHostSlab, RegisteredHostMem, RegisteredSlabTransfer};
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use command::{
-    CaptureMode, CaptureStatus, CommandBuffer, CommandQueue, ComputeEncoder, CudaEvent, CudaGraph,
-    CudaGraphExec,
+    CaptureGuard, CaptureMode, CaptureStatus, CommandBuffer, CommandQueue, ComputeEncoder,
+    CudaEvent, CudaGraph, CudaGraphExec,
 };
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use compile::{CompileOptions, ComputePipeline, Function, Library, NvrtcCompiler};
@@ -51,6 +55,12 @@ pub use compile::{CompileOptions, ComputePipeline, Function, Library, NvrtcCompi
 pub use device::{BinaryArchive, Device, PipelineArchive};
 
 pub use cache::{CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_VERSION, PtxCache, PtxCacheKey};
+pub use capture_state::{
+    BufferFlags, CaptureNoAllocGuard, ContextAdmission, ERR_CAPTURE_DYNAMIC_NTK,
+    ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC, ERR_CAPTURE_MODE_THREAD_LOCAL, GraphExecLifecycle,
+    GraphRetainedCore, OrdinaryPermit, ScbSlotState, ScbTwoSlotState, StreamCaptureReservation,
+    StreamGate, capture_no_alloc_active, check_capture_no_alloc, enter_capture_no_alloc,
+};
 pub use compile::{
     CompiledArtifact, CompiledArtifactKind, NvrtcCompileOptions, NvrtcResult, check_nvrtc,
     nvrtc_error_name,

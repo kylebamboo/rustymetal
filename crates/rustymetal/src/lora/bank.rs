@@ -235,6 +235,30 @@ pub(crate) struct LoraBankStep {
 
 impl LoraBankStep {
     pub(crate) fn new(bank: Arc<LoraMoeBank>, block: StepControlBlock, device: Device) -> Result<Self> {
+        let (active_head_mask, max_active_weights) = Self::validate_block(&bank, &block)?;
+        let bytes = block.to_bytes();
+        let mut storage = crate::alloc::Storage::alloc(bytes.len())?;
+        storage.write(0, &bytes)?;
+        let control = Array::from_storage(Arc::new(storage), Dtype::U32, &[bytes.len() / 4], 0, device)?;
+        Ok(Self { bank, block, control, active_head_mask, max_active_weights })
+    }
+
+    /// Construct a `LoraBankStep` bound to a pre-allocated persistent arena `d_scb` `Array`
+    /// (zero allocations during `CAPTURE_NO_ALLOC` graph capture/replay).
+    #[allow(dead_code)]
+    pub(crate) fn with_control_array(
+        bank: Arc<LoraMoeBank>,
+        block: StepControlBlock,
+        control: Array,
+    ) -> Result<Self> {
+        let (active_head_mask, max_active_weights) = Self::validate_block(&bank, &block)?;
+        Ok(Self { bank, block, control, active_head_mask, max_active_weights })
+    }
+
+    fn validate_block(
+        bank: &LoraMoeBank,
+        block: &StepControlBlock,
+    ) -> Result<(u16, [f32; MAX_LORA_BANK_HEADS])> {
         if !(1..=MAX_GRAPH_SLOTS as u32).contains(&block.active_slots) {
             return Err(Error::InvalidArgument("step control: batch size must be in 1..=16".into()));
         }
@@ -271,11 +295,7 @@ impl LoraBankStep {
                 }
             }
         }
-        let bytes = block.to_bytes();
-        let mut storage = crate::alloc::Storage::alloc(bytes.len())?;
-        storage.write(0, &bytes)?;
-        let control = Array::from_storage(Arc::new(storage), Dtype::U32, &[bytes.len() / 4], 0, device)?;
-        Ok(Self { bank, block, control, active_head_mask, max_active_weights })
+        Ok((active_head_mask, max_active_weights))
     }
 
     fn projection(&self, layer: usize, module: Module) -> Option<&PackedProjection> {

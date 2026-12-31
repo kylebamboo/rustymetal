@@ -37,6 +37,7 @@ enum BufferBacking {
 #[derive(Debug)]
 pub struct Buffer {
     backing: BufferBacking,
+    flags: std::sync::Arc<crate::BufferFlags>,
 }
 
 // SAFETY: `Buffer` uniquely owns its backing memory (`Vec<u8>` or `HostMem`), writes only
@@ -129,6 +130,7 @@ impl Device {
     }
 
     pub fn new_buffer(&self, len: usize, _options: ResourceOptions) -> Result<Buffer> {
+        crate::check_capture_no_alloc()?;
         let max = self.max_buffer_length();
         if len > max {
             return Err(Error::InvalidArgument(format!(
@@ -140,10 +142,11 @@ impl Device {
         buf.try_reserve_exact(alloc_len)
             .map_err(|_| Error::Allocation { bytes: alloc_len })?;
         buf.resize(alloc_len, 0u8);
-        Ok(Buffer { backing: BufferBacking::Owned(buf) })
+        Ok(Buffer { backing: BufferBacking::Owned(buf), flags: std::sync::Arc::new(crate::BufferFlags::new()) })
     }
 
     pub fn new_buffer_with_data<T: Pod>(&self, data: &[T], options: ResourceOptions) -> Result<Buffer> {
+        crate::check_capture_no_alloc()?;
         let bytes = core::mem::size_of_val(data);
         if bytes == 0 {
             return self.new_buffer(1, options);
@@ -154,6 +157,7 @@ impl Device {
     }
 
     pub fn new_buffer_no_copy(&self, mem: HostMem) -> Result<Buffer> {
+        crate::check_capture_no_alloc()?;
         let max = self.max_buffer_length();
         if mem.len() > max {
             return Err(Error::InvalidArgument(format!(
@@ -161,10 +165,11 @@ impl Device {
                 mem.len()
             )));
         }
-        Ok(Buffer { backing: BufferBacking::Host(mem) })
+        Ok(Buffer { backing: BufferBacking::Host(mem), flags: std::sync::Arc::new(crate::BufferFlags::new()) })
     }
 
     pub fn new_buffer_no_copy_shared(&self, mem: std::sync::Arc<HostMem>) -> Result<Buffer> {
+        crate::check_capture_no_alloc()?;
         if !mem.is_read_only() {
             return Err(Error::InvalidArgument(
                 "new_buffer_no_copy_shared requires HostMem::protect_read_only()".into(),
@@ -177,7 +182,7 @@ impl Device {
                 mem.len()
             )));
         }
-        Ok(Buffer { backing: BufferBacking::SharedHost(mem) })
+        Ok(Buffer { backing: BufferBacking::SharedHost(mem), flags: std::sync::Arc::new(crate::BufferFlags::new()) })
     }
 
     pub fn new_library_with_source(&self, _source: &str, _opts: &CompileOptions) -> Result<Library> {
@@ -247,6 +252,27 @@ impl Buffer {
         self.len() == 0
     }
 
+    pub fn is_non_recyclable(&self) -> bool {
+        self.flags.is_non_recyclable()
+    }
+
+    pub fn mark_non_recyclable(&self) {
+        self.flags.mark_non_recyclable();
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.flags.is_poisoned()
+    }
+
+    pub fn mark_poisoned(&self) {
+        self.flags.mark_poisoned();
+    }
+
+    pub fn checked_gpu_address(&self) -> Result<u64> {
+        self.flags.check_usable()?;
+        Ok(self.gpu_address())
+    }
+
     fn check(&self, byte_offset: usize, bytes: usize) -> Result<()> {
         let cap = self.len();
         match byte_offset.checked_add(bytes) {
@@ -256,6 +282,8 @@ impl Buffer {
     }
 
     pub fn read<T: Pod>(&self, offset: usize, dst: &mut [T]) -> Result<()> {
+        crate::check_capture_no_alloc()?;
+        self.flags.check_usable()?;
         let bytes = core::mem::size_of_val(dst);
         let off = offset.checked_mul(size_of::<T>()).ok_or(Error::OutOfBounds {
             offset,
@@ -282,6 +310,8 @@ impl Buffer {
     }
 
     pub fn write<T: Pod>(&mut self, offset: usize, src: &[T]) -> Result<()> {
+        crate::check_capture_no_alloc()?;
+        self.flags.check_usable()?;
         if self.is_read_only() {
             return Err(Error::Unsupported(
                 "cannot write to shared read-only host buffer".into(),
@@ -313,6 +343,8 @@ impl Buffer {
         file_off: u64,
         len: usize,
     ) -> Result<()> {
+        crate::check_capture_no_alloc()?;
+        self.flags.check_usable()?;
         if self.is_read_only() {
             return Err(Error::Unsupported(
                 "cannot write to shared read-only host buffer".into(),
