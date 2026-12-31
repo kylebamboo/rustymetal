@@ -1,8 +1,15 @@
-use super::{Route, check_sm, registry, route::load_domain, source};
+use super::{
+    Route, check_sm, registry,
+    route::{Manifest, load_domain},
+    source,
+};
+use crate::cuda_embed::{DEFAULT_ARCHS, EmbeddedCudaDomain, EmbeddedCudaTier};
+use crate::tmp_path::TmpPath;
 use crate::{KvTq4Params, MatmulParams};
 use metal::Error;
 use metal::cuda::PtxCacheKey;
 use std::collections::BTreeSet;
+use std::fs;
 
 fn payload(err: Error) -> String {
     match err {
@@ -32,9 +39,13 @@ fn missing_domain_and_unknown_symbol_fail_closed() {
         payload(
             load_domain::<()>(
                 Route::Default,
-                false,
-                &[],
+                Manifest {
+                    domains: &[],
+                    native_sms: &[],
+                    nvrtc_only: false,
+                },
                 "missing_test_domain",
+                (8, 0),
                 |_| panic!("missing domain must stop before image load"),
                 |_| panic!("missing domain must not trigger NVRTC"),
             )
@@ -58,7 +69,6 @@ fn missing_domain_and_unknown_symbol_fail_closed() {
 
 #[test]
 fn embedded_route_precedes_msl_and_nvrtc() {
-    use crate::cuda_embed::{EmbeddedCudaDomain, EmbeddedCudaTier};
     let fast = EmbeddedCudaDomain {
         name: "elementwise",
         tier: EmbeddedCudaTier::FastT1,
@@ -110,9 +120,13 @@ fn embedded_route_precedes_msl_and_nvrtc() {
         let (mut loads, mut compiles) = (0, 0);
         let result = load_domain(
             route,
-            stub,
-            domains,
+            Manifest {
+                domains,
+                native_sms: &["sm_80"],
+                nvrtc_only: stub,
+            },
             domain,
+            (8, 0),
             |image| {
                 loads += 1;
                 assert_eq!(image.bytes, b"exact");
@@ -142,7 +156,10 @@ fn embedded_route_precedes_msl_and_nvrtc() {
     }
     assert!(matches!(
         load_domain::<()>(
-            Route::Nvrtc, false, &entries, domain,
+            Route::Nvrtc,
+            Manifest { domains: &entries, native_sms: &["sm_80"], nvrtc_only: false },
+            domain,
+            (8, 0),
             |_| panic!("explicit NVRTC must not load an embedded image"),
             |_| Err(Error::Internal("original NVRTC log".into())),
         ),
@@ -153,6 +170,64 @@ fn embedded_route_precedes_msl_and_nvrtc() {
         registry::DOMAINS[registry::owner("probe_fma3").unwrap()],
         "probe"
     );
+}
+
+#[test]
+fn default_manifest_refuses_explicit_embedded_sm100_before_load() -> std::io::Result<()> {
+    let dir = TmpPath::dir("rmx-fpcheck-route", "baseline");
+    let baseline = dir.join("CUDA-sm100-embedded-12080.txt");
+    let absent = dir.join("absent");
+    let previous = b"previous certified baseline\n";
+    fs::write(&baseline, previous)?;
+
+    let domain = registry::DOMAINS[registry::CORE];
+    let native_sms: Vec<_> = DEFAULT_ARCHS.split(',').collect();
+    let manifest = Manifest {
+        domains: &[EmbeddedCudaDomain {
+            name: domain,
+            tier: EmbeddedCudaTier::ExactT2,
+            bytes: b"exact",
+            sha256_hex: "exact",
+        }],
+        native_sms: &native_sms,
+        nvrtc_only: false,
+    };
+
+    for (route, sm, expected) in [
+        (Route::Embedded, (10, 0), (0, 0)),
+        (Route::Embedded, (8, 0), (1, 0)),
+        (Route::Default, (10, 0), (1, 0)),
+        (Route::PtxJit, (10, 0), (1, 0)),
+    ] {
+        let (mut loads, mut compiles) = (0, 0);
+        let result = load_domain(
+            route,
+            manifest,
+            domain,
+            sm,
+            |_| {
+                loads += 1;
+                Ok(())
+            },
+            |_| {
+                compiles += 1;
+                Ok(())
+            },
+        );
+        assert_eq!((loads, compiles), expected);
+        if matches!(route, Route::Embedded) && sm == (10, 0) {
+            assert_eq!(
+                payload(result.unwrap_err()),
+                "CUDA baseline requires an exact sm_100 CUBIN in the manifest. Rebuild with RUSTYMETAL_CUDA_ARCHS including sm_100."
+            );
+            assert_eq!(fs::read(&baseline)?, previous);
+            assert!(!absent.try_exists()?);
+            assert_eq!(fs::read_dir(&*dir)?.count(), 1);
+        } else {
+            result.unwrap();
+        }
+    }
+    Ok(())
 }
 
 #[test]

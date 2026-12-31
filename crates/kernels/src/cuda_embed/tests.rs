@@ -1,14 +1,11 @@
 use super::build_support::{
     self, Tier, build_with, find_nvcc, nvcc_args, nvcc_command, parse_archs, sha256_hex,
 };
+use crate::tmp_path::TmpPath;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-
-#[path = "../../../rustymetal/tests/support/tmp_path.rs"]
-mod tmp_path;
-use tmp_path::TmpPath;
 
 const NO_NVCC: &str = "nvcc not found (set CUDA_PATH or NVCC; set RUSTYMETAL_CUDA_ALLOW_NVRTC_ONLY=1 for non-release check builds)";
 

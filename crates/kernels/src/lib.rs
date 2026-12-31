@@ -24,6 +24,9 @@ mod params_paged;
 pub use params_paged::{FlashPagedParams, T1PagedAttnParams};
 pub mod probe;
 pub mod step_control;
+#[cfg(test)]
+#[path = "../../rustymetal/tests/support/tmp_path.rs"]
+mod tmp_path;
 #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 use archive::schedule_background_archive_flush;
 pub use domains::{PRELUDE, SOURCES};

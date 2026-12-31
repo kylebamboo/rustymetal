@@ -1,4 +1,4 @@
-use super::load_domain;
+use super::{Manifest, load_domain};
 use crate::cuda_embed::{self, EmbeddedCudaDomain};
 use crate::cuda_runtime::{Route, check_sm, missing_function, registry, source};
 use metal::{Device, Error, Library, Result};
@@ -77,9 +77,13 @@ pub(crate) fn map_function_error(symbol: &str, error: Error) -> Error {
 fn load(device: &Device, index: usize, route: Route, prefix: &str) -> Entry {
     load_domain(
         route,
-        cuda_embed::CUDA_NVRTC_ONLY,
-        cuda_embed::EMBEDDED_CUDA_DOMAINS,
+        Manifest {
+            domains: cuda_embed::EMBEDDED_CUDA_DOMAINS,
+            native_sms: cuda_embed::EMBEDDED_CUDA_NATIVE_SMS,
+            nvrtc_only: cuda_embed::CUDA_NVRTC_ONLY,
+        },
         registry::DOMAINS[index],
+        device.compute_capability(),
         |image| load_embedded(device, image, route.is_explicit()),
         |domain| compile_source(device, domain, prefix),
     )

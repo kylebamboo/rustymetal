@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const DEFAULT_ARCHS: &str = "sm_80,sm_86,sm_89,sm_90,sm_120";
+pub(crate) const DEFAULT_ARCHS: &str = "sm_80,sm_86,sm_89,sm_90,sm_120";
 const FATBIN_DIR: &str = "cuda-fatbins";
 const MISSING_NVCC: &str = "nvcc not found (set CUDA_PATH or NVCC; set RUSTYMETAL_CUDA_ALLOW_NVRTC_ONLY=1 for non-release check builds)";
 const RELEASE_OVERRIDE: &str = "RUSTYMETAL_CUDA_ALLOW_NVRTC_ONLY=1 is forbidden for release builds";
