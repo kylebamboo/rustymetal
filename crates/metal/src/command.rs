@@ -2,6 +2,7 @@
 
 use core::ffi::c_void;
 use crate::{Buffer, CommandBuffer, CommandBufferStatus, CommandBufferTimes, CommandQueue, ComputeEncoder, ComputePipeline, Error, MTLSize, Pod, Result, autorelease_pool};
+use crate::limits::assert_inline_bytes_len;
 use crate::objc::{Id, NSUInteger, id, msg, nserror_description};
 
 impl CommandQueue {
@@ -130,7 +131,7 @@ impl ComputeEncoder {
 
     /// Inline constant bytes (<= 4 KiB), copied by Metal at call time.
     pub fn set_bytes(&self, index: usize, bytes: &[u8]) {
-        assert!(bytes.len() <= 4096, "set_bytes length {} exceeds Metal 4096-byte inline limit", bytes.len());
+        assert_inline_bytes_len(bytes.len());
         // SAFETY: live encoder; `bytes` is valid for its length and copied immediately.
         unsafe {
             msg!((); self.as_ptr(), "setBytes:length:atIndex:",

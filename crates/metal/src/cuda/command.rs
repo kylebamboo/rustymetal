@@ -47,6 +47,7 @@ mod runtime {
         },
         graph::{CudaEvent, CudaGraph},
     };
+    use crate::limits::assert_inline_bytes_len;
     use crate::{CommandBufferTimes, Error, MTLSize, Pod, Result};
     use core::ffi::c_int;
     use core::marker::PhantomData;
@@ -518,11 +519,7 @@ mod runtime {
         }
 
         pub fn set_bytes(&self, index: usize, bytes: &[u8]) {
-            assert!(
-                bytes.len() <= MAX_INLINE_BYTES,
-                "set_bytes length {} exceeds Metal 4096-byte inline limit",
-                bytes.len()
-            );
+            assert_inline_bytes_len(bytes.len());
             assert!(index < MAX_SLOTS, "CUDA slot index {index} >= {MAX_SLOTS}");
             if !self.is_active() {
                 return;

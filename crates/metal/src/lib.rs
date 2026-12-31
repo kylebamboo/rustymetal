@@ -59,6 +59,7 @@ pub mod host;
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 #[path = "host_windows.rs"]
 pub mod host;
+pub mod limits;
 mod neon;
 #[cfg(target_os = "macos")]
 mod objc;

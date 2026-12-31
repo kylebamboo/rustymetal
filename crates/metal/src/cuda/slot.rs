@@ -7,6 +7,7 @@
 //! `cuFuncGetParamInfo` before passing `void**` to `cuLaunchKernel`.
 
 use super::ffi::CUdeviceptr;
+pub use crate::limits::MAX_INLINE_BYTES;
 use crate::{Error, Pod, Result};
 use core::ffi::c_void;
 
@@ -17,8 +18,6 @@ use core::cell::{Cell, RefCell};
 
 /// Maximum indexed argument slots supported by [`SlotTable`] (matches Metal's 31 buffer slots + headroom).
 pub const MAX_SLOTS: usize = 32;
-/// Maximum inline constant payload accepted by `set_bytes` (matches Metal's 4 KiB inline limit).
-pub const MAX_INLINE_BYTES: usize = 4096;
 
 /// Encapsulated 8-byte-aligned inline constant payload (<= [`MAX_INLINE_BYTES`]).
 ///

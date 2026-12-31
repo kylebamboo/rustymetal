@@ -5,6 +5,7 @@
 //! (including `HostMem` with live allocation accounting), and GPU-execution entry points
 //! fail closed with `Error::NoDevice`.
 
+use crate::limits::assert_inline_bytes_len;
 use crate::{
     CommandBufferStatus, CommandBufferTimes, Error, GpuFamily, HostMem, LanguageVersion, MTLSize,
     MathMode, Pod, ResourceOptions, Result, SpillFlags,
@@ -375,11 +376,7 @@ impl ComputeEncoder {
     pub fn use_resource(&self, _buf: &Buffer, _write: bool) {}
 
     pub fn set_bytes(&self, _index: usize, bytes: &[u8]) {
-        assert!(
-            bytes.len() <= 4096,
-            "set_bytes length {} exceeds Metal 4096-byte inline limit",
-            bytes.len()
-        );
+        assert_inline_bytes_len(bytes.len());
     }
 
     pub fn set_value<T: Pod>(&self, _index: usize, _value: T) {}
