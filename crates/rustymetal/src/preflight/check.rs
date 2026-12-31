@@ -31,11 +31,37 @@ use self::headers::{HeaderRefusal, HeaderTestHooks, InspectedModel, inspect_mode
 use self::kv::{KvEvalInput, KvEvalOutcome, canonical_kv_quant_name, evaluate_kv};
 use self::render::fmt_gib2;
 use crate::ExecMode;
-use crate::preflight::BackendKind;
 use crate::preflight::drafter_budget::{DrafterTargetKind, check_vram_squeeze};
 use kernels::metal::host::probe::DeviceProbeProps;
 use reference::kvcache::Quant;
 use std::path::PathBuf;
+
+/// Runtime memory/driver backend kind used to gate OS-specific preflight guidance.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BackendKind {
+    MetalUma,
+    CudaLinux,
+    CudaWindowsWddm,
+    Unknown,
+}
+
+impl BackendKind {
+    /// Derive host backend kind for legacy [`super::Facts`] guidance gating.
+    pub fn from_facts(facts: &super::Facts) -> Self {
+        if facts.cpu {
+            return Self::Unknown;
+        }
+        if cfg!(target_os = "macos") {
+            Self::MetalUma
+        } else if cfg!(all(target_os = "windows", feature = "cuda")) {
+            Self::CudaWindowsWddm
+        } else if cfg!(all(target_os = "linux", feature = "cuda")) {
+            Self::CudaLinux
+        } else {
+            Self::Unknown
+        }
+    }
+}
 
 /// Fixed scratch reserve added to `weight_bytes + kv_bytes` (`512 MiB`).
 pub const SCRATCH_BYTES: u64 = 512 << 20;

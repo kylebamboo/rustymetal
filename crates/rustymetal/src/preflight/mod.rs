@@ -16,33 +16,7 @@ pub mod drafter_budget;
 pub mod extent;
 mod trace;
 
-/// Runtime memory/driver backend kind used to gate OS-specific preflight guidance.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum BackendKind {
-    MetalUma,
-    CudaLinux,
-    CudaWindowsWddm,
-    Unknown,
-}
-
-impl BackendKind {
-    /// Derive host backend kind for legacy [`Facts`] guidance gating.
-    pub fn from_facts(facts: &Facts) -> Self {
-        if facts.cpu {
-            return Self::Unknown;
-        }
-        if cfg!(target_os = "macos") {
-            Self::MetalUma
-        } else if cfg!(all(target_os = "windows", feature = "cuda")) {
-            Self::CudaWindowsWddm
-        } else if cfg!(all(target_os = "linux", feature = "cuda")) {
-            Self::CudaLinux
-        } else {
-            Self::Unknown
-        }
-    }
-}
-
+pub use check::BackendKind;
 pub use trace::{MemorySample, PeakMemTrace, PeakMemTracer};
 
 /// Verbatim note emitted on stderr when the peer-process scan is refused with `EPERM`.
