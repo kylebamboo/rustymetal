@@ -256,10 +256,12 @@ pub(in crate::preflight) fn build_gguf_inline_mtp_aux(
         struct MtpBlockTensors {
             has_eh_proj: bool,
             has_idx_q: bool,
-            idx_k_dim: Option<usize>,
+            idx_q_dims: Option<(usize, usize)>,
+            idx_k_dims: Option<(usize, usize)>,
+            idx_w_dims: Option<(usize, usize)>,
         }
         // Single pass over `h.tensors` to find contiguous NextN blocks (`blk.<i>.nextn.eh_proj.weight`)
-        // and per-block indexer evidence, matching `gguf/glm5/blocks.rs:354,452-466` and
+        // and per-block indexer evidence, matching `gguf/glm5/blocks.rs:354-427,452-466` and
         // `gguf/deepseek2.rs:405-410`.
         let mut mtp_blocks_seen: BTreeMap<usize, MtpBlockTensors> = BTreeMap::new();
         let mut has_any_idx_tensor = false;
@@ -281,17 +283,22 @@ pub(in crate::preflight) fn build_gguf_inline_mtp_aux(
             if idx - meta.phys_layers >= declared_mtp {
                 continue;
             }
+            // GGUF 2-D linear dims are `[in_features, out_features]`.
+            let dims2 = (t.dims.len() == 2).then(|| (t.dims[0], t.dims[1]));
             match suf {
                 "nextn.eh_proj.weight" => {
                     mtp_blocks_seen.entry(idx).or_default().has_eh_proj = true;
                 }
                 "indexer_q.weight" => {
-                    mtp_blocks_seen.entry(idx).or_default().has_idx_q = true;
+                    let e = mtp_blocks_seen.entry(idx).or_default();
+                    e.has_idx_q = true;
+                    e.idx_q_dims = dims2;
                 }
                 "indexer_k.weight" => {
-                    // GGUF 2-D linear dims are `[in_features, out_features]`; `out_features == index_head_dim`.
-                    let k_dim = (t.dims.len() == 2).then(|| t.dims[1]);
-                    mtp_blocks_seen.entry(idx).or_default().idx_k_dim = k_dim;
+                    mtp_blocks_seen.entry(idx).or_default().idx_k_dims = dims2;
+                }
+                "indexer_weights.weight" => {
+                    mtp_blocks_seen.entry(idx).or_default().idx_w_dims = dims2;
                 }
                 _ => {}
             }
@@ -327,17 +334,24 @@ pub(in crate::preflight) fn build_gguf_inline_mtp_aux(
                 index_kpool: None,
             };
         }
-        let meta_idx_heads =
-            get_u64("attention.index_head_count").or_else(|| get_u64("index_head_count"));
+        let meta_idx_heads_val =
+            get("attention.index_head_count").or_else(|| get("index_head_count"));
+        let cfg_idx_heads = match meta_idx_heads_val {
+            None => None,
+            Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                Some(n) => Some(n),
+                None => return InlineMtpAuxSpec::Unavailable,
+            },
+        };
         let idx_heads_positive = if is_promoted_ds2 {
-            match meta_idx_heads {
+            match cfg_idx_heads {
                 Some(0) => return InlineMtpAuxSpec::Unavailable,
                 Some(_) => true,
                 None if trunk_has_idx_tensor => true,
                 None => return InlineMtpAuxSpec::Unavailable,
             }
         } else {
-            meta_idx_heads.is_some_and(|n| n > 0)
+            cfg_idx_heads.is_some_and(|n| n > 0)
         };
         if !idx_heads_positive {
             return InlineMtpAuxSpec::MlaKv {
@@ -349,21 +363,30 @@ pub(in crate::preflight) fn build_gguf_inline_mtp_aux(
                 index_kpool: None,
             };
         }
-        let cfg_idx_dim_raw =
-            get_u64("attention.index_head_dim").or_else(|| get_u64("index_head_dim"));
-        let cfg_idx_dim = match cfg_idx_dim_raw {
+        let meta_idx_dim_val = get("attention.index_head_dim").or_else(|| get("index_head_dim"));
+        let cfg_idx_dim = match meta_idx_dim_val {
             None => None,
-            Some(0) => return InlineMtpAuxSpec::Unavailable,
-            Some(v) => match usize::try_from(v) {
-                Ok(d) => Some(d),
-                Err(_) => return InlineMtpAuxSpec::Unavailable,
+            Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&d| d > 0) {
+                Some(d) => Some(d),
+                None => return InlineMtpAuxSpec::Unavailable,
             },
         };
+        let hidden_size = match get("embedding_length") {
+            None => None,
+            Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&d| d > 0) {
+                Some(d) => Some(d),
+                None => return InlineMtpAuxSpec::Unavailable,
+            },
+        };
+        let q_lora_rank = get_u64("attention.q_lora_rank")
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0);
         let is_looped_glm5 = arch == "glm_loop"
             || arch == "glm_loop_text"
             || get("loop_start").is_some()
             || get_u64("loop_cycles").is_some_and(|c| c > 1);
         let default_idx_dim = if arch == "glm_loop" { 128 } else { 64 };
+        let mut resolved_heads = cfg_idx_heads;
         let mut resolved_dim = cfg_idx_dim.or_else(|| (!is_promoted_ds2).then_some(default_idx_dim));
         let mut active_idx_blocks = 0usize;
         for offset in 0..active_blocks {
@@ -373,13 +396,37 @@ pub(in crate::preflight) fn build_gguf_inline_mtp_aux(
                 continue;
             }
             active_idx_blocks += 1;
-            let Some(kd) = entry.idx_k_dim.filter(|&d| d > 0) else {
+            let (Some((q_in, q_out)), Some((k_in, k_out)), Some((w_in, w_out))) =
+                (entry.idx_q_dims, entry.idx_k_dims, entry.idx_w_dims)
+            else {
                 return InlineMtpAuxSpec::Unavailable;
             };
-            match resolved_dim {
-                None => resolved_dim = Some(kd),
-                Some(prev) if prev == kd => {}
+            if q_in == 0 || q_out == 0 || k_in == 0 || k_out == 0 || w_in == 0 || w_out == 0 {
+                return InlineMtpAuxSpec::Unavailable;
+            }
+            if let Some(d) = hidden_size
+                && (k_in != d || w_in != d || (q_in != d && q_lora_rank != Some(q_in)))
+            {
+                return InlineMtpAuxSpec::Unavailable;
+            }
+            let cur_dim = match resolved_dim {
+                None => {
+                    resolved_dim = Some(k_out);
+                    k_out
+                }
+                Some(prev) if prev == k_out => prev,
                 Some(_) => return InlineMtpAuxSpec::Unavailable,
+            };
+            let cur_heads = match resolved_heads {
+                None => {
+                    resolved_heads = Some(w_out);
+                    w_out
+                }
+                Some(prev) if prev == w_out => prev,
+                Some(_) => return InlineMtpAuxSpec::Unavailable,
+            };
+            if cur_heads.checked_mul(cur_dim) != Some(q_out) {
+                return InlineMtpAuxSpec::Unavailable;
             }
         }
         if active_idx_blocks == 0 {

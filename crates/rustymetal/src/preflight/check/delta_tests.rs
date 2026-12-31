@@ -315,29 +315,42 @@ fn preflight_check_header_safety_mla_mtp_doubling_glm4_lite_and_glm5_indexer() {
     // 2 MiB weights + 18 MiB aux = 20 MiB saved (`-20 MiB`).
     assert!(rep_g4l.diagnostics.iter().any(|d| d.code == "E_DRAFTER_VRAM_SQUEEZE" && d.message.contains("-20 MiB")));
 
-    // 2. GLM5 with trained MTP indexer (`kpool = 1`, `index_head_dim = 128`, verified MTP tensors):
+    // 2. GLM5 with trained MTP indexer (`kpool = 1`, `index_head_dim = 128`, all 3 verified projections):
     //    `latent = 16,384 * 576 * 2 = 18,874,368 B`, `idx_k = 16,384 * 128 * 4 = 8,388,608 B`, no pool.
     let glm5_idx = dir.join("glm5-mtp-idx.gguf");
-    write_gguf(
-        &glm5_idx,
-        &[
+    let glm5_base_meta = |blocks: u32, nextn: u32, idx_heads: u32, q_lora: Option<u32>| {
+        let mut m = vec![
             ("general.architecture", Value::String("glm5next".into())),
-            ("glm5next.block_count", Value::U32(3)),
-            ("glm5next.nextn_predict_layers", Value::U32(1)),
+            ("glm5next.block_count", Value::U32(blocks)),
+            ("glm5next.nextn_predict_layers", Value::U32(nextn)),
             ("glm5next.embedding_length", Value::U32(128)),
             ("glm5next.attention.head_count", Value::U32(2)),
             ("glm5next.attention.head_count_kv", Value::U32(2)),
             ("glm5next.attention.kv_lora_rank", Value::U32(512)),
             ("glm5next.rope.dimension_count", Value::U32(64)),
-            ("glm5next.attention.index_head_count", Value::U32(4)),
+            ("glm5next.attention.index_head_count", Value::U32(idx_heads)),
             ("glm5next.attention.index_head_dim", Value::U32(128)),
             ("glm5next.attention.index_kpool", Value::U32(1)),
-        ],
+        ];
+        if let Some(qr) = q_lora {
+            m.push(("glm5next.attention.q_lora_rank", Value::U32(qr)));
+        }
+        m
+    };
+    let z_emb = [0u8; 512];
+    let z_eh = vec![0u8; 2 << 20];
+    let z_iq = vec![0u8; 128 * 512 * 2];
+    let z_ik = vec![0u8; 128 * 128 * 2];
+    let z_iw = vec![0u8; 128 * 4 * 2];
+    write_gguf(
+        &glm5_idx,
+        &glm5_base_meta(3, 1, 4, None),
         &[
-            ("token_embd.weight", GgmlType::F16, &[64, 4], &[0u8; 512]),
-            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &vec![0u8; 2 << 20]),
-            ("blk.2.indexer_q.weight", GgmlType::F16, &[128, 512], &vec![0u8; 128 * 512 * 2]),
-            ("blk.2.indexer_k.weight", GgmlType::F16, &[128, 128], &vec![0u8; 128 * 128 * 2]),
+            ("token_embd.weight", GgmlType::F16, &[64, 4], &z_emb),
+            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &z_eh),
+            ("blk.2.indexer_q.weight", GgmlType::F16, &[128, 512], &z_iq),
+            ("blk.2.indexer_k.weight", GgmlType::F16, &[128, 128], &z_ik),
+            ("blk.2.indexer_weights.weight", GgmlType::F16, &[128, 4], &z_iw),
         ],
     );
     let insp_g5 = inspect_model_headers(&glm5_idx, None).unwrap();
@@ -345,6 +358,104 @@ fn preflight_check_header_safety_mla_mtp_doubling_glm4_lite_and_glm5_indexer() {
         insp_g5.inline_mtp_aux.checked_bytes(Some(8193), 1),
         Some(18_874_368 + 8_388_608)
     );
+
+    // 2b. `indexer_q.weight` projecting from `attention.q_lora_rank` (`96 != hidden_size 128`) is valid.
+    let glm5_qlora = dir.join("glm5-mtp-idx-qlora.gguf");
+    let z_iq_96 = vec![0u8; 96 * 512 * 2];
+    write_gguf(
+        &glm5_qlora,
+        &glm5_base_meta(3, 1, 4, Some(96)),
+        &[
+            ("token_embd.weight", GgmlType::F16, &[64, 4], &z_emb),
+            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &z_eh),
+            ("blk.2.indexer_q.weight", GgmlType::F16, &[96, 512], &z_iq_96),
+            ("blk.2.indexer_k.weight", GgmlType::F16, &[128, 128], &z_ik),
+            ("blk.2.indexer_weights.weight", GgmlType::F16, &[128, 4], &z_iw),
+        ],
+    );
+    assert_eq!(
+        inspect_model_headers(&glm5_qlora, None).unwrap().inline_mtp_aux.checked_bytes(Some(8193), 1),
+        Some(18_874_368 + 8_388_608)
+    );
+
+    // 2c. Missing `blk.2.indexer_weights.weight` alone OR any inconsistent Q/K/head-weight shape -> `Unavailable`.
+    let bad_idx_cases: &[(&str, &[(&str, &[usize], usize)])] = &[
+        (
+            "glm5-missing-weights.gguf",
+            &[("blk.2.indexer_q.weight", &[128, 512], 128 * 512 * 2), ("blk.2.indexer_k.weight", &[128, 128], 128 * 128 * 2)],
+        ),
+        (
+            "glm5-bad-q-out.gguf",
+            &[
+                ("blk.2.indexer_q.weight", &[128, 256], 128 * 256 * 2),
+                ("blk.2.indexer_k.weight", &[128, 128], 128 * 128 * 2),
+                ("blk.2.indexer_weights.weight", &[128, 4], 128 * 4 * 2),
+            ],
+        ),
+        (
+            "glm5-bad-k-out.gguf",
+            &[
+                ("blk.2.indexer_q.weight", &[128, 512], 128 * 512 * 2),
+                ("blk.2.indexer_k.weight", &[128, 64], 128 * 64 * 2),
+                ("blk.2.indexer_weights.weight", &[128, 4], 128 * 4 * 2),
+            ],
+        ),
+        (
+            "glm5-bad-w-out.gguf",
+            &[
+                ("blk.2.indexer_q.weight", &[128, 512], 128 * 512 * 2),
+                ("blk.2.indexer_k.weight", &[128, 128], 128 * 128 * 2),
+                ("blk.2.indexer_weights.weight", &[128, 8], 128 * 8 * 2),
+            ],
+        ),
+        (
+            "glm5-bad-k-in.gguf",
+            &[
+                ("blk.2.indexer_q.weight", &[128, 512], 128 * 512 * 2),
+                ("blk.2.indexer_k.weight", &[64, 128], 64 * 128 * 2),
+                ("blk.2.indexer_weights.weight", &[128, 4], 128 * 4 * 2),
+            ],
+        ),
+        (
+            "glm5-bad-w-in.gguf",
+            &[
+                ("blk.2.indexer_q.weight", &[128, 512], 128 * 512 * 2),
+                ("blk.2.indexer_k.weight", &[128, 128], 128 * 128 * 2),
+                ("blk.2.indexer_weights.weight", &[64, 4], 64 * 4 * 2),
+            ],
+        ),
+        (
+            "glm5-bad-q-in.gguf",
+            &[
+                ("blk.2.indexer_q.weight", &[96, 512], 96 * 512 * 2),
+                ("blk.2.indexer_k.weight", &[128, 128], 128 * 128 * 2),
+                ("blk.2.indexer_weights.weight", &[128, 4], 128 * 4 * 2),
+            ],
+        ),
+        (
+            "glm5-non2d-q.gguf",
+            &[
+                ("blk.2.indexer_q.weight", &[512], 512 * 2),
+                ("blk.2.indexer_k.weight", &[128, 128], 128 * 128 * 2),
+                ("blk.2.indexer_weights.weight", &[128, 4], 128 * 4 * 2),
+            ],
+        ),
+    ];
+    let meta_std = glm5_base_meta(3, 1, 4, None);
+    for &(fname, extra) in bad_idx_cases {
+        let p = dir.join(fname);
+        let bufs: Vec<Vec<u8>> = extra.iter().map(|&(_, _, n)| vec![0u8; n]).collect();
+        let mut ts: Vec<(&str, GgmlType, &[usize], &[u8])> = vec![
+            ("token_embd.weight", GgmlType::F16, &[64, 4], &z_emb),
+            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &z_eh),
+        ];
+        for ((name, dims, _), buf) in extra.iter().zip(bufs.iter()) {
+            ts.push((name, GgmlType::F16, dims, buf));
+        }
+        write_gguf(&p, &meta_std, &ts);
+        let insp = inspect_model_headers(&p, None).unwrap();
+        assert_eq!(insp.inline_mtp_aux, InlineMtpAuxSpec::Unavailable, "{fname} must be Unavailable");
+    }
 
     // 3. GLM5 with active MTP indexer (`index_head_count > 0` + `blk.2.indexer_q.weight`) but
     //    missing `blk.2.indexer_k.weight` -> `Unavailable` aux. Must never coerce aux to 0:
@@ -355,23 +466,12 @@ fn preflight_check_header_safety_mla_mtp_doubling_glm4_lite_and_glm5_indexer() {
     let glm5_unverified = dir.join("glm5-mtp-unverified.gguf");
     write_gguf(
         &glm5_unverified,
+        &meta_std,
         &[
-            ("general.architecture", Value::String("glm5next".into())),
-            ("glm5next.block_count", Value::U32(3)),
-            ("glm5next.nextn_predict_layers", Value::U32(1)),
-            ("glm5next.embedding_length", Value::U32(128)),
-            ("glm5next.attention.head_count", Value::U32(2)),
-            ("glm5next.attention.head_count_kv", Value::U32(2)),
-            ("glm5next.attention.kv_lora_rank", Value::U32(512)),
-            ("glm5next.rope.dimension_count", Value::U32(64)),
-            ("glm5next.attention.index_head_count", Value::U32(4)),
-            ("glm5next.attention.index_head_dim", Value::U32(128)),
-            ("glm5next.attention.index_kpool", Value::U32(1)),
-        ],
-        &[
-            ("token_embd.weight", GgmlType::F16, &[64, 4], &[0u8; 512]),
-            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &vec![0u8; 2 << 20]),
-            ("blk.2.indexer_q.weight", GgmlType::F16, &[128, 512], &vec![0u8; 128 * 512 * 2]),
+            ("token_embd.weight", GgmlType::F16, &[64, 4], &z_emb),
+            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &z_eh),
+            ("blk.2.indexer_q.weight", GgmlType::F16, &[128, 512], &z_iq),
+            ("blk.2.indexer_weights.weight", GgmlType::F16, &[128, 4], &z_iw),
         ],
     );
     let insp_unv = inspect_model_headers(&glm5_unverified, None).unwrap();
@@ -408,32 +508,21 @@ fn preflight_check_header_safety_mla_mtp_doubling_glm4_lite_and_glm5_indexer() {
     assert!(rep_unv_wddm.diagnostics.iter().any(|d| d.code == "E_VRAM_WDDM_SPILL" && d.severity == Severity::Blocked));
     assert!(rep_unv_wddm.diagnostics.iter().all(|d| d.code != "E_DRAFTER_VRAM_SQUEEZE"));
 
-    // 4. Declared-two / present-one GLM5 fixture: slot 1 (`blk.2`) complete, slot 2 (`blk.3`)
-    //    has Q/K indexer sidecars WITHOUT `blk.3.nextn.eh_proj.weight` (loader stops at slot 1).
+    // 4. Declared-two / present-one GLM5 fixture: slot 1 (`blk.2`) complete (including `indexer_weights`),
+    //    slot 2 (`blk.3`) has Q/K indexer sidecars WITHOUT `blk.3.nextn.eh_proj.weight` (loader stops at slot 1).
     //    Must bill ONLY slot 1 (`18_874_368 + 8_388_608 B`), zero phantom second-slot residency.
     let glm5_two_decl_one_present = dir.join("glm5-mtp-decl2-pres1.gguf");
     write_gguf(
         &glm5_two_decl_one_present,
+        &glm5_base_meta(4, 2, 4, None),
         &[
-            ("general.architecture", Value::String("glm5next".into())),
-            ("glm5next.block_count", Value::U32(4)),
-            ("glm5next.nextn_predict_layers", Value::U32(2)),
-            ("glm5next.embedding_length", Value::U32(128)),
-            ("glm5next.attention.head_count", Value::U32(2)),
-            ("glm5next.attention.head_count_kv", Value::U32(2)),
-            ("glm5next.attention.kv_lora_rank", Value::U32(512)),
-            ("glm5next.rope.dimension_count", Value::U32(64)),
-            ("glm5next.attention.index_head_count", Value::U32(4)),
-            ("glm5next.attention.index_head_dim", Value::U32(128)),
-            ("glm5next.attention.index_kpool", Value::U32(1)),
-        ],
-        &[
-            ("token_embd.weight", GgmlType::F16, &[64, 4], &[0u8; 512]),
-            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &vec![0u8; 2 << 20]),
-            ("blk.2.indexer_q.weight", GgmlType::F16, &[128, 512], &vec![0u8; 128 * 512 * 2]),
-            ("blk.2.indexer_k.weight", GgmlType::F16, &[128, 128], &vec![0u8; 128 * 128 * 2]),
-            ("blk.3.indexer_q.weight", GgmlType::F16, &[128, 512], &vec![0u8; 128 * 512 * 2]),
-            ("blk.3.indexer_k.weight", GgmlType::F16, &[128, 128], &vec![0u8; 128 * 128 * 2]),
+            ("token_embd.weight", GgmlType::F16, &[64, 4], &z_emb),
+            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &z_eh),
+            ("blk.2.indexer_q.weight", GgmlType::F16, &[128, 512], &z_iq),
+            ("blk.2.indexer_k.weight", GgmlType::F16, &[128, 128], &z_ik),
+            ("blk.2.indexer_weights.weight", GgmlType::F16, &[128, 4], &z_iw),
+            ("blk.3.indexer_q.weight", GgmlType::F16, &[128, 512], &z_iq),
+            ("blk.3.indexer_k.weight", GgmlType::F16, &[128, 128], &z_ik),
         ],
     );
     let insp_d2p1 = inspect_model_headers(&glm5_two_decl_one_present, None).unwrap();
@@ -447,22 +536,10 @@ fn preflight_check_header_safety_mla_mtp_doubling_glm4_lite_and_glm5_indexer() {
     let glm5_no_q = dir.join("glm5-mtp-no-idxq.gguf");
     write_gguf(
         &glm5_no_q,
+        &meta_std,
         &[
-            ("general.architecture", Value::String("glm5next".into())),
-            ("glm5next.block_count", Value::U32(3)),
-            ("glm5next.nextn_predict_layers", Value::U32(1)),
-            ("glm5next.embedding_length", Value::U32(128)),
-            ("glm5next.attention.head_count", Value::U32(2)),
-            ("glm5next.attention.head_count_kv", Value::U32(2)),
-            ("glm5next.attention.kv_lora_rank", Value::U32(512)),
-            ("glm5next.rope.dimension_count", Value::U32(64)),
-            ("glm5next.attention.index_head_count", Value::U32(4)),
-            ("glm5next.attention.index_head_dim", Value::U32(128)),
-            ("glm5next.attention.index_kpool", Value::U32(1)),
-        ],
-        &[
-            ("token_embd.weight", GgmlType::F16, &[64, 4], &[0u8; 512]),
-            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &vec![0u8; 2 << 20]),
+            ("token_embd.weight", GgmlType::F16, &[64, 4], &z_emb),
+            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &z_eh),
         ],
     );
     let insp_no_q = inspect_model_headers(&glm5_no_q, None).unwrap();
@@ -471,24 +548,13 @@ fn preflight_check_header_safety_mla_mtp_doubling_glm4_lite_and_glm5_indexer() {
     let glm5_zero_heads = dir.join("glm5-mtp-zero-idx-heads.gguf");
     write_gguf(
         &glm5_zero_heads,
+        &glm5_base_meta(3, 1, 0, None),
         &[
-            ("general.architecture", Value::String("glm5next".into())),
-            ("glm5next.block_count", Value::U32(3)),
-            ("glm5next.nextn_predict_layers", Value::U32(1)),
-            ("glm5next.embedding_length", Value::U32(128)),
-            ("glm5next.attention.head_count", Value::U32(2)),
-            ("glm5next.attention.head_count_kv", Value::U32(2)),
-            ("glm5next.attention.kv_lora_rank", Value::U32(512)),
-            ("glm5next.rope.dimension_count", Value::U32(64)),
-            ("glm5next.attention.index_head_count", Value::U32(0)),
-            ("glm5next.attention.index_head_dim", Value::U32(128)),
-            ("glm5next.attention.index_kpool", Value::U32(1)),
-        ],
-        &[
-            ("token_embd.weight", GgmlType::F16, &[64, 4], &[0u8; 512]),
-            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &vec![0u8; 2 << 20]),
-            ("blk.2.indexer_q.weight", GgmlType::F16, &[128, 512], &vec![0u8; 128 * 512 * 2]),
-            ("blk.2.indexer_k.weight", GgmlType::F16, &[128, 128], &vec![0u8; 128 * 128 * 2]),
+            ("token_embd.weight", GgmlType::F16, &[64, 4], &z_emb),
+            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &z_eh),
+            ("blk.2.indexer_q.weight", GgmlType::F16, &[128, 512], &z_iq),
+            ("blk.2.indexer_k.weight", GgmlType::F16, &[128, 128], &z_ik),
+            ("blk.2.indexer_weights.weight", GgmlType::F16, &[128, 4], &z_iw),
         ],
     );
     let insp_zero_h = inspect_model_headers(&glm5_zero_heads, None).unwrap();
