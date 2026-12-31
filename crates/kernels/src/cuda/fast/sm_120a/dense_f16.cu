@@ -30,8 +30,8 @@ RX_FAST_KERNEL void rx_fast_sm120a_dense_f16_v1(
     __shared__ alignas(16) u16 as_tile[BM][BK];
     __shared__ alignas(16) u16 bs_tile[BK][BN];
 
-    const u32 tile_m = blockIdx.y * BM;
-    const u32 tile_n = blockIdx.x * BN;
+    const u64 tile_m = u64(blockIdx.y) * u64(BM);
+    const u64 tile_n = u64(blockIdx.x) * u64(BN);
     const u32 tid = threadIdx.x;
     const u32 warp = tid >> 5;
     const u32 lane = tid & 31u;
@@ -45,17 +45,17 @@ RX_FAST_KERNEL void rx_fast_sm120a_dense_f16_v1(
     float d0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float d1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (u32 k0 = 0; k0 < p.k; k0 += BK) {
+    for (u64 k0 = 0ull; k0 < u64(p.k); k0 += u64(BK)) {
         // Explicit +0.0h zero fill for all M/N/K tail lanes before converged __syncthreads.
         for (u32 idx = tid; idx < BM * BK; idx += 128u) {
             const u32 r = idx / BK;
             const u32 k = idx % BK;
-            as_tile[r][k] = rx_fast_load_f16_zero(a, tile_m + r, k0 + k, p.m, p.k, p.a_rs);
+            as_tile[r][k] = rx_fast_load_f16_zero(a, tile_m + u64(r), k0 + u64(k), p.m, p.k, p.a_rs);
         }
         for (u32 idx = tid; idx < BK * BN; idx += 128u) {
             const u32 k = idx / BN;
             const u32 col = idx % BN;
-            bs_tile[k][col] = rx_fast_load_f16_zero(b, k0 + k, tile_n + col, p.k, p.n, p.b_rs);
+            bs_tile[k][col] = rx_fast_load_f16_zero(b, k0 + u64(k), tile_n + u64(col), p.k, p.n, p.b_rs);
         }
         __syncthreads();
 
@@ -95,17 +95,17 @@ RX_FAST_KERNEL void rx_fast_sm120a_dense_f16_v1(
     }
 
     // Checked RN F16 output stores for both 16x8 sub-tiles.
-    const u32 out_r0 = tile_m + warp_m + group_id;
-    const u32 out_r1 = out_r0 + 8u;
-    const u32 out_c0 = tile_n + warp_n + lane_in_group * 2u;
-    rx_fast_store_f16_checked(c, out_r0, out_c0 + 0u, p.m, p.n, p.c_rs, d0[0]);
-    rx_fast_store_f16_checked(c, out_r0, out_c0 + 1u, p.m, p.n, p.c_rs, d0[1]);
-    rx_fast_store_f16_checked(c, out_r1, out_c0 + 0u, p.m, p.n, p.c_rs, d0[2]);
-    rx_fast_store_f16_checked(c, out_r1, out_c0 + 1u, p.m, p.n, p.c_rs, d0[3]);
+    const u64 out_r0 = tile_m + u64(warp_m + group_id);
+    const u64 out_r1 = out_r0 + 8ull;
+    const u64 out_c0 = tile_n + u64(warp_n + lane_in_group * 2u);
+    rx_fast_store_f16_checked(c, out_r0, out_c0 + 0ull, p.m, p.n, p.c_rs, d0[0]);
+    rx_fast_store_f16_checked(c, out_r0, out_c0 + 1ull, p.m, p.n, p.c_rs, d0[1]);
+    rx_fast_store_f16_checked(c, out_r1, out_c0 + 0ull, p.m, p.n, p.c_rs, d0[2]);
+    rx_fast_store_f16_checked(c, out_r1, out_c0 + 1ull, p.m, p.n, p.c_rs, d0[3]);
 
-    const u32 out_c1 = out_c0 + 8u;
-    rx_fast_store_f16_checked(c, out_r0, out_c1 + 0u, p.m, p.n, p.c_rs, d1[0]);
-    rx_fast_store_f16_checked(c, out_r0, out_c1 + 1u, p.m, p.n, p.c_rs, d1[1]);
-    rx_fast_store_f16_checked(c, out_r1, out_c1 + 0u, p.m, p.n, p.c_rs, d1[2]);
-    rx_fast_store_f16_checked(c, out_r1, out_c1 + 1u, p.m, p.n, p.c_rs, d1[3]);
+    const u64 out_c1 = out_c0 + 8ull;
+    rx_fast_store_f16_checked(c, out_r0, out_c1 + 0ull, p.m, p.n, p.c_rs, d1[0]);
+    rx_fast_store_f16_checked(c, out_r0, out_c1 + 1ull, p.m, p.n, p.c_rs, d1[1]);
+    rx_fast_store_f16_checked(c, out_r1, out_c1 + 0ull, p.m, p.n, p.c_rs, d1[2]);
+    rx_fast_store_f16_checked(c, out_r1, out_c1 + 1ull, p.m, p.n, p.c_rs, d1[3]);
 }

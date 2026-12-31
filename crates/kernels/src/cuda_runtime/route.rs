@@ -3,13 +3,13 @@ use crate::cuda_embed::{EmbeddedCudaDomain, EmbeddedCudaTier};
 use metal::{Error, Result};
 
 #[derive(Clone, Copy)]
-pub(super) struct Manifest<'a> {
+pub(crate) struct Manifest<'a> {
     pub domains: &'a [EmbeddedCudaDomain],
     pub native_sms: &'a [&'a str],
     pub nvrtc_only: bool,
 }
 
-pub(super) fn load_domain<T>(
+pub(crate) fn load_domain<T>(
     route: Route,
     manifest: Manifest<'_>,
     domain: &str,

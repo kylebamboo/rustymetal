@@ -58,14 +58,14 @@ RX_FAST_DEVICE u16 rx_fast_f32_to_f16_rn(float x) {
 // Bounds-checked global F16 load returning +0.0h (0x0000) outside [0, rows) x [0, cols).
 RX_FAST_DEVICE u16 rx_fast_load_f16_zero(
     const u16 *base,
-    u32 row,
-    u32 col,
+    u64 row,
+    u64 col,
     u32 rows,
     u32 cols,
     u64 row_stride
 ) {
-    if (row < rows && col < cols) {
-        return base[u64(row) * row_stride + u64(col)];
+    if (row < u64(rows) && col < u64(cols)) {
+        return base[row * row_stride + col];
     }
     return 0x0000u;
 }
@@ -73,14 +73,14 @@ RX_FAST_DEVICE u16 rx_fast_load_f16_zero(
 // Bounds-checked output store with single final RN F32 -> F16 cast.
 RX_FAST_DEVICE void rx_fast_store_f16_checked(
     u16 *c,
-    u32 row,
-    u32 col,
+    u64 row,
+    u64 col,
     u32 m,
     u32 n,
     u64 c_rs,
     float acc
 ) {
-    if (row < m && col < n) {
-        c[u64(row) * c_rs + u64(col)] = rx_fast_f32_to_f16_rn(acc);
+    if (row < u64(m) && col < u64(n)) {
+        c[row * c_rs + col] = rx_fast_f32_to_f16_rn(acc);
     }
 }

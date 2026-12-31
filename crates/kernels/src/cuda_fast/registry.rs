@@ -14,6 +14,12 @@ pub const FAST_DENSE_F16_ABI_REV: u32 = 1;
 /// Reflected parameter byte sizes (`const u16* a`, `const u16* b`, `u16* c`, `RxFastDenseF16Params`).
 pub const FAST_DENSE_F16_PARAM_SIZES: &[usize] = &[8, 8, 8, 48];
 
+/// Exact reflected `(offset, size)` parameter ABI layout checked before `AUTO_*` emission.
+pub const FAST_DENSE_F16_PARAM_LAYOUT: &[(usize, usize)] = &[(0, 8), (8, 8), (16, 8), (24, 48)];
+
+/// Largest `K` representable without 32-bit rounded-tile overflow for `BK = 16` (`0xffff_fff0`).
+pub const FAST_DENSE_F16_MAX_K: u32 = u32::MAX - 15;
+
 /// Fixed-width C ABI parameter block mirroring `RxFastDenseF16Params` in `fast_dense_abi.cuh`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -147,6 +153,7 @@ pub struct FastDenseF16Variant {
     pub entry_symbol: &'static str,
     pub abi_revision: u32,
     pub param_sizes: &'static [usize],
+    pub param_layout: &'static [(usize, usize)],
     pub tile_m: u32,
     pub tile_n: u32,
     pub tile_k: u32,
@@ -166,6 +173,7 @@ pub const SPECIALIZED_DENSE_F16_VARIANTS: [FastDenseF16Variant; 3] = [
         entry_symbol: "rx_fast_sm90a_dense_f16_v1",
         abi_revision: FAST_DENSE_F16_ABI_REV,
         param_sizes: FAST_DENSE_F16_PARAM_SIZES,
+        param_layout: FAST_DENSE_F16_PARAM_LAYOUT,
         tile_m: 64,
         tile_n: 64,
         tile_k: 16,
@@ -182,6 +190,7 @@ pub const SPECIALIZED_DENSE_F16_VARIANTS: [FastDenseF16Variant; 3] = [
         entry_symbol: "rx_fast_sm100a_dense_f16_v1",
         abi_revision: FAST_DENSE_F16_ABI_REV,
         param_sizes: FAST_DENSE_F16_PARAM_SIZES,
+        param_layout: FAST_DENSE_F16_PARAM_LAYOUT,
         tile_m: 64,
         tile_n: 64,
         tile_k: 16,
@@ -198,6 +207,7 @@ pub const SPECIALIZED_DENSE_F16_VARIANTS: [FastDenseF16Variant; 3] = [
         entry_symbol: "rx_fast_sm120a_dense_f16_v1",
         abi_revision: FAST_DENSE_F16_ABI_REV,
         param_sizes: FAST_DENSE_F16_PARAM_SIZES,
+        param_layout: FAST_DENSE_F16_PARAM_LAYOUT,
         tile_m: 32,
         tile_n: 32,
         tile_k: 16,
@@ -215,7 +225,7 @@ pub struct PortableFastEntry {
     pub variant_id: &'static str,
     pub entry_symbol: &'static str,
     pub abi_revision: u32,
-    pub param_sizes: &'static [usize],
+    pub param_layout: &'static [(usize, usize)],
     pub tile_m: u32,
     pub tile_n: u32,
     pub threads_per_block: u32,
@@ -302,6 +312,7 @@ impl FastRegistry {
                         req,
                         portable.tile_m,
                         portable.tile_n,
+                        16,
                         portable.threads_per_block,
                         portable.static_smem_bytes,
                         0,
@@ -417,6 +428,7 @@ fn try_select_specialized(
         req,
         variant.tile_m,
         variant.tile_n,
+        variant.tile_k,
         variant.threads_per_block,
         variant.static_smem_bytes,
         variant.dynamic_smem_bytes,
@@ -431,6 +443,7 @@ fn build_checked_geometry(
     req: &FastDenseF16Request,
     tile_m: u32,
     tile_n: u32,
+    tile_k: u32,
     threads_per_block: u32,
     static_smem_bytes: usize,
     dynamic_smem_bytes: usize,
@@ -439,6 +452,13 @@ fn build_checked_geometry(
     let m = u32::try_from(req.m).map_err(|_| "M exceeds u32::MAX".to_string())?;
     let n = u32::try_from(req.n).map_err(|_| "N exceeds u32::MAX".to_string())?;
     let k = u32::try_from(req.k).map_err(|_| "K exceeds u32::MAX".to_string())?;
+    let bk = tile_k.max(1);
+    if k.checked_next_multiple_of(bk).is_none() {
+        return Err(format!(
+            "K ({k}) exceeds representable rounded u32 tile bound ({})",
+            u32::MAX - (bk - 1)
+        ));
+    }
     let gx = n.div_ceil(tile_n.max(1));
     let gy = m.div_ceil(tile_m.max(1));
     let gz = 1u32;

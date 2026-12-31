@@ -2,7 +2,7 @@ use metal::{Error, Result};
 
 include!(concat!(env!("OUT_DIR"), "/cuda_sources.rs"));
 
-pub(super) fn options(sm: (u32, u32)) -> metal::cuda::NvrtcCompileOptions {
+pub(crate) fn options(sm: (u32, u32)) -> metal::cuda::NvrtcCompileOptions {
     let mut options = metal::cuda::NvrtcCompileOptions::bit_exact(sm.0, sm.1);
     options
         .extra_flags
@@ -20,7 +20,7 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
         })
 }
 
-pub(super) fn flattened(domain: &str, prefix: &str) -> Result<String> {
+pub(crate) fn flattened(domain: &str, prefix: &str) -> Result<String> {
     let mut out = prefix.to_owned();
     append(
         &format!("{domain}.cu"),

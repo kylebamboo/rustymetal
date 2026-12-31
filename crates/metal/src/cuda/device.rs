@@ -169,6 +169,11 @@ impl Device {
         self.inner.props.ordinal
     }
 
+    /// Unique retained context identifier for cross-context Fast capability verification.
+    pub fn context_id(&self) -> u64 {
+        self.inner.context_id
+    }
+
     pub fn props(&self) -> &CudaDeviceProps {
         &self.inner.props
     }
@@ -440,27 +445,15 @@ impl Device {
         Ok((self.load_module_bytes(&artifact.bytes)?, version, digest))
     }
 
-    /// Load a compiled PTX (NUL-terminated) or CUBIN/fatbin image via `cuModuleLoadDataEx`,
-    /// returning raw classified status codes (`222`/`209`) before JIT log wrapping.
-    pub fn load_module_bytes_classified(
+    /// Internal `cuModuleLoadDataEx` invocation assuming `image` is already validated and
+    /// `self.inner.make_current()` has already succeeded.
+    fn load_module_bytes_inner(
         &self,
         image: &[u8],
     ) -> core::result::Result<Library, CudaModuleLoadError> {
         const JIT_ERR_BUF_LEN: usize = 8192;
         const _: () = assert!(JIT_ERR_BUF_LEN <= u32::MAX as usize);
 
-        if let Err(e) = validate_module_image(image) {
-            return Err(CudaModuleLoadError::from_raw(
-                super::ffi::CUDA_ERROR_INVALID_VALUE,
-                e.to_string(),
-            ));
-        }
-        if let Err(e) = self.inner.make_current() {
-            return Err(CudaModuleLoadError::from_raw(
-                super::ffi::CUDA_ERROR_INVALID_CONTEXT,
-                e.to_string(),
-            ));
-        }
         let mut module: CUmodule = core::ptr::null_mut();
         let mut err_buf = vec![0u8; JIT_ERR_BUF_LEN];
         let mut jit_opts = [CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES];
@@ -491,11 +484,34 @@ impl Device {
         Ok(Library::from_raw(module, Arc::clone(&self.inner)))
     }
 
+    /// Load a compiled PTX (NUL-terminated) or CUBIN/fatbin image via `cuModuleLoadDataEx`,
+    /// returning raw classified status codes (`222`/`209`) before JIT log wrapping.
+    pub fn load_module_bytes_classified(
+        &self,
+        image: &[u8],
+    ) -> core::result::Result<Library, CudaModuleLoadError> {
+        // Leave `log` empty on pre-load setup failures so `into_legacy_error()` preserves the
+        // original invalid-argument/invalid-context status instead of wrapping as `ShaderCompile`.
+        if validate_module_image(image).is_err() {
+            return Err(CudaModuleLoadError::from_raw(
+                super::ffi::CUDA_ERROR_INVALID_VALUE,
+                String::new(),
+            ));
+        }
+        if self.inner.make_current().is_err() {
+            return Err(CudaModuleLoadError::from_raw(
+                super::ffi::CUDA_ERROR_INVALID_CONTEXT,
+                String::new(),
+            ));
+        }
+        self.load_module_bytes_inner(image)
+    }
+
     /// Load a compiled PTX (NUL-terminated) or CUBIN/fatbin image via `cuModuleLoadDataEx`.
     pub fn load_module_bytes(&self, image: &[u8]) -> Result<Library> {
         validate_module_image(image)?;
         self.inner.make_current()?;
-        self.load_module_bytes_classified(image)
+        self.load_module_bytes_inner(image)
             .map_err(CudaModuleLoadError::into_legacy_error)
     }
 

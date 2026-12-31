@@ -13,9 +13,13 @@ registry, the Fast suffix manifest, or the Fast PTX disk cache.
 
 - Exact remains strictly **0 ULP / bit-for-bit** against `crates/reference` (including signed-zero,
   canonical NaN, DAZ/FTZ tininess-before-rounding, conversion, and accumulation witnesses).
-- Exact continues to compile through the generic C4/C6 pipeline (`compute_80` PTX floor +
-  `RUSTYMETAL_CUDA_ARCHS` CUBINs) with exact ordered flags:
-  `--fmad=false --ftz=true --prec-div=true --prec-sqrt=true -DRX_CUDA_EXACT=1`.
+- Exact's embedded C6 fatbin build (`crates/kernels/src/cuda_embed/build_support.rs`) compiles with
+  the generic `arch=compute_80,code=compute_80` PTX floor + `RUSTYMETAL_CUDA_ARCHS` CUBINs and exact
+  ordered flags `--fmad=false --ftz=true --prec-div=true --prec-sqrt=true -DRX_CUDA_EXACT=1`.
+- Exact's runtime C4 NVRTC JIT path (`crates/kernels/src/cuda_runtime/{modules.rs,source.rs}`)
+  compiles with the unchanged per-device unsuffixed `--gpu-architecture=compute_<major><minor>`
+  target via `NvrtcCompileOptions::bit_exact(sm.0, sm.1)` plus `--std=c++17 -DRX_CUDA_EXACT=1`
+  (never suffixed, never routed through Fast).
 - Fast's Blackwell floor (`driver >= 12080`, CUDA 12.8+, PTX 8.7+) is **never** applied to Exact.
 - Exact effective source/headers, ordered compile flags, serialized Exact manifest, and Exact result
   bits must compare byte-identical with Fast rows enabled, disabled, or poisoned.
@@ -30,8 +34,8 @@ affected specialized row.
 
 | Checked CC | Virtual -> Real Target | Instruction Family & Schedule | Active Cluster / Multicast | Min Driver / Compiler / Emitted PTX | Qualification Status |
 | --- | --- | --- | --- | --- | --- |
-| `(9, 0)` | `compute_90a` -> `sm_90a` | `wgmma.mma_async` (aligned shared-memory descriptors, converged `wgmma.fence` / issue / `commit_group` / `wait_group` before reads/reuse) | `cluster = 1`, multicast OFF | `12000` / CUDA `12.0` / PTX `8.0` | Qualification-only (pending paired C5 payback) |
-| `(10, 0)` | `compute_100a` -> `sm_100a` | `tcgen05.mma` + TMEM (`512 x 128` 32-bit cells = `256 KiB`/CTA addressable; legal 32-column power-of-two allocation, `cta_group::1`, collective alloc/dealloc, elected issue, mbarrier completion + fences before TMEM read/reuse/release; **no `wgmma`**) | `cluster = 1`, multicast OFF | `12080` / CUDA `12.8` / PTX `8.7` | Qualification-only (pending paired C5 payback) |
+| `(9, 0)` | `compute_90a` -> `sm_90a` | `wgmma.mma_async` (K-major 8x8 core-matrix staging, `fence.proxy.async.shared::cta` on writing lanes before converged CTA barrier, converged `wgmma.fence` / issue / `commit_group` / `wait_group` before reads/reuse) | `cluster = 1`, multicast OFF | `12000` / CUDA `12.0` / PTX `8.0` | Qualification-only (pending paired C5 payback) |
+| `(10, 0)` | `compute_100a` -> `sm_100a` | `tcgen05.mma` + TMEM (`512 x 128` 32-bit cells = `256 KiB`/CTA addressable; K-major 8x8 core-matrix staging, `fence.proxy.async.shared::cta` on writing lanes before converged CTA barrier, 4-register zero `disable-output-lane` mask + explicit predicate `enable-input-d`, legal 32-column power-of-two allocation, `cta_group::1`, collective alloc/dealloc, elected issue, mbarrier completion + fences, and Layout F per-warp `(warp * 32) << 16` TMEM readback across all 4 warps; **no `wgmma`**) | `cluster = 1`, multicast OFF | `12080` / CUDA `12.8` / PTX `8.7` | Qualification-only (pending paired C5 payback) |
 | `(12, 0)` | `compute_120a` -> `sm_120a` | Warp `mma.sync` only (`mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`; **no `wgmma`**, **no `tcgen05`**); baseline swizzle OFF | `cluster = 1` (policy ceiling `12` deferred), multicast OFF | `12080` / CUDA `12.8` / PTX `8.7` | Qualification-only (pending paired C5 payback) |
 
 Deferred outside Slice 2: clustered launch (`cluster > 1`) via `cuLaunchKernelEx`, TMA multicast,
@@ -50,12 +54,18 @@ Each of the three instruction families qualifies first on one narrow, determinis
     pointer/offset.
   - `C`: `[M, N]` row-major contiguous (`c_cs == 1`, `c_rs == N`), `F16`, 16-byte aligned base
     pointer/offset, non-aliasing with `A` and `B` (read-only `A == B` self-products are permitted).
-  - Positive dimensions (`M > 0`, `N > 0`, `K > 0`), checked 64-bit byte spans and launch grid
-    dimensions within the active context's queried `max_grid_dim`, `max_block_dim`,
-    `max_threads_per_block`, and shared-memory ceilings (`warp_size == 32`).
-- **Staging, Accumulation & Cast Order:**
+  - Positive dimensions (`M > 0`, `N > 0`, `0 < K <= u32::MAX - 15` so rounded `BK = 16` tile
+    iteration never wraps in 32-bit, with widened 64-bit K-loop/tail coordinates inside the
+    kernels), checked 64-bit byte spans and launch grid dimensions within the active context's
+    queried `max_grid_dim`, `max_block_dim`, `max_threads_per_block`, and non-opt-in
+    `max_shared_mem_per_block` ceilings (`warp_size == 32`).
+- **Staging, Proxy Ordering, Accumulation & Cast Order:**
   - Inputs remain `F16` through staging; matrix multiply accumulates in `F32` across strictly
     increasing `K` tile order with fixed intra-tile reduction schedule and **no FP atomics**.
+  - Async-proxy MMA schedules (`sm_90a` WGMMA and `sm_100a` `tcgen05.mma`) issue
+    `fence.proxy.async.shared::cta` on every writing lane after generic shared-memory staging stores
+    and before the converged CTA barrier / async MMA issue so generic writes are ordered before
+    async-proxy reads (PTX ISA 8.7 §9.7.15.6.1, §9.7.16.5.5).
   - One final round-to-nearest-even (`RN`) `F32 -> F16` narrowing cast occurs at output store.
   - Swizzle is **OFF** in the baseline qualification schedule. Any future swizzled schedule is a
     distinct variant requiring identical logical producer/consumer coordinates after pointer

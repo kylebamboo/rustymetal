@@ -81,21 +81,26 @@ impl ComputeEncoder {
         }
     }
 
-    /// Checked Fast pipeline bind validating active encoder state, context identity, reflected
-    /// parameter layout (`cuFuncGetParamInfo`), and launch geometry/shared-memory limits BEFORE
-    /// mutating encoder state or retaining the module.
+    /// Checked Fast pipeline bind validating active/non-errored encoder state, capture token (if
+    /// capturing), context identity, reflected `(offset, size)` parameter layout
+    /// (`cuFuncGetParamInfo`), and launch geometry/shared-memory limits BEFORE mutating encoder
+    /// state or retaining the module.
     pub fn try_bind_fast_pipeline(
         &self,
         p: &ComputePipeline,
-        expected_param_sizes: &[usize],
+        expected_param_layout: &[(usize, usize)],
         groups: MTLSize,
         threads_per_group: MTLSize,
         dynamic_smem: usize,
     ) -> crate::Result<FastCheckedBind> {
-        if !self.is_active() {
+        if !self.is_active() || self.state.status() == CommandBufferStatus::Error {
             return Err(Error::InvalidArgument(
-                "CUDA Fast checked bind refused: compute encoder is inactive or ended".into(),
+                "CUDA Fast checked bind refused: compute encoder is inactive, ended, or errored"
+                    .into(),
             ));
+        }
+        if let CommandMode::Capture { token } = self.mode {
+            self.stream.gate.verify_capture_token(token)?;
         }
         if !Arc::ptr_eq(&self.stream.device, p.device_arc()) {
             return Err(Error::InvalidArgument(
@@ -107,11 +112,16 @@ impl ComputeEncoder {
                 "CUDA driver lacks cuFuncGetParamInfo; refusing unchecked Fast bind".into(),
             )
         })?;
-        if param_sizes.as_ref() != expected_param_sizes {
+        let param_layout = p.param_layout_arc().ok_or_else(|| {
+            Error::Unsupported(
+                "CUDA driver lacks cuFuncGetParamInfo; refusing unchecked Fast bind".into(),
+            )
+        })?;
+        if param_layout.as_ref() != expected_param_layout {
             return Err(Error::InvalidArgument(format!(
                 "CUDA Fast parameter layout mismatch: reflected {:?} != expected {:?}",
-                param_sizes.as_ref(),
-                expected_param_sizes
+                param_layout.as_ref(),
+                expected_param_layout
             )));
         }
         let props = &self.stream.device.props;
@@ -148,10 +158,9 @@ impl ComputeEncoder {
                 "CUDA block ({bx}, {by}, {bz}) exceeds pipeline/device limit"
             )));
         }
-        let smem_limit = props
-            .max_shared_mem_per_block
-            .max(props.max_shared_mem_per_block_optin)
-            .max(0) as usize;
+        // Clamp to `max_shared_mem_per_block` matching `launch_threadgroups_checked` until
+        // `cuFuncSetAttribute` opt-in shared memory is wired end-to-end.
+        let smem_limit = props.max_shared_mem_per_block.max(0) as usize;
         if p.static_threadgroup_memory_length()
             .checked_add(dynamic_smem)
             .is_none_or(|n| n > smem_limit)

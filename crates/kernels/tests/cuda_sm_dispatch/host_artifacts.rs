@@ -4,17 +4,19 @@
 use super::fixtures::{MockBinder, MockCompiler, caps_for, synthetic_ptx, valid_embedded};
 use kernels::cuda_fast::{
     CudaFastDiagCode, CudaFastDiagnostic, EmbeddedFastArtifact, FAST_DENSE_F16_ABI_REV,
-    FAST_DENSE_F16_PARAM_SIZES, FastArtifactSource, FastBindFailure, FastDenseF16Request,
-    FastDispatchError, FastRegistry, map_module_load_error, prepare_and_bind_fast,
-    resolve_fast_artifact,
+    FAST_DENSE_F16_PARAM_LAYOUT, FAST_DENSE_F16_PARAM_SIZES, FastArtifactSource, FastBindFailure,
+    FastDenseF16Request, FastDispatchError, FastRegistry, map_module_load_error,
+    prepare_and_bind_fast, resolve_fast_artifact,
 };
 use kernels::metal::Error as MetalError;
 use kernels::metal::cuda::ffi::{
-    CUDA_ERROR_INVALID_PTX, CUDA_ERROR_NO_BINARY_FOR_GPU, CUDA_ERROR_UNSUPPORTED_PTX_VERSION,
+    CUDA_ERROR_INVALID_CONTEXT, CUDA_ERROR_INVALID_PTX, CUDA_ERROR_NO_BINARY_FOR_GPU,
+    CUDA_ERROR_UNSUPPORTED_PTX_VERSION,
 };
 use kernels::metal::cuda::{
     CompiledArtifactKind, CudaMmaFamily, CudaModuleLoadError, FastArchTarget, FastCacheLookup,
-    FastCompilePlan, FastPtxCache, FastPtxCacheKey, FastPtxCacheKeyInput, NativeToolReport,
+    FastCompilePlan, FastPtxCache, FastPtxCacheKey, FastPtxCacheKeyInput,
+    MAX_FAST_CACHE_ENVELOPE_BYTES, MAX_FAST_CACHE_PAYLOAD_BYTES, NativeToolReport,
     NvrtcSuffixAcceptanceCache, PtxCacheKey, PtxValidationError, encode_fast_entry,
     validate_fast_ptx, verify_native_tool_report,
 };
@@ -110,31 +112,54 @@ pub fn embedded_manifest_binds_without_nvrtc() {
     assert_eq!(binder.load_calls, 0);
     assert!(matches!(err, FastDispatchError::Diagnostic(ref d) if d.code == CudaFastDiagCode::ECudaSmTarget));
 
-    // Native tool report verification rejects numeric-only arch reports & cross-target opcodes.
-    assert!(verify_native_tool_report(&NativeToolReport {
-        target: FastArchTarget::Sm90a,
-        entry_symbol: "rx_fast_sm90a_dense_f16_v1",
-        compiler_version: (12, 8),
-        cuobjdump_header_output: "arch = sm_90",
-        disasm_output: "rx_fast_sm90a_dense_f16_v1\n HGMMA.64x64x16",
-    })
-    .is_err());
-    assert!(verify_native_tool_report(&NativeToolReport {
-        target: FastArchTarget::Sm120a,
-        entry_symbol: "rx_fast_sm120a_dense_f16_v1",
-        compiler_version: (12, 8),
-        cuobjdump_header_output: "arch = sm_120a",
-        disasm_output: "rx_fast_sm120a_dense_f16_v1\n HMMA.16816\n WGMMA.MMA",
-    })
-    .is_err());
-    assert!(verify_native_tool_report(&NativeToolReport {
-        target: FastArchTarget::Sm120a,
-        entry_symbol: "rx_fast_sm120a_dense_f16_v1",
-        compiler_version: (12, 8),
-        cuobjdump_header_output: "arch = sm_120a",
-        disasm_output: "rx_fast_sm120a_dense_f16_v1\n HMMA.16816\n .multicast::cluster",
-    })
-    .is_err());
+    // Native tool report verification rejects numeric-only arch reports, EXIT-only stubs with
+    // second-function opcodes, mismatched `code for`, comment-only arch strings, and cross-target ops.
+    for (label, report) in [
+        ("numeric_only_arch", NativeToolReport {
+            target: FastArchTarget::Sm90a,
+            entry_symbol: "rx_fast_sm90a_dense_f16_v1",
+            compiler_version: (12, 8),
+            cuobjdump_header_output: "arch = sm_90",
+            disasm_output: "code for sm_90a\nFunction : rx_fast_sm90a_dense_f16_v1\n  HGMMA.64x64x16.F32 R0, R2 ;",
+        }),
+        ("comment_only_arch", NativeToolReport {
+            target: FastArchTarget::Sm90a,
+            entry_symbol: "rx_fast_sm90a_dense_f16_v1",
+            compiler_version: (12, 8),
+            cuobjdump_header_output: "// note: sm_90a mentioned in string only",
+            disasm_output: "code for sm_90a\nFunction : rx_fast_sm90a_dense_f16_v1\n  HGMMA.64x64x16.F32 R0, R2 ;",
+        }),
+        ("exit_stub_plus_second_func", NativeToolReport {
+            target: FastArchTarget::Sm90a,
+            entry_symbol: "rx_fast_sm90a_dense_f16_v1",
+            compiler_version: (12, 8),
+            cuobjdump_header_output: "arch = sm_90a",
+            disasm_output: "code for sm_90a\nFunction : rx_fast_sm90a_dense_f16_v1\n  /*0000*/ EXIT ;\nFunction : other_fn\n  /*0000*/ HGMMA.64x64x16.F32 R0, R2 ;",
+        }),
+        ("code_for_unsuffixed", NativeToolReport {
+            target: FastArchTarget::Sm100a,
+            entry_symbol: "rx_fast_sm100a_dense_f16_v1",
+            compiler_version: (12, 8),
+            cuobjdump_header_output: "arch = sm_100a",
+            disasm_output: "code for sm_100\nFunction : rx_fast_sm100a_dense_f16_v1\n  /*0000*/ UTCMMA.CTA1.F16 R0, R2 ;",
+        }),
+        ("cross_target_wgmma_in_120a", NativeToolReport {
+            target: FastArchTarget::Sm120a,
+            entry_symbol: "rx_fast_sm120a_dense_f16_v1",
+            compiler_version: (12, 8),
+            cuobjdump_header_output: "arch = sm_120a",
+            disasm_output: "code for sm_120a\nFunction : rx_fast_sm120a_dense_f16_v1\n  HMMA.16816 R0, R2 ;\n  WGMMA.MMA R0, R2 ;",
+        }),
+        ("forbidden_multicast", NativeToolReport {
+            target: FastArchTarget::Sm120a,
+            entry_symbol: "rx_fast_sm120a_dense_f16_v1",
+            compiler_version: (12, 8),
+            cuobjdump_header_output: "arch = sm_120a",
+            disasm_output: "code for sm_120a\nFunction : rx_fast_sm120a_dense_f16_v1\n  HMMA.16816 R0, R2 ;\n  TMA.MULTICAST R0 ;",
+        }),
+    ] {
+        assert!(verify_native_tool_report(&report).is_err(), "native report falsifier {label} must fail");
+    }
 }
 
 pub fn nvrtc_suffix_acceptance_and_ptx_header_verification() {
@@ -234,25 +259,27 @@ pub fn nvrtc_suffix_acceptance_and_ptx_header_verification() {
     .unwrap_err();
     assert!(matches!(err_src, FastDispatchError::CompileError { code: 6, .. }));
 
-    // Strict PTX header validation falsifiers.
-    let bad_ptx_cases: Vec<(&str, Vec<u8>)> = vec![
-        ("wrong_suffix", synthetic_ptx((8, 7), "sm_120", "rx_fast_sm120a_dense_f16_v1", FAST_DENSE_F16_PARAM_SIZES)),
-        ("wrong_floor", synthetic_ptx((8, 6), "sm_120a", "rx_fast_sm120a_dense_f16_v1", FAST_DENSE_F16_PARAM_SIZES)),
-        ("duplicate_target", b".version 8.7\n.target sm_120a\n.target sm_120\n.address_size 64\n.visible .entry rx_fast_sm120a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) { ret; }\0".to_vec()),
-        ("missing_nul", b".version 8.7\n.target sm_120a\n.address_size 64\n".to_vec()),
-        ("comment_only_header", b"// .version 8.7\n/* .target sm_120a */\n.address_size 64\n\0".to_vec()),
-        ("bad_entry", synthetic_ptx((8, 7), "sm_120a", "wrong_symbol", FAST_DENSE_F16_PARAM_SIZES)),
-        ("bad_abi_width", synthetic_ptx((8, 7), "sm_120a", "rx_fast_sm120a_dense_f16_v1", &[8, 8, 8, 32])),
+    // Strict tokenizing PTX header, entry-body, proxy-fence, and ABI offset falsifiers.
+    let bad_ptx_cases: Vec<(&str, FastArchTarget, &str, Vec<u8>)> = vec![
+        ("wrong_suffix", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", synthetic_ptx((8, 7), "sm_120", "rx_fast_sm120a_dense_f16_v1", FAST_DENSE_F16_PARAM_SIZES)),
+        ("wrong_floor", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", synthetic_ptx((8, 6), "sm_120a", "rx_fast_sm120a_dense_f16_v1", FAST_DENSE_F16_PARAM_SIZES)),
+        ("dangling_comma", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", b".version 8.7\n.target sm_120a,\n.address_size 64\n.visible .entry rx_fast_sm120a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) { mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32; ret; }\0".to_vec()),
+        ("split_target_comment", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", b".version 8.7\n.target sm_12/*c*/0a\n.address_size 64\n.visible .entry rx_fast_sm120a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) { mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32; ret; }\0".to_vec()),
+        ("quoted_lookalike_entry", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", b".version 8.7\n.target sm_120a\n.address_size 64\n.file 1 \".entry rx_fast_sm120a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) { mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32; ret; }\"\n\0".to_vec()),
+        ("ret_stub_plus_second_func", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", b".version 8.7\n.target sm_120a\n.address_size 64\n.visible .entry rx_fast_sm120a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) { ret; }\n.func helper() { mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32; ret; }\0".to_vec()),
+        ("comment_only_opcode", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", b".version 8.7\n.target sm_120a\n.address_size 64\n.visible .entry rx_fast_sm120a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) { // mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32\n ret; }\0".to_vec()),
+        ("wrong_family_wgmma_in_120a", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", b".version 8.7\n.target sm_120a\n.address_size 64\n.visible .entry rx_fast_sm120a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) { mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32; wgmma.mma_async.sync.aligned; ret; }\0".to_vec()),
+        ("missing_proxy_fence_90a", FastArchTarget::Sm90a, "rx_fast_sm90a_dense_f16_v1", b".version 8.7\n.target sm_90a\n.address_size 64\n.visible .entry rx_fast_sm90a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) { wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16; ret; }\0".to_vec()),
+        ("fence_after_mma_100a", FastArchTarget::Sm100a, "rx_fast_sm100a_dense_f16_v1", b".version 8.7\n.target sm_100a\n.address_size 64\n.visible .entry rx_fast_sm100a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) { tcgen05.mma.cta_group::1.kind::f16; fence.proxy.async.shared::cta; ret; }\0".to_vec()),
+        ("same_width_shifted_offset", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", b".version 8.7\n.target sm_120a\n.address_size 64\n.visible .entry rx_fast_sm120a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 16 .b8 p3[48]) { mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32; ret; }\0".to_vec()),
+        ("duplicate_target", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", b".version 8.7\n.target sm_120a\n.target sm_120\n.address_size 64\n.visible .entry rx_fast_sm120a_dense_f16_v1(.param .u64 p0, .param .u64 p1, .param .u64 p2, .param .align 8 .b8 p3[48]) { mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32; ret; }\0".to_vec()),
+        ("missing_nul", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", b".version 8.7\n.target sm_120a\n.address_size 64\n".to_vec()),
+        ("bad_entry", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", synthetic_ptx((8, 7), "sm_120a", "wrong_symbol", FAST_DENSE_F16_PARAM_SIZES)),
+        ("bad_abi_width", FastArchTarget::Sm120a, "rx_fast_sm120a_dense_f16_v1", synthetic_ptx((8, 7), "sm_120a", "rx_fast_sm120a_dense_f16_v1", &[8, 8, 8, 32])),
     ];
-    for (label, bytes) in bad_ptx_cases {
+    for (label, tgt, sym, bytes) in bad_ptx_cases {
         assert!(
-            validate_fast_ptx(
-                &bytes,
-                FastArchTarget::Sm120a,
-                "rx_fast_sm120a_dense_f16_v1",
-                Some(FAST_DENSE_F16_PARAM_SIZES),
-            )
-            .is_err(),
+            validate_fast_ptx(&bytes, tgt, sym, Some(FAST_DENSE_F16_PARAM_LAYOUT)).is_err(),
             "PTX falsifier {label} must fail validation"
         );
     }
@@ -261,10 +288,31 @@ pub fn nvrtc_suffix_acceptance_and_ptx_header_verification() {
             &synthetic_ptx((8, 6), "sm_120a", "rx_fast_sm120a_dense_f16_v1", FAST_DENSE_F16_PARAM_SIZES),
             FastArchTarget::Sm120a,
             "rx_fast_sm120a_dense_f16_v1",
-            Some(FAST_DENSE_F16_PARAM_SIZES),
+            Some(FAST_DENSE_F16_PARAM_LAYOUT),
         ),
         Err(PtxValidationError::VersionBelowFloor { actual: (8, 6), required: (8, 7) })
     ));
+
+    // Witness `ret`-only stub must fail BEFORE memoizing suffix acceptance or touching driver load.
+    let mut comp_stub_probe = MockCompiler::accepting((12, 9), (8, 8), Some("nvrtc-stub"));
+    comp_stub_probe.override_probe_ptx = Some(
+        b".version 8.8\n.target sm_120a\n.address_size 64\n.visible .entry rx_probe_sm120a_mma_sync(.param .u64 p0) { ret; }\0"
+            .to_vec(),
+    );
+    let mut stub_binder = MockBinder::default();
+    let err_stub = prepare_and_bind_fast(
+        &reg,
+        &caps_for(1, 12, 0, Some(12080)),
+        &req,
+        &[],
+        &mut comp_stub_probe,
+        &NvrtcSuffixAcceptanceCache::new(),
+        None,
+        &mut stub_binder,
+    )
+    .unwrap_err();
+    assert_eq!(stub_binder.load_calls, 0);
+    assert!(matches!(err_stub, FastDispatchError::Diagnostic(ref d) if d.code == CudaFastDiagCode::ECudaNvrtcTarget));
 }
 
 pub fn fast_cache_isolates_and_revalidates_every_input() {
@@ -401,6 +449,18 @@ pub fn fast_cache_isolates_and_revalidates_every_input() {
     let r3 = resolve_fast_artifact(&v100, &caps, &[], &mut comp, &acc, Some(&cache), None).unwrap();
     assert_eq!(r3.source, FastArtifactSource::NvrtcCompiledPtx);
 
+    // Oversized sparse corrupt entry on disk is bounded on read and self-heals as a miss.
+    {
+        let sparse = fs::File::create(&v100_entry_path).unwrap();
+        sparse.set_len((MAX_FAST_CACHE_ENVELOPE_BYTES as u64) + 4096).unwrap();
+    }
+    let r_sparse = resolve_fast_artifact(&v100, &caps, &[], &mut comp, &acc, Some(&cache), None).unwrap();
+    assert_eq!(r_sparse.source, FastArtifactSource::NvrtcCompiledPtx);
+
+    // Matching write bound rejects oversized payloads cleanly before touching disk.
+    let oversized = vec![0u8; MAX_FAST_CACHE_PAYLOAD_BYTES + 1];
+    assert!(cache.put(&k0, &oversized).is_err());
+
     // Validly framed envelope with wrong metadata -> SemanticMismatch -> E_CUDA_SM_TARGET.
     let mut wrong_meta = k0.metadata().clone();
     wrong_meta.full_target_suffix = "sm_90a".into();
@@ -455,6 +515,11 @@ pub fn raw_load_and_checked_bind_gate_auto() {
     );
     assert!(matches!(e218, FastDispatchError::Driver(MetalError::ShaderCompile { ref log }) if log == "syntax error"));
 
+    // Pre-load invalid-context error with empty JIT log preserves non-ShaderCompile error.
+    let ctx_err = CudaModuleLoadError::from_raw(CUDA_ERROR_INVALID_CONTEXT, String::new())
+        .into_legacy_error();
+    assert!(!matches!(ctx_err, MetalError::ShaderCompile { .. }));
+
     // 4. Every checked-bind refusal emits ZERO AUTO_* diagnostics.
     let reg = FastRegistry::for_qualification();
     let req = FastDenseF16Request::contiguous_f16(64, 64, 16);
@@ -464,7 +529,10 @@ pub fn raw_load_and_checked_bind_gate_auto() {
         FastBindFailure::CrossContext { expected: 1, actual: 2 },
         FastBindFailure::MissingParamReflection,
         FastBindFailure::FunctionNotFound("rx_fast_sm90a_dense_f16_v1".into()),
-        FastBindFailure::ParamLayoutMismatch { expected: vec![8, 8, 8, 48], got: vec![8, 8, 8, 32] },
+        FastBindFailure::ParamLayoutMismatch {
+            expected: FAST_DENSE_F16_PARAM_LAYOUT.to_vec(),
+            got: vec![(0, 8), (8, 8), (16, 8), (32, 48)],
+        },
         FastBindFailure::ResourceExceeded("smem exceeded".into()),
     ];
     for failure in bind_failures {
@@ -483,20 +551,47 @@ pub fn raw_load_and_checked_bind_gate_auto() {
         assert_eq!(err, FastDispatchError::BindFailed(failure));
     }
 
-    let mut cross_ctx_binder = MockBinder { expected_context_id: Some(999), ..Default::default() };
-    assert!(matches!(
-        prepare_and_bind_fast(
+    // Same-width, changed-offset reflected layout (`(32, 48)` vs `(24, 48)`) fails before AUTO_*.
+    let mut shifted_binder = MockBinder {
+        reflected_param_layout: Some(vec![(0, 8), (8, 8), (16, 8), (32, 48)]),
+        ..Default::default()
+    };
+    let err_shift = prepare_and_bind_fast(
+        &reg,
+        &caps_for(1, 9, 0, Some(12080)),
+        &req,
+        &embedded,
+        &mut MockCompiler::fail_if_called(),
+        &NvrtcSuffixAcceptanceCache::new(),
+        None,
+        &mut shifted_binder,
+    )
+    .unwrap_err();
+    assert!(matches!(err_shift, FastDispatchError::BindFailed(FastBindFailure::ParamLayoutMismatch { .. })));
+
+    // Cross-context caps with IDENTICAL CC refused before selection, load, or bind (zero loads/binds).
+    for target in FastArchTarget::ALL {
+        let (maj, min) = target.cc();
+        let mut cross_ctx_binder = MockBinder::for_context(202);
+        let err_ctx = prepare_and_bind_fast(
             &reg,
-            &caps_for(1, 9, 0, Some(12080)),
+            &caps_for(101, maj, min, Some(12080)),
             &req,
-            &embedded,
+            &[valid_embedded(target)],
             &mut MockCompiler::fail_if_called(),
             &NvrtcSuffixAcceptanceCache::new(),
             None,
             &mut cross_ctx_binder,
-        ),
-        Err(FastDispatchError::BindFailed(FastBindFailure::CrossContext { .. }))
-    ));
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_ctx,
+            FastDispatchError::BindFailed(FastBindFailure::CrossContext { expected: 202, actual: 101 })
+        );
+        assert_eq!(cross_ctx_binder.load_calls, 0);
+        assert_eq!(cross_ctx_binder.bind_calls, 0);
+        assert_eq!(cross_ctx_binder.portable_bind_calls, 0);
+    }
 
     // 5. Successful checked bind emits AUTO_* once for each of the three families.
     let expected_auto = [
@@ -506,7 +601,7 @@ pub fn raw_load_and_checked_bind_gate_auto() {
     ];
     for (target, code, text) in expected_auto {
         let (maj, min) = target.cc();
-        let mut binder = MockBinder { expected_context_id: Some(42), ..Default::default() };
+        let mut binder = MockBinder::for_context(42);
         let plan = prepare_and_bind_fast(
             &reg,
             &caps_for(42, maj, min, Some(12080)),

@@ -218,14 +218,55 @@ pub const fn suffix_acceptance_witness(target: FastArchTarget) -> &'static str {
 #if !defined(RX_CUDA_FAST) || !defined(RX_CUDA_FAST_SM100A)
 #error "missing RX_CUDA_FAST_SM100A"
 #endif
-    __shared__ unsigned int tmem_addr;
-    unsigned int dst = 0;
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 32;\n"
-                 :: "r"((unsigned int)__cvta_generic_to_shared(&tmem_addr)) : "memory");
-    asm volatile("tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, 0;\n"
-                 :: "r"(dst), "l"(desc_a), "l"(desc_b), "r"(idesc) : "memory");
-    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 32;\n" :: "r"(dst) : "memory");
-    if (threadIdx.x == 0) out[0] = tmem_addr;
+    __shared__ alignas(8) unsigned long long mbar;
+    __shared__ alignas(4) unsigned int tmem_addr;
+    unsigned int mbar_smem = (unsigned int)__cvta_generic_to_shared(&mbar);
+    unsigned int tmem_smem = (unsigned int)__cvta_generic_to_shared(&tmem_addr);
+    if (threadIdx.x == 0u) {
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" :: "r"(mbar_smem) : "memory");
+    }
+    __syncthreads();
+    if ((threadIdx.x >> 5) == 0u) {
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 32;\n"
+                     :: "r"(tmem_smem) : "memory");
+    }
+    __syncthreads();
+    unsigned int dst = tmem_addr;
+    if (threadIdx.x == 0u) {
+        unsigned int m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
+        asm volatile(
+            "{\n"
+            "  .reg .pred p_acc;\n"
+            "  setp.ne.u32 p_acc, 0, 0;\n"
+            "  tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, {%4, %5, %6, %7}, p_acc;\n"
+            "}\n"
+            :: "r"(dst), "l"(desc_a), "l"(desc_b), "r"(idesc), "r"(m0), "r"(m1), "r"(m2), "r"(m3)
+            : "memory");
+        asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];\n"
+                     :: "r"(mbar_smem) : "memory");
+        asm volatile(
+            "{\n"
+            "  .reg .pred p_done;\n"
+            "PROBE_WAIT:\n"
+            "  mbarrier.try_wait.parity.shared::cta.b64 p_done, [%0], 0;\n"
+            "  @!p_done bra PROBE_WAIT;\n"
+            "}\n"
+            :: "r"(mbar_smem) : "memory");
+    }
+    __syncthreads();
+    asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+    unsigned int loaded = 0u;
+    if ((threadIdx.x >> 5) == 0u) {
+        asm volatile("tcgen05.ld.sync.aligned.32x32b.x1.b32 {%0}, [%1];\n"
+                     : "=r"(loaded) : "r"(dst) : "memory");
+        asm volatile("tcgen05.wait::ld.sync.aligned;\n" ::: "memory");
+    }
+    __syncthreads();
+    if ((threadIdx.x >> 5) == 0u) {
+        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 32;\n" :: "r"(dst) : "memory");
+        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;\n" ::: "memory");
+    }
+    if (threadIdx.x == 0u) out[0] = loaded;
 }
 "#
         }

@@ -8,14 +8,15 @@ use super::fixtures::{
 use kernels::cuda_embed::build_support::{self, Tier};
 use kernels::cuda_embed::fast_manifest::{self, FAST_SUFFIX_SPECS};
 use kernels::cuda_fast::{
-    CudaFastDiagCode, FAST_DENSE_F16_ABI_REV, FAST_DENSE_F16_PARAM_SIZES, FastBindFailure,
-    FastDenseF16Request, FastDtype, FastDispatchError, FastRegistry, ModeRouteDecision,
-    PortableFastEntry, SelectionOutcome, dispatch_mode_guarded, exact_c4_identity_snapshot,
-    prepare_and_bind_fast, resolve_fast_artifact,
+    CudaFastDiagCode, ExactC4IdentitySnapshot, FAST_DENSE_F16_ABI_REV, FAST_DENSE_F16_MAX_K,
+    FAST_DENSE_F16_PARAM_LAYOUT, FAST_DENSE_F16_PARAM_SIZES, FastBindFailure, FastDenseF16Request,
+    FastDtype, FastDispatchError, FastRegistry, ModeRouteDecision, PortableFastEntry,
+    SelectionOutcome, dispatch_mode_guarded, exact_c4_identity_snapshot, prepare_and_bind_fast,
+    resolve_fast_artifact,
 };
 use kernels::metal::cuda::{
-    CudaArchCaps, CudaFastContextCaps, CudaMmaFamily, FastArchTarget, NvrtcCompileOptions,
-    NvrtcSuffixAcceptanceCache, collect_fast_context_caps_with,
+    CudaArchCaps, CudaFastContextCaps, CudaMmaFamily, FastArchTarget, FastPtxCache,
+    NvrtcCompileOptions, NvrtcSuffixAcceptanceCache, collect_fast_context_caps_with,
 };
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -43,28 +44,56 @@ pub fn exact_bypasses_fast_and_preserves_c4_c6_identity() {
             "-DRX_CUDA_EXACT=1",
         ]
     );
-    assert!(!baseline.exact_manifest_flags.contains("RX_CUDA_FAST"));
-    assert!(baseline.exact_manifest_flags.contains("arch=compute_80,code=compute_80"));
+    assert!(!baseline.exact_nvcc_args.iter().any(|a| a.contains("RX_CUDA_FAST")));
+    assert!(baseline.exact_nvcc_args.iter().any(|a| a == "arch=compute_80,code=compute_80"));
+    assert!(!baseline.matmul_source_sha256.is_empty());
 
-    // Fast enabled, disabled, poisoned, driver 12070, unknown driver, bogus Fast attrs:
-    // Exact MUST branch first and NEVER call any Fast provider.
-    for (label, _caps) in [
-        ("driver_12070_blackwell", caps_for(1, 12, 0, Some(12070))),
-        ("unknown_driver_hopper", caps_for(2, 9, 0, None)),
-        ("bogus_attrs", CudaFastContextCaps::default()),
-    ] {
+    // C4 runtime Exact NVRTC JIT keeps its per-device unsuffixed target (never `compute_120a`),
+    // distinct from C6 embedded `compute_80` PTX floor.
+    let c4_sm120 = exact_c4_identity_snapshot(12, 0);
+    assert_eq!(c4_sm120.nvrtc_args[0], "--gpu-architecture=compute_120");
+    assert_eq!(c4_sm120.matmul_source_sha256, baseline.matmul_source_sha256);
+
+    // Prepare real Fast off / Fast on / poisoned Fast manifest & disk cache providers.
+    let poison_dir = temp_dir("exact-firewall-poison");
+    let poisoned_cache = FastPtxCache::open(&poison_dir).unwrap();
+    fs::write(poison_dir.join("poisoned.fast.rxcf"), b"RXCF-poisoned").unwrap();
+    let mut poisoned_emb = valid_embedded(FastArchTarget::Sm120a);
+    poisoned_emb.full_suffix = "sm_120".into();
+    poisoned_emb.bytes[64] ^= 0xff;
+    let valid_emb = vec![valid_embedded(FastArchTarget::Sm90a)];
+    let req = FastDenseF16Request::contiguous_f16(64, 64, 16);
+
+    let scenarios: [(&str, FastRegistry, CudaFastContextCaps, Vec<_>, Option<&FastPtxCache>); 3] = [
+        ("fast_disabled", FastRegistry::default_production(), caps_for(1, 9, 0, Some(12080)), Vec::new(), None),
+        ("fast_enabled", FastRegistry::for_qualification(), caps_for(1, 9, 0, Some(12080)), valid_emb, Some(&poisoned_cache)),
+        ("fast_poisoned_blackwell_12070", FastRegistry::for_qualification(), caps_for(1, 12, 0, Some(12070)), vec![poisoned_emb], Some(&poisoned_cache)),
+    ];
+    for (label, reg, caps, emb, cache_opt) in &scenarios {
         let mut fast_called = false;
-        let decision: ModeRouteDecision<()> = dispatch_mode_guarded(true, || {
-            fast_called = true;
-            panic!("Exact must never consult Fast ({label})");
-        })
+        let mut comp = MockCompiler::fail_if_called();
+        let mut binder = MockBinder::for_context(999);
+        let acc = NvrtcSuffixAcceptanceCache::new();
+        let decision: ModeRouteDecision<ExactC4IdentitySnapshot, _> = dispatch_mode_guarded(
+            true,
+            || Ok(exact_c4_identity_snapshot(8, 0)),
+            || {
+                fast_called = true;
+                prepare_and_bind_fast(reg, caps, &req, emb, &mut comp, &acc, *cache_opt, &mut binder)
+            },
+        )
         .unwrap();
-        assert_eq!(decision, ModeRouteDecision::ExactC4, "{label}");
-        assert!(!fast_called, "{label}");
-
-        let after = exact_c4_identity_snapshot(8, 0);
-        assert_eq!(after, baseline, "Exact identity drifted under {label}");
+        assert!(!fast_called, "Exact must never consult Fast ({label})");
+        assert_eq!(binder.load_calls, 0, "{label}");
+        assert_eq!(binder.bind_calls, 0, "{label}");
+        match decision {
+            ModeRouteDecision::ExactC4(after) => {
+                assert_eq!(after, baseline, "Exact C4/C6 identity drifted under {label}");
+            }
+            ModeRouteDecision::Fast(_) => panic!("Exact routed into Fast under {label}"),
+        }
     }
+    let _ = fs::remove_dir_all(&poison_dir);
 
     // CudaArchCaps::evaluate_mode_route never applies Blackwell 12.8 floor to Exact.
     for cc in [(9, 0), (10, 0), (12, 0)] {
@@ -229,6 +258,29 @@ pub fn generic_c6_build_skips_suffix_tools() {
     for s in ["sm_90a", "sm_100a", "sm_120a"] {
         assert!(gen_manifest.contains(&format!("full_suffix: \"{s}\"")), "missing {s}");
     }
+
+    // Build-path negative fixtures: EXIT-only requested entry + second function with valid opcode
+    // MUST fail `verify_build_artifacts` before admitting an embedded entry.
+    let spec90 = FAST_SUFFIX_SPECS[0];
+    let ptx90_vec = synthetic_ptx((8, 7), "sm_90a", spec90.entry_symbol, FAST_DENSE_F16_PARAM_SIZES);
+    let ptx90 = core::str::from_utf8(&ptx90_vec[..ptx90_vec.len() - 1]).unwrap();
+    let cubin90 = synthetic_elf64_cubin(b"sm_90a");
+    let stub_plus_helper_sass = format!(
+        "code for sm_90a\n  Function : {}\n  /*0000*/ EXIT ;\n  Function : unrelated_helper\n  /*0000*/ HGMMA.64x64x16.F32 R0, R2 ;\n",
+        spec90.entry_symbol
+    );
+    assert!(
+        fast_manifest::verify_build_artifacts(
+            spec90,
+            (12, 8),
+            &cubin90,
+            ptx90,
+            "arch = sm_90a",
+            &stub_plus_helper_sass,
+        )
+        .is_err(),
+        "build verifier must reject EXIT-only entry even when another function holds HGMMA"
+    );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&cubin_dir);
 }
@@ -269,6 +321,16 @@ pub fn checked_cc_rows_and_context_limits() {
             "missing/invalid attr must disable specialization: {c:?}"
         );
     }
+
+    // Shared memory ceiling clamps strictly to `max_shared_mem_per_block` (not unconfigured optin).
+    let mut optin_only_caps = caps_for(1, 9, 0, Some(12080));
+    optin_only_caps.max_shared_mem_per_block = Some(2048);
+    optin_only_caps.max_shared_mem_per_block_optin = Some(232_448);
+    assert_eq!(optin_only_caps.effective_shared_mem_limit(), Some(2048));
+    assert!(
+        matches!(reg.select(&optin_only_caps, &req), Err(FastDispatchError::Unsupported(_))),
+        "unconfigured optin smem must not admit a 4096 B static-smem kernel"
+    );
 
     // Two distinct contexts collected independently cannot reuse each other's caps.
     use kernels::metal::cuda::ffi::*;
@@ -362,11 +424,32 @@ pub fn shape_stride_cluster_and_portable_refusal() {
         Ok(SelectionOutcome::Specialized { .. })
     ));
 
+    // K-loop wraparound boundary: K = 0xffff_fff0 is admitted; 0xffff_fff1 and u32::MAX fail closed
+    // on EVERY specialized row without launching huge grids.
+    for target in FastArchTarget::ALL {
+        let (maj, min) = target.cc();
+        let row_caps = caps_for(1, maj, min, Some(12080));
+        let k_ok = FastDenseF16Request::contiguous_f16(1, 1, FAST_DENSE_F16_MAX_K as usize);
+        assert!(
+            matches!(reg_qual.select(&row_caps, &k_ok), Ok(SelectionOutcome::Specialized { .. })),
+            "K = 0xffff_fff0 must be admitted on {}",
+            target.sm_target()
+        );
+        for bad_k in [FAST_DENSE_F16_MAX_K as usize + 1, u32::MAX as usize] {
+            let k_bad = FastDenseF16Request::contiguous_f16(1, 1, bad_k);
+            assert!(
+                matches!(reg_qual.select(&row_caps, &k_bad), Err(FastDispatchError::Unsupported(_))),
+                "K = {bad_k:#x} must fail closed on {}",
+                target.sm_target()
+            );
+        }
+    }
+
     let portable = PortableFastEntry {
         variant_id: "portable_warp_f16",
         entry_symbol: "rx_fast_portable_dense_f16",
         abi_revision: FAST_DENSE_F16_ABI_REV,
-        param_sizes: FAST_DENSE_F16_PARAM_SIZES,
+        param_layout: FAST_DENSE_F16_PARAM_LAYOUT,
         tile_m: 32,
         tile_n: 32,
         threads_per_block: 128,

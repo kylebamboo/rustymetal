@@ -21,6 +21,15 @@ use std::sync::atomic::Ordering;
 pub const FAST_CACHE_MAGIC: [u8; 4] = *b"RXCF";
 /// Current Fast cache envelope version.
 pub const FAST_CACHE_VERSION: u32 = 1;
+/// Fixed header byte size of an `RXCF` v1 envelope (`magic + ver + meta_len + meta_sha + payload_len + payload_sha`).
+pub const FAST_CACHE_FIXED_HEADER_BYTES: usize = 4 + 4 + 4 + 32 + 8 + 32;
+/// Maximum serialized metadata byte size permitted in a Fast PTX cache envelope.
+pub const MAX_FAST_CACHE_META_BYTES: usize = 64 * 1024;
+/// Maximum PTX payload byte size permitted in a Fast PTX cache envelope (32 MiB).
+pub const MAX_FAST_CACHE_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum total `RXCF` envelope byte size read from or written to disk.
+pub const MAX_FAST_CACHE_ENVELOPE_BYTES: usize =
+    FAST_CACHE_FIXED_HEADER_BYTES + MAX_FAST_CACHE_META_BYTES + MAX_FAST_CACHE_PAYLOAD_BYTES;
 const KEY_DOMAIN_FAST: &[u8] = b"rustymetal-cuda-fast-ptx-cache-v1\0";
 
 fn family_tag(family: CudaMmaFamily) -> &'static str {
@@ -193,7 +202,12 @@ pub fn encode_fast_entry(meta: &FastCacheMetadata, payload: &[u8]) -> Vec<u8> {
 
 /// Decode and integrity-check a Fast cache envelope without semantic key matching.
 pub fn decode_fast_entry(bytes: &[u8]) -> Result<(FastCacheMetadata, Vec<u8>)> {
-    const FIXED: usize = 4 + 4 + 4 + 32 + 8 + 32;
+    const FIXED: usize = FAST_CACHE_FIXED_HEADER_BYTES;
+    if bytes.len() > MAX_FAST_CACHE_ENVELOPE_BYTES {
+        return Err(Error::Format(format!(
+            "Fast cache envelope exceeds {MAX_FAST_CACHE_ENVELOPE_BYTES}-byte limit"
+        )));
+    }
     if bytes.len() < FIXED {
         return Err(Error::Format("Fast cache envelope truncated".into()));
     }
@@ -205,10 +219,20 @@ pub fn decode_fast_entry(bytes: &[u8]) -> Result<(FastCacheMetadata, Vec<u8>)> {
         return Err(Error::Format(format!("unsupported Fast cache version {version}")));
     }
     let meta_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if meta_len > MAX_FAST_CACHE_META_BYTES {
+        return Err(Error::Format(format!(
+            "Fast cache metadata length {meta_len} exceeds {MAX_FAST_CACHE_META_BYTES}-byte limit"
+        )));
+    }
     let expected_meta_hash = &bytes[12..44];
     let payload_len = u64::from_le_bytes([
         bytes[44], bytes[45], bytes[46], bytes[47], bytes[48], bytes[49], bytes[50], bytes[51],
     ]);
+    if payload_len > MAX_FAST_CACHE_PAYLOAD_BYTES as u64 {
+        return Err(Error::Format(format!(
+            "Fast cache payload length {payload_len} exceeds {MAX_FAST_CACHE_PAYLOAD_BYTES}-byte limit"
+        )));
+    }
     let expected_payload_hash = &bytes[52..84];
     let meta_end = FIXED
         .checked_add(meta_len)
@@ -337,14 +361,21 @@ impl FastPtxCache {
             ));
         }
         let path = self.dir.join(key.file_name());
-        let mut file = match open_nofollow(&path) {
+        let file = match open_nofollow(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(FastCacheLookup::Miss),
             Err(e) => return Err(Error::Io(format!("open Fast cache entry {}: {e}", path.display()))),
         };
         let mut raw = Vec::new();
-        file.read_to_end(&mut raw)
+        let read_cap = (MAX_FAST_CACHE_ENVELOPE_BYTES as u64) + 1;
+        file.take(read_cap)
+            .read_to_end(&mut raw)
             .map_err(|e| Error::Io(format!("read Fast cache entry {}: {e}", path.display())))?;
+        if raw.len() > MAX_FAST_CACHE_ENVELOPE_BYTES {
+            return Ok(FastCacheLookup::Corrupted(format!(
+                "Fast cache entry exceeds {MAX_FAST_CACHE_ENVELOPE_BYTES}-byte envelope limit"
+            )));
+        }
         let (meta, bytes) = match decode_fast_entry(&raw) {
             Ok(parsed) => parsed,
             Err(Error::Format(msg)) => return Ok(FastCacheLookup::Corrupted(msg)),
@@ -386,7 +417,19 @@ impl FastPtxCache {
                 "Fast PTX disk cache refuses non-PTX artifacts".into(),
             ));
         }
+        if payload.len() > MAX_FAST_CACHE_PAYLOAD_BYTES {
+            return Err(Error::InvalidArgument(format!(
+                "Fast PTX payload ({} B) exceeds {MAX_FAST_CACHE_PAYLOAD_BYTES}-byte cache limit",
+                payload.len()
+            )));
+        }
         let encoded = encode_fast_entry(&key.metadata, payload);
+        if encoded.len() > MAX_FAST_CACHE_ENVELOPE_BYTES {
+            return Err(Error::InvalidArgument(format!(
+                "Fast PTX cache envelope ({} B) exceeds {MAX_FAST_CACHE_ENVELOPE_BYTES}-byte limit",
+                encoded.len()
+            )));
+        }
         let dir_fd = open_dir_nofollow(&self.dir)?;
         let final_name = key.file_name();
         let c_final = CString::new(final_name.as_str())

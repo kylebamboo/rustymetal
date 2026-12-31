@@ -456,10 +456,12 @@ impl CudaFastContextCaps {
     }
 
     /// Checked per-block static/dynamic shared memory ceiling (strictly positive).
+    ///
+    /// Clamped to `max_shared_mem_per_block` (matching `launch_threadgroups_checked`) until
+    /// `cuFuncSetAttribute` opt-in shared memory configuration is wired end-to-end.
     pub fn effective_shared_mem_limit(&self) -> Option<usize> {
         let base = self.max_shared_mem_per_block.filter(|&v| v > 0)?;
-        let optin = self.max_shared_mem_per_block_optin.filter(|&v| v > 0).unwrap_or(base);
-        usize::try_from(base.max(optin)).ok()
+        usize::try_from(base).ok()
     }
 }
 

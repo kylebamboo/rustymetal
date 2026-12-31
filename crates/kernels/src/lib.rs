@@ -14,8 +14,7 @@ pub const CUDA_BACKEND: bool = cfg!(all(feature = "cuda", any(target_os = "linux
 #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 mod archive;
 mod context_init;
-#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-mod cuda_runtime;
+pub(crate) mod cuda_runtime;
 pub mod cuda_embed;
 pub mod cuda_fast;
 mod domains;

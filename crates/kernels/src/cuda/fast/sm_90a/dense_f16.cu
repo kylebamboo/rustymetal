@@ -34,8 +34,8 @@ RX_FAST_KERNEL void rx_fast_sm90a_dense_f16_v1(
     __shared__ alignas(128) u16 as_tile[BM * BK];
     __shared__ alignas(128) u16 bs_tile[BN * BK];
 
-    const u32 tile_m = blockIdx.y * BM;
-    const u32 tile_n = blockIdx.x * BN;
+    const u64 tile_m = u64(blockIdx.y) * u64(BM);
+    const u64 tile_n = u64(blockIdx.x) * u64(BN);
     const u32 tid = threadIdx.x;
 
     // 32 FP32 accumulators per thread for m64n64k16 WGMMA across 128 threads (64 * 64 / 128 = 32).
@@ -48,7 +48,7 @@ RX_FAST_KERNEL void rx_fast_sm90a_dense_f16_v1(
     const u64 desc_a = rx_sm90a_make_desc(as_tile, 128u, 256u);
     const u64 desc_b = rx_sm90a_make_desc(bs_tile, 128u, 256u);
 
-    for (u32 k0 = 0; k0 < p.k; k0 += BK) {
+    for (u64 k0 = 0ull; k0 < u64(p.k); k0 += u64(BK)) {
         // Stage A[tile_m + row, k0 + col] in K-major 8x8 core-matrix order with explicit +0.0h tail fill.
         for (u32 idx = tid; idx < BM * BK; idx += 128u) {
             const u32 core_m = idx / 128u;
@@ -57,7 +57,7 @@ RX_FAST_KERNEL void rx_fast_sm90a_dense_f16_v1(
             const u32 in_core = rem % 64u;
             const u32 r = core_m * 8u + (in_core / 8u);
             const u32 k = k_blk * 8u + (in_core % 8u);
-            as_tile[idx] = rx_fast_load_f16_zero(a, tile_m + r, k0 + k, p.m, p.k, p.a_rs);
+            as_tile[idx] = rx_fast_load_f16_zero(a, tile_m + u64(r), k0 + u64(k), p.m, p.k, p.a_rs);
         }
         // Stage B[k0 + k, tile_n + col] transposed into N-major core-matrix tiles with +0.0h tail fill.
         for (u32 idx = tid; idx < BN * BK; idx += 128u) {
@@ -67,8 +67,10 @@ RX_FAST_KERNEL void rx_fast_sm90a_dense_f16_v1(
             const u32 in_core = rem % 64u;
             const u32 n = core_n * 8u + (in_core / 8u);
             const u32 k = k_blk * 8u + (in_core % 8u);
-            bs_tile[idx] = rx_fast_load_f16_zero(b, k0 + k, tile_n + n, p.k, p.n, p.b_rs);
+            bs_tile[idx] = rx_fast_load_f16_zero(b, k0 + u64(k), tile_n + u64(n), p.k, p.n, p.b_rs);
         }
+        // Order every writing lane's generic shared stores before async-proxy WGMMA reads (PTX ISA 8.7 §9.7.15.6.1).
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         __syncthreads();
 
         // Converged warpgroup fence -> wgmma.mma_async -> commit -> wait before staging reuse.
@@ -99,15 +101,15 @@ RX_FAST_KERNEL void rx_fast_sm90a_dense_f16_v1(
     // Store m64n64 accumulator fragments (PTX WGMMA D-fragment layout: 4 warps x 16 rows).
     const u32 warp = tid >> 5;
     const u32 lane = tid & 31u;
-    const u32 row0 = tile_m + warp * 16u + (lane >> 2);
-    const u32 row1 = row0 + 8u;
-    const u32 col_base = tile_n + (lane & 3u) * 2u;
+    const u64 row0 = tile_m + u64(warp * 16u + (lane >> 2));
+    const u64 row1 = row0 + 8ull;
+    const u64 col_base = tile_n + u64((lane & 3u) * 2u);
     #pragma unroll
     for (u32 g = 0; g < 8u; ++g) {
-        const u32 col = col_base + g * 8u;
-        rx_fast_store_f16_checked(c, row0, col + 0u, p.m, p.n, p.c_rs, d[g * 4u + 0u]);
-        rx_fast_store_f16_checked(c, row0, col + 1u, p.m, p.n, p.c_rs, d[g * 4u + 1u]);
-        rx_fast_store_f16_checked(c, row1, col + 0u, p.m, p.n, p.c_rs, d[g * 4u + 2u]);
-        rx_fast_store_f16_checked(c, row1, col + 1u, p.m, p.n, p.c_rs, d[g * 4u + 3u]);
+        const u64 col = col_base + u64(g * 8u);
+        rx_fast_store_f16_checked(c, row0, col + 0ull, p.m, p.n, p.c_rs, d[g * 4u + 0u]);
+        rx_fast_store_f16_checked(c, row0, col + 1ull, p.m, p.n, p.c_rs, d[g * 4u + 1u]);
+        rx_fast_store_f16_checked(c, row1, col + 0ull, p.m, p.n, p.c_rs, d[g * 4u + 2u]);
+        rx_fast_store_f16_checked(c, row1, col + 1ull, p.m, p.n, p.c_rs, d[g * 4u + 3u]);
     }
 }

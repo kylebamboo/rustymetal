@@ -22,9 +22,9 @@ pub use launch::{
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 pub use launch::{LiveCudaFastBinder, LiveNvrtcBackend};
 pub use registry::{
-    FAST_DENSE_F16_ABI_REV, FAST_DENSE_F16_PARAM_SIZES, FastDenseF16Params, FastDenseF16Request,
-    FastDenseF16Variant, FastDtype, FastRegistry, LaunchGeometry, PortableFastEntry,
-    SelectionOutcome,
+    FAST_DENSE_F16_ABI_REV, FAST_DENSE_F16_MAX_K, FAST_DENSE_F16_PARAM_LAYOUT,
+    FAST_DENSE_F16_PARAM_SIZES, FastDenseF16Params, FastDenseF16Request, FastDenseF16Variant,
+    FastDtype, FastRegistry, LaunchGeometry, PortableFastEntry, SelectionOutcome,
 };
 
 /// Stable diagnostic code for CUDA Fast target selection, floor checks, and checked bind.
@@ -134,78 +134,93 @@ impl core::fmt::Display for FastDispatchError {
 
 /// Result of top-level mode routing preserving the strict `ExecMode::Exact` firewall.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ModeRouteDecision<T> {
-    /// `ExecMode::Exact` bypassed every Fast cap, registry, manifest, and cache lookup.
-    ExactC4,
+pub enum ModeRouteDecision<E, F> {
+    /// `ExecMode::Exact` bypassed every Fast cap, registry, manifest, and cache lookup and
+    /// executed the real C4/C6 Exact route.
+    ExactC4(E),
     /// `ExecMode::Fast` completed routing and checked binding.
-    Fast(T),
+    Fast(F),
 }
 
-/// Strict `ExecMode::Exact` firewall: branches on `is_exact` BEFORE invoking any Fast provider.
-pub fn dispatch_mode_guarded<T>(
+/// Strict `ExecMode::Exact` firewall: branches on `is_exact` BEFORE invoking any Fast provider,
+/// executing the caller's real C4 Exact route on `is_exact == true` with zero Fast lookups.
+pub fn dispatch_mode_guarded<E, F>(
     is_exact: bool,
-    fast_route: impl FnOnce() -> Result<T, FastDispatchError>,
-) -> Result<ModeRouteDecision<T>, FastDispatchError> {
+    exact_route: impl FnOnce() -> Result<E, FastDispatchError>,
+    fast_route: impl FnOnce() -> Result<F, FastDispatchError>,
+) -> Result<ModeRouteDecision<E, F>, FastDispatchError> {
     if is_exact {
-        return Ok(ModeRouteDecision::ExactC4);
+        return exact_route().map(ModeRouteDecision::ExactC4);
     }
     fast_route().map(ModeRouteDecision::Fast)
 }
 
-/// Snapshot of real C4/C6 Exact compile identity for Exact firewall invariance tests.
+/// Snapshot of real C4/C6 Exact compile & selector identity for Exact firewall invariance tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExactC4IdentitySnapshot {
+    pub selector_route: String,
     pub nvrtc_args: Vec<String>,
     pub exact_nvcc_args: Vec<String>,
-    pub exact_manifest_flags: String,
+    pub exact_embedded_flags: String,
+    pub exact_embedded_domains: Vec<(String, String)>,
     pub exact_cache_key_hex: String,
     pub matmul_source_sha256: String,
 }
 
-/// Capture real C4/C6 Exact NVRTC flags, `nvcc` flags, `PtxCacheKey`, and `matmul.cu` digest.
+/// Capture real C4 selector decision, real C4 flattened `matmul` source & `NvrtcCompileOptions`,
+/// real Exact `PtxCacheKey`, and real C6 `build_support::nvcc_args` + generated embedded Exact
+/// manifest identity (zero hardcoded duplicates).
 pub fn exact_c4_identity_snapshot(sm_major: u32, sm_minor: u32) -> ExactC4IdentitySnapshot {
-    let mut opts = metal::cuda::NvrtcCompileOptions::bit_exact(sm_major, sm_minor);
-    opts.extra_flags
-        .extend(["--std=c++17".into(), "-DRX_CUDA_EXACT=1".into()]);
+    use crate::cuda_embed::build_support::{self, Tier};
+    use crate::cuda_runtime::{Manifest, Route, digest, flattened, load_domain, options};
+    use std::path::Path;
+
+    let manifest = Manifest {
+        domains: crate::cuda_embed::EMBEDDED_CUDA_DOMAINS,
+        native_sms: crate::cuda_embed::EMBEDDED_CUDA_NATIVE_SMS,
+        nvrtc_only: crate::cuda_embed::CUDA_NVRTC_ONLY,
+    };
+    let selector_route = load_domain(
+        Route::Default,
+        manifest,
+        "matmul",
+        (sm_major as i32, sm_minor as i32),
+        |img| Ok(format!("embedded:{}:{}", img.name, img.sha256_hex)),
+        |domain| Ok(format!("nvrtc:{domain}")),
+    )
+    .unwrap_or_else(|e| format!("error:{e}"));
+
+    let opts = options((sm_major, sm_minor));
     let nvrtc_args = opts.to_args();
-    let matmul_cu = include_str!("../cuda/matmul.cu");
-    let matmul_cuh = include_str!("../cuda/matmul.cuh");
-    let prelude_cuh = include_str!("../cuda/prelude.cuh");
-    let combined = format!("{prelude_cuh}\n{matmul_cuh}\n{matmul_cu}");
-    let matmul_source_sha256 = crate::cuda_embed::digest::sha256_hex(combined.as_bytes());
+    let flattened_matmul = flattened("matmul", "").unwrap_or_default();
+    let matmul_source_sha256 = digest(flattened_matmul.as_bytes());
     let key = metal::cuda::PtxCacheKey::compute(
-        &combined,
+        &flattened_matmul,
         &nvrtc_args,
         &opts.arch_target(),
         (12, 8),
         opts.artifact_kind(),
     );
-    let exact_nvcc_args: Vec<String> = vec![
-        "--fatbin".into(),
-        "-std=c++17".into(),
-        "--compress-mode=size".into(),
-        "--fmad=false".into(),
-        "--ftz=true".into(),
-        "--prec-div=true".into(),
-        "--prec-sqrt=true".into(),
-        "-DRX_CUDA_EXACT=1".into(),
-        "-gencode".into(),
-        "arch=compute_80,code=compute_80".into(),
-        "-gencode".into(),
-        "arch=compute_80,code=sm_80".into(),
-        "-gencode".into(),
-        "arch=compute_86,code=sm_86".into(),
-        "-gencode".into(),
-        "arch=compute_89,code=sm_89".into(),
-        "-gencode".into(),
-        "arch=compute_90,code=sm_90".into(),
-        "-gencode".into(),
-        "arch=compute_120,code=sm_120".into(),
-    ];
+    let default_archs = build_support::parse_archs(None).unwrap_or_default();
+    let exact_nvcc_args: Vec<String> = build_support::nvcc_args(
+        Tier::ExactT2,
+        &default_archs,
+        Path::new("matmul.cu"),
+        Path::new("matmul.fatbin"),
+    )
+    .into_iter()
+    .map(|a| a.to_string_lossy().into_owned())
+    .collect();
+    let exact_embedded_domains: Vec<(String, String)> = crate::cuda_embed::EMBEDDED_CUDA_DOMAINS
+        .iter()
+        .map(|d| (d.name.to_string(), d.sha256_hex.to_string()))
+        .collect();
     ExactC4IdentitySnapshot {
+        selector_route,
         nvrtc_args,
-        exact_manifest_flags: exact_nvcc_args.join(" "),
         exact_nvcc_args,
+        exact_embedded_flags: crate::cuda_embed::EMBEDDED_CUDA_EXACT_FLAGS.to_string(),
+        exact_embedded_domains,
         exact_cache_key_hex: key.digest_hex(),
         matmul_source_sha256,
     }

@@ -1,5 +1,6 @@
 use metal::{Error, Result};
 
+#[allow(dead_code)]
 mod registry;
 mod route;
 mod source;
@@ -9,9 +10,10 @@ mod tests;
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 pub(super) use route::{Modules, map_function_error};
 
-#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-pub(crate) use source::digest;
+pub(crate) use route::{Manifest, load_domain};
+pub(crate) use source::{digest, flattened, options};
 
+#[allow(dead_code)]
 pub(super) fn check_sm((major, minor): (i32, i32), detailed: bool) -> Result<()> {
     if major >= 8 && minor >= 0 {
         return Ok(());
@@ -24,6 +26,7 @@ pub(super) fn check_sm((major, minor): (i32, i32), detailed: bool) -> Result<()>
     Err(Error::Unsupported(message))
 }
 
+#[allow(dead_code)]
 fn missing_function(symbol: &str) -> Error {
     Error::Unsupported(format!("CUDA Exact kernel is unavailable: {symbol}"))
 }
@@ -34,6 +37,7 @@ fn missing_image(domain: &str) -> Error {
     ))
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
     Default,
@@ -43,6 +47,7 @@ pub(crate) enum Route {
 }
 
 impl Route {
+    #[allow(dead_code)]
     pub(crate) fn is_explicit(self) -> bool {
         !matches!(self, Self::Default)
     }

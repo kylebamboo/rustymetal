@@ -16,7 +16,7 @@ use metal::cuda::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckedBindSpec<'a> {
     pub entry_symbol: &'a str,
-    pub expected_param_sizes: &'a [usize],
+    pub expected_param_layout: &'a [(usize, usize)],
     pub grid: MTLSize,
     pub block: MTLSize,
     pub dynamic_smem: usize,
@@ -30,7 +30,7 @@ pub enum FastBindFailure {
     CrossContext { expected: u64, actual: u64 },
     MissingParamReflection,
     FunctionNotFound(String),
-    ParamLayoutMismatch { expected: Vec<usize>, got: Vec<usize> },
+    ParamLayoutMismatch { expected: Vec<(usize, usize)>, got: Vec<(usize, usize)> },
     ResourceExceeded(String),
     Driver(metal::Error),
 }
@@ -39,6 +39,10 @@ pub enum FastBindFailure {
 pub trait FastModuleBinder {
     type Module;
     type Bound;
+
+    /// Retained CUDA context identifier owning this binder (verified against `caps.context_id`
+    /// BEFORE selection, artifact resolution, driver load, or pipeline bind).
+    fn context_id(&self) -> u64;
 
     fn load_module_fast(
         &mut self,
@@ -123,6 +127,13 @@ where
     C: FastCompilerBackend,
     B: FastModuleBinder,
 {
+    let binder_ctx = binder.context_id();
+    if binder_ctx != caps.context_id {
+        return Err(FastDispatchError::BindFailed(FastBindFailure::CrossContext {
+            expected: binder_ctx,
+            actual: caps.context_id,
+        }));
+    }
     match registry.select(caps, req)? {
         SelectionOutcome::Specialized { variant, geometry } => {
             let resolved = resolve_fast_artifact(
@@ -139,7 +150,7 @@ where
                 .map_err(|e| map_module_load_error(variant.target, e))?;
             let spec = CheckedBindSpec {
                 entry_symbol: variant.entry_symbol,
-                expected_param_sizes: variant.param_sizes,
+                expected_param_layout: variant.param_layout,
                 grid: geometry.grid,
                 block: geometry.block,
                 dynamic_smem: geometry.dynamic_smem,
@@ -159,7 +170,7 @@ where
         SelectionOutcome::PortableFallback { entry, geometry, reason } => {
             let spec = CheckedBindSpec {
                 entry_symbol: entry.entry_symbol,
-                expected_param_sizes: entry.param_sizes,
+                expected_param_layout: entry.param_layout,
                 grid: geometry.grid,
                 block: geometry.block,
                 dynamic_smem: geometry.dynamic_smem,
@@ -245,6 +256,10 @@ impl FastModuleBinder for LiveCudaFastBinder<'_> {
     type Module = metal::Library;
     type Bound = metal::cuda::FastCheckedBind;
 
+    fn context_id(&self) -> u64 {
+        self.device.context_id()
+    }
+
     fn load_module_fast(
         &mut self,
         image: &[u8],
@@ -258,6 +273,13 @@ impl FastModuleBinder for LiveCudaFastBinder<'_> {
         module: &Self::Module,
         spec: &CheckedBindSpec<'_>,
     ) -> Result<Self::Bound, FastBindFailure> {
+        let actual_ctx = self.device.context_id();
+        if actual_ctx != spec.context_id {
+            return Err(FastBindFailure::CrossContext {
+                expected: actual_ctx,
+                actual: spec.context_id,
+            });
+        }
         let func = module.function(spec.entry_symbol).map_err(|e| match e {
             metal::Error::FunctionNotFound(n) => FastBindFailure::FunctionNotFound(n),
             other => FastBindFailure::Driver(other),
@@ -266,10 +288,11 @@ impl FastModuleBinder for LiveCudaFastBinder<'_> {
             .device
             .new_compute_pipeline(&func)
             .map_err(FastBindFailure::Driver)?;
+        let reflected = pipe.param_layout().map(|s| s.to_vec());
         self.encoder
             .try_bind_fast_pipeline(
                 &pipe,
-                spec.expected_param_sizes,
+                spec.expected_param_layout,
                 spec.grid,
                 spec.block,
                 spec.dynamic_smem,
@@ -279,10 +302,23 @@ impl FastModuleBinder for LiveCudaFastBinder<'_> {
                     FastBindFailure::EncoderInactive
                 }
                 metal::Error::InvalidArgument(m) if m.contains("different CUDA context") => {
-                    FastBindFailure::CrossContext { expected: spec.context_id, actual: 0 }
+                    FastBindFailure::CrossContext { expected: actual_ctx, actual: spec.context_id }
+                }
+                metal::Error::InvalidArgument(m) if m.contains("parameter layout mismatch") => {
+                    FastBindFailure::ParamLayoutMismatch {
+                        expected: spec.expected_param_layout.to_vec(),
+                        got: reflected.unwrap_or_default(),
+                    }
                 }
                 metal::Error::Unsupported(m) if m.contains("cuFuncGetParamInfo") => {
                     FastBindFailure::MissingParamReflection
+                }
+                metal::Error::Unsupported(m)
+                    if m.contains("shared memory")
+                        || m.contains("exceeds")
+                        || m.contains("limit") =>
+                {
+                    FastBindFailure::ResourceExceeded(m)
                 }
                 other => FastBindFailure::Driver(other),
             })
@@ -292,6 +328,13 @@ impl FastModuleBinder for LiveCudaFastBinder<'_> {
         &mut self,
         spec: &CheckedBindSpec<'_>,
     ) -> Result<Self::Bound, FastBindFailure> {
+        let actual_ctx = self.device.context_id();
+        if actual_ctx != spec.context_id {
+            return Err(FastBindFailure::CrossContext {
+                expected: actual_ctx,
+                actual: spec.context_id,
+            });
+        }
         Err(FastBindFailure::FunctionNotFound(spec.entry_symbol.to_string()))
     }
 }

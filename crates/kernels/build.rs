@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[path = "../metal/src/cuda/compile/fast_verify.rs"]
+mod fast_verify;
+#[path = "../metal/src/cuda/compile/fast_verify_native.rs"]
+mod fast_verify_native;
 #[path = "src/cuda_embed/build_support.rs"]
 mod build_support;
 #[path = "src/cuda_embed/digest.rs"]
@@ -15,6 +19,8 @@ fn build() -> io::Result<()> {
     println!("cargo:rerun-if-changed=src/cuda_embed/build_support.rs");
     println!("cargo:rerun-if-changed=src/cuda_embed/digest.rs");
     println!("cargo:rerun-if-changed=src/cuda_embed/fast_manifest.rs");
+    println!("cargo:rerun-if-changed=../metal/src/cuda/compile/fast_verify.rs");
+    println!("cargo:rerun-if-changed=../metal/src/cuda/compile/fast_verify_native.rs");
     for name in [
         "RUSTYMETAL_CUDA_ARCHS",
         "RUSTYMETAL_CUDA_FAST_SUFFIX_ARCHS",

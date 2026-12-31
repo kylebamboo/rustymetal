@@ -43,8 +43,8 @@ RX_FAST_KERNEL void rx_fast_sm100a_dense_f16_v1(
     __shared__ alignas(8) u64 mbarrier_state;
     __shared__ alignas(4) u32 tmem_base_addr;
 
-    const u32 tile_m = blockIdx.y * BM;
-    const u32 tile_n = blockIdx.x * BN;
+    const u64 tile_m = u64(blockIdx.y) * u64(BM);
+    const u64 tile_n = u64(blockIdx.x) * u64(BN);
     const u32 tid = threadIdx.x;
     const u32 mbar_smem = static_cast<u32>(__cvta_generic_to_shared(&mbarrier_state));
     const u32 tmem_smem = static_cast<u32>(__cvta_generic_to_shared(&tmem_base_addr));
@@ -70,30 +70,48 @@ RX_FAST_KERNEL void rx_fast_sm100a_dense_f16_v1(
     const u32 idesc = rx_sm100a_idesc_f16_m64n64();
     u32 phase = 0u;
 
-    for (u32 k0 = 0; k0 < p.k; k0 += BK) {
+    for (u64 k0 = 0ull; k0 < u64(p.k); k0 += u64(BK)) {
+        // Stage A in K-major 8x8 core-matrix atom order (LBO = 128 B, SBO = 256 B) with +0.0h tail fill.
         for (u32 idx = tid; idx < BM * BK; idx += 128u) {
-            const u32 r = idx / BK;
-            const u32 k = idx % BK;
-            as_tile[idx] = rx_fast_load_f16_zero(a, tile_m + r, k0 + k, p.m, p.k, p.a_rs);
+            const u32 core_m = idx / 128u;
+            const u32 rem = idx % 128u;
+            const u32 k_blk = rem / 64u;
+            const u32 in_core = rem % 64u;
+            const u32 r = core_m * 8u + (in_core / 8u);
+            const u32 k = k_blk * 8u + (in_core % 8u);
+            as_tile[idx] = rx_fast_load_f16_zero(a, tile_m + u64(r), k0 + u64(k), p.m, p.k, p.a_rs);
         }
+        // Stage B in K-major 8x8 core-matrix atom order (LBO = 128 B, SBO = 256 B) with +0.0h tail fill.
         for (u32 idx = tid; idx < BN * BK; idx += 128u) {
-            const u32 n = idx / BK;
-            const u32 k = idx % BK;
-            bs_tile[idx] = rx_fast_load_f16_zero(b, k0 + k, tile_n + n, p.k, p.n, p.b_rs);
+            const u32 core_n = idx / 128u;
+            const u32 rem = idx % 128u;
+            const u32 k_blk = rem / 64u;
+            const u32 in_core = rem % 64u;
+            const u32 n = core_n * 8u + (in_core / 8u);
+            const u32 k = k_blk * 8u + (in_core % 8u);
+            bs_tile[idx] = rx_fast_load_f16_zero(b, k0 + u64(k), tile_n + u64(n), p.k, p.n, p.b_rs);
         }
+        // Order every writing lane's generic shared stores before async-proxy tcgen05.mma reads (PTX ISA 8.7 §9.7.16.5.5).
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         __syncthreads();
 
-        // Elected single thread issues tcgen05.mma and commits completion to mbarrier.
+        // Elected single thread issues PTX 8.7 tcgen05.mma (with 4-register zero disable-output-lane mask)
+        // and commits completion to mbarrier.
         if (tid == 0u) {
-            const u32 enable_acc = (k0 == 0u) ? 0u : 1u;
+            const u32 enable_acc = (k0 == 0ull) ? 0u : 1u;
+            const u32 mask0 = 0u;
+            const u32 mask1 = 0u;
+            const u32 mask2 = 0u;
+            const u32 mask3 = 0u;
             asm volatile("tcgen05.fence::before_thread_sync;\n" ::: "memory");
             asm volatile(
                 "{\n"
                 "  .reg .pred p_acc;\n"
-                "  setp.ne.u32 p_acc, %4, 0;\n"
-                "  tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p_acc;\n"
+                "  setp.ne.u32 p_acc, %8, 0;\n"
+                "  tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, {%4, %5, %6, %7}, p_acc;\n"
                 "}\n"
-                :: "r"(tmem_addr), "l"(desc_a), "l"(desc_b), "r"(idesc), "r"(enable_acc)
+                :: "r"(tmem_addr), "l"(desc_a), "l"(desc_b), "r"(idesc),
+                   "r"(mask0), "r"(mask1), "r"(mask2), "r"(mask3), "r"(enable_acc)
                 : "memory"
             );
             asm volatile(
@@ -122,12 +140,15 @@ RX_FAST_KERNEL void rx_fast_sm100a_dense_f16_v1(
 
     asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
 
-    // Read completed F32 accumulators from TMEM (32x32b loads per warp) and store checked F16.
-    const u32 row = tile_m + (tid & 63u);
-    const u32 half_col = (tid >> 6) * 32u;
-    for (u32 c_off = 0; c_off < 32u; c_off += 16u) {
+    // Read completed F32 accumulators from TMEM per PTX ISA 8.7 Layout F (M=64, cta_group::1, non-.ws):
+    // each warp w accesses ONLY its own 32-lane datapath partition ((w * 32) << 16); lanes 0..15 hold
+    // logical rows (w * 16 + lane) across all N = 64 columns while lanes 16..31 are unused padding.
+    const u32 warp = tid >> 5;
+    const u32 lane = tid & 31u;
+    const u32 warp_tmem_base = tmem_addr + ((warp * 32u) << 16);
+    for (u32 c_off = 0u; c_off < BN; c_off += 16u) {
         u32 vals[16];
-        const u32 col_addr = tmem_addr + half_col + c_off;
+        const u32 col_addr = warp_tmem_base + c_off;
         asm volatile(
             "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
             "{%0, %1, %2, %3, %4, %5, %6, %7, "
@@ -139,10 +160,13 @@ RX_FAST_KERNEL void rx_fast_sm100a_dense_f16_v1(
             : "r"(col_addr)
         );
         asm volatile("tcgen05.wait::ld.sync.aligned;\n" ::: "memory");
-        #pragma unroll
-        for (u32 i = 0; i < 16u; ++i) {
-            const float f = __uint_as_float(vals[i]);
-            rx_fast_store_f16_checked(c, row, tile_n + half_col + c_off + i, p.m, p.n, p.c_rs, f);
+        if (lane < 16u) {
+            const u64 row = tile_m + u64(warp * 16u + lane);
+            #pragma unroll
+            for (u32 i = 0; i < 16u; ++i) {
+                const float f = __uint_as_float(vals[i]);
+                rx_fast_store_f16_checked(c, row, tile_n + u64(c_off + i), p.m, p.n, p.c_rs, f);
+            }
         }
     }
 

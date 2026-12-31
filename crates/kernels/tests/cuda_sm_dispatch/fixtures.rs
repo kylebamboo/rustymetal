@@ -37,13 +37,23 @@ pub fn synthetic_ptx(
         };
         params.push(decl);
     }
-    let body_op = match target_str {
-        "sm_90a" => "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16",
-        "sm_100a" => "tcgen05.mma.cta_group::1.kind::f16",
-        _ => "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32",
+    let body_ops = match target_str {
+        "sm_90a" => concat!(
+            "    fence.proxy.async.shared::cta;\n",
+            "    wgmma.fence.sync.aligned;\n",
+            "    wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {%f0}, %rd0, %rd1, 1, 1, 1, 0, 0;\n",
+            "    wgmma.commit_group.sync.aligned;\n",
+            "    wgmma.wait_group.sync.aligned 0;\n",
+        ),
+        "sm_100a" => concat!(
+            "    fence.proxy.async.shared::cta;\n",
+            "    tcgen05.mma.cta_group::1.kind::f16 [%r0], %rd0, %rd1, %r1, {%r2, %r3, %r4, %r5}, %p0;\n",
+            "    tcgen05.ld.sync.aligned.32x32b.x16.b32 {%r0}, [%r1];\n",
+        ),
+        _ => "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%r0, %r1, %r2, %r3}, {%r4, %r5}, {%f0, %f1, %f2, %f3};\n",
     };
     let mut s = format!(
-        ".version {}.{}\n.target {target_str}\n.address_size 64\n\n.visible .entry {entry_symbol}(\n    {}\n)\n{{\n    // {body_op}\n    ret;\n}}\n",
+        ".version {}.{}\n.target {target_str}\n.address_size 64\n\n.visible .entry {entry_symbol}(\n    {}\n)\n{{\n{body_ops}    ret;\n}}\n",
         version.0,
         version.1,
         params.join(",\n    ")
@@ -131,6 +141,7 @@ pub struct MockCompiler {
     pub reject_targets: Vec<String>,
     pub emit_ptx_version: (u32, u32),
     pub override_ptx_target: Option<String>,
+    pub override_probe_ptx: Option<Vec<u8>>,
     pub override_raw_ptx: Option<Vec<u8>>,
     pub source_compile_error: Option<(i32, String)>,
     pub version_calls: usize,
@@ -146,6 +157,7 @@ impl MockCompiler {
             reject_targets: Vec::new(),
             emit_ptx_version: ptx_version,
             override_ptx_target: None,
+            override_probe_ptx: None,
             override_raw_ptx: None,
             source_compile_error: None,
             version_calls: 0,
@@ -161,6 +173,7 @@ impl MockCompiler {
             reject_targets: Vec::new(),
             emit_ptx_version: (8, 7),
             override_ptx_target: None,
+            override_probe_ptx: None,
             override_raw_ptx: None,
             source_compile_error: None,
             version_calls: 0,
@@ -205,6 +218,15 @@ impl FastCompilerBackend for MockCompiler {
             });
         }
         let is_probe = name.contains("probe");
+        if is_probe
+            && let Some(ref raw) = self.override_probe_ptx
+        {
+            return Ok(CompiledArtifact {
+                kind: CompiledArtifactKind::Ptx,
+                bytes: raw.clone(),
+                log: String::new(),
+            });
+        }
         if !is_probe
             && let Some((code, ref log)) = self.source_compile_error
         {
@@ -250,20 +272,45 @@ impl FastCompilerBackend for MockCompiler {
 }
 
 /// Mock driver loader & checked binder recording call counts and injecting failures.
-#[derive(Default)]
 pub struct MockBinder {
+    pub context_id: u64,
     pub load_calls: usize,
     pub bind_calls: usize,
     pub portable_bind_calls: usize,
     pub load_error: Option<CudaModuleLoadError>,
     pub bind_error: Option<FastBindFailure>,
     pub portable_bind_error: Option<FastBindFailure>,
-    pub expected_context_id: Option<u64>,
+    pub reflected_param_layout: Option<Vec<(usize, usize)>>,
+}
+
+impl Default for MockBinder {
+    fn default() -> Self {
+        Self::for_context(1)
+    }
+}
+
+impl MockBinder {
+    pub fn for_context(context_id: u64) -> Self {
+        Self {
+            context_id,
+            load_calls: 0,
+            bind_calls: 0,
+            portable_bind_calls: 0,
+            load_error: None,
+            bind_error: None,
+            portable_bind_error: None,
+            reflected_param_layout: None,
+        }
+    }
 }
 
 impl FastModuleBinder for MockBinder {
     type Module = (Vec<u8>, CompiledArtifactKind);
     type Bound = String;
+
+    fn context_id(&self) -> u64 {
+        self.context_id
+    }
 
     fn load_module_fast(
         &mut self,
@@ -283,10 +330,19 @@ impl FastModuleBinder for MockBinder {
         spec: &CheckedBindSpec<'_>,
     ) -> Result<Self::Bound, FastBindFailure> {
         self.bind_calls += 1;
-        if let Some(exp) = self.expected_context_id
-            && exp != spec.context_id
+        if self.context_id != spec.context_id {
+            return Err(FastBindFailure::CrossContext {
+                expected: self.context_id,
+                actual: spec.context_id,
+            });
+        }
+        if let Some(ref got) = self.reflected_param_layout
+            && got.as_slice() != spec.expected_param_layout
         {
-            return Err(FastBindFailure::CrossContext { expected: exp, actual: spec.context_id });
+            return Err(FastBindFailure::ParamLayoutMismatch {
+                expected: spec.expected_param_layout.to_vec(),
+                got: got.clone(),
+            });
         }
         if let Some(ref err) = self.bind_error {
             return Err(err.clone());
@@ -299,6 +355,12 @@ impl FastModuleBinder for MockBinder {
         spec: &CheckedBindSpec<'_>,
     ) -> Result<Self::Bound, FastBindFailure> {
         self.portable_bind_calls += 1;
+        if self.context_id != spec.context_id {
+            return Err(FastBindFailure::CrossContext {
+                expected: self.context_id,
+                actual: spec.context_id,
+            });
+        }
         if let Some(ref err) = self.portable_bind_error {
             return Err(err.clone());
         }

@@ -66,8 +66,10 @@ pub use compile::{CompileOptions, ComputePipeline, Function, Library, NvrtcCompi
 pub use device::{BinaryArchive, Device, PipelineArchive};
 
 pub use cache::fast::{
-    FAST_CACHE_MAGIC, FAST_CACHE_VERSION, FastCacheLookup, FastCacheMetadata, FastPtxCache,
-    FastPtxCacheKey, FastPtxCacheKeyInput, decode_fast_entry, encode_fast_entry,
+    FAST_CACHE_FIXED_HEADER_BYTES, FAST_CACHE_MAGIC, FAST_CACHE_VERSION, FastCacheLookup,
+    FastCacheMetadata, FastPtxCache, FastPtxCacheKey, FastPtxCacheKeyInput,
+    MAX_FAST_CACHE_ENVELOPE_BYTES, MAX_FAST_CACHE_META_BYTES, MAX_FAST_CACHE_PAYLOAD_BYTES,
+    decode_fast_entry, encode_fast_entry,
 };
 pub use cache::{CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_VERSION, PtxCache, PtxCacheKey};
 pub use caps::{
@@ -89,6 +91,8 @@ pub use compile::fast_image::{
     NativeToolReport, ParsedPtxHeader, PtxValidationError, parse_ptx_header, validate_fast_ptx,
     verify_native_tool_report,
 };
+pub use compile::fast_verify;
+pub use compile::fast_verify_native;
 pub use compile::{
     CompiledArtifact, CompiledArtifactKind, NvrtcCompileOptions, NvrtcResult, check_nvrtc,
     nvrtc_error_name,

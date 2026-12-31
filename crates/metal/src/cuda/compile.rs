@@ -7,6 +7,8 @@
 
 pub mod fast;
 pub mod fast_image;
+pub mod fast_verify;
+pub mod fast_verify_native;
 
 use crate::{Error, LanguageVersion, MathMode, Result};
 use core::cell::Cell;

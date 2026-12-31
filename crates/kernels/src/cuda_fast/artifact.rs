@@ -434,7 +434,7 @@ pub fn resolve_fast_artifact<C: FastCompilerBackend>(
                     &hit.bytes,
                     target,
                     variant.entry_symbol,
-                    Some(variant.param_sizes),
+                    Some(variant.param_layout),
                 )
                 .map_err(|e| map_ptx_validation_error(target, e))?;
                 let digest = crate::cuda_embed::digest::sha256_hex(&hit.bytes);
@@ -488,7 +488,7 @@ pub fn resolve_fast_artifact<C: FastCompilerBackend>(
         &compiled.bytes,
         target,
         variant.entry_symbol,
-        Some(variant.param_sizes),
+        Some(variant.param_layout),
     )
     .map_err(|e| map_ptx_validation_error(target, e))?;
     if let Some(cache) = persistent_cache {

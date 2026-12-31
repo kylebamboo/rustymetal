@@ -315,11 +315,14 @@ impl core::fmt::Debug for Library {
     }
 }
 
-fn query_param_sizes(api: &CudaDriverApi, func: CUfunction) -> Result<Option<Arc<[usize]>>> {
+type ParamReflection = (Arc<[usize]>, Arc<[(usize, usize)]>);
+
+fn query_param_info(api: &CudaDriverApi, func: CUfunction) -> Result<Option<ParamReflection>> {
     let Some(get_param_info) = api.cu_func_get_param_info else {
         return Ok(None);
     };
     let mut sizes = Vec::new();
+    let mut layout = Vec::new();
     for idx in 0..=MAX_SLOTS {
         let (mut offset, mut size) = (0usize, 0usize);
         // SAFETY: Context is current, `func` is a live `CUfunction`, and `offset`/`size` are
@@ -333,12 +336,13 @@ fn query_param_sizes(api: &CudaDriverApi, func: CUfunction) -> Result<Option<Arc
                     )));
                 }
                 sizes.push(size);
+                layout.push((offset, size));
             }
             CUDA_ERROR_INVALID_VALUE => break,
             other => check_cuda(other, "cuFuncGetParamInfo")?,
         }
     }
-    Ok(Some(Arc::from(sizes)))
+    Ok(Some((Arc::from(sizes), Arc::from(layout))))
 }
 
 impl Library {
@@ -366,12 +370,16 @@ impl Library {
             return Err(Error::FunctionNotFound(name.to_string()));
         }
         check_cuda(rc, "cuModuleGetFunction")?;
-        let param_sizes = query_param_sizes(self.inner.device.api, func)?;
+        let (param_sizes, param_layout) = match query_param_info(self.inner.device.api, func)? {
+            Some((sizes, layout)) => (Some(sizes), Some(layout)),
+            None => (None, None),
+        };
         Ok(Function {
             func,
             name: name.to_string(),
             module: Arc::clone(&self.inner),
             param_sizes,
+            param_layout,
         })
     }
 }
@@ -382,6 +390,7 @@ pub struct Function {
     name: String,
     module: Arc<ModuleInner>,
     param_sizes: Option<Arc<[usize]>>,
+    param_layout: Option<Arc<[(usize, usize)]>>,
 }
 
 impl core::fmt::Debug for Function {
@@ -442,6 +451,7 @@ pub struct ComputePipeline {
     warp_size: usize,
     module: Arc<ModuleInner>,
     param_sizes: Option<Arc<[usize]>>,
+    param_layout: Option<Arc<[(usize, usize)]>>,
 }
 
 impl core::fmt::Debug for ComputePipeline {
@@ -469,6 +479,7 @@ impl ComputePipeline {
             warp_size,
             module: Arc::clone(&f.module),
             param_sizes: f.param_sizes.clone(),
+            param_layout: f.param_layout.clone(),
         })
     }
 
@@ -486,6 +497,15 @@ impl ComputePipeline {
 
     pub(crate) fn param_sizes_arc(&self) -> Option<Arc<[usize]>> {
         self.param_sizes.clone()
+    }
+
+    pub(crate) fn param_layout_arc(&self) -> Option<Arc<[(usize, usize)]>> {
+        self.param_layout.clone()
+    }
+
+    /// Reflected `(offset, size)` parameter layout from `cuFuncGetParamInfo` (CUDA 12.4+), if available.
+    pub fn param_layout(&self) -> Option<&[(usize, usize)]> {
+        self.param_layout.as_deref()
     }
 
     pub fn max_total_threads_per_threadgroup(&self) -> usize {

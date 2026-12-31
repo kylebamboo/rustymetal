@@ -168,8 +168,14 @@ pub fn parse_nvcc_release_version(output: &str) -> Option<(i32, i32)> {
     Some((maj_s.parse().ok()?, min_s.parse().ok()?))
 }
 
+/// Expected fixed-width ABI `(offset, size)` pairs for `dense_f16_v1` kernels.
+pub const FAST_DENSE_F16_BUILD_PARAM_LAYOUT: &[(usize, usize)] = &[(0, 8), (8, 8), (16, 8), (24, 48)];
+
 /// Inspect native CUBIN bytes, corroborating PTX, and `cuobjdump`/`nvdisasm` output before
 /// emitting an embedded manifest entry.
+///
+/// Shares the exact tokenizing PTX validator and entry-scoped native ELF/SASS verifier with
+/// `crates/metal` (`fast_verify`).
 pub fn verify_build_artifacts(
     spec: FastSuffixSpec,
     compiler_version: (i32, i32),
@@ -178,18 +184,6 @@ pub fn verify_build_artifacts(
     cuobjdump_header: &str,
     disasm: &str,
 ) -> io::Result<()> {
-    if compiler_version.0 < spec.min_compiler.0
-        || (compiler_version.0 == spec.min_compiler.0 && compiler_version.1 < spec.min_compiler.1)
-    {
-        return Err(io::Error::other(format!(
-            "nvcc {}.{} is below required {}.{} for {}",
-            compiler_version.0,
-            compiler_version.1,
-            spec.min_compiler.0,
-            spec.min_compiler.1,
-            spec.full_suffix
-        )));
-    }
     if cubin_bytes.len() < 64
         || !cubin_bytes.starts_with(b"\x7fELF")
         || cubin_bytes[4] != 2
@@ -200,89 +194,29 @@ pub fn verify_build_artifacts(
             spec.full_suffix
         )));
     }
-    let want_target_line = format!(".target {}", spec.full_suffix);
-    if !ptx_text.lines().any(|l| l.trim() == want_target_line) {
-        return Err(io::Error::other(format!(
-            "corroborating PTX missing exact `{want_target_line}`"
-        )));
+    if ptx_text.as_bytes().contains(&0) {
+        return Err(io::Error::other("corroborating PTX contains interior NUL"));
     }
-    let ptx_ver = ptx_text
-        .lines()
-        .find_map(|l| {
-            let t = l.trim().strip_prefix(".version ")?.trim();
-            let (a, b) = t.split_once('.')?;
-            Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
-        })
-        .ok_or_else(|| io::Error::other("corroborating PTX missing .version"))?;
-    if ptx_ver.0 < spec.min_ptx.0 || (ptx_ver.0 == spec.min_ptx.0 && ptx_ver.1 < spec.min_ptx.1) {
-        return Err(io::Error::other(format!(
-            "corroborating PTX {}.{} below required {}.{} for {}",
-            ptx_ver.0, ptx_ver.1, spec.min_ptx.0, spec.min_ptx.1, spec.full_suffix
-        )));
-    }
-    if !ptx_text.contains(spec.entry_symbol) {
-        return Err(io::Error::other(format!(
-            "corroborating PTX missing entry {}",
-            spec.entry_symbol
-        )));
-    }
-    let plain_numeric = spec.full_suffix.trim_end_matches('a');
-    let has_suffix = cuobjdump_header.contains(spec.full_suffix)
-        || (cuobjdump_header.contains(&format!("arch = {plain_numeric}"))
-            && (cuobjdump_header.contains("EF_CUDA_SM_ACCEL")
-                || cuobjdump_header.contains("arch_accel")));
-    if !has_suffix {
-        return Err(io::Error::other(format!(
-            "cuobjdump output lacks explicit {} suffix proof",
-            spec.full_suffix
-        )));
-    }
-    if !disasm.contains(spec.entry_symbol) {
-        return Err(io::Error::other(format!(
-            "native disassembly missing entry {}",
-            spec.entry_symbol
-        )));
-    }
-    let lower = disasm.to_ascii_lowercase();
-    for bad in ["multicast", "cta_group::2", "cluster.sync", "barrier.cluster"] {
-        if lower.contains(bad) {
-            return Err(io::Error::other(format!(
-                "forbidden cluster/multicast opcode `{bad}` in {}",
-                spec.full_suffix
-            )));
-        }
-    }
-    match spec.full_suffix {
-        "sm_90a" => {
-            if !lower.contains("wgmma") && !lower.contains("hgmma") && !lower.contains("gmma") {
-                return Err(io::Error::other("sm_90a CUBIN missing WGMMA opcode"));
-            }
-            if lower.contains("tcgen05") || lower.contains("utcmma") {
-                return Err(io::Error::other("sm_90a CUBIN contains forbidden tcgen05 opcode"));
-            }
-        }
-        "sm_100a" => {
-            if !lower.contains("tcgen05") && !lower.contains("utcmma") && !lower.contains("tcgen") {
-                return Err(io::Error::other("sm_100a CUBIN missing tcgen05 opcode"));
-            }
-            if lower.contains("wgmma") || lower.contains("hgmma") {
-                return Err(io::Error::other("sm_100a CUBIN contains forbidden wgmma opcode"));
-            }
-        }
-        "sm_120a" => {
-            if !lower.contains("mma.sync") && !lower.contains("hmma") {
-                return Err(io::Error::other("sm_120a CUBIN missing warp MMA opcode"));
-            }
-            for cross in ["wgmma", "hgmma", "tcgen05", "utcmma"] {
-                if lower.contains(cross) {
-                    return Err(io::Error::other(format!(
-                        "sm_120a CUBIN contains forbidden `{cross}` opcode"
-                    )));
-                }
-            }
-        }
-        _ => {}
-    }
+    let mut ptx_nul = ptx_text.as_bytes().to_vec();
+    ptx_nul.push(0);
+    super::fast_verify::validate_fast_ptx_core(
+        &ptx_nul,
+        spec.full_suffix,
+        spec.min_ptx,
+        spec.entry_symbol,
+        Some(FAST_DENSE_F16_BUILD_PARAM_LAYOUT),
+        true,
+    )
+    .map_err(|e| io::Error::other(format!("corroborating PTX validation failed: {e}")))?;
+    super::fast_verify_native::verify_native_tool_report_core(
+        spec.full_suffix,
+        spec.min_compiler,
+        spec.entry_symbol,
+        compiler_version,
+        cuobjdump_header,
+        disasm,
+    )
+    .map_err(io::Error::other)?;
     Ok(())
 }
 
