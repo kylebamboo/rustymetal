@@ -6,6 +6,9 @@
 //! revalidation. Zero M6 (`dpo`) imports: callers pass DPO joint-vs-sequential facts via
 //! [`DpoMemoryMode`].
 
+use super::sac_memory::{
+    SacLayerRootWidths, sac_layer_saved_bytes, sac_layer_saved_bytes_mixed,
+};
 use crate::grad::{ATTN_BWD_CHUNK_ROWS, key_range};
 use crate::lora::checkpoint::ParamManifestEntry;
 use crate::lora::train::LOSS_CHUNK_ROWS;
@@ -344,17 +347,23 @@ pub struct TrainingMemorySpec {
     pub vocab_size: usize,
     pub activation_dtype_bytes: usize,
     pub layers: Vec<SelectiveLayerGeometry>,
+    /// Per-layer native SAC saved-primal root widths (empty for non-SAC / Gemma 4 models or
+    /// uniform synthetic specs without mixed-dtype roots).
+    pub sac_root_widths: Vec<SacLayerRootWidths>,
 }
 
 impl TrainingMemorySpec {
     /// Extract [`TrainingMemorySpec`] from a loaded proven-Exact [`LlamaModel`].
     pub fn from_model(model: &LlamaModel) -> Result<Self> {
         let layers = model.selective_layer_geometries()?;
+        let act_dt = model.activation_dtype().size().max(1);
+        let sac_root_widths = SacLayerRootWidths::from_model_layers(model, act_dt);
         Ok(Self {
             hidden_size: model.config.hidden_size,
             vocab_size: model.config.vocab_size,
-            activation_dtype_bytes: model.activation_dtype().size().max(1),
+            activation_dtype_bytes: act_dt,
             layers,
+            sac_root_widths,
         })
     }
 }
@@ -537,49 +546,6 @@ pub fn layer_live_tape_bytes(
     attn_live.saturating_add(dense_ffn).saturating_add(moe_ffn)
 }
 
-/// Per-layer SAC locked floor residency: `B * S * (2*D + 2*D_q + 2*D_kv + 2*I) * act_dt`
-/// (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1.6).
-pub fn sac_layer_floor_saved_bytes(
-    layer: &SelectiveLayerGeometry, hidden_size: usize, batch: usize, seq_len: usize, act_dt: usize,
-) -> u64 {
-    if batch == 0 || seq_len == 0 { return 0; }
-    let tokens = sat_u64(batch).saturating_mul(sat_u64(seq_len));
-    let d_q = sat_u64(layer.num_heads).saturating_mul(sat_u64(layer.head_dim));
-    let d_kv = sat_u64(layer.num_kv_heads).saturating_mul(sat_u64(layer.head_dim));
-    let elems = sat_u64(hidden_size).saturating_mul(2)
-        .saturating_add(d_q.saturating_mul(2))
-        .saturating_add(d_kv.saturating_mul(2))
-        .saturating_add(sat_u64(layer.dense_intermediate).saturating_mul(2));
-    tokens.saturating_mul(elems).saturating_mul(sat_u64(act_dt.max(1)))
-}
-
-/// Per-layer SAC saved-primal residency at uniform `act_dt`: locked floor plus positive excess
-/// `B * S * max(D - D_q, 0) * act_dt` (distinct roots `x_in`, `QKV`, `O`, `gate_up`, `down`).
-pub fn sac_layer_saved_bytes(
-    layer: &SelectiveLayerGeometry, hidden_size: usize, batch: usize, seq_len: usize, act_dt: usize,
-) -> u64 {
-    let floor = sac_layer_floor_saved_bytes(layer, hidden_size, batch, seq_len, act_dt);
-    let d_q = sat_u64(layer.num_heads).saturating_mul(sat_u64(layer.head_dim));
-    let excess = sat_u64(batch).saturating_mul(sat_u64(seq_len))
-        .saturating_mul(sat_u64(hidden_size).saturating_sub(d_q))
-        .saturating_mul(sat_u64(act_dt.max(1)));
-    floor.saturating_add(excess)
-}
-
-/// Mixed-dtype per-layer SAC saved residency: distinct backing bytes `(elems_per_tok, dt_bytes)`
-/// over locked floor (views sharing a packed root count once).
-pub fn sac_layer_saved_bytes_mixed(
-    layer: &SelectiveLayerGeometry, hidden_size: usize, batch: usize, seq_len: usize, act_dt: usize,
-    distinct_roots: &[(usize, usize)],
-) -> u64 {
-    let floor = sac_layer_floor_saved_bytes(layer, hidden_size, batch, seq_len, act_dt);
-    let tokens = sat_u64(batch).saturating_mul(sat_u64(seq_len));
-    let backing = distinct_roots.iter().fold(0u64, |acc, &(elems, dt)| {
-        acc.saturating_add(tokens.saturating_mul(sat_u64(elems)).saturating_mul(sat_u64(dt.max(1))))
-    });
-    floor.saturating_add(backing.saturating_sub(floor))
-}
-
 /// Residual boundary bytes saved for one checkpointed layer or chunk (in + out, covering F32 carry).
 pub fn checkpoint_boundary_bytes(hidden_size: usize, batch: usize, seq_len: usize, act_dt: usize) -> u64 {
     if batch == 0 || seq_len == 0 {
@@ -654,14 +620,15 @@ pub fn single_side_exact_activation_bytes(
         TrainingCheckpointSchedule::Sac => {
             let mut saved_total = 0u64;
             let mut max_layer_replay = 0u64;
-            for l in &spec.layers {
-                saved_total = saved_total.saturating_add(sac_layer_saved_bytes(
-                    l,
-                    spec.hidden_size,
-                    batch,
-                    seq_len,
-                    act_dt,
-                ));
+            for (i, l) in spec.layers.iter().enumerate() {
+                let layer_saved = match spec.sac_root_widths.get(i) {
+                    Some(widths) => {
+                        let roots = widths.distinct_roots(l, spec.hidden_size);
+                        sac_layer_saved_bytes_mixed(l, spec.hidden_size, batch, seq_len, act_dt, &roots)
+                    }
+                    None => sac_layer_saved_bytes(l, spec.hidden_size, batch, seq_len, act_dt),
+                };
+                saved_total = saved_total.saturating_add(layer_saved);
                 max_layer_replay = max_layer_replay
                     .max(layer_live_tape_bytes(l, spec.hidden_size, batch, seq_len, act_dt));
             }

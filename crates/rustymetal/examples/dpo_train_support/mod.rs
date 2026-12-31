@@ -10,11 +10,12 @@ mod setup;
 mod train_loop;
 
 use data::{PreferenceData, widths};
-use objective_args::objective_state_error;
+use objective_args::{DpoObjectiveInput, objective_state_error};
 use probe_runner::run_dpo_autotune;
 use refs::{cache_paths, missing_init_cache, publish_attached_cache};
 use setup::{
-    check_loaded_sac_topology, parse_layers, phase_b_need_with_ema, run_fresh_ema_preflight_dpo,
+    check_loaded_sac_topology, install_fresh_adapter, phase_b_need_with_ema,
+    run_fresh_ema_preflight_dpo,
 };
 pub(super) use setup::check_step0_ref_parity;
 use super::{resolve_checkpoint_every, yield_ctl};
@@ -25,7 +26,7 @@ use rustymetal::lora::train_probe::{
 use ckpt::{DpoCheckpointCtx, load_dpo_ref_meta};
 use rustymetal::dpo::ref_cache::{NONE_SHA256, model_and_tokenizer_sha256};
 use rustymetal::dpo::{
-    DpoConfig, DpoTrainer, InitAdapterSnapshot, PreferenceLossKind, RefCacheKey,
+    DpoTrainer, InitAdapterSnapshot, PreferenceLossKind, RefCacheKey,
     RefPolicyMode, check_apo_down_step0, check_cached_dynamic_ntk_schedule,
     compute_ref_nlls_with_mode, load_ref_cache, save_ref_cache_atomic,
 };
@@ -37,7 +38,7 @@ use rustymetal::lora::telemetry::{
     RunStartEvent, TelemetryCliConfig, TrainingTelemetrySession, unix_time_ms,
 };
 use rustymetal::lora::{
-    DEFAULT_TRAIN_STEPS, DeltaNormClamp, EmaCliConfig, EmaMemoryFootprint, Ia3Config, LoraAdapter,
+    DEFAULT_TRAIN_STEPS, DeltaNormClamp, EmaCliConfig, EmaMemoryFootprint, LoraAdapter,
     LoraConfig, save_merged_checkpoint, validate_save_merged_ema_overlap,
 };
 use rustymetal::nn::{
@@ -51,8 +52,7 @@ use train_loop::{DpoLoopCtx, run_dpo_loop};
 
 pub(super) struct DpoArgs {
     pub(super) cfg: LoraConfig,
-    pub(super) dpo_cfg: DpoConfig,
-    pub(super) saved_objective: Option<PreferenceObjective>,
+    pub(super) objective_input: DpoObjectiveInput,
     pub(super) delta_norm_clamp: Option<DeltaNormClamp>,
     pub(super) yield_cfg: yield_ctl::YieldConfig,
     pub(super) periodic_cfg: PeriodicCheckpointConfig,
@@ -72,7 +72,6 @@ pub(super) struct DpoArgs {
     pub(super) raw_mode: bool,
     pub(super) cache_ref_logprobs: Option<String>,
     pub(super) rewrite_ref_logprobs: bool,
-    pub(super) no_ref_cache: bool,
     pub(super) ref_from_init_adapter: bool,
     pub(super) cpu: bool,
     pub(super) low_mem: bool,
@@ -101,8 +100,7 @@ pub(super) struct DpoArgs {
 pub(super) fn run(args: DpoArgs) -> Result<()> {
     let DpoArgs {
         mut cfg,
-        dpo_cfg,
-        saved_objective,
+        objective_input,
         delta_norm_clamp,
         yield_cfg,
         periodic_cfg,
@@ -122,7 +120,6 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         raw_mode,
         cache_ref_logprobs,
         rewrite_ref_logprobs,
-        no_ref_cache,
         ref_from_init_adapter,
         cpu,
         low_mem,
@@ -157,21 +154,37 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     let device = if cpu { Device::Cpu } else { Device::Gpu };
     let path = Path::new(&model_path);
 
-    // Stage 2: pre-mapping --resume peek & CLI-vs-saved train_plan validation (before weight mapping).
-    let pre_resumed_state = if let Some(resume_dir) = resume.as_deref() {
-        Some(train_plan_cli.precheck_resume_state(
-            "dpo-train",
-            true,
-            Path::new(resume_dir),
-            preflight_only,
-            data.is_some(),
-            batch_opt,
-            accum_opt,
-            explicit_checkpoint_every,
-            grad_checkpoint,
-        ).map_err(objective_state_error)?)
-    } else {
-        None
+    // Stage 2: single verified --resume snapshot for train_plan, objective, and EMA validation.
+    let (pre_resumed_state, dpo_cfg, saved_objective, no_ref_cache) = match (resume.as_deref(), objective_input) {
+        (Some(resume_dir), DpoObjectiveInput::Deferred { objective, refs }) => {
+            let st = train_plan_cli
+                .precheck_resume_state(
+                    "dpo-train",
+                    true,
+                    Path::new(resume_dir),
+                    cpu,
+                    preflight_only,
+                    skip_preflight,
+                    true,
+                    batch_opt,
+                    accum_opt,
+                    explicit_checkpoint_every,
+                    grad_checkpoint,
+                )
+                .map_err(objective_state_error)?;
+            let (dpo_cfg, saved_objective, no_ref_cache) =
+                objective.resolve(refs, Some(&st), init_adapter.is_some(), data.is_some())?;
+            if st.uses_external_data && data.is_none() {
+                return Err(Error::InvalidArgument(format!(
+                    "--resume: checkpoint in {resume_dir} requires --data <file>"
+                )));
+            }
+            (Some(st), dpo_cfg, saved_objective, no_ref_cache)
+        }
+        (None, DpoObjectiveInput::Resolved { dpo_cfg, saved_objective, no_ref_cache }) => {
+            (None, dpo_cfg, saved_objective, no_ref_cache)
+        }
+        _ => return Err(Error::Internal("dpo objective resolution state mismatch".into())),
     };
 
     let resolved_ema_cfg = if let Some(ref st) = pre_resumed_state {
@@ -184,10 +197,6 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         && let Some(merged_dir) = save_merged.as_deref()
     {
         validate_save_merged_ema_overlap("dpo-train", Path::new(&out), Path::new(merged_dir))?;
-    }
-
-    if pre_resumed_state.as_ref().and_then(|s| s.preference_objective.as_ref()) != saved_objective.as_ref() {
-        return Err(Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into()));
     }
     let bound_init = match &saved_objective {
         Some(PreferenceObjective::ApoDown { reference: PreferenceReferenceKind::InitCache, init_adapter_sha256, .. }) =>
@@ -406,46 +415,17 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         if let Some(load_dir) = init_snapshot.as_ref().map(InitAdapterSnapshot::path).or(init_dir) {
             LoraAdapter::load_into(load_dir, &mut model)?;
         } else {
-            if let Some(spec) = &layers_spec {
-                let ls = parse_layers(spec, model.config.num_layers).map_err(Error::InvalidArgument)?;
-                cfg.layers_to_transform = Some(ls);
-            }
-            if let Some(spec) = &targets_spec {
-                cfg.target_modules = LoraConfig::parse_targets(spec)?;
-            } else {
-                cfg.target_modules = LoraConfig::for_model(&model.config).target_modules;
-            }
-            if train_norms {
-                cfg = cfg.with_all_norms(&model);
-            }
-            if train_lm_head {
-                cfg = cfg.with_lm_head();
-            }
-            for entry in &extra_saved {
-                if entry.eq_ignore_ascii_case("norms") {
-                    cfg = cfg.with_all_norms(&model);
-                } else if !cfg.modules_to_save.iter().any(|s| s == entry) {
-                    cfg.modules_to_save.push(entry.clone());
-                }
-            }
-            if use_ia3 && cfg.use_dora {
-                return Err(Error::InvalidArgument("--ia3 and --dora are mutually exclusive".into()));
-            }
-            if use_ia3 {
-                let mut ic = Ia3Config::for_model(&model.config);
-                if targets_spec.is_some() {
-                    ic.target_modules = cfg.target_modules.clone();
-                }
-                if let Some(ffn_list) = ia3_ffn_spec {
-                    ic.feedforward_modules = ffn_list;
-                }
-                ic.layers_to_transform = cfg.layers_to_transform.clone();
-                ic.modules_to_save = cfg.modules_to_save.clone();
-                ic.base_model_name_or_path = cfg.base_model_name_or_path.clone();
-                LoraAdapter::new_ia3(&model, ic)?.install_into(&mut model)?;
-            } else {
-                LoraAdapter::new(&model, cfg)?.install_into(&mut model)?;
-            }
+            install_fresh_adapter(
+                &mut model,
+                cfg,
+                layers_spec.as_deref(),
+                targets_spec.as_deref(),
+                train_norms,
+                train_lm_head,
+                &extra_saved,
+                use_ia3,
+                ia3_ffn_spec,
+            )?;
         }
         let sched = LrSchedule::new(sched_kind, lr, min_lr, warmup_steps, steps)?;
         let mut trainer = DpoTrainer::new(&model, dpo_cfg, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;

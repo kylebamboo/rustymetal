@@ -20,17 +20,22 @@ use rustymetal::lora::{
     Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, OPTIMIZER_STATE_FILE,
     TRAINER_STATE_FILE, loss_with_dropout, override_adapter,
 };
-use rustymetal::nn::{Config, LlamaModel, TrainingCheckpointSchedule, Weights};
+use rustymetal::nn::{
+    Config, ERR_SAC_UNSUPPORTED_MODEL, LlamaModel, Mixer, SacDecoderFamily,
+    TrainingCheckpointSchedule, Weights,
+};
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
 use rustymetal::{Array, Device, Dtype, Error, json};
 use std::collections::HashMap;
 use std::fs;
 use std::sync::Arc;
 
+#[allow(clippy::too_many_arguments)]
 fn build_dense_custom(
     model_type: &str,
     with_qk_norm: bool,
     with_bias: bool,
+    embed_dt: Dtype,
     weight_dt: Dtype,
     norm_dt: Dtype,
     dev: Device,
@@ -50,7 +55,7 @@ fn build_dense_custom(
         let a = if dt == Dtype::F32 { a } else { a.astype(dt) };
         map.insert(name, a);
     };
-    add("model.embed_tokens.weight".into(), &[V, d], 0.8, 0.0, weight_dt);
+    add("model.embed_tokens.weight".into(), &[V, d], 0.8, 0.0, embed_dt);
     for i in 0..L {
         let p = format!("model.layers.{i}");
         for (n, o, kk) in [("q_proj", h * hd, d), ("k_proj", hkv * hd, d), ("v_proj", hkv * hd, d), ("o_proj", d, h * hd)] {
@@ -71,7 +76,9 @@ fn build_dense_custom(
     }
     add("model.norm.weight".into(), &[d], 0.2, 1.0, norm_dt);
     add("lm_head.weight".into(), &[V, d], 0.5 / (d as f32).sqrt(), 0.0, weight_dt);
-    LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev).unwrap()
+    LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev)
+        .unwrap()
+        .with_sac_family(SacDecoderFamily::from_tag(model_type))
 }
 
 /// Seed non-zero `lora_B` (and all adapter params) deterministically so step-0 forward AND upstream
@@ -93,6 +100,29 @@ fn seed_nonzero_params(model: &mut LlamaModel, seed: u64) {
     model.adapter = Some(ad);
 }
 
+fn resolve_live_saved_leaf(model: &LlamaModel, name: &str) -> Option<Array> {
+    if name == "model.norm.weight" {
+        return Some(model.norm.weight.clone());
+    }
+    let rest = name.strip_prefix("model.layers.")?;
+    let (idx_s, tail) = rest.split_once('.')?;
+    let idx: usize = idx_s.parse().ok()?;
+    let blk = &model.layers[idx];
+    match tail {
+        "input_layernorm.weight" => Some(blk.input_norm.weight.clone()),
+        "post_attention_layernorm.weight" => Some(blk.post_attn_norm.weight.clone()),
+        "self_attn.q_norm.weight" => match &blk.mixer {
+            Mixer::Attention(a) => a.q_norm.as_ref().map(|n| n.weight.clone()),
+            _ => None,
+        },
+        "self_attn.k_norm.weight" => match &blk.mixer {
+            Mixer::Attention(a) => a.k_norm.as_ref().map(|n| n.weight.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn raw_loss_and_grad_bits(
     model: &LlamaModel,
     tokens: &[u32],
@@ -100,9 +130,16 @@ fn raw_loss_and_grad_bits(
     step: u32,
     micro_batch: u32,
 ) -> (u32, Vec<Vec<u32>>) {
-    let params = model.adapter.as_ref().unwrap().params();
+    let ad = model.adapter.as_ref().unwrap();
+    let masters = ad.params();
+    let names = ad.param_names();
+    let leaves: Vec<Array> = masters
+        .into_iter()
+        .zip(names.iter())
+        .map(|(m, name)| resolve_live_saved_leaf(model, name).unwrap_or(m))
+        .collect();
     let (loss, grads) =
-        value_and_grad(|_| loss_with_dropout(model, tokens, mask, step, micro_batch), &params).unwrap();
+        value_and_grad(|_| loss_with_dropout(model, tokens, mask, step, micro_batch), &leaves).unwrap();
     let mut roots: Vec<&Array> = Vec::with_capacity(grads.len() + 1);
     roots.push(&loss);
     roots.extend(grads.iter());
@@ -149,6 +186,17 @@ fn assert_sac_matches_baseline_grads(
             g_sac[0].iter().any(|&b| b != 0 && b != 0x8000_0000),
             "{label}: layer-0 pre-update grad must be non-zero (proving live dX)"
         );
+        let names = m_sac.adapter.as_ref().unwrap().param_names();
+        if let Some(idx) = names
+            .iter()
+            .position(|n| n == "model.layers.0.input_layernorm.weight")
+        {
+            let norm_g = &g_sac[idx];
+            assert!(
+                norm_g.iter().any(|&b| b != 0 && b != 0x8000_0000),
+                "{label}: live layer-0 saved input_layernorm cotangent must be non-zero"
+            );
+        }
     }
 }
 
@@ -171,7 +219,7 @@ fn dense_sac_matches_uncheckpointed_gradients_and_loss() {
     for dev in [Device::Cpu, Device::Gpu] {
         for (family, qk_norm) in [("llama", false), ("qwen3", true)] {
             let make = |seed: u64| {
-                let mut m = build_dense_custom(family, qk_norm, false, Dtype::BF16, Dtype::BF16, dev, 701);
+                let mut m = build_dense_custom(family, qk_norm, false, Dtype::BF16, Dtype::BF16, Dtype::BF16, dev, 701);
                 let cfg = lcfg_drop(seed, false).with_all_norms(&m);
                 LoraAdapter::new(&m, cfg).unwrap().install_into(&mut m).unwrap();
                 seed_nonzero_params(&mut m, 911);
@@ -203,7 +251,7 @@ fn dense_sac_matches_uncheckpointed_gradients_and_loss() {
     // 2. Whole-pipeline DoRA and IA3 adapter arms (with nonzero dropout on DoRA, FFN input scale on IA3).
     for dev in [Device::Cpu, Device::Gpu] {
         let make_dora = || {
-            let mut m = build_dense_custom("qwen3", true, false, Dtype::BF16, Dtype::BF16, dev, 709);
+            let mut m = build_dense_custom("qwen3", true, false, Dtype::BF16, Dtype::BF16, Dtype::BF16, dev, 709);
             let cfg = lcfg_drop(29, true).with_all_norms(&m);
             LoraAdapter::new(&m, cfg).unwrap().install_into(&mut m).unwrap();
             seed_nonzero_params(&mut m, 919);
@@ -212,7 +260,7 @@ fn dense_sac_matches_uncheckpointed_gradients_and_loss() {
         assert_sac_matches_baseline_grads(&format!("dora_{dev:?}"), make_dora(), make_dora(), &tokens, &mask, 1, 0, true);
 
         let make_ia3 = || {
-            let mut m = build_dense_custom("qwen3", true, false, Dtype::BF16, Dtype::BF16, dev, 713);
+            let mut m = build_dense_custom("qwen3", true, false, Dtype::BF16, Dtype::BF16, Dtype::BF16, dev, 713);
             let ic = Ia3Config {
                 modules_to_save: vec!["input_layernorm".into(), "post_attention_layernorm".into()],
                 ..Ia3Config::default()
@@ -223,23 +271,27 @@ fn dense_sac_matches_uncheckpointed_gradients_and_loss() {
         assert_sac_matches_baseline_grads(&format!("ia3_{dev:?}"), make_ia3(), make_ia3(), &tokens, &mask, 0, 0, true);
     }
 
-    // 3. Projection-level biased Qwen2, mixed BF16/F32, MLX 4-bit quantized, and GGUF Q8_0 dense arms.
+    // 3. Projection-level biased Qwen2, mixed F32-input/16-bit-weight (BF16 & F16), MLX 4-bit
+    //    quantized, and GGUF Q8_0 dense arms.
     for dev in [Device::Cpu, Device::Gpu] {
         let make_biased = || {
-            let mut m = build_dense_custom("qwen2", false, true, Dtype::BF16, Dtype::BF16, dev, 721);
+            let mut m = build_dense_custom("qwen2", false, true, Dtype::BF16, Dtype::BF16, Dtype::BF16, dev, 721);
             LoraAdapter::new(&m, lcfg_drop(31, false)).unwrap().install_into(&mut m).unwrap();
             seed_nonzero_params(&mut m, 929);
             m
         };
         assert_sac_matches_baseline_grads(&format!("qwen2_biased_{dev:?}"), make_biased(), make_biased(), &tokens, &mask, 0, 2, true);
 
-        let make_mixed = || {
-            let mut m = build_dense_custom("qwen3", true, false, Dtype::BF16, Dtype::F32, dev, 727);
-            LoraAdapter::new(&m, lcfg_drop(37, false).with_all_norms(&m)).unwrap().install_into(&mut m).unwrap();
-            seed_nonzero_params(&mut m, 937);
-            m
-        };
-        assert_sac_matches_baseline_grads(&format!("mixed_bf16_f32_{dev:?}"), make_mixed(), make_mixed(), &tokens, &mask, 1, 1, true);
+        for (tag, proj_dt) in [("mixed_f32_bf16", Dtype::BF16), ("mixed_f32_f16", Dtype::F16)] {
+            let make_mixed = || {
+                let mut m = build_dense_custom("qwen3", true, false, Dtype::F32, proj_dt, Dtype::F32, dev, 727);
+                assert_eq!(m.activation_dtype(), Dtype::F32, "{tag}: mixed fixture must keep F32 activations");
+                LoraAdapter::new(&m, lcfg_drop(37, false).with_all_norms(&m)).unwrap().install_into(&mut m).unwrap();
+                seed_nonzero_params(&mut m, 937);
+                m
+            };
+            assert_sac_matches_baseline_grads(&format!("{tag}_{dev:?}"), make_mixed(), make_mixed(), &tokens, &mask, 1, 1, true);
+        }
 
         for (tag, kind) in [("mlx4", ModelKind::Mlx4), ("gguf_q8", ModelKind::GgufQ8)] {
             let make_q = || {
@@ -257,7 +309,7 @@ fn dense_sac_matches_uncheckpointed_gradients_and_loss() {
     let sched = LrSchedule::new(LrScheduleKind::Cosine, 2e-3, 1e-4, 1, 3).unwrap();
     for dev in [Device::Cpu, Device::Gpu] {
         let run_sched = |sc: TrainingCheckpointSchedule| {
-            let mut m = build_dense_custom("qwen3", true, false, Dtype::BF16, Dtype::BF16, dev, 743);
+            let mut m = build_dense_custom("qwen3", true, false, Dtype::BF16, Dtype::BF16, Dtype::BF16, dev, 743);
             LoraAdapter::new(&m, lcfg_drop(43, false).with_all_norms(&m)).unwrap().install_into(&mut m).unwrap();
             m.apply_checkpoint_schedule(sc).unwrap();
             let mut tr = LoraTrainer::new(&m, sched.max_lr, 0.01).unwrap();
@@ -433,6 +485,86 @@ fn sac_checkpoint_fork_restores_plan_and_bits() {
         assert!(!m_moe.sac_enabled(), "unsupported topology must not enable SAC: {err}");
     }
 
+    // 4b. Missing provenance (`sac_family == None`) and non-admitted family (`mistral` -> `Other`)
+    //     on otherwise identical dense Standard stacks fail closed on BOTH direct install AND
+    //     saved-plan restore, leaving prior schedules and adapters untouched.
+    {
+        let make_raw_dense = || {
+            let cfg_s = format!(
+                r#"{{"model_type":"qwen3","hidden_size":64,"num_hidden_layers":{L},"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"intermediate_size":128,"vocab_size":{V},"rms_norm_eps":1e-6,"rope_theta":1000000.0,"tie_word_embeddings":false}}"#
+            );
+            let cfg = Config::from_json(&json::parse(&cfg_s).unwrap()).unwrap();
+            let mut r = Rng::new(811);
+            let mut map = HashMap::new();
+            let mut add = |name: String, shape: &[usize], scale: f32, center: f32| {
+                let n: usize = shape.iter().product();
+                let vals: Vec<f32> = (0..n).map(|_| center + r.uniform(-scale, scale)).collect();
+                map.insert(name, Array::from_slice(&vals, shape, Device::Cpu).unwrap().astype(Dtype::BF16));
+            };
+            add("model.embed_tokens.weight".into(), &[V, 64], 0.8, 0.0);
+            for i in 0..L {
+                let p = format!("model.layers.{i}");
+                for (n, o, kk) in [("q_proj", 128, 64), ("k_proj", 64, 64), ("v_proj", 64, 64), ("o_proj", 64, 128)] {
+                    add(format!("{p}.self_attn.{n}.weight"), &[o, kk], 0.5 / (kk as f32).sqrt(), 0.0);
+                }
+                add(format!("{p}.self_attn.q_norm.weight"), &[32], 0.2, 1.0);
+                add(format!("{p}.self_attn.k_norm.weight"), &[32], 0.2, 1.0);
+                add(format!("{p}.mlp.gate_proj.weight"), &[128, 64], 0.5 / 8.0, 0.0);
+                add(format!("{p}.mlp.up_proj.weight"), &[128, 64], 0.5 / 8.0, 0.0);
+                add(format!("{p}.mlp.down_proj.weight"), &[64, 128], 0.5 / 128.0_f32.sqrt(), 0.0);
+                add(format!("{p}.input_layernorm.weight"), &[64], 0.2, 1.0);
+                add(format!("{p}.post_attention_layernorm.weight"), &[64], 0.2, 1.0);
+            }
+            add("model.norm.weight".into(), &[64], 0.2, 1.0);
+            add("lm_head.weight".into(), &[V, 64], 0.5 / 8.0, 0.0);
+            LlamaModel::from_weights(cfg, &Weights::from_arrays(map), Device::Cpu).unwrap()
+        };
+        for prior in [
+            TrainingCheckpointSchedule::Interval(0),
+            TrainingCheckpointSchedule::Interval(1),
+            TrainingCheckpointSchedule::Mask(vec![true, false]),
+        ] {
+            for (tag, fam) in [
+                ("unknown_none", None),
+                ("mistral_other", Some(SacDecoderFamily::from_tag("mistral"))),
+            ] {
+                let mut m = make_raw_dense();
+                if let Some(f) = fam {
+                    m = m.with_sac_family(f);
+                }
+                assert!(!m.supports_sac(), "{tag}: must fail closed");
+                m.apply_checkpoint_schedule(prior.clone()).unwrap();
+                let err = m.apply_checkpoint_schedule(TrainingCheckpointSchedule::Sac).unwrap_err();
+                assert!(
+                    matches!(err, Error::Unsupported(ref s) if s.contains(ERR_SAC_UNSUPPORTED_MODEL)),
+                    "{tag} direct apply: unexpected error {err:?}"
+                );
+                assert_eq!(m.training_checkpoint_schedule(), prior, "{tag}: prior schedule must survive direct refusal");
+
+                // Saved-plan restore refusal must also preserve prior schedule and adapter.
+                LoraAdapter::new(&m, lcfg.clone()).unwrap().install_into(&mut m).unwrap();
+                seed_nonzero_params(&mut m, 977);
+                let before_params: Vec<Vec<u32>> =
+                    m.adapter.as_ref().unwrap().params().iter().map(|p| p.to_bits().unwrap()).collect();
+                let expect = ResumeExpectations::new(bm_sha.clone(), tok_sha.clone(), ds_sha.clone(), examples.len());
+                let r_err = LoraTrainer::from_checkpoint(tmp.join("out_yield"), &mut m, &expect).err().unwrap();
+                assert!(
+                    matches!(r_err, Error::Unsupported(ref s) if s.contains(ERR_SAC_UNSUPPORTED_MODEL)),
+                    "{tag} restore: unexpected error {r_err:?}"
+                );
+                assert_eq!(m.training_checkpoint_schedule(), prior, "{tag}: prior schedule must survive restore refusal");
+                let after_params: Vec<Vec<u32>> =
+                    m.adapter.as_ref().unwrap().params().iter().map(|p| p.to_bits().unwrap()).collect();
+                assert_eq!(after_params, before_params, "{tag}: prior adapter must survive restore refusal");
+            }
+            let mut m_ok = make_raw_dense().with_sac_family(SacDecoderFamily::Qwen3);
+            assert!(m_ok.supports_sac(), "admitted Qwen3 must pass");
+            m_ok.apply_checkpoint_schedule(prior).unwrap();
+            m_ok.apply_checkpoint_schedule(TrainingCheckpointSchedule::Sac).unwrap();
+            assert!(m_ok.sac_enabled());
+        }
+    }
+
     // 5. Injected restore failure preserves prior adapter, saved norm tensors, and prior schedule!
     for prior_sched in [
         TrainingCheckpointSchedule::Interval(1),
@@ -460,7 +592,8 @@ fn sac_checkpoint_fork_restores_plan_and_bits() {
         assert_eq!(m.layers[0].input_norm.weight.to_bits().unwrap(), before_norm, "saved norm tensor must survive failed restore");
     }
 
-    // 6. DPO fork-resume with `SavedTrainPlan::Sac` (0-ULP uninterrupted vs resumed).
+    // 6. DPO fork-resume with `SavedTrainPlan::Sac` (0-ULP uninterrupted vs resumed: loss,
+    //    grad_norm, adapter params, AdamW m/v moments, step count t, data cursor, and dropout_step).
     let pairs = sample_dpo_pairs();
     let dpo_ds_sha = dataset_sha256(
         &pairs.iter().map(|p| (p.chosen_tokens.clone(), vec![true; p.chosen_tokens.len()])).collect::<Vec<_>>(),
@@ -470,14 +603,16 @@ fn sac_checkpoint_fork_restores_plan_and_bits() {
         ChatDelimiters::raw(),
     );
     let dpo_cfg = DpoConfig::default();
-    let (dpo_full_loss, dpo_full_params) = {
+    let (saved_dropout_step, dpo_full_loss, dpo_full_gn, dpo_full_t, dpo_full_drop, dpo_full_params, dpo_full_m, dpo_full_v) = {
         let mut m = build_model(ModelKind::UntiedBf16, Device::Cpu, 823);
         LoraAdapter::new(&m, lcfg.clone()).unwrap().install_into(&mut m).unwrap();
         m.apply_checkpoint_schedule(TrainingCheckpointSchedule::Sac).unwrap();
         let mut tr = DpoTrainer::new(&m, dpo_cfg, 1e-3, 0.0).unwrap();
-        let b0 = PreferenceBatch::new(pairs[0..2].to_vec(), 0).unwrap();
-        let b1 = PreferenceBatch::new(pairs[2..4].to_vec(), 0).unwrap();
-        let s0 = tr.step_batch(&mut m, &b0).unwrap();
+        let mut cur = 0usize;
+        let b0 = PreferenceBatch::new(pairs[cur..cur + 2].to_vec(), 0).unwrap();
+        cur += 2;
+        let _s0 = tr.step_batch(&mut m, &b0).unwrap();
+        let saved_drop = tr.dropout_step();
         let (bm, tk) = in_memory_model_sha256(&m).unwrap();
         let meta = TrainerCheckpointMeta {
             base_model_sha256: bm,
@@ -489,15 +624,28 @@ fn sac_checkpoint_fork_restores_plan_and_bits() {
             peft_experts: false,
             batch: 2,
             accum: 1,
-            next_example_idx: 2,
+            next_example_idx: cur,
             dataset_len: pairs.len(),
             schedule: sched,
             train_plan: Some(SavedTrainPlan::Sac),
         };
         tr.save_checkpoint(tmp.join("dpo_ckpt"), &m, &meta).unwrap();
+        let b1 = PreferenceBatch::new(pairs[cur..cur + 2].to_vec(), 0).unwrap();
         let s1 = tr.step_batch(&mut m, &b1).unwrap();
         let pbits: Vec<Vec<u32>> = m.adapter.as_ref().unwrap().params().iter().map(|p| p.to_bits().unwrap()).collect();
-        ((s0.loss.to_bits(), s1.loss.to_bits()), pbits)
+        let (ms, vs) = tr.opt.moments();
+        let mbits: Vec<Vec<u32>> = ms.iter().map(|a| a.to_bits().unwrap()).collect();
+        let vbits: Vec<Vec<u32>> = vs.iter().map(|a| a.to_bits().unwrap()).collect();
+        (
+            saved_drop,
+            s1.loss.to_bits(),
+            s1.grad_norm.to_bits(),
+            tr.opt.steps(),
+            tr.dropout_step(),
+            pbits,
+            mbits,
+            vbits,
+        )
     };
     {
         let mut m = build_model(ModelKind::UntiedBf16, Device::Cpu, 823);
@@ -507,11 +655,24 @@ fn sac_checkpoint_fork_restores_plan_and_bits() {
         expect.accum = Some(1);
         let mut loaded = DpoTrainer::from_checkpoint(tmp.join("dpo_ckpt"), &mut m, dpo_cfg, &expect).unwrap();
         assert!(m.sac_enabled(), "DPO from_checkpoint must restore SAC before ref setup & training");
-        let b1 = PreferenceBatch::new(pairs[2..4].to_vec(), 0).unwrap();
+        assert_eq!(loaded.completed_steps, 1, "DPO SAC fork must restore completed_steps");
+        assert_eq!(loaded.next_example_idx, 2, "DPO SAC fork must restore next_example_idx cursor");
+        assert_eq!(loaded.trainer.dropout_step(), saved_dropout_step, "DPO SAC fork must restore dropout_step");
+        assert_eq!(loaded.trainer.opt.steps(), 1, "DPO SAC fork must restore AdamW step counter");
+        let cur = loaded.next_example_idx;
+        let b1 = PreferenceBatch::new(pairs[cur..cur + 2].to_vec(), 0).unwrap();
         let s1 = loaded.trainer.step_batch(&mut m, &b1).unwrap();
         let pbits: Vec<Vec<u32>> = m.adapter.as_ref().unwrap().params().iter().map(|p| p.to_bits().unwrap()).collect();
-        assert_eq!(s1.loss.to_bits(), dpo_full_loss.1, "DPO SAC resumed step-2 loss must match 0-ULP");
+        let (ms, vs) = loaded.trainer.opt.moments();
+        let mbits: Vec<Vec<u32>> = ms.iter().map(|a| a.to_bits().unwrap()).collect();
+        let vbits: Vec<Vec<u32>> = vs.iter().map(|a| a.to_bits().unwrap()).collect();
+        assert_eq!(s1.loss.to_bits(), dpo_full_loss, "DPO SAC resumed step-2 loss must match 0-ULP");
+        assert_eq!(s1.grad_norm.to_bits(), dpo_full_gn, "DPO SAC resumed step-2 grad_norm must match 0-ULP");
+        assert_eq!(loaded.trainer.opt.steps(), dpo_full_t, "DPO SAC resumed AdamW step t must match");
+        assert_eq!(loaded.trainer.dropout_step(), dpo_full_drop, "DPO SAC resumed dropout_step must match");
         assert_eq!(pbits, dpo_full_params, "DPO SAC resumed params must match 0-ULP");
+        assert_eq!(mbits, dpo_full_m, "DPO SAC resumed AdamW m moments must match 0-ULP");
+        assert_eq!(vbits, dpo_full_v, "DPO SAC resumed AdamW v moments must match 0-ULP");
     }
 }
 
@@ -527,7 +688,7 @@ fn sac_dpo_sequential_and_attached_ref_isolation() {
         //    with dropout > 0 across both chosen and rejected slots.
         let batch = PreferenceBatch::new(pairs[0..2].to_vec(), 0).unwrap();
         let run_dpo = |sc: TrainingCheckpointSchedule| {
-            let mut m = build_dense_custom("qwen3", true, false, Dtype::BF16, Dtype::BF16, dev, 853);
+            let mut m = build_dense_custom("qwen3", true, false, Dtype::BF16, Dtype::BF16, Dtype::BF16, dev, 853);
             LoraAdapter::new(&m, lcfg.clone().with_all_norms(&m)).unwrap().install_into(&mut m).unwrap();
             seed_nonzero_params(&mut m, 953);
             m.apply_checkpoint_schedule(sc.clone()).unwrap();
@@ -551,13 +712,13 @@ fn sac_dpo_sequential_and_attached_ref_isolation() {
 
         // 2. AttachedRefGuard & DetachedRefGuard isolation: exact 0-ULP ref NLLs, 0 SAC replays,
         //    adapter preserved, and `sac_enabled` restored on BOTH success and error!
-        let mut m_ref_off = build_dense_custom("qwen3", true, false, Dtype::BF16, Dtype::BF16, dev, 859);
+        let mut m_ref_off = build_dense_custom("qwen3", true, false, Dtype::BF16, Dtype::BF16, Dtype::BF16, dev, 859);
         LoraAdapter::new(&m_ref_off, lcfg.clone()).unwrap().install_into(&mut m_ref_off).unwrap();
         seed_nonzero_params(&mut m_ref_off, 967);
         let (att_off_w, att_off_l) = policy_pair_nll_sums(&mut m_ref_off, &batch, RefPolicyMode::AttachedInitAdapter).unwrap();
         let (det_off_w, det_off_l) = policy_pair_nll_sums(&mut m_ref_off, &batch, RefPolicyMode::BaseDetached).unwrap();
 
-        let mut m_ref_sac = build_dense_custom("qwen3", true, false, Dtype::BF16, Dtype::BF16, dev, 859);
+        let mut m_ref_sac = build_dense_custom("qwen3", true, false, Dtype::BF16, Dtype::BF16, Dtype::BF16, dev, 859);
         LoraAdapter::new(&m_ref_sac, lcfg.clone()).unwrap().install_into(&mut m_ref_sac).unwrap();
         seed_nonzero_params(&mut m_ref_sac, 967);
         m_ref_sac.apply_checkpoint_schedule(TrainingCheckpointSchedule::Sac).unwrap();

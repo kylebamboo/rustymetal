@@ -119,7 +119,7 @@ fn hf_model_arch(cfg: &Json, text: &Json) -> String {
     text.get("model_type").and_then(Json::as_str).unwrap_or(root_mt).to_ascii_lowercase()
 }
 
-fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<TrainHeaderTopology> {
+fn parse_hf_train_topology(dir: &Path, cfg_root: &Json, offload_active: bool) -> Result<TrainHeaderTopology> {
     let text = hf_text_config(cfg_root);
     let mt = hf_model_arch(cfg_root, text);
     let raw_layers = text
@@ -177,10 +177,14 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
                 sliding_window: swa_w, dense_intermediate: intermediate, moe_intermediate: 0, moe_top_k: 0,
             })
             .collect();
+        let (eff_act_dt, sac_root_widths) =
+            super::sac_roots::resolve_hf_sac_root_widths(dir, num_layers, act_dt);
         return Ok(TrainHeaderTopology {
             model_arch: mt, num_layers, hidden_size, vocab_size, max_intermediate_size: intermediate,
             hc_count: 1, selective_supported: true, sac_supported: true,
-            memory_spec: Some(TrainingMemorySpec { hidden_size, vocab_size, activation_dtype_bytes: act_dt, layers }),
+            memory_spec: Some(TrainingMemorySpec {
+                hidden_size, vocab_size, activation_dtype_bytes: eff_act_dt, layers, sac_root_widths,
+            }),
         });
     }
 
@@ -283,7 +287,9 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
             model_arch: mt, num_layers, hidden_size, vocab_size,
             max_intermediate_size: dense_inter.max(moe_inter), hc_count: 1,
             selective_supported: true, sac_supported: false,
-            memory_spec: Some(TrainingMemorySpec { hidden_size, vocab_size, activation_dtype_bytes: act_dt, layers }),
+            memory_spec: Some(TrainingMemorySpec {
+                hidden_size, vocab_size, activation_dtype_bytes: act_dt, layers, sac_root_widths: Vec::new(),
+            }),
         });
     }
 
@@ -315,9 +321,11 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
     }
 
     if matches!(arch.as_str(), "llama" | "qwen2" | "qwen3") {
-        if gguf_val(md, "split.count").is_some() {
-            let _ = validate_gguf_split_meta(path, md, h.tensors.is_empty())?;
-        }
+        let split_count = if gguf_val(md, "split.count").is_some() {
+            validate_gguf_split_meta(path, md, h.tensors.is_empty())?
+        } else {
+            1
+        };
         let has_moe = gguf_usize(md, &format!("{arch}.expert_count")).is_some_and(|n| n > 0);
         let has_gate = gguf_bool(md, &format!("{arch}.attention.output_gate")).unwrap_or(false)
             || gguf_val(md, &format!("{arch}.attention.temperature_scale")).is_some();
@@ -344,10 +352,14 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
                 sliding_window: swa_w, dense_intermediate: intermediate, moe_intermediate: 0, moe_top_k: 0,
             })
             .collect();
+        let sac_root_widths =
+            super::sac_roots::resolve_gguf_sac_root_widths(path, &h, split_count, num_layers, act_dt);
         return Ok(TrainHeaderTopology {
             model_arch: arch, num_layers, hidden_size, vocab_size, max_intermediate_size: intermediate,
             hc_count, selective_supported: true, sac_supported: true,
-            memory_spec: Some(TrainingMemorySpec { hidden_size, vocab_size, activation_dtype_bytes: act_dt, layers }),
+            memory_spec: Some(TrainingMemorySpec {
+                hidden_size, vocab_size, activation_dtype_bytes: act_dt, layers, sac_root_widths,
+            }),
         });
     }
 
@@ -527,7 +539,9 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
             model_arch: arch, num_layers, hidden_size, vocab_size,
             max_intermediate_size: max_dense.max(moe_inter), hc_count,
             selective_supported: true, sac_supported: false,
-            memory_spec: Some(TrainingMemorySpec { hidden_size, vocab_size, activation_dtype_bytes: act_dt, layers }),
+            memory_spec: Some(TrainingMemorySpec {
+                hidden_size, vocab_size, activation_dtype_bytes: act_dt, layers, sac_root_widths: Vec::new(),
+            }),
         });
     }
 
@@ -539,7 +553,12 @@ pub fn inspect_train_header(path: &Path, offload_active: bool) -> Result<TrainHe
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
         return parse_gguf_train_topology(path, offload_active);
     }
-    parse_hf_train_topology(&read_hf_train_config(path)?, offload_active)
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or_else(|| Path::new("."))
+    };
+    parse_hf_train_topology(dir, &read_hf_train_config(dir)?, offload_active)
 }
 
 fn read_hf_train_config(path: &Path) -> Result<Json> {

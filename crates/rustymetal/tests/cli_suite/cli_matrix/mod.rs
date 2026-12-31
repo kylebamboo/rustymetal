@@ -749,6 +749,7 @@ fn audio_mmproj_image_tokens_paged_kv_and_daemon_matrix() {
     assert!(out.contains(&format!("--mmproj {a_s}")), "{out}");
 }
 
+mod train_p2;
 mod train_p2_4a_ema;
 mod train_p2_4a_ema_mem;
 mod train_p2_4c_sac;
@@ -756,49 +757,12 @@ mod train_s2;
 mod train_s3;
 mod windows_launch;
 
-#[test]
-fn train_p2_4a_ema_contract() {
-    train_p2_4a_ema::run_contract();
-}
-
-#[test]
-fn train_p2_4a_ema_phase_b_and_profile_key() {
-    train_p2_4a_ema_mem::run_phase_b_and_profile_key();
-}
-
-#[test]
-fn train_p2_4c_sac_contract() {
-    train_p2_4c_sac::run_contract();
-}
-
-#[test]
-fn train_s2_telemetry_trace_contract() {
-    train_s2::run_contract();
-}
-
-#[test]
-fn train_s3_plan_cache_contract() {
-    train_s3::run_contract();
-}
-
-#[test]
-fn windows_launch_refuses_implicit_cwd_config() {
-    windows_launch::run_windows_launch_refuses_implicit_cwd_config();
-}
-
-mod train_p2;
-
-#[test]
-fn train_p2_preference_flags() {
-    train_p2::flags();
-}
-
-#[test]
-fn train_p2_weighted_data() {
-    train_p2::data();
-}
-
-#[test]
-fn train_p2_objective_resume() {
-    train_p2::resume();
-}
+#[test] fn train_p2_4a_ema_contract() { train_p2_4a_ema::run_contract(); }
+#[test] fn train_p2_4a_ema_phase_b_and_profile_key() { train_p2_4a_ema_mem::run_phase_b_and_profile_key(); }
+#[test] fn train_p2_4c_sac_contract() { train_p2_4c_sac::run_contract(); }
+#[test] fn train_s2_telemetry_trace_contract() { train_s2::run_contract(); }
+#[test] fn train_s3_plan_cache_contract() { train_s3::run_contract(); }
+#[test] fn windows_launch_refuses_implicit_cwd_config() { windows_launch::run_windows_launch_refuses_implicit_cwd_config(); }
+#[test] fn train_p2_preference_flags() { train_p2::flags(); }
+#[test] fn train_p2_weighted_data() { train_p2::data(); }
+#[test] fn train_p2_objective_resume() { train_p2::resume(); }

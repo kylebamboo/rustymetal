@@ -8,7 +8,7 @@ use reference::rng::Rng;
 use rustymetal::alloc;
 use rustymetal::dpo::{DpoConfig, DpoTrainer, PreferenceBatch, PreferencePair, RefPolicyMode, policy_pair_nll_sums};
 use rustymetal::lora::{Batch, LoraAdapter, LoraConfig, LoraTrainer};
-use rustymetal::nn::{Config, LlamaModel, TrainingCheckpointSchedule, Weights};
+use rustymetal::nn::{Config, LlamaModel, SacDecoderFamily, TrainingCheckpointSchedule, Weights};
 use rustymetal::{Array, Device, Dtype, GgufFormat, GgufWeight, json};
 use std::collections::HashMap;
 
@@ -113,7 +113,9 @@ fn build_profile_model(gguf_base: bool, seed: u64) -> LlamaModel {
     add_dense(&mut r, &mut arrays, "model.norm.weight".into(), &[d], 0.2, 1.0, Dtype::BF16);
     // Keep lm_head dense BF16 so head GEMMs are never mixed into GgufMatmul base counts.
     add_dense(&mut r, &mut arrays, "lm_head.weight".into(), &[v, d], 0.5 / (d as f32).sqrt(), 0.0, Dtype::BF16);
-    LlamaModel::from_weights(cfg, &Weights::from_parts(arrays, gguf), dev).unwrap()
+    LlamaModel::from_weights(cfg, &Weights::from_parts(arrays, gguf), dev)
+        .unwrap()
+        .with_sac_family(SacDecoderFamily::Qwen3)
 }
 
 /// Reconcile `alloc::kernel_profile()`'s `"GgufMatmul"` bucket against `alloc::kernel_trace()`'s
@@ -263,8 +265,9 @@ fn sac_uses_one_base_forward_gemm_per_traced_side_and_releases_tape() {
     // 3. DPO GGUF Q8_0: account separately for:
     //    (a) cached-ref sequential DPO (`step_batch_with_ref`): 2 untraced policy scoring passes
     //        (chosen + rejected in `pair_nll_sums` for sequential dpo objective) + 2 traced sides
-    //        (1x each under SAC = 4 * per_pass_groups total vs 2 untraced + 2*2x = 6 * per_pass_groups
-    //        under Interval(1), i.e. exact delta = 2 * per_pass_groups = 1x saved per traced side!).
+    //        (1x each under SAC = 4 * per_pass_groups = 16L total vs 2 untraced + 2*(4L + 3L) =
+    //        4 * per_pass_groups + 6L = 22L under Interval(1), since `down` is DCE-pruned on
+    //        replay, saving 6L = 3L per traced side).
     //    (b) live attached reference pass (`policy_pair_nll_sums(..., AttachedInitAdapter)`):
     //        strictly 2 * per_pass_groups (1x chosen + 1x rejected, zero SAC replay).
     {

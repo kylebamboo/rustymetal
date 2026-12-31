@@ -1,5 +1,5 @@
 use super::ExtentTrainGuard;
-use crate::nn::{Config, LlamaModel, TrainingCheckpointSchedule, Weights};
+use crate::nn::{Config, LlamaModel, SacDecoderFamily, TrainingCheckpointSchedule, Weights};
 use crate::{Array, Device, Dtype, Error, Result, json};
 use std::collections::HashMap;
 
@@ -31,7 +31,9 @@ fn tiny_sac_model() -> LlamaModel {
         put(&format!("{p}.mlp.down_proj.weight"), &[16, 32], 0.05);
     }
     put("model.norm.weight", &[16], 1.0);
-    LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev).expect("model")
+    LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev)
+        .expect("model")
+        .with_sac_family(SacDecoderFamily::Llama)
 }
 
 #[test]

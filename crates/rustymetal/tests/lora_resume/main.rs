@@ -17,7 +17,7 @@ use rustymetal::lora::checkpoint::{
     ResumeExpectations, TrainerCheckpointMeta, dataset_sha256, in_memory_model_sha256,
 };
 use rustymetal::lora::{Batch, LoraAdapter, LoraConfig, LoraTrainer, StepStats};
-use rustymetal::nn::{Config, LlamaModel, Weights};
+use rustymetal::nn::{Config, LlamaModel, SacDecoderFamily, Weights};
 use rustymetal::optim::LrSchedule;
 use rustymetal::{Array, Device, Dtype, GgufFormat, GgufWeight, json, quantize, safetensors};
 use std::collections::HashMap;
@@ -149,7 +149,9 @@ pub fn build_model(kind: ModelKind, dev: Device, seed: u64) -> LlamaModel {
                 .into_iter()
                 .map(|(n, v, sh)| (n, Array::from_slice(&v, &sh, dev).unwrap().astype(Dtype::BF16)))
                 .collect();
-            LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev).unwrap()
+            LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev)
+                .unwrap()
+                .with_sac_family(SacDecoderFamily::Qwen3)
         }
         ModelKind::MoeBf16 => {
             let cfg_s = format!(
@@ -160,7 +162,9 @@ pub fn build_model(kind: ModelKind, dev: Device, seed: u64) -> LlamaModel {
                 .into_iter()
                 .map(|(n, v, sh)| (n, Array::from_slice(&v, &sh, dev).unwrap().astype(Dtype::BF16)))
                 .collect();
-            LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev).unwrap()
+            LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev)
+                .unwrap()
+                .with_sac_family(SacDecoderFamily::Other)
         }
         ModelKind::Mlx4 => {
             let cfg_s = format!(
@@ -180,7 +184,9 @@ pub fn build_model(kind: ModelKind, dev: Device, seed: u64) -> LlamaModel {
                     map.insert(n, Array::from_slice(&v, &sh, dev).unwrap().astype(Dtype::BF16));
                 }
             }
-            LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev).unwrap()
+            LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev)
+                .unwrap()
+                .with_sac_family(SacDecoderFamily::Qwen3)
         }
         ModelKind::GgufQ8 => {
             let cfg_s = format!(
@@ -195,7 +201,9 @@ pub fn build_model(kind: ModelKind, dev: Device, seed: u64) -> LlamaModel {
                     arrays.insert(n, Array::from_slice(&v, &sh, dev).unwrap());
                 }
             }
-            LlamaModel::from_weights(cfg, &Weights::from_parts(arrays, gguf), dev).unwrap()
+            LlamaModel::from_weights(cfg, &Weights::from_parts(arrays, gguf), dev)
+                .unwrap()
+                .with_sac_family(SacDecoderFamily::Qwen3)
         }
     }
 }

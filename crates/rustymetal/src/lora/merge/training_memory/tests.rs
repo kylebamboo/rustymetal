@@ -1,11 +1,19 @@
+use super::super::sac_memory::{
+    SacLayerRootWidths, sac_layer_floor_saved_bytes, sac_layer_saved_bytes,
+    sac_layer_saved_bytes_mixed,
+};
 use super::{
     DpoMemoryMode, ScheduleTrainShape, TrainingMemorySpec, attn_vjp_scratch_bytes,
     chunked_logit_bytes, estimate_exact_activations_and_logits, layer_live_tape_bytes,
-    sac_layer_floor_saved_bytes, sac_layer_saved_bytes, sac_layer_saved_bytes_mixed,
     single_side_exact_activation_bytes,
 };
-use crate::nn::{Config, LlamaModel, SelectiveLayerGeometry, TrainingCheckpointSchedule, Weights};
-use crate::{Array, Device, Dtype, json};
+use crate::lora::{LoraConfig, estimate_memory_for_schedule};
+use crate::nn::{
+    Config, LlamaModel, SacDecoderFamily, SelectiveLayerGeometry, TrainingCheckpointSchedule,
+    Weights,
+};
+use crate::preflight::{Facts, run_with_facts};
+use crate::{Array, Device, Dtype, Error, json};
 use std::collections::HashMap;
 
 fn make_layer(
@@ -63,6 +71,7 @@ fn sac_phase_b_bills_saved_primals_and_one_replay() {
                 vocab_size: 32_000,
                 activation_dtype_bytes: act_dt,
                 layers: layers.clone(),
+                sac_root_widths: Vec::new(),
             };
             let got = single_side_exact_activation_bytes(&spec, &TrainingCheckpointSchedule::Sac, b, s);
             let replay = layer_live_tape_bytes(&layer, d, b, s, act_dt);
@@ -119,6 +128,7 @@ fn sac_phase_b_bills_saved_primals_and_one_replay() {
         vocab_size: 1024,
         activation_dtype_bytes: 2,
         layers: vec![make_layer(0, false, 0, 4, 2, 32, 128), make_layer(1, false, 0, 4, 2, 32, 128)],
+        sac_root_widths: vec![SacLayerRootWidths::uniform(2); 2],
     };
     let (lora_act, lora_log) = estimate_exact_activations_and_logits(
         &spec,
@@ -177,7 +187,101 @@ fn sac_phase_b_bills_saved_primals_and_one_replay() {
         put(&format!("{p}.mlp.down_proj.weight"), &[64, 128], 0.05);
     }
     put("model.norm.weight", &[64], 1.0);
-    let m = LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev).expect("model");
+    let m = LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev)
+        .expect("model")
+        .with_sac_family(SacDecoderFamily::Qwen3);
     let loaded_spec = TrainingMemorySpec::from_model(&m).expect("spec");
     assert_eq!(loaded_spec, spec);
+
+    // 6. Production loaded Phase B bills mixed-dtype packed F32 QKV roots (61,440 B/layer vs
+    //    uniform BF16's 49,152 B/layer) and refuses at an intermediate budget between them.
+    let mut mixed_map = HashMap::new();
+    let mut put_dt = |name: &str, shape: &[usize], dt: Dtype, val: f32| {
+        let n: usize = shape.iter().product();
+        let a = Array::from_slice(&vec![val; n], shape, dev).expect("arr");
+        mixed_map.insert(
+            name.to_string(),
+            if dt == Dtype::F32 { a } else { a.try_astype(dt).expect("cast") },
+        );
+    };
+    put_dt("model.embed_tokens.weight", &[1024, 64], Dtype::BF16, 0.1);
+    for i in 0..2 {
+        let p = format!("model.layers.{i}");
+        // Q/K/V stored in F32 (fused into one F32 QKV backing counted once); O/MLP in BF16.
+        for (n, o, k) in [("q_proj", 128, 64), ("k_proj", 64, 64), ("v_proj", 64, 64)] {
+            put_dt(&format!("{p}.self_attn.{n}.weight"), &[o, k], Dtype::F32, 0.05);
+        }
+        put_dt(&format!("{p}.self_attn.o_proj.weight"), &[64, 128], Dtype::BF16, 0.05);
+        put_dt(&format!("{p}.self_attn.q_norm.weight"), &[32], Dtype::BF16, 1.0);
+        put_dt(&format!("{p}.self_attn.k_norm.weight"), &[32], Dtype::BF16, 1.0);
+        put_dt(&format!("{p}.input_layernorm.weight"), &[64], Dtype::BF16, 1.0);
+        put_dt(&format!("{p}.post_attention_layernorm.weight"), &[64], Dtype::BF16, 1.0);
+        put_dt(&format!("{p}.mlp.gate_proj.weight"), &[128, 64], Dtype::BF16, 0.05);
+        put_dt(&format!("{p}.mlp.up_proj.weight"), &[128, 64], Dtype::BF16, 0.05);
+        put_dt(&format!("{p}.mlp.down_proj.weight"), &[64, 128], Dtype::BF16, 0.05);
+    }
+    put_dt("model.norm.weight", &[64], Dtype::BF16, 1.0);
+    let mixed_cfg = Config::from_json(&json::parse(cfg_s).expect("json")).expect("cfg");
+    let m_mixed = LlamaModel::from_weights(mixed_cfg, &Weights::from_arrays(mixed_map), dev)
+        .expect("mixed model")
+        .with_sac_family(SacDecoderFamily::Qwen3);
+    let mixed_spec = TrainingMemorySpec::from_model(&m_mixed).expect("mixed spec");
+    assert_eq!(mixed_spec.sac_root_widths.len(), 2);
+    assert_eq!(
+        mixed_spec.sac_root_widths[0],
+        SacLayerRootWidths { x_in_dt: 2, q_dt: 4, k_dt: 4, v_dt: 4, o_dt: 2, gate_dt: 2, up_dt: 2, down_dt: 2 }
+    );
+    let lcfg = LoraConfig { r: 4, alpha: 8.0, ..LoraConfig::all_linear() };
+    let est_mixed = estimate_memory_for_schedule(
+        &m_mixed,
+        &lcfg,
+        &TrainingCheckpointSchedule::Sac,
+        ScheduleTrainShape { seq_len: 32, batch: 1, dpo: DpoMemoryMode::None },
+    )
+    .expect("est mixed");
+    let est_unif = estimate_memory_for_schedule(
+        &m,
+        &lcfg,
+        &TrainingCheckpointSchedule::Sac,
+        ScheduleTrainShape { seq_len: 32, batch: 1, dpo: DpoMemoryMode::None },
+    )
+    .expect("est unif");
+    let layer0 = make_layer(0, false, 0, 4, 2, 32, 128);
+    let want_mixed_act = 2 * 61_440u64
+        + layer_live_tape_bytes(&layer0, 64, 1, 32, 2)
+        + attn_vjp_scratch_bytes(&layer0, 1, 32, 2);
+    let want_unif_act = 2 * 49_152u64
+        + layer_live_tape_bytes(&layer0, 64, 1, 32, 2)
+        + attn_vjp_scratch_bytes(&layer0, 1, 32, 2);
+    assert_eq!(est_mixed.activation_bytes, want_mixed_act, "loaded mixed SAC must bill 61,440 B/layer");
+    assert_eq!(est_unif.activation_bytes, want_unif_act, "loaded uniform SAC must bill 49,152 B/layer");
+    assert_eq!(est_mixed.activation_bytes - est_unif.activation_bytes, 2 * 12_288);
+
+    // Intermediate budget strictly between the uniform undercount (need.total() - 24_576) and the
+    // true mixed total (need.total()): production preflight must refuse!
+    let mut need_mixed = est_mixed.to_preflight_need();
+    need_mixed.pool_bytes = 0;
+    let total_mixed = need_mixed.total();
+    let total_undercount = total_mixed - 2 * 12_288;
+    let mid_budget = total_undercount + 12_288;
+    let tight_facts = Facts {
+        gpu: "Test-GPU".into(),
+        recommended_working_set: mid_budget,
+        physical_memory: Some(mid_budget.saturating_mul(2)),
+        wired_limit_mb: Some(mid_budget >> 20),
+        wired_limit_bytes: Some(mid_budget),
+        reclaimable_bytes: Some(mid_budget.saturating_mul(2)),
+        gpu_processes: Vec::new(),
+        peer_scan_restricted: false,
+        cpu: false,
+    };
+    let err = run_with_facts(&need_mixed, &tight_facts, false, false).unwrap_err();
+    assert!(
+        matches!(err, Error::Unsupported(_)),
+        "intermediate budget between uniform undercount and mixed SAC total must refuse, got {err:?}"
+    );
+    let mut need_undercount = need_mixed;
+    need_undercount.activation_bytes -= 2 * 12_288;
+    run_with_facts(&need_undercount, &tight_facts, false, false)
+        .expect("undercounted total would have passed at intermediate budget");
 }

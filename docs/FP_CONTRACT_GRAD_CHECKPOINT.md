@@ -347,8 +347,9 @@ projection runs **1×** base forward GEMM per traced forward+backward pass (vs *
     (`src/lora/train_probe/mod.rs`).
   - `DpoTrainer::requires_sequential_backward` returns `true` whenever `sac_enabled` is set,
     preserving chosen-then-rejected reverse roots, Philox `2*mb + side`, F32 objective cotangents,
-    and rejected-plus-chosen leaf accumulation. Untraced DPO policy scoring and live reference passes
-    run with `sac_enabled` cleared and are accounted separately from traced `1×` base forward GEMMs.
+    and rejected-plus-chosen leaf accumulation. Untraced DPO policy scoring bypasses SAC because no
+    autograd trace is active, while live reference passes explicitly clear `sac_enabled` via their
+    reference guards; both are accounted separately from traced `1×` base forward GEMMs.
 - **Phase B memory billing:**
   For each physical layer `l`, the locked floor saved residency is
   `B * S * (2*D + 2*D_q + 2*D_kv + 2*I) * act_dt`. Distinct native roots (`x_in`, `QKV`, `O`,

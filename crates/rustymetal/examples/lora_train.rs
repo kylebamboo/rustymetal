@@ -471,7 +471,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         checkpoint_every,
         grad_checkpoint,
         cpu,
-        resume.as_deref().map(std::path::Path::new),
+        resume.is_some(),
         init_adapter.is_some(),
         preflight_only,
         skip_preflight,

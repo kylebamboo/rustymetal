@@ -12,7 +12,7 @@ use probe_runner::{estimate_detached_width_lora, run_lora_autotune};
 pub(super) use setup::{ExpertSelection, check_creation_flags, parse_expert_selection};
 use setup::{
     check_loaded_sac_topology, encode_dataset, pad_token_id, parse_layers, phase_b_need_with_ema,
-    run_fresh_ema_preflight_lora, sac_offload_requested,
+    planned_detached_gguf_weight_bytes, run_fresh_ema_preflight_lora, sac_offload_requested,
 };
 use super::{resolve_checkpoint_every, usage};
 use rustymetal::lora::train_probe::{
@@ -169,7 +169,9 @@ pub(super) fn run(args: Args) -> Result<()> {
             "lora-train",
             false,
             Path::new(resume_dir),
+            cpu,
             preflight_only,
+            skip_preflight,
             data.is_some(),
             batch_opt,
             accum_opt,
@@ -223,13 +225,7 @@ pub(super) fn run(args: Args) -> Result<()> {
     let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
     if preflight_only && let Some(ref st) = pre_resumed_state {
         let w = estimate_detached_width_lora(path, data.as_deref(), raw_mode || st.raw_mode, no_append_eos || st.no_append_eos)?;
-        let base_override = pre_gguf_plan
-            .as_ref()
-            .map(|plan| {
-                let pl = plan.placement(device, rustymetal::gguf::GgufLoadOptions::default(), &offload, None, None)?;
-                Ok::<u64, Error>(rustymetal::preflight::planned_gguf_training_weight_bytes(plan, &pl))
-            })
-            .transpose()?;
+        let base_override = planned_detached_gguf_weight_bytes(pre_gguf_plan.as_ref(), device, &offload, sac_active)?;
         return run_detached_resume_preflight_with_base_weights(
             path, device, base_override, offload_active, st, legacy_checkpoint_every, false, false, (w, w), &facts, skip_preflight,
         );

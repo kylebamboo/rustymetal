@@ -27,7 +27,8 @@ use rustymetal::lora::{
     LoraAdapter, LoraConfig, LoraTrainer, estimate_ema_footprint_from_headers_with_plan,
 };
 use rustymetal::nn::{
-    Config, ERR_SAC_UNSUPPORTED_MODEL, LlamaModel, TrainingCheckpointSchedule, Weights,
+    Config, ERR_SAC_UNSUPPORTED_MODEL, LlamaModel, SacDecoderFamily, TrainingCheckpointSchedule,
+    Weights,
 };
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
 use rustymetal::preflight::probe_cpu;
@@ -185,7 +186,9 @@ fn build_ckpt(dir: &Path, plan: Option<SavedTrainPlan>) {
     }
     put("model.norm.weight".into(), &[d], 1.0);
     put("lm_head.weight".into(), &[v, d], 0.1);
-    let mut m = LlamaModel::from_weights(cfg, &Weights::from_arrays(arrays), dev).unwrap();
+    let mut m = LlamaModel::from_weights(cfg, &Weights::from_arrays(arrays), dev)
+        .unwrap()
+        .with_sac_family(SacDecoderFamily::Qwen3);
     LoraAdapter::new(&m, LoraConfig { r: 2, alpha: 4.0, ..LoraConfig::all_linear() })
         .unwrap()
         .install_into(&mut m)
@@ -331,6 +334,38 @@ pub(super) fn run_contract() {
             cmd,
             ERR_PLAN_MISMATCH,
         );
+        // Saved Sac + `--preflight-only` + `--checkpoint-layers 0` -> pinned plan mismatch AHEAD
+        // of `--checkpoint-layers cannot be combined with --preflight-only`!
+        assert_exact_exit2(
+            &[
+                cmd, "--resume", ckpt_sac_manifest_only.to_str().unwrap(),
+                "--preflight-only", "--checkpoint-layers", "0", MISSING,
+            ],
+            cmd,
+            ERR_PLAN_MISMATCH,
+        );
+        // Non-SAC checkpoints keep established `--checkpoint-layers cannot be combined with --preflight-only`
+        // AND established `training autotune cannot be combined with --resume` BEFORE model access!
+        for non_sac in [&ckpt_legacy, &ckpt_interval, &ckpt_mask] {
+            assert_exact_exit2(
+                &[
+                    cmd, "--resume", non_sac.to_str().unwrap(),
+                    "--preflight-only", "--checkpoint-layers", "0", MISSING,
+                ],
+                cmd,
+                "--checkpoint-layers cannot be combined with --preflight-only",
+            );
+            assert_exact_exit2(
+                &[cmd, "--resume", non_sac.to_str().unwrap(), "--autotune", "--out", out_s, MISSING],
+                cmd,
+                "training autotune cannot be combined with --resume",
+            );
+            assert_exact_exit2(
+                &[cmd, "--resume", non_sac.to_str().unwrap(), "--recalibrate", "--out", out_s, MISSING],
+                cmd,
+                "training autotune cannot be combined with --resume",
+            );
+        }
         // Inherited saved Sac + `--autotune` or `--recalibrate` -> SAC conflict refusal!
         assert_exact_exit2(
             &[cmd, "--resume", ckpt_sac_manifest_only.to_str().unwrap(), "--autotune", "--out", out_s, MISSING],
@@ -510,6 +545,15 @@ pub(super) fn run_contract() {
         put("model.norm.weight".into(), &[32]);
         put("lm_head.weight".into(), &[64, 32]);
         let mut m = LlamaModel::from_weights(cfg, &Weights::from_arrays(arrays), Device::Cpu).unwrap();
+        // Untagged `from_weights` (`sac_family == None`) fails closed!
+        let err_none = m.check_sac_supported(Some("lora-train")).err().unwrap();
+        assert_eq!(err_none.to_string(), format!("unsupported: lora-train: {ERR_SAC_UNSUPPORTED_MODEL}"));
+        // Mistral (`SacDecoderFamily::Other`) fails closed!
+        m = m.with_sac_family(SacDecoderFamily::from_tag("mistral"));
+        let err_other = m.check_sac_supported(Some("lora-train")).err().unwrap();
+        assert_eq!(err_other.to_string(), format!("unsupported: lora-train: {ERR_SAC_UNSUPPORTED_MODEL}"));
+        // Admitted Qwen3 passes until `output_gate = true` breaks topology!
+        m = m.with_sac_family(SacDecoderFamily::Qwen3);
         assert!(m.supports_sac(), "clean dense qwen3 must be admitted");
         if let rustymetal::nn::Mixer::Attention(ref mut a) = m.layers[0].mixer {
             a.output_gate = true;

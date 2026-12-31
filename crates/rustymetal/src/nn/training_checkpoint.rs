@@ -23,7 +23,7 @@ pub const ERR_SAC_UNSUPPORTED_MODEL: &str =
 /// Exact decoder family captured from HF `config.json` (`text_config.model_type` / `model_type`)
 /// or GGUF `general.architecture` at load time (never inferred from filename or `ArchId::Standard`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SacDecoderFamily {
+pub enum SacDecoderFamily {
     Llama,
     Qwen2,
     Qwen3,
@@ -31,7 +31,7 @@ pub(crate) enum SacDecoderFamily {
 }
 
 impl SacDecoderFamily {
-    pub(crate) fn from_tag(tag: &str) -> Self {
+    pub fn from_tag(tag: &str) -> Self {
         match tag.trim().to_ascii_lowercase().as_str() {
             "llama" => Self::Llama,
             "qwen2" => Self::Qwen2,
@@ -49,7 +49,7 @@ impl SacDecoderFamily {
         text_mt.or(root_mt).map_or(Self::Other, Self::from_tag)
     }
 
-    pub(crate) fn is_admitted(self) -> bool {
+    pub fn is_admitted(self) -> bool {
         matches!(self, Self::Llama | Self::Qwen2 | Self::Qwen3)
     }
 }
@@ -163,6 +163,20 @@ impl LlamaModel {
         self.sac_enabled
     }
 
+    /// Verified decoder family provenance captured at load (`Llama`/`Qwen2`/`Qwen3`/`Other`),
+    /// or `None` when constructed without provenance (`from_weights`).
+    pub fn sac_family(&self) -> Option<SacDecoderFamily> {
+        self.sac_family
+    }
+
+    /// Explicitly tag decoder family provenance on an in-memory [`LlamaModel`] (e.g. from
+    /// [`LlamaModel::from_weights`]). Missing provenance (`None`) fails closed in
+    /// [`Self::supports_sac`].
+    pub fn with_sac_family(mut self, family: SacDecoderFamily) -> Self {
+        self.sac_family = Some(family);
+        self
+    }
+
     /// True iff op-level SAC, a positive `checkpoint_every` interval, or a `checkpoint_mask` with
     /// at least one `true` bit is configured (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §§1.4, 1.6).
     pub fn checkpoint_schedule_active(&self) -> bool {
@@ -198,9 +212,7 @@ impl LlamaModel {
         {
             return false;
         }
-        if let Some(fam) = self.sac_family
-            && !fam.is_admitted()
-        {
+        if !matches!(self.sac_family, Some(f) if f.is_admitted()) {
             return false;
         }
         if self.config.moe.is_some()

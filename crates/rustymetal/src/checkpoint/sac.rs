@@ -76,7 +76,7 @@ pub(crate) fn sac_linear_vjp_input(
             crate::grad::matmul_input::qmatmul_vjp_input(x_shape, wq, scales, biases, *group, *bits, dy)
         }
         Linear::Gguf { w, .. } => {
-            let (qs, meta) = w.planes();
+            let (qs, meta) = w.try_planes()?;
             crate::grad::matmul_input::gguf_matmul_vjp_input(x_shape, w.format(), qs, meta, dy)
         }
     }
@@ -369,8 +369,12 @@ pub(crate) fn hidden_generic_sac(
 
 #[cfg(test)]
 mod tests {
-    use crate::nn::{Config, LlamaModel, TrainingCheckpointSchedule, Weights};
-    use crate::{Array, Device, Dtype, json};
+    use super::sac_linear_base;
+    use crate::grad::vjp;
+    use crate::nn::{
+        Config, Linear, LlamaModel, SacDecoderFamily, TrainingCheckpointSchedule, Weights,
+    };
+    use crate::{Array, Device, Dtype, MatmulImpl, json};
     use std::collections::HashMap;
 
     fn tiny_dense_model() -> LlamaModel {
@@ -403,7 +407,9 @@ mod tests {
             put(&format!("{p}.mlp.down_proj.weight"), &[16, 32], 0.05);
         }
         put("model.norm.weight", &[16], 1.0);
-        LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev).expect("model")
+        LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev)
+            .expect("model")
+            .with_sac_family(SacDecoderFamily::Qwen3)
     }
 
     #[test]
@@ -423,5 +429,60 @@ mod tests {
         // Owning model retains SAC schedule untouched.
         assert!(m.sac_enabled());
         assert_eq!(m.training_checkpoint_schedule(), TrainingCheckpointSchedule::Sac);
+    }
+
+    /// Direct stock-vs-SAC input VJP bit proof for mixed F32 input + 16-bit frozen weight
+    /// (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1.6, `src/grad/matmul_input.rs:25-29`):
+    /// with unit frozen weight W=[[1.0]] and F32 cotangent `1 + 2^-8` (BF16) or `1 + 2^-11` (F16),
+    /// RNE narrowing rounds to `1.0` (`0x3f80_0000`), distinguishing it from returning raw F32.
+    #[test]
+    fn sac_mixed_f32_narrowing_cast_matches_stock_vjp() {
+        for dev in [Device::Cpu, Device::Gpu] {
+            for (w_dt, dy_val) in [
+                (Dtype::BF16, 1.0f32 + 2.0f32.powi(-8)),
+                (Dtype::F16, 1.0f32 + 2.0f32.powi(-11)),
+            ] {
+                let w = Array::from_slice(&[1.0f32], &[1, 1], dev)
+                    .expect("w")
+                    .try_astype(w_dt)
+                    .expect("cast w");
+                let lin = Linear::Dense { w, bias: None };
+                let x = Array::from_slice(&[1.0f32], &[1, 1], dev).expect("x");
+                let dy = Array::from_slice(&[dy_val], &[1, 1], dev).expect("dy");
+                let y_b = lin.forward_with(&x, MatmulImpl::Exact).expect("fwd");
+                crate::eval(&[&y_b]).expect("eval y_b");
+
+                let (_, g_stock) = vjp(
+                    |ins| Ok(vec![lin.forward_with(&ins[0], MatmulImpl::Exact)?]),
+                    std::slice::from_ref(&x),
+                    std::slice::from_ref(&dy),
+                )
+                .expect("stock vjp");
+                let (_, g_sac) = vjp(
+                    |ins| Ok(vec![sac_linear_base(&lin, &ins[0], &y_b, MatmulImpl::Exact, 0)?]),
+                    std::slice::from_ref(&x),
+                    std::slice::from_ref(&dy),
+                )
+                .expect("sac vjp");
+                crate::eval(&[&g_stock[0], &g_sac[0]]).expect("eval grads");
+
+                let stock_bits = g_stock[0].to_bits().expect("stock bits");
+                let sac_bits = g_sac[0].to_bits().expect("sac bits");
+                let dy_bits = dy.to_bits().expect("dy bits");
+                assert_eq!(
+                    sac_bits, stock_bits,
+                    "{dev:?} {w_dt:?}: SAC mixed input VJP must match stock 0-ULP"
+                );
+                assert_eq!(
+                    sac_bits[0],
+                    1.0f32.to_bits(),
+                    "{dev:?} {w_dt:?}: RNE narrowing of {dy_val} must yield 1.0 (0x3f800000)"
+                );
+                assert_ne!(
+                    sac_bits[0], dy_bits[0],
+                    "{dev:?} {w_dt:?}: narrowing cast must alter raw F32 cotangent bits"
+                );
+            }
+        }
     }
 }

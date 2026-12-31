@@ -6,7 +6,7 @@ use rustymetal::dpo::{
 use rustymetal::lora::train_probe::headers::TrainHeaderTopology;
 use rustymetal::lora::train_probe::run_detached_fresh_plan_preflight;
 use rustymetal::lora::{
-    DpoMemoryMode, EmaMemoryFootprint, LoraConfig, ScheduleTrainShape,
+    DpoMemoryMode, EmaMemoryFootprint, Ia3Config, LoraAdapter, LoraConfig, ScheduleTrainShape,
     estimate_ema_footprint_from_headers_with_plan, estimate_memory_for_schedule_with_ema,
     parse_layers_spec,
 };
@@ -192,6 +192,60 @@ pub(crate) fn check_step0_ref_parity(
         )));
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn install_fresh_adapter(
+    model: &mut LlamaModel,
+    mut cfg: LoraConfig,
+    layers_spec: Option<&str>,
+    targets_spec: Option<&str>,
+    train_norms: bool,
+    train_lm_head: bool,
+    extra_saved: &[String],
+    use_ia3: bool,
+    ia3_ffn_spec: Option<Vec<String>>,
+) -> Result<()> {
+    if let Some(spec) = layers_spec {
+        let ls = parse_layers(spec, model.config.num_layers).map_err(Error::InvalidArgument)?;
+        cfg.layers_to_transform = Some(ls);
+    }
+    if let Some(spec) = targets_spec {
+        cfg.target_modules = LoraConfig::parse_targets(spec)?;
+    } else {
+        cfg.target_modules = LoraConfig::for_model(&model.config).target_modules;
+    }
+    if train_norms {
+        cfg = cfg.with_all_norms(model);
+    }
+    if train_lm_head {
+        cfg = cfg.with_lm_head();
+    }
+    for entry in extra_saved {
+        if entry.eq_ignore_ascii_case("norms") {
+            cfg = cfg.with_all_norms(model);
+        } else if !cfg.modules_to_save.iter().any(|s| s == entry) {
+            cfg.modules_to_save.push(entry.clone());
+        }
+    }
+    if use_ia3 && cfg.use_dora {
+        return Err(Error::InvalidArgument("--ia3 and --dora are mutually exclusive".into()));
+    }
+    if use_ia3 {
+        let mut ic = Ia3Config::for_model(&model.config);
+        if targets_spec.is_some() {
+            ic.target_modules = cfg.target_modules.clone();
+        }
+        if let Some(ffn_list) = ia3_ffn_spec {
+            ic.feedforward_modules = ffn_list;
+        }
+        ic.layers_to_transform = cfg.layers_to_transform.clone();
+        ic.modules_to_save = cfg.modules_to_save.clone();
+        ic.base_model_name_or_path = cfg.base_model_name_or_path.clone();
+        LoraAdapter::new_ia3(model, ic)?.install_into(model)
+    } else {
+        LoraAdapter::new(model, cfg)?.install_into(model)
+    }
 }
 
 pub(super) fn parse_layers(spec: &str, num_layers: usize) -> std::result::Result<Vec<usize>, String> {

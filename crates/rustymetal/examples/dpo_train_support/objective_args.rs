@@ -2,11 +2,9 @@
 
 use rustymetal::dpo::{DpoConfig, PreferenceLossKind, check_dpo_init_adapter_anchor};
 use rustymetal::lora::checkpoint::{
-    ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceObjective, PreferenceReferenceKind,
+    ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceObjective, PreferenceReferenceKind, TrainerState,
 };
-use rustymetal::lora::train_probe::TrainPlanCliConfig;
 use rustymetal::{Error, Result};
-use std::path::Path;
 
 #[derive(Default)]
 pub(in super::super) struct ObjectiveArgs {
@@ -15,6 +13,18 @@ pub(in super::super) struct ObjectiveArgs {
     pub(in super::super) gamma: Vec<String>,
     pub(in super::super) lambda: Option<String>,
     pub(in super::super) smoothing: Option<String>,
+}
+
+pub(in super::super) enum DpoObjectiveInput {
+    Resolved {
+        dpo_cfg: DpoConfig,
+        saved_objective: Option<PreferenceObjective>,
+        no_ref_cache: bool,
+    },
+    Deferred {
+        objective: ObjectiveArgs,
+        refs: ReferenceArgs,
+    },
 }
 
 pub(in super::super) struct ReferenceArgs {
@@ -164,20 +174,16 @@ impl ObjectiveArgs {
     pub(in super::super) fn resolve(
         self,
         refs: ReferenceArgs,
-        resume: Option<&Path>,
+        resume_state: Option<&TrainerState>,
         init: bool,
         has_data: bool,
     ) -> Result<(DpoConfig, Option<PreferenceObjective>, bool)> {
-        if resume.is_some() && init {
+        if resume_state.is_some() && init {
             return Err(cli_error(
                 "--resume and --init-adapter are mutually exclusive",
             ));
         }
-        let state = resume
-            .map(|dir| TrainPlanCliConfig::peek_resume_state("dpo-train", dir, true))
-            .transpose()
-            .map_err(objective_state_error)?;
-        let saved = state.and_then(|s| s.preference_objective);
+        let saved = resume_state.and_then(|s| s.preference_objective.clone());
         let (saved_kind, saved_beta, saved_gamma, route) = match &saved {
             Some(PreferenceObjective::ApoDown {
                 beta_bits,
@@ -208,7 +214,7 @@ impl ObjectiveArgs {
         );
         let mismatch = || Error::InvalidArgument(ERR_PREFERENCE_OBJECTIVE_MISMATCH.into());
         if (saved_kind.is_some() && saved_kind != Some(kind))
-            || (resume.is_some() && bound && saved_kind.is_none())
+            || (resume_state.is_some() && bound && saved_kind.is_none())
         {
             return Err(mismatch());
         }

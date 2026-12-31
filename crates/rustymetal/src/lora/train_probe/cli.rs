@@ -5,8 +5,7 @@ use crate::json::{self, Json};
 use crate::lora::checkpoint::{
     ERR_LORA_PREFERENCE_RESUME, ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH,
     ERR_RESUME_SAC_NEEDS_SAVED_PLAN, MAX_JSON_BYTES, SavedTrainPlan, TrainerState,
-    is_ema_schema_error, peek_trainer_state_for_resume, peek_trainer_state_metadata,
-    verify_ema_state_file,
+    is_ema_schema_error, peek_trainer_state_for_resume, verify_ema_state_file,
 };
 use crate::lora::telemetry::TelemetryCliConfig;
 use crate::lora::{
@@ -105,7 +104,56 @@ impl TrainPlanCliConfig {
         })
     }
 
-    /// Stage 1: pure CLI flag syntax & conflict validation (zero model/cache I/O).
+    #[allow(clippy::too_many_arguments)]
+    fn validate_non_sac_probe_flags(
+        &self,
+        cmd: &str,
+        checkpoint_every: Option<usize>,
+        grad_checkpoint: bool,
+        cpu: bool,
+        resume: bool,
+        preflight_only: bool,
+        skip_preflight: bool,
+        batch_opt: Option<usize>,
+    ) -> Result<()> {
+        if checkpoint_every.is_some() || self.checkpoint_layers.is_some() || grad_checkpoint {
+            return Err(Error::InvalidArgument(format!(
+                "{cmd}: training autotune cannot be combined with --checkpoint-every, --checkpoint-layers or --grad-checkpoint"
+            )));
+        }
+        if cpu || !cfg!(target_os = "macos") {
+            return Err(Error::InvalidArgument(format!(
+                "{cmd}: training autotune requires the Metal GPU backend"
+            )));
+        }
+        if resume {
+            return Err(Error::InvalidArgument(format!(
+                "{cmd}: training autotune cannot be combined with --resume"
+            )));
+        }
+        if preflight_only {
+            return Err(Error::InvalidArgument(format!(
+                "{cmd}: training autotune cannot be combined with --preflight-only"
+            )));
+        }
+        if skip_preflight {
+            return Err(Error::InvalidArgument(format!(
+                "{cmd}: training autotune cannot be combined with --skip-preflight"
+            )));
+        }
+        if let Some(b) = batch_opt
+            && !(1..=4).contains(&b)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "{cmd}: training autotune requires --batch in 1..=4"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Stage 1: pure CLI flag syntax & conflict validation (zero disk/model/cache I/O).
+    /// When `resume` is true, resume-plan-dependent probe and `--preflight-only --checkpoint-layers`
+    /// checks are evaluated from the single verified manifest snapshot in [`Self::precheck_resume_state`].
     #[allow(clippy::too_many_arguments)]
     pub fn validate_cli_flags(
         &self,
@@ -114,7 +162,7 @@ impl TrainPlanCliConfig {
         checkpoint_every: Option<usize>,
         grad_checkpoint: bool,
         cpu: bool,
-        resume_dir: Option<&Path>,
+        resume: bool,
         init_adapter: bool,
         preflight_only: bool,
         skip_preflight: bool,
@@ -122,7 +170,6 @@ impl TrainPlanCliConfig {
         train_lm_head: bool,
         extra_saved: &[String],
     ) -> Result<()> {
-        let resume = resume_dir.is_some();
         if self.sac
             && (checkpoint_every.is_some()
                 || self.checkpoint_layers.is_some()
@@ -132,23 +179,13 @@ impl TrainPlanCliConfig {
         {
             return Err(Error::InvalidArgument(format!("{cmd}: {ERR_SAC_CONFLICT}")));
         }
-        // When `--sac` is omitted on `--resume` of a saved SAC checkpoint, resume plan assertions
-        // take precedence and an otherwise-valid inherited SAC plan refuses `--autotune` /
-        // `--recalibrate` with `ERR_SAC_CONFLICT` inside `precheck_resume_state`.
-        let inherited_sac_resume = !self.sac
-            && self.probe_enabled()
-            && resume_dir.is_some_and(|dir| {
-                peek_trainer_state_metadata(dir)
-                    .ok()
-                    .is_some_and(|st| st.train_plan == Some(SavedTrainPlan::Sac))
-            });
         if self.checkpoint_layers.is_some() {
             if checkpoint_every.is_some() || grad_checkpoint {
                 return Err(Error::InvalidArgument(format!(
                     "{cmd}: --checkpoint-layers cannot be combined with --checkpoint-every or --grad-checkpoint"
                 )));
             }
-            if preflight_only {
+            if preflight_only && !resume {
                 return Err(Error::InvalidArgument(format!(
                     "{cmd}: --checkpoint-layers cannot be combined with --preflight-only"
                 )));
@@ -169,39 +206,17 @@ impl TrainPlanCliConfig {
                 "{cmd}: --mem-budget requires --autotune or --recalibrate"
             )));
         }
-        if self.probe_enabled() && !inherited_sac_resume {
-            if checkpoint_every.is_some() || self.checkpoint_layers.is_some() || grad_checkpoint {
-                return Err(Error::InvalidArgument(format!(
-                    "{cmd}: training autotune cannot be combined with --checkpoint-every, --checkpoint-layers or --grad-checkpoint"
-                )));
-            }
-            if cpu || !cfg!(target_os = "macos") {
-                return Err(Error::InvalidArgument(format!(
-                    "{cmd}: training autotune requires the Metal GPU backend"
-                )));
-            }
-            if resume {
-                return Err(Error::InvalidArgument(format!(
-                    "{cmd}: training autotune cannot be combined with --resume"
-                )));
-            }
-            if preflight_only {
-                return Err(Error::InvalidArgument(format!(
-                    "{cmd}: training autotune cannot be combined with --preflight-only"
-                )));
-            }
-            if skip_preflight {
-                return Err(Error::InvalidArgument(format!(
-                    "{cmd}: training autotune cannot be combined with --skip-preflight"
-                )));
-            }
-            if let Some(b) = batch_opt
-                && !(1..=4).contains(&b)
-            {
-                return Err(Error::InvalidArgument(format!(
-                    "{cmd}: training autotune requires --batch in 1..=4"
-                )));
-            }
+        if self.probe_enabled() && !resume {
+            self.validate_non_sac_probe_flags(
+                cmd,
+                checkpoint_every,
+                grad_checkpoint,
+                cpu,
+                false,
+                preflight_only,
+                skip_preflight,
+                batch_opt,
+            )?;
         }
         if is_dpo
             && !resume
@@ -227,36 +242,76 @@ impl TrainPlanCliConfig {
         })
     }
 
-    /// Stage 2: pre-mapping `--resume` peek & CLI-vs-saved `train_plan` validation (BEFORE opening
-    /// model weights, ZERO training-cache syscalls).
+    /// Stage 2: single verified manifest snapshot `--resume` peek, CLI-vs-saved `train_plan`
+    /// assertions, and resume-dependent probe / preflight conflict checks (BEFORE opening model
+    /// weights, ZERO training-cache syscalls). Callers pin the returned `state.checkpoint_id` into
+    /// restore (`ResumeExpectations::expected_checkpoint_id`).
     #[allow(clippy::too_many_arguments)]
     pub fn precheck_resume_state(
         &self,
         cmd: &str,
         is_dpo: bool,
         resume_dir: &Path,
+        cpu: bool,
         preflight_only: bool,
+        skip_preflight: bool,
         has_data_flag: bool,
         batch_opt: Option<usize>,
         accum_opt: Option<usize>,
         checkpoint_every: Option<usize>,
         grad_checkpoint: bool,
     ) -> Result<TrainerState> {
-        let state = Self::peek_resume_state(cmd, resume_dir, preflight_only)?;
-        if !is_dpo && state.preference_objective.is_some() {
-            return Err(Error::InvalidArgument(ERR_LORA_PREFERENCE_RESUME.into()));
-        }
+        let state = match Self::peek_resume_state(cmd, resume_dir, preflight_only) {
+            Ok(st) => st,
+            Err(e) => {
+                if self.checkpoint_layers.is_some() && preflight_only {
+                    return Err(Error::InvalidArgument(format!(
+                        "{cmd}: --checkpoint-layers cannot be combined with --preflight-only"
+                    )));
+                }
+                if self.probe_enabled() {
+                    self.validate_non_sac_probe_flags(
+                        cmd,
+                        checkpoint_every,
+                        grad_checkpoint,
+                        cpu,
+                        true,
+                        preflight_only,
+                        skip_preflight,
+                        batch_opt,
+                    )?;
+                }
+                return Err(e);
+            }
+        };
         if state.ema.is_some() && verify_ema_state_file(resume_dir, &state).is_err() {
             return Err(Error::InvalidArgument(format!(
                 "{cmd}: {}",
                 err_resume_invalid_ema(resume_dir)
             )));
         }
-        if state.uses_external_data && !has_data_flag {
-            return Err(Error::InvalidArgument(format!(
-                "--resume: checkpoint in {} requires --data <file>",
-                resume_dir.display()
-            )));
+        let is_saved_sac = matches!(state.train_plan, Some(SavedTrainPlan::Sac));
+        if !is_saved_sac {
+            if self.checkpoint_layers.is_some() && preflight_only {
+                return Err(Error::InvalidArgument(format!(
+                    "{cmd}: --checkpoint-layers cannot be combined with --preflight-only"
+                )));
+            }
+            if self.probe_enabled() {
+                self.validate_non_sac_probe_flags(
+                    cmd,
+                    checkpoint_every,
+                    grad_checkpoint,
+                    cpu,
+                    true,
+                    preflight_only,
+                    skip_preflight,
+                    batch_opt,
+                )?;
+            }
+        }
+        if !is_dpo && state.preference_objective.is_some() {
+            return Err(Error::InvalidArgument(ERR_LORA_PREFERENCE_RESUME.into()));
         }
         match &state.train_plan {
             None => {
@@ -334,6 +389,12 @@ impl TrainPlanCliConfig {
                     )));
                 }
             }
+        }
+        if state.uses_external_data && !has_data_flag {
+            return Err(Error::InvalidArgument(format!(
+                "--resume: checkpoint in {} requires --data <file>",
+                resume_dir.display()
+            )));
         }
         Ok(state)
     }

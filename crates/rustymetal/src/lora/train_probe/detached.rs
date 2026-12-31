@@ -24,6 +24,7 @@ fn detached_base_weight_bytes(
     model_path: &Path,
     device: Device,
     base_weight_override: Option<u64>,
+    force_resident: bool,
     facts: Option<&Facts>,
 ) -> Result<u64> {
     if let Some(bytes) = base_weight_override {
@@ -41,15 +42,18 @@ fn detached_base_weight_bytes(
                 &cpu_facts
             }
         };
-        let (plan, placement) =
-            GgufHeaderPlan::inspect_default_placement(model_path, device, effective_facts)?;
+        let (plan, placement) = if force_resident {
+            GgufHeaderPlan::inspect_resident_placement(model_path, device, effective_facts)?
+        } else {
+            GgufHeaderPlan::inspect_default_placement(model_path, device, effective_facts)?
+        };
         return Ok(planned_gguf_training_weight_bytes(&plan, &placement));
     }
     Ok(estimate_weight_bytes(model_path)?.saturating_mul(weight_multiplier()))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn detached_phase_b_need(
+pub(crate) fn detached_phase_b_need(
     model_path: &Path,
     device: Device,
     base_weight_override: Option<u64>,
@@ -63,8 +67,17 @@ fn detached_phase_b_need(
     widths: (usize, usize),
     facts: Option<&Facts>,
 ) -> Result<Need> {
-    let base_weight_bytes =
-        detached_base_weight_bytes(model_path, device, base_weight_override, facts)?;
+    let topo = inspect_train_header(model_path, offload_active)?;
+    if schedule.is_sac() && !topo.sac_supported {
+        return Err(Error::Unsupported(ERR_SAC_UNSUPPORTED_MODEL.into()));
+    }
+    let base_weight_bytes = detached_base_weight_bytes(
+        model_path,
+        device,
+        base_weight_override,
+        schedule.is_sac(),
+        facts,
+    )?;
     let master_and_optim = total_trainable
         .saturating_mul(12)
         .saturating_add(ema_fp.map_or(0, |fp| fp.persistent_shadow_bytes));
@@ -72,7 +85,6 @@ fn detached_phase_b_need(
     let trainable_state_bytes = master_and_optim.saturating_add(grad_and_accum);
     let retained_grad_bytes = total_trainable.saturating_mul(4);
 
-    let topo = inspect_train_header(model_path, offload_active)?;
     let (cw, rw) = (widths.0.max(1), widths.1.max(1));
     let activation_bytes = if let Some(spec) = topo.memory_spec.as_ref() {
         let shape = if is_dpo {

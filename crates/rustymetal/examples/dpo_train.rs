@@ -15,7 +15,7 @@ use rustymetal::{Error, Result};
 use rustymetal::lora::yield_ctl;
 #[path = "dpo_train_support/mod.rs"]
 mod dpo_support;
-use dpo_support::{DpoArgs, objective_args::{ObjectiveArgs, ReferenceArgs, cli_error}};
+use dpo_support::{DpoArgs, objective_args::{DpoObjectiveInput, ObjectiveArgs, ReferenceArgs, cli_error}};
 
 const HELP: &str = "\
 rustymetal dpo-train — deterministic DPO, SimPO, ORPO, APO-Down & token-weighted preference optimization (LoRA / QLoRA / DoRA / QDoRA / LoRA+)
@@ -458,7 +458,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         checkpoint_every,
         grad_checkpoint,
         cpu,
-        resume.as_deref().map(std::path::Path::new),
+        resume.is_some(),
         init_adapter.is_some(),
         preflight_only,
         skip_preflight,
@@ -496,18 +496,27 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--resume loads an existing adapter and trainer state and cannot be combined with adapter-creation flags".into(),
         ));
     }
-    let (dpo_cfg, saved_objective, no_ref_cache) = objective.resolve(
-        ReferenceArgs {
-            explicit_cache: cache_ref_logprobs.is_some(),
-            rewrite: rewrite_ref_logprobs,
-            no_cache: no_ref_cache,
-            from_init: ref_from_init_adapter,
-            allow_base: allow_base_ref,
-        },
-        resume.as_deref().map(std::path::Path::new),
-        init_adapter.is_some(),
-        data.is_some(),
-    )?;
+    if resume.is_some() && init_adapter.is_some() {
+        return Err(cli_error("--resume and --init-adapter are mutually exclusive"));
+    }
+    let ref_args = ReferenceArgs {
+        explicit_cache: cache_ref_logprobs.is_some(),
+        rewrite: rewrite_ref_logprobs,
+        no_cache: no_ref_cache,
+        from_init: ref_from_init_adapter,
+        allow_base: allow_base_ref,
+    };
+    let objective_input = if resume.is_some() {
+        DpoObjectiveInput::Deferred { objective, refs: ref_args }
+    } else {
+        let (dpo_cfg, saved_objective, resolved_no_ref_cache) =
+            objective.resolve(ref_args, None, init_adapter.is_some(), data.is_some())?;
+        DpoObjectiveInput::Resolved {
+            dpo_cfg,
+            saved_objective,
+            no_ref_cache: resolved_no_ref_cache,
+        }
+    };
     telemetry_cfg.validate_flags("dpo-train", preflight_only, cpu)?;
     if telemetry_cfg.is_any_enabled() {
         let mut reserved: Vec<&std::path::Path> = vec![std::path::Path::new(&model_path)];
@@ -561,8 +570,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     yield_cfg.validate_cli("dpo-train")?;
     dpo_support::run(DpoArgs {
         cfg,
-        dpo_cfg,
-        saved_objective,
+        objective_input,
         delta_norm_clamp,
         yield_cfg,
         periodic_cfg,
@@ -582,7 +590,6 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         raw_mode,
         cache_ref_logprobs,
         rewrite_ref_logprobs,
-        no_ref_cache,
         ref_from_init_adapter,
         cpu,
         low_mem,

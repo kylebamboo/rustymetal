@@ -10,7 +10,7 @@ use rustymetal::lora::{
     parse_layers_spec,
 };
 use rustymetal::nn::{ERR_SAC_UNSUPPORTED_MODEL, LlamaModel, TrainingCheckpointSchedule};
-use rustymetal::offload::OffloadOptions;
+use rustymetal::offload::{OffloadMode, OffloadOptions};
 use rustymetal::preflight::Facts;
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{Device, Error, Result};
@@ -60,6 +60,21 @@ pub(super) fn phase_b_need_with_ema(
         ema_footprint,
     )?;
     Ok(mem_est.to_preflight_need())
+}
+
+pub(super) fn planned_detached_gguf_weight_bytes(
+    plan: Option<&GgufHeaderPlan>,
+    device: Device,
+    offload: &OffloadOptions,
+    force_resident: bool,
+) -> Result<Option<u64>> {
+    plan.map(|p| {
+        let resident = OffloadOptions { mode: OffloadMode::None, ..OffloadOptions::default() };
+        let eff = if force_resident { &resident } else { offload };
+        let placement = p.placement(device, GgufLoadOptions::default(), eff, None, None)?;
+        Ok(rustymetal::preflight::planned_gguf_training_weight_bytes(p, &placement))
+    })
+    .transpose()
 }
 
 pub(super) fn sac_offload_requested(offload: &OffloadOptions) -> bool {
@@ -165,12 +180,8 @@ pub(super) fn run_fresh_ema_preflight_lora(
         None
     };
     let gguf_plan = pre_gguf_plan.or(owned_plan.as_ref());
-    let base_weight_override = gguf_plan
-        .map(|plan| {
-            let placement = plan.placement(device, GgufLoadOptions::default(), offload, None, None)?;
-            Ok::<u64, Error>(rustymetal::preflight::planned_gguf_training_weight_bytes(plan, &placement))
-        })
-        .transpose()?;
+    let base_weight_override =
+        planned_detached_gguf_weight_bytes(gguf_plan, device, offload, schedule.is_sac())?;
     let ema_fp = estimate_ema_footprint_from_headers_with_plan(
         model_path,
         gguf_plan,

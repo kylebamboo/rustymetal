@@ -196,6 +196,32 @@ impl GgufHeaderPlan {
         Ok((plan, placement))
     }
 
+    /// Zero-mmap header inspection with forced all-resident placement (`OffloadMode::None`,
+    /// `offload_embed = false`) for detached SAC GGUF billing, matching real SAC GGUF loaders
+    /// that keep untied embeddings resident.
+    pub(crate) fn inspect_resident_placement(
+        path: &Path,
+        device: Device,
+        facts: &PlanningFacts,
+    ) -> Result<(Self, GgufPlacement)> {
+        let offload = OffloadOptions {
+            mode: crate::offload::OffloadMode::None,
+            ..OffloadOptions::default()
+        };
+        let plan = Self::read(path, &offload)?;
+        let placement = plan.placement_with_mtp_for_facts(
+            device,
+            GgufLoadOptions::default(),
+            &offload,
+            None,
+            None,
+            None,
+            false,
+            facts,
+        )?;
+        Ok((plan, placement))
+    }
+
     /// Scan all descriptors before checking eligibility or validating payload extents.
     pub fn read(path: &Path, offload: &OffloadOptions) -> Result<Self> {
         if offload.offload_embed && !is_gguf(path) {

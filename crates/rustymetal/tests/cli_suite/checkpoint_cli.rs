@@ -209,6 +209,7 @@ fn phase_b_need_honors_checkpoint_every_and_dpo_activation_multiplier() {
         vocab_size: 1024,
         activation_dtype_bytes: 2,
         layers: vec![global_layer, swa_layer],
+        sac_root_widths: Vec::new(),
     };
     let bnd = checkpoint_boundary_bytes(256, 2, 512, 2);
     assert_eq!(bnd, 2 * 2 * 512 * 256 * 4, "F32 residual carry boundary (in + out)");

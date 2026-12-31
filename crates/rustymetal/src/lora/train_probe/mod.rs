@@ -7,6 +7,7 @@ mod detached;
 pub mod headers;
 pub mod profile;
 pub mod profile_key;
+mod sac_roots;
 pub mod selection;
 
 #[cfg(test)]
@@ -15,6 +16,8 @@ mod tests;
 mod tests_admission;
 #[cfg(test)]
 pub(crate) mod tests_fixtures;
+#[cfg(test)]
+mod tests_sac;
 
 pub use budget::{
     LIVE_STOP_CAP_NUM, MAX_PROBE_SWAP_DELTA_BYTES, PCT_DEN, PROJECTION_CAP_NUM, ProbeBudget,
