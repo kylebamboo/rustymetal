@@ -387,3 +387,215 @@ fn unaligned_out_ptrs_reject_without_leaking_handles_or_mutating_caller_buffers(
     assert!(ids_sentinel.iter().all(|&b| b == 0xDD));
     assert_eq!(rx_tokenizer_free(th), RX_OK);
 }
+
+fn parse_c_enum(header: &str, enum_name: &str) -> HashMap<String, i32> {
+    let start_marker = format!("typedef enum {enum_name} {{");
+    let start = header
+        .find(&start_marker)
+        .unwrap_or_else(|| panic!("missing `{start_marker}` in include/rustymetal.h"));
+    let body_start = start + start_marker.len();
+    let body_end = header[body_start..]
+        .find('}')
+        .unwrap_or_else(|| panic!("unterminated enum `{enum_name}` in include/rustymetal.h"));
+    let mut entries = HashMap::new();
+    for raw_line in header[body_start..body_start + body_end].lines() {
+        let line = raw_line.split("/*").next().unwrap_or("").trim().trim_end_matches(',');
+        if line.is_empty() {
+            continue;
+        }
+        let (name, val) = line
+            .split_once('=')
+            .unwrap_or_else(|| panic!("expected `NAME = VALUE` in `{enum_name}`, got `{line}`"));
+        let parsed = val
+            .trim()
+            .parse::<i32>()
+            .unwrap_or_else(|e| panic!("invalid i32 value `{val}` for `{name}`: {e}"));
+        let prev = entries.insert(name.trim().to_string(), parsed);
+        assert!(prev.is_none(), "duplicate enum entry `{name}` in `{enum_name}`");
+    }
+    entries
+}
+
+#[test]
+fn abi_codes_pin_device_and_dtype_discriminants_against_header_and_reject_unknowns() {
+    let header = include_str!("../include/rustymetal.h");
+    let device_enum = parse_c_enum(header, "rx_device_t");
+    let dtype_enum = parse_c_enum(header, "rx_dtype_t");
+
+    // Pin header enum cardinality and every numeric discriminant independently (no round-trip-only checks).
+    assert_eq!(device_enum.len(), 2, "unexpected rx_device_t variant count: {device_enum:?}");
+    assert_eq!(device_enum.get("RX_DEVICE_GPU"), Some(&0));
+    assert_eq!(device_enum.get("RX_DEVICE_CPU"), Some(&1));
+
+    assert_eq!(dtype_enum.len(), 4, "unexpected rx_dtype_t variant count: {dtype_enum:?}");
+    assert_eq!(dtype_enum.get("RX_DTYPE_F32"), Some(&0));
+    assert_eq!(dtype_enum.get("RX_DTYPE_F16"), Some(&1));
+    assert_eq!(dtype_enum.get("RX_DTYPE_BF16"), Some(&2));
+    assert_eq!(dtype_enum.get("RX_DTYPE_U32"), Some(&3));
+
+    // Pin private `abi_codes` constants independently against literal wire values and header values.
+    assert_eq!(abi_codes::DEVICE_GPU, 0);
+    assert_eq!(abi_codes::DEVICE_CPU, 1);
+    assert_eq!(abi_codes::DTYPE_F32, 0);
+    assert_eq!(abi_codes::DTYPE_F16, 1);
+    assert_eq!(abi_codes::DTYPE_BF16, 2);
+    assert_eq!(abi_codes::DTYPE_U32, 3);
+
+    // Pin decode direction (`parse_device` / `parse_dtype`) independently for every wire value.
+    assert!(matches!(parse_device(0), Ok(Device::Gpu)));
+    assert!(matches!(parse_device(1), Ok(Device::Cpu)));
+    assert!(matches!(parse_dtype(0), Ok(Dtype::F32)));
+    assert!(matches!(parse_dtype(1), Ok(Dtype::F16)));
+    assert!(matches!(parse_dtype(2), Ok(Dtype::BF16)));
+    assert!(matches!(parse_dtype(3), Ok(Dtype::U32)));
+
+    // Pin encode direction (`device_code` / `dtype_code`) independently against literal wire values.
+    assert_eq!(device_code(Device::Gpu), 0);
+    assert_eq!(device_code(Device::Cpu), 1);
+    assert_eq!(dtype_code(Dtype::F32), 0);
+    assert_eq!(dtype_code(Dtype::F16), 1);
+    assert_eq!(dtype_code(Dtype::BF16), 2);
+    assert_eq!(dtype_code(Dtype::U32), 3);
+
+    // Out-of-range unknown rejection with verbatim diagnostics.
+    for bad_device in [-1, 2, i32::MIN, i32::MAX] {
+        match parse_device(bad_device) {
+            Err(FfiError::InvalidArg(msg)) => {
+                assert_eq!(msg, format!("invalid rx_device_t {bad_device} (expected 0=GPU or 1=CPU)"));
+            }
+            Ok(dev) => panic!("unknown device {bad_device} unexpectedly parsed as {dev:?}"),
+            Err(_) => panic!("expected FfiError::InvalidArg for device {bad_device}"),
+        }
+    }
+    for bad_dtype in [-1, 4, i32::MIN, i32::MAX] {
+        match parse_dtype(bad_dtype) {
+            Err(FfiError::InvalidArg(msg)) => {
+                assert_eq!(msg, format!("invalid rx_dtype_t {bad_dtype}"));
+            }
+            Ok(dt) => panic!("unknown dtype {bad_dtype} unexpectedly parsed as {dt:?}"),
+            Err(_) => panic!("expected FfiError::InvalidArg for dtype {bad_dtype}"),
+        }
+    }
+}
+
+#[test]
+fn c_abi_array_entrypoints_enforce_device_and_dtype_wire_codes() {
+    let f32_vals = [1.0f32, -2.5];
+    let u32_vals = [7u32, 42];
+    let shape = [2usize];
+
+    let mut cpu_f32 = 0u64;
+    let mut cpu_u32 = 0u64;
+    let mut f32_cast = 0u64;
+    let mut f16_cast = 0u64;
+    let mut bf16_cast = 0u64;
+    let mut u32_cast = 0u64;
+    let mut cpu_moved = 0u64;
+    let mut dev = -1i32;
+    let mut dt = -1i32;
+
+    // SAFETY: All input slices and output scalar pointers are valid aligned local variables.
+    unsafe {
+        assert_eq!(rx_array_from_f32(f32_vals.as_ptr(), 2, shape.as_ptr(), 1, 1, &mut cpu_f32), RX_OK);
+        assert_eq!(rx_array_device(cpu_f32, &mut dev), RX_OK);
+        assert_eq!(dev, 1);
+        assert_eq!(rx_array_dtype(cpu_f32, &mut dt), RX_OK);
+        assert_eq!(dt, 0);
+
+        assert_eq!(rx_array_from_u32(u32_vals.as_ptr(), 2, shape.as_ptr(), 1, 1, &mut cpu_u32), RX_OK);
+        assert_eq!(rx_array_device(cpu_u32, &mut dev), RX_OK);
+        assert_eq!(dev, 1);
+        assert_eq!(rx_array_dtype(cpu_u32, &mut dt), RX_OK);
+        assert_eq!(dt, 3);
+
+        assert_eq!(rx_array_astype(cpu_f32, 0, &mut f32_cast), RX_OK);
+        assert_eq!(rx_array_dtype(f32_cast, &mut dt), RX_OK);
+        assert_eq!(dt, 0);
+
+        assert_eq!(rx_array_astype(cpu_f32, 1, &mut f16_cast), RX_OK);
+        assert_eq!(rx_array_dtype(f16_cast, &mut dt), RX_OK);
+        assert_eq!(dt, 1);
+
+        assert_eq!(rx_array_astype(cpu_f32, 2, &mut bf16_cast), RX_OK);
+        assert_eq!(rx_array_dtype(bf16_cast, &mut dt), RX_OK);
+        assert_eq!(dt, 2);
+
+        assert_eq!(rx_array_astype(cpu_u32, 3, &mut u32_cast), RX_OK);
+        assert_eq!(rx_array_dtype(u32_cast, &mut dt), RX_OK);
+        assert_eq!(dt, 3);
+
+        let mut unsupported_out = u64::MAX;
+        assert_eq!(rx_array_astype(cpu_f32, 3, &mut unsupported_out), RX_ERR_UNSUPPORTED);
+        assert_eq!(unsupported_out, u64::MAX);
+
+        assert_eq!(rx_array_to_device(cpu_f32, 1, &mut cpu_moved), RX_OK);
+        assert_eq!(rx_array_device(cpu_moved, &mut dev), RX_OK);
+        assert_eq!(dev, 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut gpu_f32 = 0u64;
+        let mut to_gpu = 0u64;
+        let mut to_cpu = 0u64;
+        // SAFETY: Valid local slices and aligned stack output pointers.
+        unsafe {
+            assert_eq!(rx_array_from_f32(f32_vals.as_ptr(), 2, shape.as_ptr(), 1, 0, &mut gpu_f32), RX_OK);
+            assert_eq!(rx_array_device(gpu_f32, &mut dev), RX_OK);
+            assert_eq!(dev, 0);
+            assert_eq!(rx_array_dtype(gpu_f32, &mut dt), RX_OK);
+            assert_eq!(dt, 0);
+
+            assert_eq!(rx_array_to_device(cpu_f32, 0, &mut to_gpu), RX_OK);
+            assert_eq!(rx_array_device(to_gpu, &mut dev), RX_OK);
+            assert_eq!(dev, 0);
+
+            assert_eq!(rx_array_to_device(gpu_f32, 1, &mut to_cpu), RX_OK);
+            assert_eq!(rx_array_device(to_cpu, &mut dev), RX_OK);
+            assert_eq!(dev, 1);
+        }
+        for h in [gpu_f32, to_gpu, to_cpu] {
+            assert_eq!(rx_array_free(h), RX_OK);
+        }
+    }
+
+    for bad_device in [-1i32, 2] {
+        let expected = format!("invalid rx_device_t {bad_device} (expected 0=GPU or 1=CPU)");
+        let mut unchanged = u64::MAX;
+        // SAFETY: Valid local slices and output pointer; intentionally invalid device wire code.
+        unsafe {
+            assert_eq!(
+                rx_array_from_f32(f32_vals.as_ptr(), 2, shape.as_ptr(), 1, bad_device, &mut unchanged),
+                RX_ERR_INVALID_ARGUMENT
+            );
+            assert_eq!(unchanged, u64::MAX);
+            assert_eq!(last_err_str(), expected);
+
+            assert_eq!(
+                rx_array_from_u32(u32_vals.as_ptr(), 2, shape.as_ptr(), 1, bad_device, &mut unchanged),
+                RX_ERR_INVALID_ARGUMENT
+            );
+            assert_eq!(unchanged, u64::MAX);
+            assert_eq!(last_err_str(), expected);
+
+            assert_eq!(rx_array_to_device(cpu_f32, bad_device, &mut unchanged), RX_ERR_INVALID_ARGUMENT);
+            assert_eq!(unchanged, u64::MAX);
+            assert_eq!(last_err_str(), expected);
+        }
+    }
+
+    for bad_dtype in [-1i32, 4] {
+        let expected = format!("invalid rx_dtype_t {bad_dtype}");
+        let mut unchanged = u64::MAX;
+        // SAFETY: Valid handle and output pointer; intentionally invalid dtype wire code.
+        unsafe {
+            assert_eq!(rx_array_astype(cpu_f32, bad_dtype, &mut unchanged), RX_ERR_INVALID_ARGUMENT);
+            assert_eq!(unchanged, u64::MAX);
+            assert_eq!(last_err_str(), expected);
+        }
+    }
+
+    for h in [cpu_f32, cpu_u32, f32_cast, f16_cast, bf16_cast, u32_cast, cpu_moved] {
+        assert_eq!(rx_array_free(h), RX_OK);
+    }
+}

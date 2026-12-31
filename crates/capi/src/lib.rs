@@ -19,6 +19,7 @@
 //!   every pointer argument for null before constructing slices.
 //! - Thread-local `LAST_ERROR` holds a NUL-terminated UTF-8 message readable via `rx_last_error()`.
 
+mod abi_codes;
 mod generate;
 mod models;
 mod wsp;
@@ -228,35 +229,35 @@ pub(crate) fn ffi_guard(f: impl FnOnce() -> std::result::Result<(), FfiError>) -
 
 pub(crate) fn parse_device(code: i32) -> std::result::Result<Device, FfiError> {
     match code {
-        0 => Ok(Device::Gpu),
-        1 => Ok(Device::Cpu),
+        abi_codes::DEVICE_GPU => Ok(Device::Gpu),
+        abi_codes::DEVICE_CPU => Ok(Device::Cpu),
         other => Err(FfiError::InvalidArg(format!("invalid rx_device_t {other} (expected 0=GPU or 1=CPU)"))),
     }
 }
 
 pub(crate) fn device_code(d: Device) -> i32 {
     match d {
-        Device::Gpu => 0,
-        Device::Cpu => 1,
+        Device::Gpu => abi_codes::DEVICE_GPU,
+        Device::Cpu => abi_codes::DEVICE_CPU,
     }
 }
 
 pub(crate) fn parse_dtype(code: i32) -> std::result::Result<Dtype, FfiError> {
     match code {
-        0 => Ok(Dtype::F32),
-        1 => Ok(Dtype::F16),
-        2 => Ok(Dtype::BF16),
-        3 => Ok(Dtype::U32),
+        abi_codes::DTYPE_F32 => Ok(Dtype::F32),
+        abi_codes::DTYPE_F16 => Ok(Dtype::F16),
+        abi_codes::DTYPE_BF16 => Ok(Dtype::BF16),
+        abi_codes::DTYPE_U32 => Ok(Dtype::U32),
         other => Err(FfiError::InvalidArg(format!("invalid rx_dtype_t {other}"))),
     }
 }
 
 pub(crate) fn dtype_code(dt: Dtype) -> i32 {
     match dt {
-        Dtype::F32 => 0,
-        Dtype::F16 => 1,
-        Dtype::BF16 => 2,
-        Dtype::U32 => 3,
+        Dtype::F32 => abi_codes::DTYPE_F32,
+        Dtype::F16 => abi_codes::DTYPE_F16,
+        Dtype::BF16 => abi_codes::DTYPE_BF16,
+        Dtype::U32 => abi_codes::DTYPE_U32,
     }
 }
 

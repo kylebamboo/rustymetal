@@ -128,13 +128,49 @@ int main(void) {
     assert(strcmp(rx_version(), "@VERSION@") == 0);
     assert(rx_array_eval(0) == RX_ERR_INVALID_HANDLE);
 
+    /* Pin rx_device_t and rx_dtype_t wire discriminants independently against header values */
+    assert((int)RX_DEVICE_GPU == 0);
+    assert((int)RX_DEVICE_CPU == 1);
+    assert((int)RX_DTYPE_F32 == 0);
+    assert((int)RX_DTYPE_F16 == 1);
+    assert((int)RX_DTYPE_BF16 == 2);
+    assert((int)RX_DTYPE_U32 == 3);
+
     const float vals[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    const uint32_t uvals[2] = {3u, 9u};
     const size_t shape[2] = {2, 2};
+    const size_t ushape[1] = {2};
     rx_array_handle g1 = 0, g2 = 0, c1 = 0, c2 = 0;
     assert(rx_array_from_f32(vals, 4, shape, 2, RX_DEVICE_GPU, &g1) == RX_OK);
     assert(rx_array_matmul(g1, g1, &g2) == RX_OK);
     assert(rx_array_from_f32(vals, 4, shape, 2, RX_DEVICE_CPU, &c1) == RX_OK);
     assert(rx_array_matmul(c1, c1, &c2) == RX_OK);
+
+    rx_device_t dev_out = (rx_device_t)-1;
+    rx_dtype_t dt_out = (rx_dtype_t)-1;
+    assert(rx_array_device(g1, &dev_out) == RX_OK && (int)dev_out == 0 && dev_out == RX_DEVICE_GPU);
+    assert(rx_array_device(c1, &dev_out) == RX_OK && (int)dev_out == 1 && dev_out == RX_DEVICE_CPU);
+    assert(rx_array_dtype(c1, &dt_out) == RX_OK && (int)dt_out == 0 && dt_out == RX_DTYPE_F32);
+
+    rx_array_handle f16_h = 0, bf16_h = 0, u32_h = 0, bad_h = UINT64_MAX;
+    assert(rx_array_astype(c1, RX_DTYPE_F16, &f16_h) == RX_OK);
+    assert(rx_array_dtype(f16_h, &dt_out) == RX_OK && (int)dt_out == 1 && dt_out == RX_DTYPE_F16);
+    assert(rx_array_astype(c1, RX_DTYPE_BF16, &bf16_h) == RX_OK);
+    assert(rx_array_dtype(bf16_h, &dt_out) == RX_OK && (int)dt_out == 2 && dt_out == RX_DTYPE_BF16);
+    assert(rx_array_from_u32(uvals, 2, ushape, 1, RX_DEVICE_CPU, &u32_h) == RX_OK);
+    assert(rx_array_dtype(u32_h, &dt_out) == RX_OK && (int)dt_out == 3 && dt_out == RX_DTYPE_U32);
+    assert(rx_array_free(f16_h) == RX_OK);
+    assert(rx_array_free(bf16_h) == RX_OK);
+    assert(rx_array_free(u32_h) == RX_OK);
+
+    assert(rx_array_from_f32(vals, 4, shape, 2, (rx_device_t)-1, &bad_h) == RX_ERR_INVALID_ARGUMENT);
+    assert(bad_h == UINT64_MAX && strcmp(rx_last_error(), "invalid rx_device_t -1 (expected 0=GPU or 1=CPU)") == 0);
+    assert(rx_array_from_f32(vals, 4, shape, 2, (rx_device_t)2, &bad_h) == RX_ERR_INVALID_ARGUMENT);
+    assert(bad_h == UINT64_MAX && strcmp(rx_last_error(), "invalid rx_device_t 2 (expected 0=GPU or 1=CPU)") == 0);
+    assert(rx_array_astype(c1, (rx_dtype_t)-1, &bad_h) == RX_ERR_INVALID_ARGUMENT);
+    assert(bad_h == UINT64_MAX && strcmp(rx_last_error(), "invalid rx_dtype_t -1") == 0);
+    assert(rx_array_astype(c1, (rx_dtype_t)4, &bad_h) == RX_ERR_INVALID_ARGUMENT);
+    assert(bad_h == UINT64_MAX && strcmp(rx_last_error(), "invalid rx_dtype_t 4") == 0);
 
     uint32_t bg[4] = {0}, bc[4] = {0};
     assert(rx_array_to_bits(g2, bg, 4) == RX_OK);
