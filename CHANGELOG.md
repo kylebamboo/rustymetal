@@ -7,6 +7,36 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Streamed PLE/Engram `TableRingChannel`, 64-shard W-TinyLFU `ShardedRowCache`, `ScatterPrefetchPool`,
+  unified `NgramIndexPlan`, and `reference::ngram` deterministic N-gram hash/prime generators
+  (`crates/reference/src/ngram.rs`, `crates/rustymetal/src/ple_ring{,/host}.rs`,
+  `crates/rustymetal/src/{ple,ple_overlay,array}.rs`,
+  `crates/rustymetal/src/ple_store/{mod,wtinylfu,wtinylfu_shard,dedupe,layout,pread_file,prefetch,scatter_pool,scatter_workers,addressing,ngram_plan,overlay}.rs`,
+  `crates/rustymetal/src/deepseek41/{mod,engram}.rs`,
+  `crates/rustymetal/src/gguf/{ple_identity,deepseek41/engram,deepseek41/mod}.rs`):
+  - Adds `C0 reference::ngram` (`#![forbid(unsafe_code)]`) for Qwen4 SplitMix64 multiplier derivation
+    (`seed = 1234`, `16` primes `>= 10_000_000` → `160,003,086` active / `160,003,584` physical rows)
+    and exact NumPy-compatible `SeedSequence` + `PCG64` (`XSL-RR-128/64`) + Lemire bounded sampling
+    for DeepSeek-V4.1 (`10007 * layer_id`, `compressed_vocab = max_live(token_map) + 1`, consecutive
+    primes `>= 16_000_000`), wiring explicit-first hash metadata with PCG64 generative fallback in
+    `gguf/deepseek41/engram.rs` while keeping `deepseek41.engram.token_map` and `pad_token_id`
+    strictly mandatory fail-closed.
+  - Adds `M1 ple_ring` (`TableRingChannel`, `HostVecRingChannel`, `MetalUmaTableChannel` 2-slot
+    `Unpooled` `StorageModeShared` ring gated by consuming `EvalTicket::wait()` retirement plus
+    `Arc::get_mut` exclusivity, with `StagingTransportMode::CudaPinnedToGraphFixed` predeclared) and
+    `PleStepTicket::finish_with_metal_consumer` via `ple_overlay.rs`.
+  - Upgrades `M2 ple_store::StreamedPleStore` to 64-shard, 16-way W-TinyLFU `ShardedRowCache` (`0 B`
+    heap on `budget == 0` or below `min_active_budget_bytes()`), zero-steady-state-allocation
+    `DedupeArena` with `u32` epoch rollover, `ShardMap`/`TableLayout` (`8 KiB`
+    `build_coalesced_4k_reads` + multi-page wide-row fragments), 2-slot `HostVecRingChannel`-pipelined
+    `ScatterPrefetchPool` over `metal::sys::scatter::ScatterReadBackend` (leaf symlink resolution
+    before `O_NOFOLLOW`, Darwin 3-mode cache policy, and deferred post-publish `StagedCacheCommit`),
+    unified atomic `plan_step`/`commit_step` `NgramIndexPlan` (`Qwen4PlePlan`, `DeepSeekEngramPlan`),
+    and moves `PleIdentity` JSON codec to `gguf/ple_identity.rs`.
+    [SSD offload contract](docs/FP_CONTRACT_SSD_OFFLOAD.md) ·
+    [DeepSeek V4.1 contract](docs/FP_CONTRACT_DEEPSEEK41.md#hyper-connections-and-engram) ·
+    [Qwen4 contract](docs/FP_CONTRACT_QWEN4.md#4-n-gram-hashed-per-layer-embeddings-ple) ·
+    [Mapped weights](docs/MAPPED_WEIGHTS.md#streaming-the-ple--engram-tables-from-nvme---offload)
 - Zero-GPU streaming safetensors primitives (`DiskSafeTensors`, `ShardedSafetensorsWriter`),
   zero-allocation `reference::gguf_quant::quantize_row_into` + `warm_tables`, and unified
   `<= 64 MiB` conversion/quantization slab cap

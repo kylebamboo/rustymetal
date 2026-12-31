@@ -322,7 +322,7 @@ and score loop, coda and MTP gains with [`wsp tune-loop`](docs/CLI_WSP.md#9-cli-
 - [Quantised weight row layout](docs/QUANT_LAYOUT.md) — verbatim Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, and Q1_0 rows, the decode matvec kernels, consumers audited, per-type measurements (which types were not ported and why)
 - [Quant matrix](docs/QUANT_MATRIX.md) — speed, perplexity and KL vs llama.cpp per GGUF type
 - [Weights used in place from the mapped file](docs/MAPPED_WEIGHTS.md) — eligible Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, and Q1_0 GGUF tensors served by the mapping (no repack), accounting, `--prefetch` / `--no-mmap`, SIGBUS and external-drive notes, measurements
-- [NVMe SSD PLE / Engram offload](docs/FP_CONTRACT_SSD_OFFLOAD.md) — `--offload`, `--ple`/`--shard`/`--engram`, `F8_E4M3` lookup widening, `EngramContextCursor`, the 2Q hot-row cache, and 0-ULP placement parity
+- [NVMe SSD PLE / Engram offload](docs/FP_CONTRACT_SSD_OFFLOAD.md) — `--offload`, `--ple`/`--shard`/`--engram`, `F8_E4M3` lookup widening, `EngramContextCursor` / `NgramIndexPlan`, 64-shard W-TinyLFU `ShardedRowCache`, `ScatterPrefetchPool`, `TableRingChannel`, and 0-ULP placement parity
 - [Muse decode fusions](docs/MUSE_DECODE_FUSION.md) — fused norm pairs and the attention-gate fold in the Fast tier, numerics and measurements
 - [Serving benchmarks & tuning](docs/SERVE_TUNING.md) — per-model `serve` flags, long-context numbers, rules of thumb
 - [Changelog](CHANGELOG.md) & [Releasing](docs/RELEASING.md) — what changed per version, and the release checklist

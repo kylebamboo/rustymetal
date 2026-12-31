@@ -197,7 +197,7 @@ Parameters on the designated recurrent layer `il` (`ple.layers = [il]`): `N = pl
      residency is the `RAM >= 3x` warmup gate's call) and advises only the shard's non-PLE spans around
      them; every other shard is prefetched whole. Under `--offload engram` (or `--offload auto` Rung 1) and
      external `--ple`/`--shard` overrides (including `F8_E4M3` with absent `.scale -> 1.0_f32`), rows stream via
-     `ple_store` (`PlePrefetchPool` scatter + active-`dt` 64-shard W-TinyLFU `ShardedRowCache`) with 0-ULP identity to resident `PleTable::gather`
+     `ple_store` (`ScatterPrefetchPool` + active-`dt` 64-shard W-TinyLFU `ShardedRowCache`) with 0-ULP identity to resident `PleTable::gather`
      ([FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md)).
 3. **Layer injection (`build_ple`, before `hc_attn` on layer `il`):**
    - `key = grouped_rms_norm(linear(ple_key, ple_emb).reshape([B, T, H_c, D]), ple_norm_key, eps)`.

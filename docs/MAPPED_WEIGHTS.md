@@ -210,10 +210,15 @@ or `--mem-budget-mib N`. [Offload CLI](CLI_REFERENCE.md#11-rustymetal-generate-c
 
 `--offload engram` (or `--offload auto` when the tables do not fit the usable budget) streams PLE and
 Engram lookup rows from the shard instead of holding the table resident: `ple_store::StreamedPleStore`
-reads rows with `pread` through the active-dtype `PleRowCache2Q` and the 4-worker LBA-sorted
-`PlePrefetchPool`, and `--ple`/`--shard`/`--engram` point the store at an external GGUF shard
-([FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md)). Streamed shards are opened with
-`F_NOCACHE` (`metal::file_nocache::set_file_nocache`, Darwin `fcntl(F_NOCACHE = 48)`; a failure prints
+reads rows through `TableLayout` (`ShardMap` + `8 KiB` `build_coalesced_4k_reads` with multi-page
+wide-row fragment fallback), the 2-slot `HostVecRingChannel`-pipelined `ScatterPrefetchPool`
+(`1` I/O producer + `1` decode consumer driving `metal::sys::scatter::ScatterReadBackend` with
+`DedupeArena` and leaf symlink resolution before `O_NOFOLLOW`), and the active-dtype 64-shard 16-way
+W-TinyLFU `ShardedRowCache` (with scoped `MetalUmaTableChannel` zero-copy publication in `ple_ring` /
+`ple_overlay`), and `--ple`/`--shard`/`--engram` point the store at an external GGUF shard
+([FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md)). Streamed shards on macOS use
+`open_darwin_scatter_backend` with the 3-mode `DarwinCachePolicy::{Disabled, Preferred, Required}`
+(`F_NOCACHE = 48` and `F_RDAHEAD = 45`; a fallback under `Preferred` prints
 `warning: offload: F_NOCACHE unavailable for {path} ({errno}); continuing with OS page cache` and
 continues). Streaming needs mapped weights: `--no-mmap` cannot be combined with `--offload engram|moe|layer`
 (exit `2`) and exits `1` if `--offload auto` planned `StreamEngramOnly`; `--prefetch` applies to resident

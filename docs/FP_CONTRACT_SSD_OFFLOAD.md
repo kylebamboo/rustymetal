@@ -2,7 +2,8 @@
 
 This area file pins the numerical and determinism guarantees for Apple Silicon NVMe SSD weight and
 lookup-table offloading (`--offload`, `--offload-embed`, `--mem-budget` / `--mem-budget-mib`, `--moe-cache-mib`, `--pin-moe-layers`,
-`--ple`/`--shard`/`--engram`, `crates/rustymetal/src/ple_store/`, `crates/rustymetal/src/offload/`,
+`--ple`/`--shard`/`--engram`, `crates/rustymetal/src/ple_store/`, `crates/rustymetal/src/ple_ring.rs`,
+`crates/rustymetal/src/ple_overlay.rs`, `crates/rustymetal/src/offload/`,
 `crates/rustymetal/src/moe_store/`, and `crates/rustymetal/src/gguf/{host_embed,open_plan,embedding}.rs`). It is linked from [FP_CONTRACT.md](FP_CONTRACT.md).
 
 ## 1. Scope & Execution Tier
@@ -81,29 +82,45 @@ fine-tuning ([FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md)), LoRA
    identical to Rung 0 ([FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md) §4).
 3. **L3 (Schedule & Cache Independence):**
    - `ShardedRowCache` (64-shard, 16-way set-associative W-TinyLFU with 1 Window way, 15 Main SLRU
-     ways, 4-bit saturating Count-Min Sketch, and Doorkeeper) and legacy `PleRowCache2Q` store
-     decoded rows in the active model `dt` (`F32`, `F16`, or `BF16` via
-     `reference::dtype::Dtype::store` — never hardcoded `BF16`), so a cache hit produces the exact
-     same bits as a cold NVMe scatter read miss, and cache capacity (`0` bytes vs `128 MiB`) never
-     changes output bits. `ShardedRowCache::with_budget_bytes(0, dt)` allocates `0 B` on the heap
-     (`shards: Vec::new()`); positive budgets charge headers, sketch/Doorkeeper, narrow `256 B`
-     slab cells, and budgeted `RowWords` overflow strictly within `budget_bytes`.
-   - `PlePrefetchPool` deduplicates step misses via reusable zero-steady-state-allocation
-     `DedupeArena` (keyed by `(table_id, row_idx)`), resolves checked physical shard spans through
-     `TableLayout` (`8 KiB` `build_coalesced_4k_reads` within a single shard, with multi-page
-     fragment fallback for rows wider than `8 KiB` or with aligned spans `> 8 KiB`), drives
-     `metal::sys::scatter::ScatterReadBackend` (with Darwin 3-mode `Disabled | Preferred | Required`
-     cache policy preserving failing shard path, op, and OS errno), pipelines waves across two
-     `HostVecRingChannel` slots, and commits cache updates in deterministic sorted `(table_id, row_idx)`
-     order only after all reads, decodes, and output publication succeed and `overlay_version`
-     matches the step snapshot (errors or worker panics mutate zero cache entries).
+     ways with up to 12 Protected ways, 4-row 4-bit saturating Count-Min Sketch, and Doorkeeper)
+     and legacy `PleRowCache2Q` store decoded rows in the active model `dt` (`F32`, `F16`, or `BF16`
+     via `reference::dtype::Dtype::store` — never hardcoded `BF16`), so a cache hit produces the
+     exact same bits as a cold NVMe scatter read miss, and cache capacity (`0` bytes vs `128 MiB`)
+     never changes output bits. `ShardedRowCache::with_budget_bytes(0, dt)` (or any budget below
+     `ShardedRowCache::min_active_budget_bytes()`) allocates `0 B` on the heap (`shards: Vec::new()`);
+     positive active budgets charge headers, sketch/Doorkeeper, narrow `256 B` slab cells, and
+     budgeted `RowWords` overflow strictly within `budget_bytes`.
+   - `StreamedPleStore` drives `ScatterPrefetchPool` (`1` I/O producer + `1` decode consumer; legacy
+     `PlePrefetchPool` remains in `prefetch.rs` for the `RandomAccessBlob` compatibility path), which
+     deduplicates step misses via reusable zero-steady-state-allocation `DedupeArena` (keyed by
+     `(table_id, row_idx)` with `u32` epoch rollover), resolves checked physical shard spans through
+     `TableLayout` (`ShardMap` + `8 KiB` `build_coalesced_4k_reads` within a single shard, with
+     multi-page fragment fallback for rows wider than `8 KiB` or with aligned spans `> 8 KiB`),
+     drives `metal::sys::scatter::ScatterReadBackend` (resolving leaf shard symlinks before
+     `O_NOFOLLOW`, with Darwin 3-mode `Disabled | Preferred | Required` cache policy preserving
+     failing shard path, op `F_NOCACHE`/`F_RDAHEAD`, and OS errno), pipelines waves (at most 64
+     aligned reads per backend `read_scatter` call, chunking waves for wider rows whose aligned
+     fragments exceed 64 in a single `PlannedWave`) across two `HostVecRingChannel` slots, and
+     stages a `StagedCacheCommit` that replays hit recency in first-occurrence order, records miss
+     counts, and admits decoded misses in deterministic sorted `RowKey = (table_id, row_idx)` order
+     only after all reads, decodes, and gathered-row `Array` publication succeed and
+     `overlay_version` matches the step snapshot. For a fixed-dtype step with matching
+     `overlay_version`, failures during read, decode, or gathered-row `Array` publication (or
+     worker panics) mutate zero cache entries, recency, or sketch counters; however, a dtype switch
+     replaces `ShardedRowCache` at `submit_step` before fallible submission, WSP overlay edits
+     independently invalidate touched rows, and in `finish_with_metal_consumer` the staged cache
+     update commits immediately after gathered-row `Array` publication—before downstream consumer
+     build, `eval_submit`, or `wait` errors occur.
    - Output publication via `TableRingChannel`: ordinary lazy `PleStepTicket::finish` emits owned
      `Array` storage, while scoped `PleStepTicket::finish_with_metal_consumer` publishes into a
-     2-slot `Unpooled` `StorageModeShared` `MetalUmaTableChannel` gated by matching consuming
-     `EvalTicket::wait()` retirement plus `Arc::get_mut` exclusivity (falling back to owned storage
-     when both slots are unavailable or payload exceeds slot capacity). Reused slots explicitly
-     overwrite every skipped (`Option<u64>::None` / `InactiveBatchPad`) span with canonical `+0.0`
-     in the active `dt`.
+     2-slot `Unpooled` `StorageModeShared` `MetalUmaTableChannel` on `Device::Gpu` gated by matching
+     consuming `EvalTicket::wait()` retirement plus `Arc::get_mut` exclusivity (falling back to owned
+     storage on CPU, when both slots are unavailable/aliased/poisoned, or when payload exceeds slot
+     capacity; poisoning a slot on `from_unpooled_ring_storage`/`eval_submit`/`wait` failure and
+     leaving abandoned unretired slots permanently `AwaitingFence`). Reused slots explicitly
+     overwrite every skipped (`Option<u64>::None` / `InactiveBatchPad` / exact `0.0` WSP damp) span
+     with canonical `+0.0` in the active `dt` (`write_canonical_zero_span`, clearing any prior `-0.0`
+     or non-zero bytes).
 
 ## 3. PLE & Multi-Head Hashed N-Gram (`Engram`) Addressing (`T0` Host Exact)
 

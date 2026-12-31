@@ -1319,7 +1319,7 @@ The loader hashes and parses the same byte buffer from one open file.
   verifies covariance provenance. The CLI loader accepts dense float Qwen4 with
   `--ple` and `--offload`. The overlay uses a bounded host
   `BTreeMap<(u16, u64), f32>` (`<= 65,536` rows). For an offloaded table, apply and LIFO
-  rollback hold the `PleStepTicket` mutex and invalidate affected entries in `PleRowCache2Q`.
+  rollback hold the `PleStepTicket` mutex and invalidate affected entries in `ShardedRowCache`.
   `--ple-damp 0.0` zeroes all PLE dtypes (including `Q8_0` and `F8_E4M3`) to canonical `+0.0`;
   fractional `(0.0, 1.0)` is dense float (`BF16`/`F16`/`F32`) only (single `R_dt` scale, refusing
   quantised PLE); `1.0` is a no-op. `session.json` records optional `ple_identity`.
