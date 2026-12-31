@@ -207,26 +207,34 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
        `u64_le(seed)`, and optional `len_prefixed(fast_schedule_id)`). See
        [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md#shifted-head-scores-and-selective-objectives) and
        [FP_CONTRACT_RL.md](FP_CONTRACT_RL.md).
-   - `rl_objective` (optional, in `OPT_TOP_KEYS`, `src/lora/checkpoint/rl_objective.rs`):
+   - `rl_objective` (optional, in `OPT_TOP_KEYS`, `src/lora/checkpoint/rl_objective.rs` +
+     `rl_objective/prime.rs`):
      persisted only by `rl-train` / `RlTrainer::save_checkpoint` (`None` on `lora-train` and
-     `dpo-train`, contributing `0` bytes to `checkpoint_id`). Exact 18 keys for
-     `exact-cacheless-prefix-v1` (19 with nonempty `"fast_schedule_id"` for `fast-native-kv-v1`):
+     `dpo-train`, contributing `0` bytes to `checkpoint_id`). Exact `18` keys for
+     `exact-cacheless-prefix-v1` (`+1` with nonempty `"fast_schedule_id"` for `fast-native-kv-v1`,
+     `+1` with optional nested `"prm"` when PRIME is enabled — `18`, `19`, or `20` keys):
      `kind` (`"gs-cispo"`), `gspo_eps_low_bits`, `gspo_eps_high_bits`, `beta_kl_bits`,
      `group_size`, `updates_per_cohort`, `max_group_attempts`, `rollout_max_tokens`,
      `rollout_temp_bits`, `schedule`, optional `fast_schedule_id`, `stop_ids`, `rng_version` (`1`),
      `rollout_seed`, `overlong_buffer`, `overlong_penalty_bits`, `reward_mode`
      (`"scalar"|"components"`), `component_weights` (strictly ascending UTF-8 keys to canonical
-     F32 bits), and `reward_argv_sha256` (64 lowercase hex). `rl_objective::check_state`
-     (`rl_objective.rs:241-265`) enforces exclusivity with `preference_objective`, `ema`,
+     F32 bits), `reward_argv_sha256` (64 lowercase hex), and optional nested `prm` (`PrmIdentity`,
+     strictly 4 keys: 64-lowercase-hex `adapter_config_sha256`, 64-lowercase-hex
+     `adapter_model_sha256`, `beta_bits` for a positive normal finite F32, and
+     `score_contract = "prime-token-v1"`). `rl_objective::check_state`
+     (`rl_objective.rs:262-286`) enforces exclusivity with `preference_objective`, `ema`,
      `nb_lora`, `train_plan`, `riemannion`, and `peft_experts`, and requires `peft_type == "LORA"`,
      `adamw`, `batch == 1`, `accum == 1`, `completed_steps == dropout_step`,
      `epoch == next_example_idx / dataset_len`, and `check_cursor`. In `compute_checkpoint_id`
-     (`identity.rs:111-113`, `rl_objective.rs:190-223`), it is hashed **after**
-     `preference_objective` and **before** `nb_lora_basis_sha256` via
+     (`identity.rs:111-113`, `rl_objective.rs:208-244`, `rl_objective/prime.rs:81-87`), it is
+     hashed **after** `preference_objective` and **before** `nb_lora_basis_sha256` via
      `update_len_prefixed(b"rl_objective")`, `b"gs-cispo"`, float/u32 parameters, `schedule`,
      `fast_schedule_id` (`""` when absent), `stop_ids`, `1u32`, `rollout_seed`,
-     `overlong_buffer`, `overlong_penalty_bits`, `reward_mode`, `component_weights`, and
-     `reward_argv_sha256`. See [FP_CONTRACT_RL.md](FP_CONTRACT_RL.md#gs-cispo-drift-and-replay).
+     `overlong_buffer`, `overlong_penalty_bits`, `reward_mode`, `component_weights`,
+     `reward_argv_sha256`, and—only when `prm` is present—`update_len_prefixed(b"prm")`,
+     `adapter_config_sha256`, `adapter_model_sha256`, `u32_le(beta_bits)`, and
+     `b"prime-token-v1"`. See [FP_CONTRACT_RL.md](FP_CONTRACT_RL.md#gs-cispo-drift-and-replay) and
+     [PRIME implicit PRM](FP_CONTRACT_RL.md#prime-implicit-prm).
    - `params`: 1:1 manifest (`name`, `shape`, `dtype`, `saved_storage_dtype`) matching `LoraAdapter`.
 4. **`ema_state.safetensors` (optional 5th streaming sidecar, present iff `trainer_state.json["ema"]` is present) and `<dir>/ema/` PEFT export:**
    - Tensors `e.<canon_name>` (`F32`) in exact canonical `LoraAdapter::params()` /
@@ -377,16 +385,18 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
   `optimizer_kind`, or surfacing the bare `checkpoint_id mismatch` error otherwise.
   `lora-train --resume` and `dpo-train --resume` also refuse any checkpoint containing
   `rl_objective` (`ERR_RL_OBJECTIVE_MISMATCH`, `checkpoint/riemannion_schema.rs:238-240` and
-  `checkpoint/load.rs:118-121`), and `rl-train --resume` refuses any checkpoint omitting
-  `rl_objective` (`dpo/rl/checkpoint.rs:32-34`, `load.rs:118-121`, verifying `tokenizer_sha256`
+  `checkpoint/load.rs:118-132`), and `rl-train --resume` refuses any checkpoint omitting
+  `rl_objective` (`dpo/rl/checkpoint.rs:32-34`, `load.rs:118-132`, surfacing canonical
+  `PrimeError::{ResumeAdapter, ResumeEnable, ResumeIdentity}` when `config` and `argv_sha256`
+  match but `prm` presence or identity differs, and verifying `tokenizer_sha256`
   before `base_model_sha256` pre-mapping via `ResumeExpectations::check_model_digests` at
   `load.rs:41-44`).
   `lora-train --resume` and `load_trainer_checkpoint` refuse any checkpoint containing
   `preference_objective` (`ERR_LORA_PREFERENCE_RESUME`, `train_probe/optimizer_cli.rs:49-51`
-  before SFT model inspection, `train_probe/cli.rs:308-310`, and `checkpoint/load.rs:208-210`).
+  before SFT model inspection, `train_probe/cli.rs:308-310`, and `checkpoint/load.rs:219-221`).
   On `dpo-train --resume` (`DpoTrainer::from_checkpoint_with_objective`,
   `src/dpo/checkpoint.rs:94-127` -> `load_with_objective` -> `load_trainer_checkpoint_inner`,
-  `checkpoint/load.rs:80-210`), restore follows a 4-stage precedence: (1) `check_objective(config, objective)`
+  `checkpoint/load.rs:80-221`), restore follows a 4-stage precedence: (1) `check_objective(config, objective)`
   (`src/dpo/checkpoint.rs:102,131-144`) returns `ERR_PREFERENCE_OBJECTIVE_MISMATCH` if the caller's
   `DpoConfig` disagrees with the expected `PreferenceObjective`; (2) manifest read, schema, and
   bound optimizer-tag validation (`checkpoint/load.rs:109-116` -> `read_trainer_state_for_load` ->
@@ -395,17 +405,17 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
   and `dpo-train` remaps `invalid preference_objective` / `checkpoint_id mismatch` `Error::Format`
   errors via `objective_state_error` (`examples/dpo_train_support/mod.rs:384-386`,
   `objective_args.rs:63-74`) to `ERR_PREFERENCE_OBJECTIVE_MISMATCH`; (3) `rl_objective` isolation
-  (`load.rs:118-121`), NB-LoRA checks
-  (`load.rs:122-130`), and pinned pre-mapping generation checks (`checkpoint/load.rs:135-162`, pinned
+  (`load.rs:118-132`), NB-LoRA checks
+  (`load.rs:133-141`), and pinned pre-mapping generation checks (`checkpoint/load.rs:146-173`, pinned
   by `dpo-train` via `expected_checkpoint_id` and `expected_ema` at
   `examples/dpo_train_support/mod.rs:382-383`) run before `preference_objective` / `rl_objective`
-  `checkpoint_id` verification (`load.rs:163-165`), completion (`load.rs:166`), explicit EMA flag
-  checks (`load.rs:169-202`), and manifest objective equality (`load.rs:204-210`), so a valid
+  `checkpoint_id` verification (`load.rs:174-176`), completion (`load.rs:177`), explicit EMA flag
+  checks (`load.rs:180-213`), and manifest objective equality (`load.rs:215-221`), so a valid
   replacement manifest with a changed objective and a **recomputed** `checkpoint_id` hits stage (3)
   first — reporting `<cmd>: --resume: invalid EMA state in <dir>` when EMA is involved or
   `Error::Format` `checkpoint_id changed between precheck and restore` otherwise (outside
   `objective_state_error`); (4) `preference_objective` `checkpoint_id` verification
-  (`load.rs:163-165`) and manifest objective equality (`load.rs:204-210`) when reached fail closed
+  (`load.rs:174-176`) and manifest objective equality (`load.rs:215-221`) when reached fail closed
   (`objective_state_error` / `ERR_PREFERENCE_OBJECTIVE_MISMATCH`).
   Save validates that `meta.train_plan` (when `Some`) matches
   `model.(checkpoint_every, checkpoint_mask)` and `L == num_layers` before touching `--out`.
@@ -682,10 +692,13 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
   overlap over retained periodic EMA layouts, Phase B `+4*n` + disjoint scratch billing, and T3
   EMA profile-key separation) + end-to-end `lora-train` `2x2` vs `1x4` CLI parity, `--wsp-patch`
   split/resume/refusal/warm-start lifecycle, and sidecar lifecycle.
-- `crates/rustymetal/tests/train_suite/gspo.rs` &
-  `crates/rustymetal/tests/cli_suite/cli_matrix/rl_train.rs` (`rl_train/flags.rs`, `rl_train/reward_limits.rs`): `rl_objective`
-  v1 codec and `checkpoint_id` binding, whole-cohort resume parity and cross-trainer isolation,
-  reward-argv / prompt-ID digest checks, reward daemon boundary limits (`1024` spans, `64` keys / `128 B` key caps), and concrete input + symlink-hop output-alias guards.
+- `crates/rustymetal/tests/train_suite/gspo.rs`, `crates/rustymetal/src/dpo/rl/trainer/prime_tests.rs`,
+  `crates/rustymetal/tests/prime_prefill/main.rs`, &
+  `crates/rustymetal/tests/cli_suite/cli_matrix/rl_train.rs` (`rl_train/{flags,reward_limits,prime}.rs`): `rl_objective`
+  and `rl_objective.prm` v1 codec and `checkpoint_id` binding, whole-cohort resume parity (including
+  relocated PRIME adapter matching and canonical refusal paths) and cross-trainer isolation,
+  reward-argv / prompt-ID digest checks, frozen post-span PRIME cohort rewards and non-finite rollback,
+  `0-ULP` sequential/triplet Exact parity, reward daemon boundary limits (`1024` spans, `64` keys / `128 B` key caps), and concrete input + symlink-hop output-alias guards.
 - `crates/capi/tests/abi/sampling_lora.rs` (T8): C11 `rx_model_lora_load == RX_OK` on an
   adapter directory containing `optimizer_state.safetensors` and `trainer_state.json`.
 

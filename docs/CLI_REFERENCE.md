@@ -450,14 +450,17 @@ for reduction order and Exact tolerances.
 PRIME keeps the outcome judge for group admission and shaping. It adds a
 detached unit-temperature Exact token reward after span deltas and before
 sequence weighting. Supply `adapter_config.json`, `adapter_model.safetensors`
-and the PRM's native `trainer_state.json`. The PRM needs no optimizer file.
-Provenance must match the base and tokenizer. Split GGUF and PRM paths
-overlapping training outputs are refused. A resumed run may relocate the
-directory if both PEFT hashes still match. Preflight reports sequential and
-candidate batched peaks, host peaks including staging, and the frozen PRM's
-resident and host staging bytes. It reports `unavailable` when a scoring shape
-exceeds an allocation limit. CPU runs check Metal limits for model and
-adapter storage. [PRIME floating-point contract](FP_CONTRACT_RL.md#prime-implicit-prm)
+and the PRM's native `trainer_state.json` for a plain LoRA adapter (no DoRA,
+`modules_to_save`, experts, NB-LoRA, or WSP patch). The PRM needs no optimizer
+file. Provenance must match the base and tokenizer. Split GGUF, WSP-mutated
+bases, and PRM paths overlapping training outputs or `--telemetry-jsonl` are
+refused. A resumed run may relocate the directory if both PEFT hashes still
+match. Preflight reports sequential and candidate batched peaks, host peaks
+including staging, and the frozen PRM's resident and host staging bytes. It
+reports `unavailable` when a scoring shape exceeds an allocation limit (hard
+per-buffer limits are still refused under `--skip-preflight`). CPU runs check
+Metal limits for model and adapter storage.
+[PRIME floating-point contract](FP_CONTRACT_RL.md#prime-implicit-prm)
 
 ```bash
 rustymetal rl-train MODEL --data prompts.jsonl --reward-cmd 'python3 judge.py' \

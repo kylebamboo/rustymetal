@@ -7,6 +7,31 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Detached PRIME implicit PRM token rewards for GS-CISPO (`rustymetal rl-train --prm-adapter`,
+  `--prm-beta`, `dpo::rl::prime`, `rl_objective.prm`, `lora::io::verified`, `lora::bank::sequence`,
+  `checkpoint::score_only`, `filemap::verified_inputs`, `examples/bench_prime_prefill.rs`):
+  - Adds `PrmInput`, `PrmBudget`, `FrozenPrm`, and `RlTrainer::set_prm` to compose detached
+    unit-temperature Exact token rewards `A_prime = add(A_after_spans, mul(prm_beta, sub(logp_prm, logp_base)))`
+    (T2 RNE, signed DAZ/FTZ, canonical NaN, no contraction/reassociation) after DAPO admission,
+    GDPO normalization, overlong shaping, and GSSPO span deltas and before detached sequence
+    weighting, frozen across all `U` cohort updates with pre-update non-finite rollback.
+  - Enforces pre-mapping provenance and verified-input admission (`VerifiedPeft`, `filemap::with_verified_inputs`,
+    pinned HF dtype probes): requires plain LoRA PEFT (`adapter_config.json`, `adapter_model.safetensors`,
+    and native `trainer_state.json`, no optimizer file) matching base and tokenizer digests; refuses
+    DoRA, `modules_to_save`, expert targets, NB-LoRA, WSP patch digests/mutated bases, split GGUF,
+    and output/`--telemetry-jsonl` path aliases; reports sequential/candidate-batched/host-staging
+    preflight peaks (`unavailable` on hard per-buffer overflow, checking Metal limits on CPU runs).
+  - Binds optional v1 `rl_objective.prm` (`PrmIdentity`: `adapter_config_sha256`,
+    `adapter_model_sha256`, `beta_bits`, `score_contract = "prime-token-v1"`) into `checkpoint_id`
+    (supporting relocated PRM directories with matching PEFT hashes and canonical resume refusal
+    classification) and qualifies `SequenceBank` / `hidden_exact_triplet` against independent Exact
+    passes at `0 ULP` (including Q8_0 Exact trunk and selected-head tiled dispatch) while live
+    training runs sequential PRM + base scoring via `DetachedRefGuard::enter_prime` and chunked
+    128-row `lora::detached_logps`.
+    [PRIME contract](docs/FP_CONTRACT_RL.md#prime-implicit-prm) ·
+    [LoRA resume contract](docs/FP_CONTRACT_LORA_RESUME.md) ·
+    [CLI reference](docs/CLI_REFERENCE.md#gs-cispo-with-a-local-reward-daemon)
+
 - Context-free, zero-`mmap` `rustymetal check` diagnostics, pure-value CUDA SM capability matrix,
   WDDM/Linux/Metal VRAM budgeting, Sushi multi-shard pack verification, inline MTP squeeze
   advisor, and fail-open load-refusal / MLA-bypass diagnostic hooks

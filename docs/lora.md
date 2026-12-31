@@ -27,7 +27,7 @@ Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 | **SimPO** (`--loss simpo`, ref-free) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss simpo --beta 2.0 --gamma 0.5 --lr 5e-5 --steps 100 --data prefs.jsonl --out simpo-adapter <model>` |
 | **Token-weighted** (`--loss token-weighted`, ref-free) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss token-weighted --beta 2.0 --gamma 0.5 --lr 5e-5 --steps 100 --data weighted.jsonl --out tw-adapter <model>` |
 | **ORPO** (`--loss orpo`, joint SFT+odds) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss orpo --lambda 0.1 [--dora] --lr 8e-5 --steps 100 --data prefs.jsonl --out orpo-adapter <model>` |
-| **GS-CISPO** (`rl-train`, cohort RL + local judge) | Resident plain LoRA on fixed-RoPE Llama, Qwen2, Qwen3 (frozen head) | `rustymetal rl-train MODEL --data prompts.jsonl --reward-cmd 'python3 judge.py' --out rl-adapter` |
+| **GS-CISPO + PRIME** (`rl-train`, cohort RL + local judge + optional frozen PRM) | Resident plain LoRA on fixed-RoPE Llama, Qwen2, Qwen3 (frozen head; single-file GGUF or HF for PRIME) | `rustymetal rl-train MODEL --data prompts.jsonl --reward-cmd 'python3 judge.py' [--prm-adapter frozen-prm --prm-beta 0.1] --out rl-adapter` |
 | **Full-parameter SFT** | Dense `bf16`/`f16`/`f32` dir | `rustymetal full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-decay 0.01 --freeze-embed --batch 1 --accum 8 --steps 50 --data train.jsonl --out ft-dir <bf16-dir>` |
 | **Adapter merge** (`LoRA`/`DoRA`/`IA³`) | Any adapter -> dense `bf16`/`f16`/`f32` dir (or in-memory dense float Qwen4 GGUF) | `rustymetal lora-merge --base <bf16-dir> --adapter <adapter-dir> --out <merged-dir> [--dtype bf16]` |
 | **`imatrix` + GGUF export** | Dense dir or float `.gguf` | `rustymetal imatrix -f calib.txt -o imatrix.gguf <merged-dir> && rustymetal quantize --type q4_k_m --imatrix imatrix.gguf --input <merged-dir> --output model-q4_k_m.gguf` |
@@ -42,7 +42,7 @@ or opt out with `--no-ref-cache` on `dpo`/`apo-down`/`cdpo`; `vfdpo` requires th
 init adapter and persists `dpo_ref_meta.json` — plus `trainer_state.json["preference_objective"]` on
 `apo-down`/`cdpo` — on resumable runs) or explicit `--allow-base-ref`; `--loss vfdpo` with `--init-adapter` requires `--allow-base-ref`. Token-weighted (`--loss token-weighted`)
 is reference-free and requires `--data` with per-token `chosen_weights` and `rejected_weights`.
-[DPO reference cache contract](FP_CONTRACT_DPO.md#4-reference-nll-cache---cache-ref-logprobs) · [cDPO, VfDPO & GS-CISPO contract](FP_CONTRACT_RL.md)
+[DPO reference cache contract](FP_CONTRACT_DPO.md#4-reference-nll-cache---cache-ref-logprobs) · [cDPO, VfDPO, GS-CISPO & PRIME contract](FP_CONTRACT_RL.md)
 
 ## Quick start
 

@@ -277,11 +277,16 @@ contributed by that field.
 
 Score the frozen PRM and the detached base on each accepted completion at unit
 temperature, with dropout and tracing disabled and the cacheless Exact trunk's
-fast branches explicitly disabled. Use positions starting at zero. Select only
-the causal predecessor of each retained action, including sampled EOS and pad
-IDs. Apply final norm and the stock Exact head and HeadPost before the F32
-shifted log-softmax. Evaluate and release the head graph in chunks of at most
-128 selected rows. Behavior rollout settings do not control this score path.
+fast branches explicitly disabled (`DetachedRefGuard::enter_prime` forces and
+restores `ExecMode::Exact`, `MatmulImpl::Exact`, and `AttnImpl::Exact`). Use
+positions starting at zero. Select only the causal predecessor of each retained
+action, including sampled EOS and pad IDs. Apply final norm and the stock Exact
+head and HeadPost before the F32 shifted log-softmax. Evaluate and release the
+head graph in chunks of at most 128 selected rows (`LOSS_CHUNK_ROWS`). Behavior
+rollout settings do not control this score path. Live `RlTrainer` training runs
+only the frozen PRM and detached base sequentially (`score_prm_and_base`); the
+3-role `SequenceBank` batched triplet (`hidden_exact_triplet`,
+`lora/bank/sequence.rs`) is qualified against independent Exact passes at 0 ULP.
 
 Each active projection uses the stock [Exact LoRA operation order](fp-contract/lora.md#lora-rustymetallora)
 at its true rank. An absent target or a zero route preserves the original base
@@ -289,8 +294,12 @@ bits, including signed zero and NaN payload. An active zero-scale projection
 still runs the stock arithmetic. A batched route must preserve every checked
 intermediate and selected score bit relative to independent Exact passes.
 
-After DAPO admission, GDPO normalization, length shaping and span additions,
-compose each retained token's advantage with three separate F32 operations.
+Admission (`PrmInput`, `VerifiedPeft`) requires plain LoRA provenance
+(`peft_type == "LORA"`, refusing DoRA, `modules_to_save`, expert targets,
+NB-LoRA, WSP patch digests, split GGUF, and WSP-mutated base models), matching
+base/tokenizer digests, and verified input stamps before mapping. After DAPO
+admission, GDPO normalization, length shaping and span additions, compose each
+retained token's advantage with three separate F32 operations.
 
 ```text
 d = sub(logp_prm, logp_base)
@@ -302,5 +311,6 @@ Use T2 RNE, signed DAZ/FTZ and canonical arithmetic NaN with no contraction or
 reassociation. Reject non-finite scores, differences, rewards and composed
 advantages before updating. Use `A_prime` before applying the detached sequence
 weight. Freeze it across the entire cohort without renormalizing. Exact
-comparisons use 0 ULP. The optional v1 `rl_objective.prm` binds the config and
-tensor digests, exact beta bits and `prime-token-v1` contract to the checkpoint.
+comparisons use 0 ULP. The optional v1 `rl_objective.prm` binds strictly four
+fields (`adapter_config_sha256`, `adapter_model_sha256`, exact `beta_bits`, and
+`score_contract = "prime-token-v1"`) into the checkpoint.
