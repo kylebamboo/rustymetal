@@ -160,6 +160,31 @@ pub(super) fn headers_and_preflight() {
     };
     make_bank(&bank, &model, &[(u32::MAX, &[0, 1])], 4, false);
     success(&admit(TARGETS));
+    let unopened_out = root.join("refused-adapter");
+    let source_bank = model.join("basis.safetensors");
+    fs::copy(&bank, &source_bank).unwrap();
+    let check_in_place = |merged: &Path| {
+        let suffix = format!(
+            "refusing in-place checkpoint overwrite: out_dir ({}) resolves to src_dir ({})",
+            merged.display(),
+            model.display(),
+        );
+        let mut args = admit(TARGETS).to_vec();
+        args[5] = s(&source_bank);
+        args.extend(["--out", s(&unopened_out), "--save-merged", s(merged)]);
+        refused(&args, "lora-train", &suffix);
+        args.retain(|&arg| arg != "--preflight-only");
+        args.push("--skip-preflight");
+        refused(&args, "lora-train", &suffix);
+        assert!(!unopened_out.exists());
+    };
+    check_in_place(&model);
+    #[cfg(unix)]
+    {
+        let model_alias = root.join("model-alias");
+        std::os::unix::fs::symlink(&model, &model_alias).unwrap();
+        check_in_place(&model_alias);
+    }
     let mut low_mem = admit(TARGETS).to_vec();
     low_mem.push("--low-mem");
     assert!(success(&low_mem).contains(" + pool 0.2 GiB"));

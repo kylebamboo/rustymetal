@@ -2,6 +2,7 @@
 
 use super::nb_outputs::BankOutputs;
 use super::{Args, nb_args::cli, setup::parse_layers};
+use rustymetal::finetune::export::check_patched_export_dirs;
 use rustymetal::gguf::GgufHeaderPlan;
 use rustymetal::lora::LoraConfig;
 use rustymetal::lora::checkpoint::{
@@ -91,6 +92,14 @@ pub(super) fn prepare(args: &Args) -> Result<Startup> {
         None => NullBasisHeaders::from_hf(path),
     }
     .map_err(boundary)?;
+    if let Some(merged_dir) = args.save_merged.as_deref() {
+        if !headers.dense_safetensors {
+            return Err(cli(
+                "--save-merged requires a dense safetensors model directory",
+            ));
+        }
+        check_patched_export_dirs(path, Path::new(merged_dir)).map_err(boundary)?;
+    }
     let w0 = if gguf {
         None
     } else {
@@ -134,11 +143,6 @@ pub(super) fn prepare(args: &Args) -> Result<Startup> {
         }
         Ok(())
     };
-    if args.save_merged.is_some() && !headers.dense_safetensors {
-        return Err(cli(
-            "--save-merged requires a dense safetensors model directory",
-        ));
-    }
     if args.preflight_only
         && let (Some(dir), Some(st)) = (resume, &state)
     {
