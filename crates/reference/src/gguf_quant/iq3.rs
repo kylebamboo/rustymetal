@@ -79,6 +79,14 @@ fn iq3_s_tables() -> &'static Iq3Tables {
     TABLES.get_or_init(|| build_tables(&IQ3S_GRID, false, 3))
 }
 
+pub(super) fn warm_xxs() {
+    let _ = iq3_xxs_tables();
+}
+
+pub(super) fn warm_s() {
+    let _ = iq3_s_tables();
+}
+
 #[inline]
 fn find_best_neighbour(t: &Iq3Tables, neg_entry: i32, x4: &[f32], sw4: &[f32], scale: f32, out: &mut [u8]) -> Option<usize> {
     let pos = (!neg_entry) as usize;

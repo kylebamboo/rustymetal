@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Consolidated GGUF quantiser and imatrix collection suite.
 
+#[global_allocator]
+static ALLOCATOR: metal::test_alloc::TestAllocator = metal::test_alloc::TestAllocator;
+
 #[path = "../support/tmp_path.rs"]
 pub(crate) mod tmp_path;
 

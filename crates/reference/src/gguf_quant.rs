@@ -126,8 +126,32 @@ impl<'a> OutBuf<'a> {
     }
 }
 
-/// Quantise one tensor row `row` directly into pre-allocated `out` with zero heap allocations,
-/// preserving whole-row `sigma2` statistics for weighted `Q4_0`, `Q4_1`, `Q5_0`, and `Q5_1`.
+/// Eagerly initialize any static `OnceLock` lookup tables required by `fmt` (`IQ1`/`IQ2`/`IQ3`)
+/// before a caller allocates live conversion slabs, guaranteeing zero per-call heap allocations
+/// inside [`quantize_row_into`].
+pub fn warm_tables(fmt: GgufFormat) {
+    match fmt {
+        GgufFormat::IQ3XXS => iq3::warm_xxs(),
+        GgufFormat::IQ3S => iq3::warm_s(),
+        GgufFormat::IQ2XXS => {
+            let _ = iq2_tables::iq2_xxs_tables();
+        }
+        GgufFormat::IQ2XS => {
+            let _ = iq2_tables::iq2_xs_tables();
+        }
+        GgufFormat::IQ2S => {
+            let _ = iq2_tables::iq2_s_tables();
+        }
+        GgufFormat::IQ1S | GgufFormat::IQ1M => {
+            let _ = iq2_tables::iq1_tables();
+        }
+        _ => {}
+    }
+}
+
+/// Quantise one tensor row `row` directly into pre-allocated `out` with zero per-call heap
+/// allocations after [`warm_tables(fmt)`](warm_tables), preserving whole-row `sigma2` statistics
+/// for weighted `Q4_0`, `Q4_1`, `Q5_0`, and `Q5_1`.
 pub fn quantize_row_into(
     fmt: GgufFormat,
     row: &[f32],

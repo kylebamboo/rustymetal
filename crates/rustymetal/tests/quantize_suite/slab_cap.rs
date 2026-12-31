@@ -177,20 +177,34 @@ fn write_streamed_llama_hf_dir(
 }
 
 /// Streaming synthetic `QuantSource` for testing wide-row and exact `64 MiB` boundary acceptance
-/// without writing huge files to disk, recording exact `slab_rows` and emitted bytes.
+/// without writing huge files to disk, recording exact `slab_rows`, emitted bytes, and (when
+/// `measure_heap` is enabled on single-thread runs) observed live heap peak via `TestAllocator`.
 struct WideRowSource {
     md: Vec<(String, Value)>,
     tensors: Vec<TensorInfo>,
     last_slab_rows: Cell<usize>,
     max_emitted_raw: Cell<usize>,
+    measure_heap: bool,
+    max_observed_live: Cell<usize>,
 }
 
 impl WideRowSource {
     fn new(name: &str, ty: GgmlType, dims: Vec<usize>) -> Self {
+        Self::with_heap_probe(name, ty, dims, false)
+    }
+
+    fn with_heap_probe(name: &str, ty: GgmlType, dims: Vec<usize>, measure_heap: bool) -> Self {
         let nbytes = TensorSpec { name: name.into(), ty, dims: dims.clone() }.nbytes().unwrap();
         let md = minimal_gguf_meta("llama", 256, 4);
         let tensors = vec![TensorInfo { name: name.into(), ty, dims, offset: 0, nbytes }];
-        Self { md, tensors, last_slab_rows: Cell::new(0), max_emitted_raw: Cell::new(0) }
+        Self {
+            md,
+            tensors,
+            last_slab_rows: Cell::new(0),
+            max_emitted_raw: Cell::new(0),
+            measure_heap,
+            max_observed_live: Cell::new(0),
+        }
     }
 }
 
@@ -226,7 +240,14 @@ impl QuantSource for WideRowSource {
         while done < total_rows {
             let n = step.min(total_rows - done);
             self.max_emitted_raw.set(self.max_emitted_raw.get().max(n * rb));
-            visit(&buf[..n * rb])?;
+            if self.measure_heap {
+                let (res, usage) = metal::test_alloc::heap_usage(|| visit(&buf[..n * rb]));
+                res?;
+                self.max_observed_live
+                    .set(self.max_observed_live.get().max(buf.len() + usage.peak_bytes));
+            } else {
+                visit(&buf[..n * rb])?;
+            }
             done += n;
         }
         Ok(())
@@ -396,32 +417,118 @@ fn run_wide_and_head_boundaries_stage() {
     sample_fp();
     std::fs::remove_file(&out_wide).unwrap();
 
-    // 5. Exact 64 MiB limit acceptance vs first oversized unit (Round 3/3 checklist #2) + live buffer accounting:
-    //    (a) BF16 -> Q4_K: last fitting multiple of 256 has row_budget = 67,107,600 B (1,264 B headroom).
-    //        Because `quantize_row_into` encodes directly into `out` with zero heap scratch across all
-    //        26 formats, live payload bytes including worker scratch equal 67,107,600 <= 64 MiB.
+    // 5. Exact 64 MiB limit acceptance vs first oversized unit (Round 3/3 checklist #2) with REAL
+    //    observed heap allocation accounting via `metal::test_alloc::TestAllocator`:
+    let out_lim = work.join("out_lim.gguf");
+    //    (a) COLD BF16 -> IQ3_S FIRST (before warming any tables in this cold subprocess):
+    //        k = 10,437,120 -> 2*k + 4*k + (k/256)*110 = 67,107,420 B (1,444 B headroom < IQ3_S table).
+    //        `quantize()` MUST warm `IQ3_S` tables before staging any slab so observed live heap
+    //        inside `visit` equals 67,107,420 <= 64 MiB!
+    let k_fit_iq3s = 10_437_120usize;
+    let k_over_iq3s = 10_437_376usize; // 67,109,066 > 67,108,864
+    let iq3s_src = WideRowSource::with_heap_probe(
+        "blk.0.attn_v.weight",
+        GgmlType::BF16,
+        vec![k_fit_iq3s, 2],
+        true,
+    );
+    let rep_iq3s = quantize(
+        &iq3s_src,
+        &out_lim,
+        QuantType::IQ3SPure,
+        &QuantizeOptions { threads: 1, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(rep_iq3s[0].to, GgmlType::IQ3_S);
+    assert_eq!(iq3s_src.last_slab_rows.get(), 1);
+    assert_eq!(iq3s_src.max_observed_live.get(), 67_107_420, "cold IQ3_S must warm tables before live slab");
+    assert!(iq3s_src.max_observed_live.get() <= 64 * 1024 * 1024);
+    assert_eq!(
+        quantize(
+            &WideRowSource::new("blk.0.attn_v.weight", GgmlType::BF16, vec![k_over_iq3s, 2]),
+            &out_lim,
+            QuantType::IQ3SPure,
+            &QuantizeOptions { threads: 1, ..Default::default() },
+        )
+        .unwrap_err(),
+        Error::Unsupported(
+            "quantize: row of 67109066 bytes exceeds 64 MiB slab budget for \"blk.0.attn_v.weight\"".into()
+        )
+    );
+
+    //    (b) Zero per-call heap allocations in `quantize_row_into` across ALL 26 `GgufFormat`s
+    //        (including Q4_K, Q8_0, IQ3_S) after `warm_tables`, directly measured via `requested_bytes`.
+    let probe_row: Vec<f32> = (0..4096).map(|i| ((i % 97) as f32 - 48.0) * 0.02).collect();
+    let probe_w: Vec<f32> = (0..4096).map(|i| 0.5 + (i % 17) as f32 * 0.05).collect();
+    for fmt in reference::gguf::GgufFormat::ALL {
+        reference::gguf_quant::warm_tables(fmt);
+        let mut out_buf = vec![0u8; fmt.raw_len(1, probe_row.len()).unwrap()];
+        let (res_w, req_w) = metal::test_alloc::requested_bytes(|| {
+            reference::gguf_quant::quantize_row_into(fmt, &probe_row, Some(&probe_w), &mut out_buf)
+        });
+        res_w.unwrap();
+        assert_eq!(req_w, 0, "{fmt:?} weighted quantize_row_into allocated {req_w} B after warm_tables");
+        if !matches!(
+            fmt,
+            reference::gguf::GgufFormat::IQ2XXS
+                | reference::gguf::GgufFormat::IQ2XS
+                | reference::gguf::GgufFormat::IQ1S
+        ) {
+            let (res_p, req_p) = metal::test_alloc::requested_bytes(|| {
+                reference::gguf_quant::quantize_row_into(fmt, &probe_row, None, &mut out_buf)
+            });
+            res_p.unwrap();
+            assert_eq!(req_p, 0, "{fmt:?} plain quantize_row_into allocated {req_p} B after warm_tables");
+        }
+    }
+
+    //    (c) BF16 -> Q4_K: last fitting multiple of 256 (`k = 10,225,920`, `67,107,600 B`, 1,264 B headroom)
+    //        with observed `TestAllocator::heap_usage` live peak <= 64 MiB + 4-row `threads=4` vs `threads=1`.
     let k_fit_q4k = 10_225_920usize; // 2*k + 4*k + (k/256)*144 = 67,107,600 <= 67,108,864
     let k_over_q4k = 10_226_176usize; // 67,109,280 > 67,108,864
-    let out_lim = work.join("out_lim.gguf");
-    for threads in [1usize, 4] {
-        let fit_src = WideRowSource::new("blk.0.attn_v.weight", GgmlType::BF16, vec![k_fit_q4k, 2]);
-        let rep_fit = quantize(
-            &fit_src,
-            &out_lim,
-            QuantType::Q4K,
-            &QuantizeOptions { threads, ..Default::default() },
-        )
-        .unwrap();
-        assert_eq!(rep_fit[0].to, GgmlType::Q4_K);
-        let sr = fit_src.last_slab_rows.get();
-        let in_live = fit_src.max_emitted_raw.get();
-        let f32_live = sr * k_fit_q4k * 4;
-        let out_live = sr * (k_fit_q4k / 256) * 144;
-        let worker_scratch = 0usize; // direct zero-heap OutBuf encoding into `out`
-        assert_eq!(sr, 1, "Q4_K boundary must stream 1 row/slab");
-        assert_eq!(in_live + f32_live + out_live + worker_scratch, 67_107_600);
-        assert!(in_live + f32_live + out_live + worker_scratch <= 64 * 1024 * 1024);
-    }
+    let fit_src = WideRowSource::with_heap_probe(
+        "blk.0.attn_v.weight",
+        GgmlType::BF16,
+        vec![k_fit_q4k, 2],
+        true,
+    );
+    let rep_fit = quantize(
+        &fit_src,
+        &out_lim,
+        QuantType::Q4K,
+        &QuantizeOptions { threads: 1, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(rep_fit[0].to, GgmlType::Q4_K);
+    assert_eq!(fit_src.last_slab_rows.get(), 1, "Q4_K boundary must stream 1 row/slab");
+    assert_eq!(fit_src.max_observed_live.get(), 67_107_600);
+    assert!(fit_src.max_observed_live.get() <= 64 * 1024 * 1024);
+    //        4-row `k = 2,556,416` (multiple of 256) BF16 -> Q4_K (`67,105,920 B`, 2,944 B headroom
+    //        in a single 4-row slab) hitting the spawned worker branch (`threads = 4`), byte-identical to `threads = 1`.
+    let k_4row = 2_556_416usize; // 4 * (2*k + 4*k + (k/256)*144) = 67,105,920 <= 67,108,864
+    let out_4r_t1 = work.join("out_4r_t1.gguf");
+    let out_4r_t4 = work.join("out_4r_t4.gguf");
+    let src_4r_t1 = WideRowSource::with_heap_probe(
+        "blk.0.attn_v.weight",
+        GgmlType::BF16,
+        vec![k_4row, 4],
+        true,
+    );
+    let rep_4r_t1 = quantize(&src_4r_t1, &out_4r_t1, QuantType::Q4K, &QuantizeOptions { threads: 1, ..Default::default() }).unwrap();
+    assert_eq!(rep_4r_t1[0].to, GgmlType::Q4_K);
+    assert_eq!(src_4r_t1.last_slab_rows.get(), 4);
+    assert_eq!(src_4r_t1.max_observed_live.get(), 67_105_920);
+    let src_4r_t4 = WideRowSource::new("blk.0.attn_v.weight", GgmlType::BF16, vec![k_4row, 4]);
+    let rep_4r_t4 = quantize(&src_4r_t4, &out_4r_t4, QuantType::Q4K, &QuantizeOptions { threads: 4, ..Default::default() }).unwrap();
+    assert_eq!(rep_4r_t4[0].to, GgmlType::Q4_K);
+    assert_eq!(src_4r_t4.last_slab_rows.get(), 4);
+    assert_eq!(
+        std::fs::read(&out_4r_t4).unwrap(),
+        std::fs::read(&out_4r_t1).unwrap(),
+        "4-row Q4_K threads=4 must be byte-identical to threads=1"
+    );
+    std::fs::remove_file(&out_4r_t1).unwrap();
+    std::fs::remove_file(&out_4r_t4).unwrap();
     sample_fp();
     assert_eq!(
         quantize(
@@ -435,14 +542,20 @@ fn run_wide_and_head_boundaries_stage() {
             "quantize: row of 67109280 bytes exceeds 64 MiB slab budget for \"blk.0.attn_v.weight\"".into()
         )
     );
-    //    (b) BF16 -> Q8_0: last fitting multiple of 32 has only 198 B headroom (< 4096-elem chunk!).
+    //    (d) BF16 -> Q8_0: last fitting multiple of 32 (`k = 9,502,112`, `67,108,666 B`, 198 B headroom).
     let k_fit_q8 = 9_502_112usize; // 2*k + 4*k + (k/32)*34 = 67,108,666 <= 67,108,864 (198 B headroom)
     let k_over_q8 = 9_502_144usize; // 67,108,892 > 67,108,864
-    let q8_src = WideRowSource::new("blk.0.attn_v.weight", GgmlType::BF16, vec![k_fit_q8, 2]);
+    let q8_src = WideRowSource::with_heap_probe(
+        "blk.0.attn_v.weight",
+        GgmlType::BF16,
+        vec![k_fit_q8, 2],
+        true,
+    );
     let rep_q8 = quantize(&q8_src, &out_lim, QuantType::Q8_0, &QuantizeOptions { threads: 1, ..Default::default() }).unwrap();
     assert_eq!(rep_q8[0].to, GgmlType::Q8_0);
     assert_eq!(q8_src.last_slab_rows.get(), 1);
-    assert_eq!(q8_src.max_emitted_raw.get() + k_fit_q8 * 4 + (k_fit_q8 / 32) * 34, 67_108_666);
+    assert_eq!(q8_src.max_observed_live.get(), 67_108_666);
+    assert!(q8_src.max_observed_live.get() <= 64 * 1024 * 1024);
     assert_eq!(
         quantize(
             &WideRowSource::new("blk.0.attn_v.weight", GgmlType::BF16, vec![k_over_q8, 2]),
@@ -455,7 +568,7 @@ fn run_wide_and_head_boundaries_stage() {
             "quantize: row of 67108892 bytes exceeds 64 MiB slab budget for \"blk.0.attn_v.weight\"".into()
         )
     );
-    //    (c) Exact 64 MiB equality (0 B headroom): BF16 -> F16 via override (`2k + 4k + 2k = 8k`).
+    //    (e) Exact 64 MiB equality (0 B headroom): BF16 -> F16 via override (`2k + 4k + 2k = 8k`).
     let k_exact_64m = 8_388_608usize; // 8 * 8,388,608 = 67,108,864 == 64 MiB exact!
     let k_over_64m = 8_388_864usize; // 8 * 8,388,864 = 67,110,912 > 64 MiB
     let mut ov = rustymetal::gguf_quantize::PlanOverrides::default();
@@ -463,14 +576,21 @@ fn run_wide_and_head_boundaries_stage() {
         rustymetal::gguf_quantize::Regex::new("blk\\.0\\.attn_v\\.weight").unwrap(),
         GgmlType::F16,
     ));
+    let eq_src = WideRowSource::with_heap_probe(
+        "blk.0.attn_v.weight",
+        GgmlType::BF16,
+        vec![k_exact_64m, 2],
+        true,
+    );
     let rep_eq = quantize(
-        &WideRowSource::new("blk.0.attn_v.weight", GgmlType::BF16, vec![k_exact_64m, 2]),
+        &eq_src,
         &out_lim,
         QuantType::Q4KM,
         &QuantizeOptions { threads: 1, overrides: ov.clone(), ..Default::default() },
     )
     .unwrap();
     assert_eq!(rep_eq[0].to, GgmlType::F16);
+    assert_eq!(eq_src.max_observed_live.get(), 64 * 1024 * 1024);
     assert_eq!(
         quantize(
             &WideRowSource::new("blk.0.attn_v.weight", GgmlType::BF16, vec![k_over_64m, 2]),

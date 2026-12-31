@@ -411,11 +411,8 @@ pub fn encode(ty: GgmlType, x: &[f32], k: usize, threads: usize, weights: Option
     encode_rows(ty, x, k, threads, weights, 0, x.len().checked_div(k).unwrap_or(0))
 }
 
-fn encode_rows(
-    ty: GgmlType, x: &[f32], k: usize, threads: usize, weights: Option<&[f32]>,
-    first_row: usize, total_rows: usize,
-) -> Result<Vec<u8>> {
-    let fmt = match ty {
+fn gguf_format_of(ty: GgmlType) -> Option<GgufFormat> {
+    Some(match ty {
         GgmlType::Q8_0 => GgufFormat::Q8_0,
         GgmlType::Q4_0 => GgufFormat::Q4_0,
         GgmlType::Q5_0 => GgufFormat::Q5_0,
@@ -442,28 +439,40 @@ fn encode_rows(
         GgmlType::NVFP4 => GgufFormat::NVFP4,
         GgmlType::TQ1_0 => GgufFormat::TQ1_0,
         GgmlType::TQ2_0 => GgufFormat::TQ2_0,
-        GgmlType::F16 => {
-            let mut out = Vec::with_capacity(x.len() * 2);
-            for &v in x {
-                out.extend_from_slice(&reference::fp::f32_to_f16(v).to_le_bytes());
+        _ => return None,
+    })
+}
+
+fn encode_rows(
+    ty: GgmlType, x: &[f32], k: usize, threads: usize, weights: Option<&[f32]>,
+    first_row: usize, total_rows: usize,
+) -> Result<Vec<u8>> {
+    let fmt = match gguf_format_of(ty) {
+        Some(f) => f,
+        None => match ty {
+            GgmlType::F16 => {
+                let mut out = Vec::with_capacity(x.len() * 2);
+                for &v in x {
+                    out.extend_from_slice(&reference::fp::f32_to_f16(v).to_le_bytes());
+                }
+                return Ok(out);
             }
-            return Ok(out);
-        }
-        GgmlType::F32 => {
-            let mut out = Vec::with_capacity(x.len() * 4);
-            for &v in x {
-                out.extend_from_slice(&v.to_le_bytes());
+            GgmlType::F32 => {
+                let mut out = Vec::with_capacity(x.len() * 4);
+                for &v in x {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                return Ok(out);
             }
-            return Ok(out);
-        }
-        GgmlType::BF16 => {
-            let mut out = Vec::with_capacity(x.len() * 2);
-            for &v in x {
-                out.extend_from_slice(&reference::fp::f32_to_bf16(v).to_le_bytes());
+            GgmlType::BF16 => {
+                let mut out = Vec::with_capacity(x.len() * 2);
+                for &v in x {
+                    out.extend_from_slice(&reference::fp::f32_to_bf16(v).to_le_bytes());
+                }
+                return Ok(out);
             }
-            return Ok(out);
-        }
-        t => return Err(Error::Unsupported(format!("encoding to {} is not implemented", t.name()))),
+            t => return Err(Error::Unsupported(format!("encoding to {} is not implemented", t.name()))),
+        },
     };
     if k == 0 || !x.len().is_multiple_of(k) {
         return Err(Error::InvalidArgument(format!("encode: {} values are not rows of {k}", x.len())));
@@ -660,6 +669,16 @@ pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType,
             total_rows.max(1)
         };
         slab_plan.push(slab_rows);
+    }
+    // Eagerly warm any static IQ lookup tables BEFORE allocating output buffers or tensor slabs
+    // so per-slab encoding observes zero cold table-construction allocations.
+    for &i in &order {
+        let (t, ty) = (&src.tensors()[i], types[i]);
+        if ty != t.ty
+            && let Some(fmt) = gguf_format_of(ty)
+        {
+            reference::gguf_quant::warm_tables(fmt);
+        }
     }
     let out = crate::gguf_write::ReplacingFile::create(output)?;
     // never truncate an input (inputs may be open/mapped: a truncated file fails on read)
