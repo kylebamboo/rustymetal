@@ -1,15 +1,164 @@
-//! Copy-on-Read overlay methods on [`super::PleTable`] (kept separate from `ple.rs` to stay
-//! well under the single-read file-size cap).
+//! Copy-on-Read overlay methods, batched optional-row gather facade, and scoped Metal UMA ring
+//! consumer retirement (`PleStepTicket::finish_with_metal_consumer`) on [`super::PleTable`].
+//!
+//! Kept as a child of `M1 ple.rs` so `M4 qwen4` and `M4 deepseek41` access unified addressing and
+//! batched gathers via `M4 -> M1` (`+0` downward DAG paths) while keeping `ple.rs <= 735L`.
 
 #![deny(unsafe_code)]
 
-use super::{PleBacking, PleTable};
-use crate::ple_store::{
-    RowKey, apply_overlay_entries, offload_format_ggml_name, offload_format_is_dense_float,
-    restore_overlay_entries,
+use super::{
+    DeviceTableBinding, EvalTicket, MetalUmaTableChannel, PAR_PLE_MAX_THREADS, PAR_PLE_MIN_ROWS,
+    PleBacking, PleStepTicket, PleTable, UnpooledArrayStorage, decode_mapped_row, eval_submit,
+    upload_ple_f32,
 };
-use crate::Result;
-use std::sync::PoisonError;
+use crate::ple_store::{
+    RowKey, apply_overlay_entries, array_from_packed_bytes, offload_format_ggml_name,
+    offload_format_is_dense_float, restore_overlay_entries,
+};
+use crate::{Array, Device, Dtype, Error, Result};
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, PoisonError};
+
+/// Result of [`PleStepTicket::finish_with_metal_consumer`], recording whether a reusable Metal
+/// UMA ring slot backed the row leaf (`Some(binding)`) or owned fallback storage was used (`None`).
+#[allow(dead_code)]
+pub(crate) struct MetalConsumerOutcome<T> {
+    pub output: T,
+    pub ring_binding: Option<DeviceTableBinding>,
+    pub rows_storage_id: Option<usize>,
+}
+
+#[allow(dead_code)]
+impl PleStepTicket<'_> {
+    /// Publish gathered rows into `ring` (`MetalUmaTableChannel`) when eligible on `Device::Gpu`
+    /// (falling back to owned `Array` storage if both slots are unavailable/aliased or bytes exceed
+    /// slot capacity), invoke `build_consumer` to build real downstream roots, submit them via
+    /// `eval_submit`, await that exact `EvalTicket::wait()`, and retire (or poison on error) the
+    /// matching slot generation.
+    pub(crate) fn finish_with_metal_consumer<T, F>(
+        self,
+        dev: Device,
+        ring: &Mutex<MetalUmaTableChannel<UnpooledArrayStorage>>,
+        build_consumer: F,
+    ) -> Result<MetalConsumerOutcome<T>>
+    where
+        F: FnOnce(&Array) -> Result<(Vec<Array>, T)>,
+    {
+        self.finish_with_metal_consumer_impl(dev, ring, build_consumer, false, EvalTicket::wait)
+    }
+
+    /// Crate-private test hook exercising the exact production adapter with deterministic wait
+    /// error injection or lease abandonment (without manufacturing a dummy/leaf evaluation).
+    #[cfg(test)]
+    pub(crate) fn finish_with_metal_consumer_for_test<T, F, W>(
+        self,
+        dev: Device,
+        ring: &Mutex<MetalUmaTableChannel<UnpooledArrayStorage>>,
+        build_consumer: F,
+        abandon_before_retire: bool,
+        wait_ticket: W,
+    ) -> Result<MetalConsumerOutcome<T>>
+    where
+        F: FnOnce(&Array) -> Result<(Vec<Array>, T)>,
+        W: FnOnce(EvalTicket) -> Result<()>,
+    {
+        self.finish_with_metal_consumer_impl(dev, ring, build_consumer, abandon_before_retire, wait_ticket)
+    }
+
+    fn finish_with_metal_consumer_impl<T, F, W>(
+        mut self,
+        dev: Device,
+        ring: &Mutex<MetalUmaTableChannel<UnpooledArrayStorage>>,
+        build_consumer: F,
+        abandon_before_retire: bool,
+        wait_ticket: W,
+    ) -> Result<MetalConsumerOutcome<T>>
+    where
+        F: FnOnce(&Array) -> Result<(Vec<Array>, T)>,
+        W: FnOnce(EvalTicket) -> Result<()>,
+    {
+        let mut g = self
+            .0
+            .take()
+            .ok_or_else(|| Error::Internal("PleStepTicket already consumed".into()))?;
+        let (dt, shape, bytes) = g.finish_step_packed_bytes()?;
+        drop(g);
+
+        let active_elems = shape
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d))
+            .ok_or_else(|| Error::InvalidArgument("offload: ple_ring shape overflow".into()))?;
+
+        let (rows_arr, ring_binding) = if dev == Device::Gpu {
+            let published = {
+                let mut ch = ring.lock().unwrap_or_else(PoisonError::into_inner);
+                ch.try_publish_bytes(dt, active_elems, &bytes, |cap| {
+                    UnpooledArrayStorage::alloc_unpooled(cap).map_err(|e| e.to_string())
+                })
+                .map_err(|e| Error::Internal(e.to_string()))?
+            };
+            match published {
+                Some(pub_slot) => {
+                    let arr = Array::from_unpooled_ring_storage(pub_slot.storage, dt, &shape, dev)?;
+                    (arr, Some(pub_slot.binding))
+                }
+                None => (array_from_packed_bytes(&bytes, dt, &shape, dev)?, None),
+            }
+        } else {
+            (array_from_packed_bytes(&bytes, dt, &shape, dev)?, None)
+        };
+
+        let rows_storage_id = rows_arr.ready_storage_id();
+        let (roots, output) = build_consumer(&rows_arr)?;
+        if roots.is_empty() {
+            return Err(Error::InvalidArgument(
+                "finish_with_metal_consumer requires >= 1 downstream consuming root".into(),
+            ));
+        }
+
+        let root_refs: Vec<&Array> = roots.iter().collect();
+        let ticket = match eval_submit(&root_refs) {
+            Ok(t) => t,
+            Err(err) => {
+                if let Some(b) = ring_binding {
+                    let mut ch = ring.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = ch.poison_generation(b.slot, b.generation);
+                }
+                return Err(err);
+            }
+        };
+
+        if abandon_before_retire {
+            // Abandon this generation without calling `retire_generation`: drop `ticket` (which
+            // safely awaits GPU memory lifetimes via `InFlight::drop`), drop leaf/root handles, and
+            // leave the ring slot permanently `AwaitingFence` (ineligible for reuse).
+            drop(ticket);
+            drop(roots);
+            drop(rows_arr);
+            return Ok(MetalConsumerOutcome { output, ring_binding, rows_storage_id });
+        }
+
+        if let Err(err) = wait_ticket(ticket) {
+            if let Some(b) = ring_binding {
+                let mut ch = ring.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = ch.poison_generation(b.slot, b.generation);
+            }
+            drop(roots);
+            drop(rows_arr);
+            return Err(err);
+        }
+
+        drop(roots);
+        drop(rows_arr);
+
+        if let Some(b) = ring_binding {
+            let mut ch = ring.lock().unwrap_or_else(PoisonError::into_inner);
+            ch.retire_generation(b.slot, b.generation)
+                .map_err(|e| Error::Internal(e.to_string()))?;
+        }
+        Ok(MetalConsumerOutcome { output, ring_binding, rows_storage_id })
+    }
+}
 
 impl PleTable {
     pub fn shard_header_sha256(&self) -> Option<&str> {
@@ -44,7 +193,7 @@ impl PleTable {
         self.overlay_state().0
     }
 
-    /// Atomically capture `(overlay_len, overlay_gen)` under the overlay lock so callers can
+    /// Atomically capture `(overlay_len, overlay_epoch)` under the overlay lock so callers can
     /// detect any concurrent apply-and-restore cycle (even when `overlay_len` returns to `0`).
     pub(crate) fn overlay_state(&self) -> (usize, u64) {
         match &self.backing {
@@ -71,8 +220,132 @@ impl PleTable {
         )
     }
 
+    /// Submit a batched optional-row step (`Option<u64>` per slot; `None` -> canonical `+0.0`).
+    /// Returns `Ok(None)` for resident tables (`HostMap` / `Dense`).
+    #[allow(dead_code)]
+    pub(crate) fn submit_step_rows<'a>(
+        &'a self,
+        table_id: u16,
+        rows: &[Option<u64>],
+        b: usize,
+        t: usize,
+        out_cols: usize,
+        dt: Dtype,
+    ) -> Result<Option<PleStepTicket<'a>>> {
+        let PleBacking::Streamed(m) = &self.backing else {
+            return Ok(None);
+        };
+        let reqs: Vec<(u16, Option<u64>)> = rows.iter().map(|&opt| (table_id, opt)).collect();
+        let mut guard = m.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.submit_step(&reqs, b, t, out_cols, dt)?;
+        Ok(Some(PleStepTicket(Some(guard))))
+    }
+
+    /// Batched gather over `Option<u64>` row indices (`None` emits canonical `+0.0` in `dt` with
+    /// zero table/cache/I/O lookup). Works identically across `Dense`, `HostMap`, and `Streamed`.
+    pub fn gather_rows_opt(
+        &self,
+        row_ids: &[Option<u64>],
+        dt: Dtype,
+        dev: Device,
+    ) -> Result<Array> {
+        for &opt in row_ids {
+            if let Some(row) = opt
+                && row >= self.rows as u64
+            {
+                return Err(Error::Format(format!(
+                    "PLE N-gram row {row} >= table rows {}",
+                    self.rows
+                )));
+            }
+        }
+        let total = row_ids.len();
+        let cols = self.cols;
+        if let PleBacking::Streamed(m) = &self.backing {
+            let reqs: Vec<(u16, Option<u64>)> = row_ids.iter().map(|&opt| (0u16, opt)).collect();
+            let mut guard = m.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.submit_step(&reqs, 1, total, cols, dt)?;
+            return guard.finish_step(dev)?.try_reshape(&[total, cols]);
+        }
+        let n_elems = total
+            .checked_mul(cols)
+            .ok_or_else(|| Error::InvalidArgument("PLE gather size overflow".into()))?;
+        let mut vals = vec![0.0_f32; n_elems];
+        match &self.backing {
+            PleBacking::Dense(data) => {
+                for (ri, &opt) in row_ids.iter().enumerate() {
+                    if let Some(r_u64) = opt {
+                        let r = r_u64 as usize;
+                        vals[ri * cols..(ri + 1) * cols]
+                            .copy_from_slice(&data[r * cols..(r + 1) * cols]);
+                    }
+                }
+            }
+            PleBacking::Streamed(_) => unreachable!("handled above"),
+            PleBacking::HostMap { data, offset, fmt, scale, warm_done } => {
+                let bytes = data.as_bytes();
+                let rb = (cols / fmt.block_elems()) * fmt.block_bytes();
+                let (off, fmt_v, sc_v) = (*offset, *fmt, *scale);
+                if !warm_done.load(Ordering::Relaxed) {
+                    for &opt in row_ids {
+                        if let Some(r_u64) = opt {
+                            data.advise_willneed(off + (r_u64 as usize) * rb, rb);
+                        }
+                    }
+                }
+                let threads = if total >= PAR_PLE_MIN_ROWS {
+                    std::thread::available_parallelism()
+                        .map_or(4, |p| p.get().clamp(1, PAR_PLE_MAX_THREADS))
+                        .min(total)
+                } else {
+                    1
+                };
+                if threads <= 1 {
+                    for (ri, &opt) in row_ids.iter().enumerate() {
+                        if let Some(r_u64) = opt {
+                            let r = r_u64 as usize;
+                            let s = &bytes[off + r * rb..off + (r + 1) * rb];
+                            decode_mapped_row(&mut vals[ri * cols..(ri + 1) * cols], s, fmt_v, sc_v)?;
+                        }
+                    }
+                } else {
+                    let rows_per_chunk = total.div_ceil(threads).max(1);
+                    std::thread::scope(|scope| -> Result<()> {
+                        let mut handles = Vec::with_capacity(threads);
+                        for (ci, out_chunk) in vals.chunks_mut(rows_per_chunk * cols).enumerate() {
+                            let lo = ci * rows_per_chunk;
+                            let ids = &row_ids[lo..(lo + rows_per_chunk).min(total)];
+                            handles.push(scope.spawn(move || -> Result<()> {
+                                for (local_i, &opt) in ids.iter().enumerate() {
+                                    if let Some(r_u64) = opt {
+                                        let r = r_u64 as usize;
+                                        let s = &bytes[off + r * rb..off + (r + 1) * rb];
+                                        decode_mapped_row(
+                                            &mut out_chunk[local_i * cols..(local_i + 1) * cols],
+                                            s,
+                                            fmt_v,
+                                            sc_v,
+                                        )?;
+                                    }
+                                }
+                                Ok(())
+                            }));
+                        }
+                        let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+                        for j in joined {
+                            j.map_err(|_| Error::Internal("PLE gather worker thread panicked".into()))??;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        self.apply_host_overlay_to_opt_rows(row_ids, &mut vals);
+        upload_ple_f32(vals, &[total, cols], dt, dev)
+    }
+
     /// Non-destructive Copy-on-Read row damping overlay (never mutates `--ple` on disk); invalidates
-    /// touched rows in `PleRowCache2Q` and returns prior overlay entries for 0-ULP LIFO rollback.
+    /// touched rows in `ShardedRowCache` and returns prior overlay entries for 0-ULP LIFO rollback.
     pub fn apply_row_damping(
         &self,
         table_id: u16,
@@ -105,7 +378,7 @@ impl PleTable {
         Ok(undo)
     }
 
-    /// Restore prior Copy-on-Read overlay entries in LIFO order and evict touched rows from 2Q.
+    /// Restore prior Copy-on-Read overlay entries in LIFO order and evict touched rows from cache.
     pub fn restore_row_overlay(&self, prev: &[(RowKey, Option<f32>)]) {
         if let PleBacking::Streamed(m) = &self.backing {
             let mut st = m.lock().unwrap_or_else(PoisonError::into_inner);
@@ -123,14 +396,16 @@ impl PleTable {
         }
     }
 
-    pub(super) fn apply_host_overlay_to_rows(&self, row_ids: &[usize], vals: &mut [f32]) {
+    fn apply_host_overlay_to_opt_rows(&self, row_ids: &[Option<u64>], vals: &mut [f32]) {
         let ov = self.overlay.lock().unwrap_or_else(PoisonError::into_inner);
         if ov.1.is_empty() {
             return;
         }
         let cols = self.cols;
-        for (ri, &r) in row_ids.iter().enumerate() {
-            if let Some(&damp) = ov.1.get(&RowKey { table_id: 0, row_idx: r as u64 }) {
+        for (ri, &opt) in row_ids.iter().enumerate() {
+            if let Some(r) = opt
+                && let Some(&damp) = ov.1.get(&RowKey { table_id: 0, row_idx: r })
+            {
                 let seg = &mut vals[ri * cols..(ri + 1) * cols];
                 if damp == 0.0 {
                     seg.fill(0.0_f32);

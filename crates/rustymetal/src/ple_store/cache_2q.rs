@@ -3,7 +3,7 @@
 
 #![deny(unsafe_code)]
 
-use crate::{Dtype, Error, Result};
+use crate::{Array, Device, Dtype, Error, Result};
 use std::collections::BTreeMap;
 
 /// Default host 2Q row-cache capacity (`128 MiB`).
@@ -179,5 +179,102 @@ impl PleRowCache2Q {
             self.entries.insert(key, Entry { row, tier: Tier::Probation, tick: t });
             self.order.insert((Tier::Probation, t, key), ());
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_step_array(
+    cache: &mut PleRowCache2Q,
+    fresh: &BTreeMap<RowKey, RowWords>,
+    saved_hits: &BTreeMap<RowKey, RowWords>,
+    submitted_damps: &BTreeMap<RowKey, Option<f32>>,
+    plan: &[(u16, Option<u64>, usize)],
+    plan_elems: usize,
+    shape: &[usize],
+    dev: Device,
+) -> Result<Array> {
+    let total_elems = shape
+        .iter()
+        .try_fold(1usize, |a, &d| a.checked_mul(d))
+        .ok_or_else(|| Error::InvalidArgument("offload: ple_store output shape overflow".into()))?;
+    if total_elems != plan_elems {
+        return Err(Error::InvalidArgument(format!(
+            "offload: ple_store output shape {shape:?} ({total_elems} elems) != planned {plan_elems}"
+        )));
+    }
+    match cache.dtype() {
+        Dtype::F32 => {
+            let (mut out, mut off) = (vec![0.0f32; total_elems], 0usize);
+            for &(tid, opt_row, seg_cols) in plan {
+                let dst_seg = out
+                    .get_mut(off..off.saturating_add(seg_cols))
+                    .ok_or_else(|| Error::Internal("offload: ple_store F32 segment out of bounds".into()))?;
+                if let Some(r_idx) = opt_row {
+                    let rk = RowKey { table_id: tid, row_idx: r_idx };
+                    if submitted_damps.get(&rk).copied().flatten() == Some(0.0) {
+                        off += seg_cols;
+                        continue;
+                    }
+                    let rw = if let Some(hit) = saved_hits.get(&rk) {
+                        Some(hit)
+                    } else if cache.contains_key(&rk) {
+                        cache.get(rk)
+                    } else {
+                        fresh.get(&rk)
+                    }
+                    .ok_or_else(|| Error::Internal("offload: missing decoded F32 PLE row".into()))?;
+                    let RowWords::B32(words) = rw else {
+                        return Err(Error::Internal("offload: mismatched cache dtype".into()));
+                    };
+                    if words.len() != seg_cols {
+                        return Err(Error::Internal(format!(
+                            "offload: cached F32 row width {} != {seg_cols}",
+                            words.len()
+                        )));
+                    }
+                    for (dst, &w) in dst_seg.iter_mut().zip(words.iter()) {
+                        *dst = f32::from_bits(w);
+                    }
+                }
+                off += seg_cols;
+            }
+            Array::from_slice(&out, shape, dev)
+        }
+        dt @ (Dtype::F16 | Dtype::BF16) => {
+            let (mut out, mut off) = (vec![0u16; total_elems], 0usize);
+            for &(tid, opt_row, seg_cols) in plan {
+                let dst_seg = out
+                    .get_mut(off..off.saturating_add(seg_cols))
+                    .ok_or_else(|| Error::Internal("offload: ple_store 16-bit segment out of bounds".into()))?;
+                if let Some(r_idx) = opt_row {
+                    let rk = RowKey { table_id: tid, row_idx: r_idx };
+                    if submitted_damps.get(&rk).copied().flatten() == Some(0.0) {
+                        off += seg_cols;
+                        continue;
+                    }
+                    let rw = if let Some(hit) = saved_hits.get(&rk) {
+                        Some(hit)
+                    } else if cache.contains_key(&rk) {
+                        cache.get(rk)
+                    } else {
+                        fresh.get(&rk)
+                    }
+                    .ok_or_else(|| Error::Internal("offload: missing decoded 16-bit PLE row".into()))?;
+                    let RowWords::B16(words) = rw else {
+                        return Err(Error::Internal("offload: mismatched cache dtype".into()));
+                    };
+                    if words.len() != seg_cols {
+                        return Err(Error::Internal(format!(
+                            "offload: cached 16-bit row width {} != {seg_cols}",
+                            words.len()
+                        )));
+                    }
+                    dst_seg.copy_from_slice(words);
+                }
+                off += seg_cols;
+            }
+            Array::from_bits16(&out, shape, dt, dev)
+        }
+        Dtype::U32 => Err(Error::InvalidArgument("PLE gather requires float dtype".into())),
     }
 }

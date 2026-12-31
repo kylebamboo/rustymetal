@@ -39,10 +39,13 @@ mod arch_caps;
 mod config;
 mod deepseek2;
 mod deepseek41;
+#[cfg(test)]
+pub(crate) use deepseek41::load_engram_for_test;
 mod embedding;
 mod host_embed;
 pub(crate) use host_embed::HostEmbedTable;
 pub(crate) mod keys;
+mod ple_identity;
 mod kimi_linear;
 mod gemma4;
 mod glm5;

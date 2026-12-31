@@ -114,14 +114,20 @@ impl DeepSeek41 {
             embed
                 .try_reshape(&[1, t, 1, c.hidden_size])?
                 .try_broadcast_to(&[1, t, topo.hc, c.hidden_size])?;
+        let engram_staged = match &self.engram {
+            Some(engram) => Some(engram.plan_all_layers(&state.prev, tokens)?),
+            None => None,
+        };
         let mut prior = None;
         let mut selected = vec![None; self.layers.len()];
         let mut candidates = None;
         for (i, layer) in self.layers.iter().enumerate() {
-            if let (Some(engram), Some((module, weights))) = (&self.engram, &layer.engram) {
+            if let (Some(engram), Some(staged), Some((module, weights))) =
+                (&self.engram, &engram_staged, &layer.engram)
+            {
                 streams = weights.apply(
                     &streams,
-                    &engram.gather(*module, &state.prev, tokens, &streams)?,
+                    &engram.gather_planned(*module, staged, t, &streams)?,
                     c.rms_norm_eps,
                     mm,
                 )?;
@@ -150,8 +156,8 @@ impl DeepSeek41 {
             crate::eval(&roots)?;
             prior = Some(ffn_mix.pre);
         }
-        if let Some(engram) = &self.engram {
-            engram.update_history(&mut state.prev, tokens);
+        if let (Some(engram), Some(staged)) = (&self.engram, &engram_staged) {
+            engram.commit_planned(&mut state.prev, staged)?;
         }
         let pre = prior.ok_or_else(|| Error::Internal("deepseek41: empty decoder".into()))?;
         let result = hc::collapse(&streams, &pre, mm)?.try_reshape(&[t, c.hidden_size])?;

@@ -3,11 +3,65 @@ use super::config::Meta;
 use crate::deepseek41::engram::{Engram, EngramHash};
 use crate::ple::PleTable;
 use crate::{Error, Result};
+use reference::ngram::{
+    DEEPSEEK41_NGRAM_VOCAB_BASE, checked_prefix_offsets, consecutive_primes_after,
+    deepseek41_layer_multipliers,
+};
 
 pub(super) struct LoadedEngram {
     pub engram: Engram,
     pub layers: Vec<usize>,
     pub width: usize,
+}
+
+fn resolve_hash_metadata(
+    meta: &Meta<'_>,
+    layers: &[u64],
+    ngram: usize,
+    cols: usize,
+    map: &[i32],
+) -> Result<(Vec<u64>, Vec<u64>, Vec<u64>)> {
+    let has_mult = meta.value("ple.layer_multipliers").is_some();
+    let has_off = meta.value("ple.head_offsets").is_some();
+    let has_primes = meta.value("ple.head_vocab_sizes").is_some();
+    match (has_mult, has_off, has_primes) {
+        (true, true, true) => {
+            let mult = meta.int_array("ple.layer_multipliers")?;
+            let offsets = meta.int_array("ple.head_offsets")?;
+            let primes = meta.int_array("ple.head_vocab_sizes")?;
+            if layers.len().checked_mul(ngram) != Some(mult.len())
+                || layers.len().checked_mul(cols) != Some(offsets.len())
+                || offsets.len() != primes.len()
+            {
+                return Err(md_err("deepseek41 inconsistent engram metadata lengths"));
+            }
+            Ok((mult, offsets, primes))
+        }
+        (false, false, false) => {
+            let compressed_vocab = map
+                .iter()
+                .copied()
+                .filter(|&v| v >= 0)
+                .max()
+                .and_then(|m| (m as u64).checked_add(1))
+                .ok_or_else(|| md_err("deepseek41.engram.token_map has no live entries"))?;
+            let total_heads = layers
+                .len()
+                .checked_mul(cols)
+                .ok_or_else(|| md_err("deepseek41 engram head count overflow"))?;
+            let primes = consecutive_primes_after(DEEPSEEK41_NGRAM_VOCAB_BASE, total_heads)
+                .map_err(md_err)?;
+            let (offsets, _) = checked_prefix_offsets(&primes, 0).map_err(md_err)?;
+            let mut mult = Vec::with_capacity(layers.len().saturating_mul(ngram));
+            for &layer_id in layers {
+                let lm = deepseek41_layer_multipliers(layer_id, ngram, compressed_vocab)
+                    .map_err(md_err)?;
+                mult.extend_from_slice(&lm);
+            }
+            Ok((mult, offsets, primes))
+        }
+        _ => Err(md_err("deepseek41 inconsistent engram metadata lengths")),
+    }
 }
 
 pub(super) fn load(gguf: &Gguf, vocab: usize, blocks: usize) -> Result<Option<LoadedEngram>> {
@@ -32,7 +86,9 @@ pub(super) fn load(gguf: &Gguf, vocab: usize, blocks: usize) -> Result<Option<Lo
         .value("engram.token_map")
         .and_then(Value::as_array)
         .and_then(ArrayValue::as_i32s)
-        .ok_or_else(|| md_err("missing deepseek41.engram.token_map; refusing to guess a Unicode normalisation"))?;
+        .ok_or_else(|| {
+            md_err("missing deepseek41.engram.token_map; refusing to guess a Unicode normalisation")
+        })?;
     if map.len() != vocab {
         return Err(md_err(format!(
             "deepseek41.engram.token_map length {} != vocab_size {vocab}",
@@ -57,15 +113,7 @@ pub(super) fn load(gguf: &Gguf, vocab: usize, blocks: usize) -> Result<Option<Lo
     let width = cols
         .checked_mul(dim)
         .ok_or_else(|| md_err("deepseek41 engram input width overflow"))?;
-    let mult = meta.int_array("ple.layer_multipliers")?;
-    let offsets = meta.int_array("ple.head_offsets")?;
-    let primes = meta.int_array("ple.head_vocab_sizes")?;
-    if layers.len().checked_mul(ngram) != Some(mult.len())
-        || layers.len().checked_mul(cols) != Some(offsets.len())
-        || offsets.len() != primes.len()
-    {
-        return Err(md_err("deepseek41 inconsistent engram metadata lengths"));
-    }
+    let (mult, offsets, primes) = resolve_hash_metadata(&meta, &layers, ngram, cols, map)?;
 
     let table_name = "per_layer_token_embd.weight";
     let (ti, image) = gguf.lookup(table_name)?;

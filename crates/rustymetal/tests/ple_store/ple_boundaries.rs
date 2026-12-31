@@ -344,7 +344,13 @@ fn streamed_overlay_changes_isolate_same_row_in_other_tables_and_pending_batches
     let path = root.join("table.bin");
     fs::write(&path, byte_words(&VALUES)).unwrap();
     let descriptors = BTreeMap::from([(0, desc(0, &path, 0, 2, 2)), (1, desc(1, &path, 16, 2, 2))]);
-    let mut store = StreamedPleStore::open(descriptors, 2 * 8, Dtype::F32, u64::MAX).unwrap();
+    let mut store = StreamedPleStore::open(
+        descriptors,
+        rustymetal::ple_store::ShardedRowCache::min_active_budget_bytes(),
+        Dtype::F32,
+        u64::MAX,
+    )
+    .unwrap();
     let reqs = [(0, Some(1)), (1, Some(1))];
     let expected = [&VALUES[2..4], &VALUES[6..8]].concat();
     store.submit_step(&reqs, 1, 1, 4, Dtype::F32).unwrap();
@@ -523,7 +529,13 @@ fn truncated_pread_preserves_warm_rows_and_never_caches_partial_batch() {
     let words = byte_words(&VALUES);
     fs::write(&path, &words).unwrap();
     let descriptors = BTreeMap::from([(0, desc(0, &path, 0, 4, 2))]);
-    let mut store = StreamedPleStore::open(descriptors, 32, Dtype::F32, u64::MAX).unwrap();
+    let mut store = StreamedPleStore::open(
+        descriptors,
+        rustymetal::ple_store::ShardedRowCache::min_active_budget_bytes(),
+        Dtype::F32,
+        u64::MAX,
+    )
+    .unwrap();
     let submit = |store: &mut StreamedPleStore, reqs: &[(u16, Option<u64>)]| {
         store
             .submit_step(reqs, 1, reqs.len(), 2, Dtype::F32)

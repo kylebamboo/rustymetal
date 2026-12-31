@@ -80,13 +80,30 @@ fine-tuning ([FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md)), LoRA
    in `dt`, leaving downstream projections, norms, gated combinations, and causal convolutions
    identical to Rung 0 ([FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md) §4).
 3. **L3 (Schedule & Cache Independence):**
-   - `PleRowCache2Q` stores decoded rows in the active model `dt` (`F32`, `F16`, or `BF16` via
-     `reference::dtype::Dtype::store` — never hardcoded `BF16`), so a 2Q cache hit produces the exact
-     same bits as a cold NVMe `pread` miss, and cache capacity (`0` bytes vs `128 MiB`) never changes
-     output bits.
-   - `PlePrefetchPool` deduplicates and sorts cold misses in `BTreeMap<(u16, u64), MissJob>` LBA order
-     and inserts decoded rows into `PleRowCache2Q` in deterministic sorted `(table_id, row_idx)` order
-     only after all worker reads succeed (`UnexpectedEof` or worker panic mutates zero cache entries).
+   - `ShardedRowCache` (64-shard, 16-way set-associative W-TinyLFU with 1 Window way, 15 Main SLRU
+     ways, 4-bit saturating Count-Min Sketch, and Doorkeeper) and legacy `PleRowCache2Q` store
+     decoded rows in the active model `dt` (`F32`, `F16`, or `BF16` via
+     `reference::dtype::Dtype::store` — never hardcoded `BF16`), so a cache hit produces the exact
+     same bits as a cold NVMe scatter read miss, and cache capacity (`0` bytes vs `128 MiB`) never
+     changes output bits. `ShardedRowCache::with_budget_bytes(0, dt)` allocates `0 B` on the heap
+     (`shards: Vec::new()`); positive budgets charge headers, sketch/Doorkeeper, narrow `256 B`
+     slab cells, and budgeted `RowWords` overflow strictly within `budget_bytes`.
+   - `PlePrefetchPool` deduplicates step misses via reusable zero-steady-state-allocation
+     `DedupeArena` (keyed by `(table_id, row_idx)`), resolves checked physical shard spans through
+     `TableLayout` (`8 KiB` `build_coalesced_4k_reads` within a single shard, with multi-page
+     fragment fallback for rows wider than `8 KiB` or with aligned spans `> 8 KiB`), drives
+     `metal::sys::scatter::ScatterReadBackend` (with Darwin 3-mode `Disabled | Preferred | Required`
+     cache policy preserving failing shard path, op, and OS errno), pipelines waves across two
+     `HostVecRingChannel` slots, and commits cache updates in deterministic sorted `(table_id, row_idx)`
+     order only after all reads, decodes, and output publication succeed and `overlay_version`
+     matches the step snapshot (errors or worker panics mutate zero cache entries).
+   - Output publication via `TableRingChannel`: ordinary lazy `PleStepTicket::finish` emits owned
+     `Array` storage, while scoped `PleStepTicket::finish_with_metal_consumer` publishes into a
+     2-slot `Unpooled` `StorageModeShared` `MetalUmaTableChannel` gated by matching consuming
+     `EvalTicket::wait()` retirement plus `Arc::get_mut` exclusivity (falling back to owned storage
+     when both slots are unavailable or payload exceeds slot capacity). Reused slots explicitly
+     overwrite every skipped (`Option<u64>::None` / `InactiveBatchPad`) span with canonical `+0.0`
+     in the active `dt`.
 
 ## 3. PLE & Multi-Head Hashed N-Gram (`Engram`) Addressing (`T0` Host Exact)
 
@@ -97,13 +114,24 @@ contract, with vocabulary sizes and a live pad ID checked before opening Engram
 tables. See [the DeepSeek-V4.1 token-map contract](FP_CONTRACT_DEEPSEEK41.md#hyper-connections-and-engram).
 
 - **Context Cursor (`EngramContextCursor`):** `36`-byte `Copy` ring/shift state (`[u32; 8]` + `u32`
-  length) supporting $O(1)$ snapshot/restore on MTP draft token rejection and 0-ULP equivalence
-  between arbitrary chunked prefill and full-sequence evaluation.
+  length) supporting $O(1)$ snapshot/restore on MTP/DSpark draft token rejection and 0-ULP equivalence
+  between arbitrary chunked prefill and full-sequence evaluation. Unified `NgramIndexPlan`
+  (`Qwen4PlePlan`, `DeepSeekEngramPlan` / `AddressingScheme::DeepSeek41Engram`) separates read-only
+  `plan_step` (producing validated `Option<u64>` row requests across all configured layers from the
+  same pre-step history snapshot and staging cursor transitions, with `InactiveBatchPad` emitted as
+  `None` and never mutating history) from atomic `commit_step` (published once at the batch success
+  boundary). For explicit DeepSeek checkpoints with `ngram_size > 9`, full `ngram - 1` history is
+  preserved without silent truncation.
 - **Addressing Schemes (`AddressingScheme`):**
   - `Direct1Gram { table_id, vocab_size }`: `tok < vocab_size` selects `Some(tok)`; `tok >= vocab_size`
     (1-gram OOV) returns `None` and fills `+0.0` in `dt` (never clamps).
   - `Qwen4Native(PleConfig)`: delegates directly to `reference::qwen4::ple_ngram_rows`
     ([FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md) §4.1); any row `>= table_rows` fails closed.
+  - `DeepSeek41Engram(DeepSeekEngramPlan)`: preserves signed `token_map` dead-token (`< 0` ->
+    `TokenStepKind::DeadBarrier`) monotonic `compressed_pad` lag-latching matching
+    [FP_CONTRACT_DEEPSEEK41.md](FP_CONTRACT_DEEPSEEK41.md#hyper-connections-and-engram), hashing
+    into real table rows (never substituting `+0.0` unless an explicit zero-gate `engram_mask` is
+    active).
   - `HashedNgram`: maps raw token IDs through precomputed `engram.vocab_map` (`u32[vocab]`, where
     `u32::MAX` denotes OOV -> `None` -> `+0.0` fill; missing `engram.vocab_map` is refused fail-closed
     without guessing Unicode/NFKC normalisation; raw token `>= vocab_map.len()` fails closed). Validates
@@ -132,6 +160,11 @@ tables. See [the DeepSeek-V4.1 token-map contract](FP_CONTRACT_DEEPSEEK41.md#hyp
 - **Scale tensor rule:** On `F8_E4M3` PLE/Engram lookup tables, an absent `*.scale` defaults to
   `1.0_f32`; if `*.scale` is present, it MUST be a finite `F32 [1]` scalar (malformed shape/type or
   non-finite `NaN`/`Inf` fails closed).
+- **Block `MXFP8` (`UE8M0` + `E4M3FN`) reference boundary (`reference::mxfp8::decode_mxfp8_block32`):**
+  `decode_ue8m0(0xff)` MUST fail closed with `Err("UE8M0 NaN scale 0xff")`; reserved `E4M3FN`
+  weight bytes `0x7f`/`0xff` fail closed with `Err("E4M3FN NaN weight byte")` in block decode (and
+  widen to canonical `0x7fc0_0000` NaN in scalar `f8_e4m3_to_f32`); exponent bytes `0` (`2^-127`
+  IEEE subnormal) and `1` (`2^-126`) widen through `f64` before narrowing to `f32` (DAZ-safe).
 
 ## 5. Pinned Diagnostic & Failure Strings (Slice 1)
 

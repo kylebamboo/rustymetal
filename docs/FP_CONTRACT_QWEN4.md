@@ -162,12 +162,19 @@ Parameters on the designated recurrent layer `il` (`ple.layers = [il]`): `N = pl
 (with `H_ple * D_ple == D`), `K_ple = ple.conv_kernel >= 1`, `eos = ple.eos_token_id`, `multipliers[0..N]` (`u64`),
 `head_offsets[0..H_ple]` (`u64`), `head_vocab_sizes[0..H_ple]` (`u64`).
 
-1. **Deterministic 64-bit host N-gram hash:**
+1. **Deterministic 64-bit host N-gram hash (`reference::ngram`, `reference::qwen4::ple_ngram_rows`):**
+   - Canonical SplitMix64 multiplier derivation (`seed = 1234`, `ple_layer_index`, `max_mult = (i64::MAX as u64) / vocab_size`)
+     produces `[23703573157769, 20109073645365, 8052911324071]` for `vocab_size = 248_320`, `ngram_size = 3`,
+     `ple_layer_index = 0`, and `16` consecutive primes `>= 10_000_000` total `160,003,086` active rows
+     (`160,003,584` physical rows rounded via `checked_next_multiple_of(512)`). Checkpoint-supplied
+     `vocab_size`, `eos_token_id`, and `image_token_id` are never hardcoded.
    - For each sequence and token position `pos` (using the up to `N - 1` predecessor token IDs stored in
      `KvCache` before the call):
      `ctx[0] = tok[pos] as u64`, `cut = false`; for `s = 1..N`:
      if `!cut && pos >= s`, let `prev = tok[pos - s]`, set `cut = (prev == eos)`, `ctx[s] = (if cut { eos } else { prev }) as u64`;
-     else set `cut = true`, `ctx[s] = eos as u64`.
+     else set `cut = true`, `ctx[s] = eos as u64`. Thus an EOS token hashes with its real predecessors
+     and cuts history (`[EOS, EOS]` for trigrams) for following steps, while `<|image_pad|>` participates
+     as a regular token without cutting history.
    - For `n = 2..=N`:
      `mixed = wrapping_mul(ctx[0], multipliers[0]) ^ ... ^ wrapping_mul(ctx[n - 1], multipliers[n - 1])` (`u64`);
      for `g = 0..G`, head `h = (n - 2) * G + g` selects row `((mixed % head_vocab_sizes[h]) + head_offsets[h]) as usize`.
@@ -190,7 +197,7 @@ Parameters on the designated recurrent layer `il` (`ple.layers = [il]`): `N = pl
      residency is the `RAM >= 3x` warmup gate's call) and advises only the shard's non-PLE spans around
      them; every other shard is prefetched whole. Under `--offload engram` (or `--offload auto` Rung 1) and
      external `--ple`/`--shard` overrides (including `F8_E4M3` with absent `.scale -> 1.0_f32`), rows stream via
-     `ple_store` (`PlePrefetchPool` + active-`dt` `PleRowCache2Q`) with 0-ULP identity to resident `PleTable::gather`
+     `ple_store` (`PlePrefetchPool` scatter + active-`dt` 64-shard W-TinyLFU `ShardedRowCache`) with 0-ULP identity to resident `PleTable::gather`
      ([FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md)).
 3. **Layer injection (`build_ple`, before `hc_attn` on layer `il`):**
    - `key = grouped_rms_norm(linear(ple_key, ple_emb).reshape([B, T, H_c, D]), ple_norm_key, eps)`.

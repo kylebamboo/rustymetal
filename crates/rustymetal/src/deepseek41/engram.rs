@@ -1,8 +1,12 @@
 use crate::moe::sigmoid;
 use crate::nn::Linear;
-use crate::ple::PleTable;
+use crate::ple::{
+    BatchTokenPos, DeepSeekEngramLayerPlan, DeepSeekEngramPlan, EngramContextCursor,
+    NgramIndexPlan, PleTable, StagedStepPlan, TokenStepKind,
+};
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, MatmulImpl, Result};
 use reference::ops::{div, sqrt};
+use std::collections::BTreeMap;
 
 use super::hc::unit_norm;
 
@@ -58,6 +62,89 @@ impl Engram {
         Ok(rows)
     }
 
+    pub(super) fn to_index_plan(&self) -> Result<NgramIndexPlan> {
+        let compressed_vocab_size = self
+            .map
+            .iter()
+            .copied()
+            .filter(|&v| v >= 0)
+            .max()
+            .and_then(|m| u32::try_from(m).ok()?.checked_add(1))
+            .unwrap_or((self.pad as u32).saturating_add(1));
+        let pad_token_id = self
+            .map
+            .iter()
+            .position(|&v| v >= 0 && v as u64 == self.pad)
+            .ok_or_else(|| Error::Format("deepseek41: engram pad token missing from map".into()))?;
+        let layers = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(li, h)| DeepSeekEngramLayerPlan {
+                layer_id: li,
+                table_id: 0,
+                multipliers: h.multipliers.clone(),
+                head_offsets: h.buckets.iter().map(|&(o, _)| o).collect(),
+                head_vocab_sizes: h.buckets.iter().map(|&(_, p)| p).collect(),
+            })
+            .collect();
+        Ok(NgramIndexPlan::DeepSeek41(DeepSeekEngramPlan {
+            ngram_size: self.ngram,
+            heads_per_ngram: self.heads,
+            compressed_vocab_size,
+            token_map: self.map.clone(),
+            pad_token_id,
+            compressed_pad: self.pad,
+            layers,
+            zero_gate_engram_mask: false,
+        }))
+    }
+
+    pub(super) fn plan_all_layers(&self, prev: &[u32], tokens: &[u32]) -> Result<StagedStepPlan> {
+        let plan = self.to_index_plan()?;
+        let limits = BTreeMap::from([(0u16, self.table.rows())]);
+        let mut cursor = EngramContextCursor::new();
+        cursor.advance(prev);
+        let long_hist = [prev.to_vec()];
+        let batch: Vec<BatchTokenPos> = tokens
+            .iter()
+            .enumerate()
+            .map(|(pos, &tok)| {
+                let kind = match self.map.get(tok as usize).copied() {
+                    Some(v) if v < 0 => TokenStepKind::DeadBarrier,
+                    _ => TokenStepKind::Normal,
+                };
+                BatchTokenPos { lane: 0, pos, token: tok, kind }
+            })
+            .collect();
+        let staged = plan.plan_step(&[cursor], Some(&long_hist), &batch, tokens.len(), &limits)?;
+        Ok(staged)
+    }
+
+    pub(super) fn gather_planned(&self, module: usize, staged: &StagedStepPlan, tokens_len: usize, x: &Array) -> Result<Array> {
+        let reqs = staged
+            .layer_requests
+            .get(module)
+            .ok_or_else(|| Error::Internal(format!("deepseek41: missing planned engram layer {module}")))?;
+        let opts: Vec<Option<u64>> = reqs.iter().map(|&(_, opt)| opt).collect();
+        self.table
+            .gather_rows_opt(&opts, x.dtype(), x.device())?
+            .try_reshape(&[
+                1,
+                tokens_len,
+                self.layers[module].buckets.len() * self.table.cols(),
+            ])
+    }
+
+    pub(super) fn commit_planned(&self, history: &mut Vec<u32>, staged: &StagedStepPlan) -> Result<()> {
+        let mut dummy = [EngramContextCursor::new()];
+        let mut lh = [core::mem::take(history)];
+        let res = NgramIndexPlan::commit_step(&mut dummy, Some(&mut lh), staged);
+        *history = core::mem::take(&mut lh[0]);
+        res.map_err(Into::into)
+    }
+
+    #[allow(dead_code)]
     pub(super) fn gather(&self, module: usize, prev: &[u32], tokens: &[u32], x: &Array) -> Result<Array> {
         let ids = self.ids(module, prev, tokens)?;
         self.table.gather_rows(&ids, x.dtype(), x.device())?.try_reshape(&[
@@ -67,6 +154,7 @@ impl Engram {
         ])
     }
 
+    #[allow(dead_code)]
     pub(super) fn update_history(&self, history: &mut Vec<u32>, tokens: &[u32]) {
         let keep = self.ngram - 1;
         let add = keep.min(tokens.len());

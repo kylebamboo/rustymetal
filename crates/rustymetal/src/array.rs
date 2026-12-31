@@ -270,6 +270,26 @@ impl Array {
         Array::new(dtype, shape.to_vec(), row_major_strides(shape), offset, device, State::Ready(storage))
     }
 
+    /// Pointer identity of this array's evaluated `Storage` (if `State::Ready`), for ring-slot tests.
+    #[allow(dead_code)]
+    pub(crate) fn ready_storage_id(&self) -> Option<usize> {
+        match &*self.0.state() {
+            State::Ready(s) => Some(Arc::as_ptr(s) as usize),
+            State::Pending { .. } => None,
+        }
+    }
+
+    /// Construct a row-major `Array` directly over a `MetalUmaTableChannel` [`UnpooledArrayStorage`] slot.
+    #[allow(dead_code)]
+    pub(crate) fn from_unpooled_ring_storage(
+        storage: Arc<UnpooledArrayStorage>,
+        dtype: Dtype,
+        shape: &[usize],
+        device: Device,
+    ) -> Result<Array> {
+        Array::from_storage(Arc::clone(&storage.0), dtype, shape, 0, device)
+    }
+
     /// Rebuild a view of an evaluated buffer using layout metadata from that buffer.
     pub(crate) fn from_storage_view(
         storage: Arc<Storage>, dtype: Dtype, shape: Vec<usize>, strides: Vec<isize>, offset: usize, device: Device,
@@ -544,3 +564,43 @@ binop_trait!(Add, add, BinaryOp::Add);
 binop_trait!(Sub, sub, BinaryOp::Sub);
 binop_trait!(Mul, mul, BinaryOp::Mul);
 binop_trait!(Div, div, BinaryOp::Div);
+
+/// Crate-private wrapper around an `Unpooled` `StorageModeShared` [`Storage`] implementing
+/// [`crate::ple_ring::RingStorageBacking`] through `array`'s existing `array -> alloc` seam.
+#[allow(dead_code)]
+pub(crate) struct UnpooledArrayStorage(pub(crate) Arc<Storage>);
+
+#[allow(dead_code)]
+impl UnpooledArrayStorage {
+    pub(crate) fn alloc_unpooled(bytes: usize) -> Result<Self> {
+        Ok(Self(Arc::new(Storage::alloc_unpooled(bytes)?)))
+    }
+
+    pub(crate) fn storage_id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    pub(crate) fn read_bytes(&self, offset: usize, len: usize) -> Result<Vec<u8>> {
+        self.0.read_bytes(offset, len)
+    }
+}
+
+impl crate::ple_ring::RingStorageBacking for UnpooledArrayStorage {
+    fn byte_len(&self) -> usize {
+        self.0.byte_len()
+    }
+
+    fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+
+    fn write_bytes(&mut self, offset: usize, src: &[u8]) -> std::result::Result<(), String> {
+        let Some(st) = Arc::get_mut(&mut self.0) else {
+            return Err(format!(
+                "UnpooledArrayStorage aliased during write (strong_count={})",
+                Arc::strong_count(&self.0)
+            ));
+        };
+        st.write(offset, src).map_err(|e| e.to_string())
+    }
+}

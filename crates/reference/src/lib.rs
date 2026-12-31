@@ -33,6 +33,7 @@ pub mod mla;
 pub mod moe;
 pub mod muse;
 pub mod mxfp8;
+pub mod ngram;
 pub mod norm;
 pub mod ops;
 pub mod procrustes;

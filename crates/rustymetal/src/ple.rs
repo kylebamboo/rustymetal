@@ -4,17 +4,24 @@
 //! `docs/FP_CONTRACT_SSD_OFFLOAD.md`) and Gemma 4 (`embed_tokens_per_layer.weight` /
 //! `per_layer_token_embd.weight` raw token lookup, `docs/FP_CONTRACT_GEMMA4.md` §2.4 & §3.5).
 //! Kept strictly in hardware write-protected host virtual memory (`ReadOnlyMap`, `0 B` Metal
-//! `MTLBuffer` allocation) or streamed via `PlePrefetchPool` + `PleRowCache2Q`, and decoded on
-//! demand on the host via `crates/reference`.
+//! `MTLBuffer` allocation) or streamed via `ScatterPrefetchPool` + W-TinyLFU `ShardedRowCache`,
+//! and decoded on demand on the host via `crates/reference`.
 
 #![deny(unsafe_code)]
 
 #[path = "ple_overlay.rs"]
 mod ple_overlay;
 
+use crate::array::UnpooledArrayStorage;
+use crate::eval::{EvalTicket, eval_submit};
 use crate::filemap::{FileImage, PleSource};
 use crate::gguf::GgmlType;
 use crate::offload::OffloadWeightFormat;
+pub(crate) use crate::ple_ring::{DeviceTableBinding, MetalUmaTableChannel};
+pub use crate::ple_store::{
+    BatchTokenPos, DeepSeekEngramLayerPlan, DeepSeekEngramPlan, EngramContextCursor,
+    NgramIndexPlan, Qwen4PlePlan, StagedStepPlan, TokenStepKind,
+};
 pub(crate) use crate::ple_store::{MAX_RESIDENT_PLE_BYTES, resident_ple_error};
 use crate::ple_store::{PleTensorDescriptor, RowKey, StreamedPleStore, hash_ple_shard_header};
 use crate::{Array, Device, Dtype, Error, Result};
@@ -288,8 +295,8 @@ impl PleTable {
         )
     }
 
-    /// Open an NVMe-streamed [`PleTable`] backed by [`StreamedPleStore`] (`PlePrefetchPool` +
-    /// bounded active-dtype `PleRowCache2Q`, zero `mmap`, zero `"rustymetal-ple-warm"` thread).
+    /// Open an NVMe-streamed [`PleTable`] backed by [`StreamedPleStore`] (`ScatterPrefetchPool` +
+    /// bounded active-dtype W-TinyLFU `ShardedRowCache`, zero `mmap`, zero `"rustymetal-ple-warm"` thread).
     pub fn from_streamed_descriptor(
         desc: PleTensorDescriptor,
         cache_cap_bytes: usize,
@@ -447,7 +454,7 @@ impl PleTable {
         matches!(&self.backing, PleBacking::HostMap { data: PleBytes::Mapped(_), .. })
     }
 
-    /// Whether this table is backed by an NVMe-streamed [`StreamedPleStore`] (`pread` + 2Q cache).
+    /// Whether this table is backed by an NVMe-streamed [`StreamedPleStore`] (scatter + W-TinyLFU).
     pub fn is_streamed(&self) -> bool {
         matches!(&self.backing, PleBacking::Streamed(_))
     }
@@ -662,75 +669,7 @@ impl PleTable {
     }
 
     pub(crate) fn gather_rows(&self, row_ids: &[usize], dt: Dtype, dev: Device) -> Result<Array> {
-        if let Some(&row) = row_ids.iter().find(|&&row| row >= self.rows) {
-            return Err(Error::Format(format!("PLE N-gram row {row} >= table rows {}", self.rows)));
-        }
-        let total = row_ids.len();
-        let cols = self.cols;
-        let n_elems = total
-            .checked_mul(cols)
-            .ok_or_else(|| Error::InvalidArgument("PLE gather size overflow".into()))?;
-        let mut vals = vec![0.0f32; n_elems];
-        match &self.backing {
-            PleBacking::Dense(data) => {
-                for (ri, &r) in row_ids.iter().enumerate() {
-                    vals[ri * cols..(ri + 1) * cols].copy_from_slice(&data[r * cols..(r + 1) * cols]);
-                }
-            }
-            PleBacking::Streamed(_) => {
-                return Err(Error::Internal("streamed PLE handled by submit_step".into()));
-            }
-            PleBacking::HostMap { data, offset, fmt, scale, warm_done } => {
-                let bytes = data.as_bytes();
-                let rb = (cols / fmt.block_elems()) * fmt.block_bytes();
-                let (off, fmt_v, sc_v) = (*offset, *fmt, *scale);
-                if !warm_done.load(Ordering::Relaxed) {
-                    for &r in row_ids {
-                        data.advise_willneed(off + r * rb, rb);
-                    }
-                }
-                let threads = if total >= PAR_PLE_MIN_ROWS {
-                    std::thread::available_parallelism()
-                        .map_or(4, |p| p.get().clamp(1, PAR_PLE_MAX_THREADS))
-                        .min(total)
-                } else {
-                    1
-                };
-                if threads <= 1 {
-                    for (ri, &r) in row_ids.iter().enumerate() {
-                        let s = &bytes[off + r * rb..off + (r + 1) * rb];
-                        decode_mapped_row(&mut vals[ri * cols..(ri + 1) * cols], s, fmt_v, sc_v)?;
-                    }
-                } else {
-                    let rows_per_chunk = total.div_ceil(threads).max(1);
-                    std::thread::scope(|scope| -> Result<()> {
-                        let mut handles = Vec::with_capacity(threads);
-                        for (ci, out_chunk) in vals.chunks_mut(rows_per_chunk * cols).enumerate() {
-                            let lo = ci * rows_per_chunk;
-                            let ids = &row_ids[lo..(lo + rows_per_chunk).min(total)];
-                            handles.push(scope.spawn(move || -> Result<()> {
-                                for (local_i, &r) in ids.iter().enumerate() {
-                                    let s = &bytes[off + r * rb..off + (r + 1) * rb];
-                                    decode_mapped_row(
-                                        &mut out_chunk[local_i * cols..(local_i + 1) * cols],
-                                        s,
-                                        fmt_v,
-                                        sc_v,
-                                    )?;
-                                }
-                                Ok(())
-                            }));
-                        }
-                        let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
-                        for j in joined {
-                            j.map_err(|_| Error::Internal("PLE gather worker thread panicked".into()))??;
-                        }
-                        Ok(())
-                    })?;
-                }
-            }
-        }
-        self.apply_host_overlay_to_rows(row_ids, &mut vals);
-        upload_ple_f32(vals, &[total, cols], dt, dev)
+        let reqs: Vec<Option<u64>> = row_ids.iter().map(|&r| Some(r as u64)).collect();
+        self.gather_rows_opt(&reqs, dt, dev)
     }
 }

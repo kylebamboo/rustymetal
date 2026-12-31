@@ -70,6 +70,7 @@ mod nn_config_checks;
 pub mod offload;
 pub mod optim;
 pub mod ple;
+pub(crate) mod ple_ring;
 pub mod ple_store;
 pub mod preflight;
 pub mod prune;

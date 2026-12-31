@@ -338,4 +338,13 @@ impl Gguf {
 }
 
 #[cfg(test)]
+pub(crate) fn load_engram_for_test(
+    gguf: &Gguf,
+    vocab: usize,
+    blocks: usize,
+) -> Result<Option<crate::deepseek41::engram::Engram>> {
+    Ok(engram::load(gguf, vocab, blocks)?.map(|loaded| loaded.engram))
+}
+
+#[cfg(test)]
 mod tests;
