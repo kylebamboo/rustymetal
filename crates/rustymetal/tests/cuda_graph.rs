@@ -5,7 +5,7 @@
 //! - On Linux/Windows `--features cuda`:
 //!   1. `scb_executor_steady_63_and_pending_async_drop_killer`: real SCB-driven `DecodeGraphExecutor`
 //!      GPU killer exercising `execute_captured_roots` + `execute_captured_roots_async` over 63
-//!      `[B=2, 1]` steps reading `arena.d_scb_array` + staged `arena.token_ids` with real
+//!      `[B=2, 1]` steps reading `arena.d_scb_array` + staged `arena.act_a` with real
 //!      `stage_tables` and `on_step_commit`, asserting `0-ULP` parity vs eager on every step,
 //!      `0` monotonic `Storage::alloc` / `Array::from_*` / VRAM deltas on replay, exact stage &
 //!      commit counts, and early `Drop` while an async launch is actually pending (`0` leaks).
@@ -64,7 +64,6 @@ fn public_capture_no_alloc_and_step_control_contract() {
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 mod cuda_1gpu_killers {
     use kernels::metal::HOSTMEM_LIVE;
-    use kernels::metal::cuda::Device as CudaDevice;
     use kernels::step_control::{
         MODALITY_ALL, MODALITY_TEXT, SLOT_ACTIVE, SLOT_MODALITY_SHIFT, StepControlBlock,
     };
@@ -138,12 +137,13 @@ mod cuda_1gpu_killers {
 
     /// Real SCB-driven `DecodeGraphExecutor` GPU killer exercising 63 `[B=2, 1]` replay steps:
     /// - Reads live device `arena.d_scb_array` (staged per step via 2-slot pinned `h_scb[0..2]` ->
-    ///   `cuMemcpyHtoDAsync_v2` -> `copy_done[i]`) AND live staged `arena.token_ids` (updated in
+    ///   `cuMemcpyHtoDAsync_v2` -> `copy_done[i]`) AND live staged `arena.act_a` (updated in
     ///   `stage_tables` with zero allocations), plus `LoraBankStep::with_control_array` (`Prim::LoraMoeBankAdd`)
     ///   with zero-crossing route gains and `active_slots` transitions under one `bank_gen`.
-    /// - Compares EVERY step (`0..62`) bit-exact (`0-ULP`) against precomputed eager reference outputs.
+    /// - Compares EVERY step (`0..63`, including step-62 async output after `drop(exec)` with no
+    ///   manual sync) bit-exact (`0-ULP`) against precomputed eager reference outputs.
     /// - Brackets `alloc::total_alloc_calls()`, `Array::total_from_calls()`, and
-    ///   `dev.current_allocated_size()` strictly around ONLY captured replay steps (`== 0`).
+    ///   `ctx.device.current_allocated_size()` strictly around ONLY captured replay steps (`== 0`).
     /// - Launches the final step (`62`) via unsynchronized `execute_captured_roots_async` and drops
     ///   `exec` immediately while the launch is pending, asserting zero `HOSTMEM_LIVE` / VRAM leaks.
     #[test]
@@ -152,7 +152,6 @@ mod cuda_1gpu_killers {
         require_cuda_fast_graph_kernels().expect(
             "scb_executor_steady_63_and_pending_async_drop_killer requires CUDA device + landed Fast T1/SCB CUDA pipelines",
         );
-        let dev = CudaDevice::system_default().unwrap();
         let ctx = rustymetal::context().unwrap();
         let model = load_tiny_fast_cuda_model();
         let d = model.config.hidden_size;
@@ -232,10 +231,10 @@ mod cuda_1gpu_killers {
 
         alloc::clear_cache();
         let base_hostmem = HOSTMEM_LIVE.load(Ordering::Relaxed);
-        let base_vram = dev.current_allocated_size();
+        let base_vram = ctx.device.current_allocated_size();
         {
             let act_byte_len = 2 * d * size_of::<f32>();
-            let mut h_act = dev.alloc_pinned(act_byte_len).unwrap();
+            let mut h_act = ctx.device.alloc_pinned(act_byte_len).unwrap();
             let mut exec = DecodeGraphExecutor::new_forced(1);
             let cfg = DecodeArenaConfig {
                 bucket: 2,
@@ -265,6 +264,7 @@ mod cuda_1gpu_killers {
             let mut stage_count = 0usize;
             let mut commit_count = 0usize;
             let mut logical_pos = [4usize, 4usize];
+            let mut final_async_out = None;
 
             for (step, (scb, act_bytes)) in step_inputs.iter().enumerate() {
                 let scb = *scb;
@@ -272,7 +272,7 @@ mod cuda_1gpu_killers {
 
                 let alloc_before = alloc::total_alloc_calls();
                 let from_before = Array::total_from_calls();
-                let vram_before = dev.current_allocated_size();
+                let vram_before = ctx.device.current_allocated_size();
 
                 let stage_tables = |arena: &mut rustymetal::eval::decode_arena::DecodeArena| {
                     stage_count += 1;
@@ -318,7 +318,12 @@ mod cuda_1gpu_killers {
                     .unwrap()
                 };
 
-                if step >= 1 {
+                if step == 0 {
+                    assert!(
+                        ctx.device.current_allocated_size() > base_vram,
+                        "positive control: step 0 arena/graph allocations must increase ctx.device VRAM"
+                    );
+                } else {
                     assert_eq!(
                         alloc::total_alloc_calls() - alloc_before,
                         0,
@@ -330,13 +335,15 @@ mod cuda_1gpu_killers {
                         "step {step}: steady graph replay must perform 0 Array::from_* calls"
                     );
                     assert_eq!(
-                        dev.current_allocated_size(),
+                        ctx.device.current_allocated_size(),
                         vram_before,
                         "step {step}: steady graph replay must have 0 VRAM delta"
                     );
                 }
 
-                if !is_final_pending_drop {
+                if is_final_pending_drop {
+                    final_async_out = Some(out_storages);
+                } else {
                     let cap_bytes = out_storages[0]
                         .read_bytes(0, 2 * q_out * size_of::<u32>())
                         .unwrap();
@@ -363,13 +370,30 @@ mod cuda_1gpu_killers {
             assert_eq!(exec.stats().recaptures, 0);
 
             // Drop `exec` immediately while the unsynchronized step-62 async launch is pending!
+            // Do NOT call `ctx.queue.synchronize()` — reading `final_async_out[0]` immediately
+            // verifies `CudaGraphExec::drop` drained the pending launch before freeing resources.
             drop(exec);
-            ctx.queue.synchronize().unwrap();
+            let final_async_out = final_async_out.expect("step 62 async output must be retained");
+            let cap_bytes = final_async_out[0]
+                .read_bytes(0, 2 * q_out * size_of::<u32>())
+                .unwrap();
+            let cap_bits: Vec<u32> = cap_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect();
+            assert_eq!(
+                cap_bits, ref_outputs[62],
+                "step 62: post-drop(exec) async output must match eager 0-ULP without manual sync"
+            );
+            drop(final_async_out);
             drop(h_act);
         }
         alloc::clear_cache();
         assert_eq!(HOSTMEM_LIVE.load(Ordering::Relaxed), base_hostmem);
-        assert_eq!(dev.current_allocated_size(), base_vram);
+        assert_eq!(ctx.device.current_allocated_size(), base_vram);
     }
 
     /// Full-model `LlamaModel` static-SCB parity & mixed-LoRA / dyadic-seal / CoW gate.
@@ -384,10 +408,13 @@ mod cuda_1gpu_killers {
             .expect("requires CUDA device + landed Fast T1/SCB CUDA pipelines");
         require_cuda_static_scb_decode_encoder()
             .expect("requires landed cuda-s5a static SCB full-model decode encoder");
+        panic!(
+            "cuda-s5a follow-up required: wire full-model LlamaModel static-SCB parity, mixed-LoRA, dyadic seal, and CoW assertions before enabling this gate"
+        );
     }
 
     fn run_peak_memory_child(over_budget: bool) {
-        let dev = CudaDevice::system_default().expect("CUDA GPU required for peak_memory_killer");
+        let ctx = rustymetal::context().expect("CUDA GPU required for peak_memory_killer");
         let mut caps = TransportCapabilities::probe();
         caps.unified_memory = false;
         caps.coherent_host_map = false;
@@ -440,7 +467,7 @@ mod cuda_1gpu_killers {
 
         // Same-domain VRAM baseline subtraction for BOTH `Storage` peak and CUDA driver delta.
         let storage_before = alloc::live_bytes().max(0) as u64;
-        let driver_before = dev.current_allocated_size();
+        let driver_before = ctx.device.current_allocated_size();
         alloc::reset_peak();
 
         // Disable GDS (`allow_gds = false`) so ALL 96 MiB MUST stage through the 64 MiB pinned ring!
@@ -499,7 +526,7 @@ mod cuda_1gpu_killers {
         let hwm_after = read_linux_vm_hwm_bytes();
         let host_hwm_delta = hwm_after.saturating_sub(hwm_baseline);
         let storage_peak_delta = (alloc::peak_bytes().max(0) as u64).saturating_sub(storage_before);
-        let driver_delta = dev.current_allocated_size().saturating_sub(driver_before);
+        let driver_delta = ctx.device.current_allocated_size().saturating_sub(driver_before);
 
         assert!(
             host_hwm_delta <= max_ram,
@@ -510,6 +537,10 @@ mod cuda_1gpu_killers {
             "Storage peak VRAM delta {storage_peak_delta} exceeded spec §3 bound {max_vram} (1.02 * weights)"
         );
         assert!(
+            driver_delta >= total_weight_bytes as u64,
+            "positive control: CUDA driver VRAM delta {driver_delta} must reflect >= {total_weight_bytes} loaded bytes"
+        );
+        assert!(
             driver_delta <= max_vram,
             "CUDA driver VRAM delta {driver_delta} exceeded spec §3 bound {max_vram} (1.02 * weights)"
         );
@@ -518,7 +549,7 @@ mod cuda_1gpu_killers {
         drop(shard);
         drop(tr);
         alloc::clear_cache();
-        assert_eq!(dev.current_allocated_size(), driver_before);
+        assert_eq!(ctx.device.current_allocated_size(), driver_before);
         let _ = std::fs::remove_file(&tmp);
     }
 

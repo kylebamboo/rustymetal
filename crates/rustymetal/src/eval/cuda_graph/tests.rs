@@ -524,12 +524,12 @@ fn prepared_capture_ops_phase_a_refuses_unsupported_and_phase_b_encodes_zero_all
         crate::eval::graph_capture_ops::prepare_capture_plan(ctx, &[&cap_root], &arena).unwrap();
     assert_eq!(prepared_ops.len(), 10, "expected 10 prepared ops across all 10 primitives");
 
-    // Phase B (inside CAPTURE_NO_ALLOC): zero Storage allocs, zero Array::from_* calls, zero
-    // Context::pipeline lookups!
+    // Phase B (inside CAPTURE_NO_ALLOC): zero Rust heap allocations (`test_alloc::requested_bytes`),
+    // zero Storage allocs, zero Array::from_* calls, and zero Context::pipeline lookups!
     let alloc_before = alloc::local_alloc_calls();
     let from_before = Array::local_from_calls();
     let open = crate::eval::schedule::OpenBatch::new_for_capture(ctx).unwrap();
-    {
+    let (total_encoded, requested) = kernels::metal::test_alloc::requested_bytes(|| {
         let _no_alloc = enter_capture_no_alloc();
         let mut total_encoded = 0usize;
         for op in &prepared_ops {
@@ -538,8 +538,10 @@ fn prepared_capture_ops_phase_a_refuses_unsupported_and_phase_b_encodes_zero_all
             assert_eq!(enc.dispatch_count(), claimed);
             total_encoded += claimed;
         }
-        assert_eq!(total_encoded, 10);
-    }
+        total_encoded
+    });
+    assert_eq!(total_encoded, 10);
+    assert_eq!(requested, 0, "Phase B must perform 0 bytes of Rust heap allocation");
     assert_eq!(alloc::local_alloc_calls(), alloc_before, "Phase B must perform 0 Storage allocs");
     assert_eq!(Array::local_from_calls(), from_before, "Phase B must perform 0 Array::from_* calls");
 

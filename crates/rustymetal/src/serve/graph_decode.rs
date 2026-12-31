@@ -357,12 +357,6 @@ pub(crate) fn plan_contiguous_graph_step(
             bump_kv_epoch: false,
         }));
     }
-    if mixed_loop_depth {
-        return Ok(LiveGraphPlanOutcome::Eager(CaptureDecision::Uncaptured {
-            reason: crate::eval::cuda_graph::GraphBoundaryReason::H11RaggedOrUnsupported,
-            bump_kv_epoch: false,
-        }));
-    }
     let step_slots: Vec<&EngineSlot> = plan_indices.iter().map(|&i| &slots[i]).collect();
     let use_bank = active_slots >= 2 && sched.lora.can_pack_decode(model, &step_slots, token_slices)?;
     // Bypass non-bank legacy adapters (prevents adapter collision under one CaptureKey) and

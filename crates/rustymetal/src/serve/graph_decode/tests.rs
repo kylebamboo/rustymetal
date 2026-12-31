@@ -79,6 +79,74 @@ fn make_sched() -> Arc<SharedScheduler> {
     )
 }
 
+fn make_active_job_with_loop_depth(req_id: u64, loop_depth: Option<usize>) -> ActiveJob {
+    use crate::serve::chat::{ThoughtProtocol, TokenStreamDecoder};
+    use crate::serve::engine::{GenerationCache, GenerationJob};
+    use crate::serve::tools::{ToolFamily, ToolStreamParser};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut cache = GenerationCache::default();
+    cache.loop_depth = loop_depth;
+    ActiveJob {
+        job: GenerationJob {
+            cache,
+            req_id,
+            prompt_tokens: vec![1; 4],
+            system_prefix_len: 0,
+            history_calls: 0,
+            explicit_prefix_len: None,
+            cache_prompt: false,
+            stream: false,
+            protocol: ThoughtProtocol::XmlThink { prefilled_open: false },
+            split_reasoning: false,
+            max_new: 16,
+            loop_guard: None,
+            params: Default::default(),
+            custom_dry_breakers: false,
+            seed: 0,
+            stop_strings: Vec::new(),
+            grammar: None,
+            tools: None,
+            ext: Default::default(),
+            lora: Default::default(),
+            media: Vec::new(),
+            audio: Vec::new(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            tx,
+        },
+        reused_tokens: 0,
+        prefill_pos: 4,
+        sys_anchor_at: None,
+        shared_anchor_at: None,
+        body_anchor_at: None,
+        prompt_anchor_at: None,
+        next_logits: None,
+        pending_token: None,
+        sampler: crate::random::SamplerState::new(&Default::default(), Default::default(), &[]),
+        completion_tokens: 0,
+        decoder: TokenStreamDecoder::new(
+            ThoughtProtocol::XmlThink { prefilled_open: false },
+            false,
+            Vec::new(),
+        ),
+        loop_guard: None,
+        emitted_answer: String::new(),
+        grammar_session: None,
+        tool_parser: ToolStreamParser::new(false, ToolFamily::QwenJson, Vec::new(), 1),
+        call_opener: None,
+        enqueued_at: Instant::now(),
+        started_at: Instant::now(),
+        prefill_done_at: None,
+        first_token_at: None,
+        last_token_at: None,
+        pld_miss: false,
+        mtp_stats: Default::default(),
+        spec_stats: Default::default(),
+    }
+}
+
 fn make_slot(id: usize, cache: SlotKv, lora: SlotLora) -> EngineSlot {
     EngineSlot {
         id,
@@ -299,7 +367,7 @@ fn paged_live_h5_tail_block_h10_cow_sync_bank_gen_and_adapter_bypasses() {
             &[false, false, false],
         )
         .unwrap();
-    let three_slots = [
+    let mut three_slots = [
         make_slot(0, SlotKv::Paged(s_a), SlotLora::default()),
         make_slot(1, SlotKv::Paged(s_b), SlotLora::default()),
         make_slot(2, SlotKv::Paged(s_c), SlotLora::default()),
@@ -353,6 +421,54 @@ fn paged_live_h5_tail_block_h10_cow_sync_bank_gen_and_adapter_bypasses() {
                 && key.paged_cap == pool.num_blocks()
                 && arena_cfg.bucket == 2
                 && arena_cfg.total_kv_blocks == pool.num_blocks()
+    ));
+
+    // Uniform nonzero `loop_depth` propagates into paged `CaptureKey`, while mixed `loop_depth`
+    // across active paged lanes bypasses capture cleanly (`H11RaggedOrUnsupported`).
+    three_slots[0].active = Some(make_active_job_with_loop_depth(10, Some(3)));
+    three_slots[1].active = Some(make_active_job_with_loop_depth(11, Some(3)));
+    let uniform_loop = plan_paged_graph_step(
+        &model,
+        &sched,
+        &mut exec,
+        &pool,
+        &three_slots,
+        &[0, 1],
+        &[&[3u32], &[3u32]],
+        false,
+        false,
+        8,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        uniform_loop,
+        LiveGraphPlanOutcome::StaticEncoderReady { key, .. } if key.bucket == 2 && key.loop_depth == 3
+    ));
+
+    three_slots[1].active = Some(make_active_job_with_loop_depth(12, Some(5)));
+    let mixed_loop = plan_paged_graph_step(
+        &model,
+        &sched,
+        &mut exec,
+        &pool,
+        &three_slots,
+        &[0, 1],
+        &[&[3u32], &[3u32]],
+        false,
+        false,
+        8,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        mixed_loop,
+        LiveGraphPlanOutcome::Eager(CaptureDecision::Uncaptured {
+            reason: GraphBoundaryReason::H11RaggedOrUnsupported,
+            bump_kv_epoch: false,
+        })
     ));
 }
 
