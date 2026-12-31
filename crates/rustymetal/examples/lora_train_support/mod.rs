@@ -7,6 +7,7 @@ pub(super) mod loop_guard;
 mod memory_trace;
 pub(super) mod nb_args;
 mod nb_startup;
+mod nb_outputs;
 mod probe_runner;
 mod setup;
 mod train_loop;
@@ -47,7 +48,17 @@ use rustymetal::{Device, Error, Result};
 use std::path::Path;
 use std::time::Instant;
 
+fn precheck_header_flags(args: &Args, path: &Path, gguf: bool) -> Result<()> {
+    if !gguf && !args.offload.is_default() {
+        return Err(nb_args::cli("--ple and --offload require a GGUF model"));
+    }
+    loop_guard::precheck_loop_flags_from_path(&args.loop_depth_cfg, args.loop_aux_exit_weight, path)
+}
+
 pub(super) fn run(args: Args) -> Result<()> {
+    if args.low_mem {
+        rustymetal::alloc::set_max_cached_bytes(256 << 20);
+    }
     let prepared_nb = match nb_startup::prepare(&args)? {
         nb_startup::Startup::Ordinary => None,
         nb_startup::Startup::PreflightDone => return Ok(()),
@@ -107,9 +118,6 @@ pub(super) fn run(args: Args) -> Result<()> {
     } = args;
     let explicit_checkpoint_every = checkpoint_every;
     let legacy_checkpoint_every = resolve_checkpoint_every(checkpoint_every, grad_checkpoint, low_mem);
-    if low_mem {
-        rustymetal::alloc::set_max_cached_bytes(256 << 20);
-    }
     cfg.base_model_name_or_path = Some(model_path.clone());
     let device = if cpu { Device::Cpu } else { Device::Gpu };
     if wsp_patch.is_some() && save_merged.is_some() {
@@ -164,7 +172,9 @@ pub(super) fn run(args: Args) -> Result<()> {
         init_adapter.as_deref().map(Path::new),
         pre_resumed_state.as_ref().and_then(|s| s.train_plan.as_ref()),
     )?;
-    loop_guard::precheck_loop_flags_from_path(&loop_depth_cfg, loop_aux_exit_weight, path)?;
+    if prepared_nb.is_none() {
+        loop_guard::precheck_loop_flags_from_path(&loop_depth_cfg, loop_aux_exit_weight, path)?;
+    }
     let pre_gguf_plan = if gguf && preflight_only {
         Some(rustymetal::gguf::GgufHeaderPlan::read(path, &offload)?)
     } else if gguf && wsp_patch.is_some() {
@@ -479,7 +489,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         (trainer, sched, examples, raw_mode, no_append_eos, peft_experts, batch, accum, 0usize, steps, 0usize, digests)
     };
 
-    drop(prepared_nb);
+    let nb_outputs = prepared_nb.map(|nb| nb.outputs);
     let adapter_init_ms = t_adapter.elapsed().as_secs_f64() * 1e3;
     memory.phase("post_setup");
     trainer.set_delta_norm_clamp(delta_norm_clamp);
@@ -526,6 +536,9 @@ pub(super) fn run(args: Args) -> Result<()> {
             let mask = model.deterministic_checkpoint_mask(n_layers)?;
             model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Mask(mask))?;
         } else if train_plan_cli.probe_enabled() {
+            if let Some(outputs) = &nb_outputs {
+                outputs.check()?;
+            }
             model.check_selective_checkpoint_supported(Some("lora-train"))?;
             let offload_label = format!("{:?}", offload.mode);
             let (win_batch, win_mask, ev) = run_lora_autotune(
@@ -609,6 +622,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         dataset_len: examples.len(),
         schedule: sched,
         active_plan,
+        nb_outputs: nb_outputs.as_ref(),
     };
     let run_start = RunStartEvent {
         ts_unix_ms: unix_time_ms(),
@@ -624,6 +638,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         adapter_init_ms,
         metal_post_load_bytes,
     };
+    ckpt.check_bank_outputs()?;
     let mut telemetry = TrainingTelemetrySession::start_file_with_auto_probe(
         "lora-train",
         &telemetry_cfg,
@@ -704,6 +719,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         let Some(ad) = LoraAdapter::detach_from(&mut model)? else {
             return Err(Error::Internal("missing trained adapter before --save-merged".into()));
         };
+        ckpt.check_bank_outputs()?;
         let shards = save_merged_checkpoint(&mut model, &ad, path, merged_dir, merged_dtype)?;
         eprintln!("merged checkpoint saved to {merged_dir} ({} shard(s))", shards.len());
     }

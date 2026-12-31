@@ -243,6 +243,9 @@ impl LoraAdapter {
                     if !m.exists_for_model(model, i) {
                         return Err(Error::InvalidArgument(format!("{}: the adapter has this module, but layer {i} of the model does not (another layer layout)", m.path(i))));
                     }
+                    if x.null_basis.is_some() && (x.ia3.is_some() || x.dora.is_some()) {
+                        return Err(Error::InvalidArgument("NB-LoRA cannot be combined with IA3 or DoRA".into()));
+                    }
                     if let Some(ia3_st) = &x.ia3 {
                         let want = ia3::want_ia3_shape(model, i, m, ia3_st.is_feedforward);
                         if ia3_st.l.shape() != want.as_slice() || ia3_st.l.device() != model.device {

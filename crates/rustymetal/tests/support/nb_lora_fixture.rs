@@ -74,10 +74,11 @@ pub fn write_model(dir: &Path, full: bool) {
 pub fn columns(rank: usize, replacement: bool) -> Vec<f32> {
     (0..D)
         .flat_map(|i| {
+            let row = (5 * i) % D;
             (0..rank).map(move |j| {
                 let col = (j + usize::from(replacement) * 4) % D;
-                if i / 4 == col / 4 {
-                    if ((i % 4) & (col % 4)).count_ones().is_multiple_of(2) {
+                if row / 4 == col / 4 {
+                    if ((row % 4) & (col % 4)).count_ones().is_multiple_of(2) {
                         0.5
                     } else {
                         -0.5

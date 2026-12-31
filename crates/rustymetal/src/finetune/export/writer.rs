@@ -149,7 +149,7 @@ pub(super) fn cleanup_stale_shards(out_dir: &Path, written: &[PathBuf]) {
 }
 
 /// Whether `name` is a weight file the loader's fallback glob reads (`model*.safetensors`).
-fn is_weight_file(name: &str) -> bool {
+pub(super) fn is_weight_file(name: &str) -> bool {
     name.starts_with("model") && name.ends_with(".safetensors")
 }
 

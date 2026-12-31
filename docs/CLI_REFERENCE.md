@@ -342,6 +342,8 @@ hook and F32 or BF16 basis columns.
 - NB-LoRA refuses `--dora`, `--ia3`, `--init-adapter`, `--wsp-patch`,
   `--max-lora-frob`, `--train-norms`, `--train-lm-head`, `--modules-to-save`,
   `--targets routed-experts`, and `--optimizer riemannion`.
+- Tail-EMA is deferred for NB-LoRA. `--ema-decay`, `--ema-start-step`,
+  `--ema-warmup-steps`, and `--ema-update-every` are refused with `--null-basis`.
 
 `--preflight-only` checks headers, target coverage, and the projected host and
 training peaks without an output directory or complement derivation. On resume

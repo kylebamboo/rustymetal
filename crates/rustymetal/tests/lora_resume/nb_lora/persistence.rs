@@ -9,6 +9,73 @@ use rustymetal::{Array, sha256};
 use std::fs;
 
 #[test]
+fn tail_ema_refused_at_enable_save_and_restore() {
+    use rustymetal::lora::EmaConfig;
+    use rustymetal::lora::checkpoint::EmaCheckpointState;
+
+    let case = Case::new(NullBasisMode::Direct);
+    let schedule = TrainingCheckpointSchedule::Interval(0);
+    let (model, mut trainer) = case.setup(Device::Cpu, schedule.clone());
+    let ema = EmaConfig::new(0.9, 1).unwrap();
+    assert!(
+        trainer
+            .enable_ema(&model, ema)
+            .unwrap_err()
+            .to_string()
+            .contains("NB-LoRA cannot be combined with Tail-EMA")
+    );
+    assert!(trainer.ema().is_none());
+
+    let mut ordinary = case.model(Device::Cpu, schedule.clone());
+    LoraAdapter::new(&ordinary, config())
+        .unwrap()
+        .install_into(&mut ordinary)
+        .unwrap();
+    let mut ema_trainer = LoraTrainer::new(&ordinary, 1e-3, 0.0).unwrap();
+    ema_trainer.enable_ema(&ordinary, ema).unwrap();
+    let m = meta(
+        &model,
+        0,
+        SavedTrainPlan::Interval {
+            checkpoint_every: 0,
+        },
+    );
+    let dir = case.root.join("ema_refused");
+    let err = ema_trainer.save_checkpoint(&dir, &model, &m).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("NB-LoRA cannot be combined with Tail-EMA")
+    );
+    assert!(!dir.exists());
+
+    trainer.save_checkpoint(&dir, &model, &m).unwrap();
+    let mut state = peek_trainer_state_metadata(&dir).unwrap();
+    state.ema = Some(EmaCheckpointState {
+        decay_bits: ema.decay_bits(),
+        start_step: ema.start_step(),
+        updates: 0,
+        ema_payload_sha256: "0".repeat(64),
+    });
+    fs::write(dir.join(TRAINER_STATE_FILE), state.to_json()).unwrap();
+    let mut loaded = case.model(Device::Cpu, schedule);
+    let basis = case.basis(&loaded, &config());
+    let err = LoraTrainer::from_null_basis_checkpoint(&dir, &mut loaded, &expect(&m), &basis)
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string()
+            .contains("NB-LoRA cannot be combined with Tail-EMA"),
+        "{err}"
+    );
+    assert!(loaded.adapter.is_none());
+    let err = verify_nb_checkpoint(&dir, &state, None).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("NB-LoRA cannot be combined with Tail-EMA")
+    );
+}
+
+#[test]
 fn sidecar_exact_roundtrip_and_torn_state() {
     let _lock = crate::alloc_guard();
     let case = Case::new(NullBasisMode::Direct);

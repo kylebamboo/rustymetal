@@ -1,18 +1,18 @@
 //! Read-only NB-LoRA admission before the normal model-loading path.
 
+use super::nb_outputs::BankOutputs;
 use super::{Args, nb_args::cli, setup::parse_layers};
 use rustymetal::gguf::GgufHeaderPlan;
+use rustymetal::lora::LoraConfig;
 use rustymetal::lora::checkpoint::{
     NB_RESUME_BANK_REQUIRED, NB_RESUME_LEGACY, TrainerState, peek_trainer_state_metadata,
     read_nb_peft_headers, verify_nb_checkpoint,
 };
 use rustymetal::lora::null_basis::{NullBasisHeaders, NullBasisPlan, NullBasisSpec};
-use rustymetal::lora::telemetry::{paths_overlap, validate_diagnostic_paths};
 use rustymetal::lora::train_probe::headers::inspect_train_header;
 use rustymetal::lora::train_probe::{
     detached_null_basis_need, resolve_detached_checkpoint_schedule,
 };
-use rustymetal::lora::{EmaMemoryFootprint, LoraConfig};
 use rustymetal::nn::LlamaModel;
 use rustymetal::preflight::{self, Need};
 use rustymetal::steer::bank::{BankSnapshot, GGUF_NOTE, HookPoint};
@@ -23,6 +23,7 @@ pub(super) struct Prepared {
     pub basis: NullBasisSpec,
     pub state: Option<TrainerState>,
     w0: Option<String>,
+    pub outputs: BankOutputs,
 }
 
 impl Prepared {
@@ -55,28 +56,29 @@ pub(super) enum Startup {
 
 pub(super) fn prepare(args: &Args) -> Result<Startup> {
     let resume = args.resume.as_deref().map(Path::new);
+    let Some(bank_path) = args.nb.path.as_deref().map(Path::new) else {
+        if resume
+            .and_then(|dir| peek_trainer_state_metadata(dir).ok())
+            .is_some_and(|state| state.nb_lora.is_some())
+        {
+            return Err(cli(NB_RESUME_BANK_REQUIRED));
+        }
+        return Ok(Startup::Ordinary);
+    };
     let state = resume
         .map(peek_trainer_state_metadata)
         .transpose()
-        .map_err(|e| {
-            if args.nb.path.is_some()
-                || matches!(&e, Error::Format(s) if s.starts_with("invalid NB-LoRA checkpoint"))
-            {
-                checkpoint_error(e)
-            } else {
-                e
-            }
-        })?;
-    let bank_path = match (
-        args.nb.path.as_deref(),
-        state.as_ref().map(|s| s.nb_lora.is_some()),
-    ) {
-        (None, Some(true)) => return Err(cli(NB_RESUME_BANK_REQUIRED)),
-        (Some(_), Some(false)) => return Err(cli(NB_RESUME_LEGACY)),
-        (None, _) => return Ok(Startup::Ordinary),
-        (Some(bank), _) => Path::new(bank),
-    };
-    reject_alias(args, bank_path)?;
+        .map_err(checkpoint_error)?;
+    if let Some(state) = &state {
+        if state.nb_lora.is_none() {
+            return Err(cli(NB_RESUME_LEGACY));
+        }
+        if state.ema.is_some() {
+            return Err(cli(
+                "invalid NB-LoRA checkpoint: NB-LoRA cannot be combined with Tail-EMA",
+            ));
+        }
+    }
     let path = Path::new(&args.model_path);
     let gguf = path
         .extension()
@@ -86,6 +88,7 @@ pub(super) fn prepare(args: &Args) -> Result<Startup> {
             "--save-merged requires a dense safetensors model directory",
         ));
     }
+    super::precheck_header_flags(args, path, gguf)?;
     let gguf_plan = gguf
         .then(|| GgufHeaderPlan::read(path, &args.offload))
         .transpose()
@@ -115,7 +118,7 @@ pub(super) fn prepare(args: &Args) -> Result<Startup> {
         return Err(cli("subspace bank hook_point must be trunk_layers"));
     }
     let id = bank.resolve_id(args.nb.id).map_err(boundary)?;
-    reject_hardlink_alias(args, bank_path)?;
+    let outputs = BankOutputs::new(args, bank_path, bank.file_id())?;
     let (config, folded) = if let (Some(dir), Some(st)) = (resume, &state) {
         let (config, tensors) = read_nb_peft_headers(dir, st).map_err(checkpoint_error)?;
         (config, Some(tensors))
@@ -167,7 +170,12 @@ pub(super) fn prepare(args: &Args) -> Result<Startup> {
         })?;
     }
     check_folded(basis.plan())?;
-    Ok(Startup::Prepared(Box::new(Prepared { basis, state, w0 })))
+    Ok(Startup::Prepared(Box::new(Prepared {
+        basis,
+        state,
+        w0,
+        outputs,
+    })))
 }
 
 pub(super) fn fresh_config(args: &Args, layers: usize) -> Result<LoraConfig> {
@@ -200,7 +208,7 @@ fn admit(
                 "lora-train",
                 false,
                 Path::new(dir),
-                true,
+                args.preflight_only,
                 args.data.is_some(),
                 args.batch_opt,
                 args.accum_opt,
@@ -209,7 +217,18 @@ fn admit(
             )
             .map_err(checkpoint_error)?;
     }
-    let topo = inspect_train_header(path, !args.offload.is_default())?;
+    let topo = args.train_plan_cli.precheck_model_and_init_adapter(
+        "lora-train",
+        false,
+        path,
+        !args.offload.is_default(),
+        None,
+        state.and_then(|st| st.train_plan.as_ref()),
+    )?;
+    let topo = match topo {
+        Some(topo) => topo,
+        None => inspect_train_header(path, !args.offload.is_default())?,
+    };
     let schedule = match state.and_then(|st| st.train_plan.as_ref()) {
         Some(saved) => saved.to_schedule(),
         None => resolve_detached_checkpoint_schedule(
@@ -241,20 +260,12 @@ fn admit(
             ))
         })
         .transpose()?;
-    let ema = if let Some(st) = state {
-        st.ema
-            .as_ref()
-            .map(|_| EmaMemoryFootprint::from_manifest(&st.params, st.peft_experts))
-    } else {
-        args.ema_cli.decay_bits.map(|_| plan.ema_footprint())
-    };
     let need = detached_null_basis_need(
         path,
         device,
         base_bytes,
         !args.offload.is_default(),
         plan,
-        ema,
         &schedule,
         batch,
         width,
@@ -276,43 +287,6 @@ fn admit(
     } else {
         preflight::run_with_facts(&host, &facts, args.skip_preflight, false)?;
         preflight::run_with_facts(&need, &facts, args.skip_preflight, false)?;
-    }
-    Ok(())
-}
-
-fn reject_alias(args: &Args, bank: &Path) -> Result<()> {
-    let out = (!args.out.is_empty()).then(|| Path::new(&args.out));
-    let roots = [out, args.save_merged.as_deref().map(Path::new)];
-    let direct = [
-        args.telemetry_cfg.telemetry_jsonl.as_deref(),
-        args.telemetry_cfg.trace_kernels.as_deref(),
-        args.loop_depth_cfg.eval_jsonl.as_deref().map(Path::new),
-        args.yield_cfg.yield_on_file.as_deref(),
-    ];
-    if roots
-        .into_iter()
-        .chain(direct)
-        .flatten()
-        .any(|p| paths_overlap(bank, p).unwrap_or(true))
-    {
-        return Err(cli(
-            "--null-basis bank aliases a training or merged output file",
-        ));
-    }
-    Ok(())
-}
-
-fn reject_hardlink_alias(args: &Args, bank: &Path) -> Result<()> {
-    let bank = rustymetal::lora::telemetry::normalize_resolved_path(bank).map_err(boundary)?;
-    let out = (!args.out.is_empty()).then(|| Path::new(&args.out));
-    let roots: Vec<_> = [out, args.save_merged.as_deref().map(Path::new)]
-        .into_iter()
-        .flatten()
-        .collect();
-    if validate_diagnostic_paths("lora-train", Some(&bank), None, &roots).is_err() {
-        return Err(cli(
-            "--null-basis bank aliases a training or merged output file",
-        ));
     }
     Ok(())
 }

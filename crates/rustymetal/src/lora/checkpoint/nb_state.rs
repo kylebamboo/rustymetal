@@ -116,6 +116,7 @@ fn metadata<'a>(id: &'a str, basis: &'a str, count: &'a str) -> [(&'static str, 
 }
 
 pub(super) fn check_basis(state: &TrainerState, basis: Option<&NullBasisSpec>) -> Result<()> {
+    check_ema(state)?;
     match (&state.nb_lora, basis) {
         (Some(_), None) => Err(Error::InvalidArgument(NB_RESUME_BANK_REQUIRED.into())),
         (None, Some(_)) => Err(Error::InvalidArgument(NB_RESUME_LEGACY.into())),
@@ -130,12 +131,20 @@ pub(super) fn check_basis(state: &TrainerState, basis: Option<&NullBasisSpec>) -
     }
 }
 
+fn check_ema(state: &TrainerState) -> Result<()> {
+    if state.nb_lora.is_some() && state.ema.is_some() {
+        return Err(invalid("NB-LoRA cannot be combined with Tail-EMA"));
+    }
+    Ok(())
+}
+
 /// Validate the NB manifest binding and sidecar before mapping base-model weights.
 pub fn verify_nb_checkpoint(
     dir: &Path,
     state: &TrainerState,
     basis: Option<&NullBasisSpec>,
 ) -> Result<()> {
+    check_ema(state)?;
     if state.nb_lora.is_none() || basis.is_some() {
         check_basis(state, basis)?;
     }
@@ -282,6 +291,10 @@ pub(super) fn restore(
     model: &LlamaModel,
     adapter: &mut LoraAdapter,
 ) -> Result<()> {
+    check_ema(state)?;
+    if adapter.is_ia3() || adapter.config.use_dora || !adapter.saved.is_empty() {
+        return Err(invalid("unexpected NB-LoRA adapter configuration"));
+    }
     let nb = state
         .nb_lora
         .as_ref()

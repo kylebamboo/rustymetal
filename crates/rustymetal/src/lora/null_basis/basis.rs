@@ -26,6 +26,7 @@ pub struct NullBasisSpec {
 
 impl NullBasisSpec {
     pub fn derive(plan: NullBasisPlan, bank: &BankSnapshot, id: u32) -> Result<Self> {
+        bank.resolve_id(Some(id))?;
         let mut bases = BTreeMap::new();
         for (layer, values) in bank.layer_bases(id) {
             let Some(&(p, k)) = plan.ranks.get(&layer) else {
@@ -40,6 +41,11 @@ impl NullBasisSpec {
                     values
                 }
                 NullBasisMode::Complement => {
+                    if !values.iter().all(|v| v.is_finite()) {
+                        return Err(invalid_bank(Error::Format(
+                            "nonfinite protected basis".into(),
+                        )));
+                    }
                     let u: Vec<_> = values.iter().copied().map(f64::from).collect();
                     let q =
                         householder_complement(&u, d, p).ok_or_else(|| bad_rank(layer, p, d))?;

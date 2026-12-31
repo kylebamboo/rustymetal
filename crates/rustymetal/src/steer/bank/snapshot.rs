@@ -6,6 +6,7 @@ use super::{
 use crate::json::{self, Json};
 use crate::sha256::sha256;
 use crate::{Array, Device, Error, Result};
+use kernels::metal::sys::fs::{FileId, file_id};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
@@ -26,6 +27,7 @@ struct SnapshotEntry {
 /// Header-validated bank and its owned bounded file bytes.
 pub struct BankSnapshot {
     raw: Vec<u8>,
+    file_id: Option<FileId>,
     digest: [u8; 32],
     hook: HookPoint,
     width: usize,
@@ -39,7 +41,15 @@ impl BankSnapshot {
         width: usize,
         layers: usize,
     ) -> Result<Self> {
-        Self::parse(read_snapshot(path)?, expected_w0, width, layers)
+        let (bytes, id) = read_snapshot(path)?;
+        let mut snapshot = Self::parse(bytes, expected_w0, width, layers)?;
+        snapshot.file_id = Some(id);
+        Ok(snapshot)
+    }
+
+    /// Identity of the opened file, when the snapshot came from disk.
+    pub fn file_id(&self) -> Option<FileId> {
+        self.file_id
     }
 
     pub fn hook(&self) -> HookPoint {
@@ -290,6 +300,7 @@ impl BankSnapshot {
         }
         Ok(Self {
             digest: sha256(&raw),
+            file_id: None,
             raw,
             hook,
             width,
@@ -298,7 +309,7 @@ impl BankSnapshot {
     }
 }
 
-fn read_snapshot(path: &Path) -> Result<Vec<u8>> {
+fn read_snapshot(path: &Path) -> Result<(Vec<u8>, FileId)> {
     const MAX_BANK_BYTES: u64 = 256 * 1024 * 1024;
 
     let io_error = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
@@ -313,6 +324,7 @@ fn read_snapshot(path: &Path) -> Result<Vec<u8>> {
     if metadata.len() > MAX_BANK_BYTES {
         return Err(bank_format_error("file exceeds 256 MiB"));
     }
+    let id = file_id(&file).map_err(io_error)?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve(
@@ -331,5 +343,5 @@ fn read_snapshot(path: &Path) -> Result<Vec<u8>> {
     if bytes.len() as u64 != metadata.len() {
         return Err(bank_format_error("file length changed during bank read"));
     }
-    Ok(bytes)
+    Ok((bytes, id))
 }

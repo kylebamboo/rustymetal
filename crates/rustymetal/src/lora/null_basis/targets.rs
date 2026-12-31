@@ -84,6 +84,7 @@ impl NullBasisPlan {
                 "subspace bank hook_point must be trunk_layers".into(),
             ));
         }
+        bank.resolve_id(Some(id))?;
         let width = config.hidden_size;
         let mut ranks = BTreeMap::new();
         for (layer, p) in bank.layer_ranks(id) {
@@ -148,20 +149,6 @@ impl NullBasisPlan {
             .iter()
             .map(|s| (s.rank as u64).saturating_mul((s.k as u64).saturating_add(s.fout as u64)))
             .fold(0, u64::saturating_add)
-    }
-
-    pub fn ema_footprint(&self) -> crate::lora::EmaMemoryFootprint {
-        let specs: Vec<_> = self
-            .slots
-            .iter()
-            .flat_map(|s| {
-                [
-                    (s.rank.saturating_mul(s.k), false),
-                    (s.rank.saturating_mul(s.fout), false),
-                ]
-            })
-            .collect();
-        crate::lora::EmaMemoryFootprint::from_param_specs(&specs, false)
     }
 
     pub(in crate::lora) fn fold_scratch_bytes(&self, schedule: &TrainingCheckpointSchedule) -> u64 {

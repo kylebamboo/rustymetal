@@ -59,6 +59,8 @@ pub(crate) fn detached_phase_b_need(
     base_weight_override: Option<u64>,
     offload_active: bool,
     total_trainable: u64,
+    extra_trainable_bytes: u64,
+    extra_activation_bytes: u64,
     ema_fp: Option<EmaMemoryFootprint>,
     schedule: &TrainingCheckpointSchedule,
     batch: usize,
@@ -82,7 +84,9 @@ pub(crate) fn detached_phase_b_need(
         .saturating_mul(12)
         .saturating_add(ema_fp.map_or(0, |fp| fp.persistent_shadow_bytes));
     let grad_and_accum = total_trainable.saturating_mul(8);
-    let trainable_state_bytes = master_and_optim.saturating_add(grad_and_accum);
+    let trainable_state_bytes = master_and_optim
+        .saturating_add(grad_and_accum)
+        .saturating_add(extra_trainable_bytes);
     let retained_grad_bytes = total_trainable.saturating_mul(4);
 
     let (cw, rw) = (widths.0.max(1), widths.1.max(1));
@@ -172,6 +176,7 @@ pub(crate) fn detached_phase_b_need(
         act.saturating_add(chunked_logit_bytes(topo.vocab_size))
     };
 
+    let activation_bytes = activation_bytes.saturating_add(extra_activation_bytes);
     let effective_activation_bytes = match ema_fp {
         Some(fp) => fp
             .effective_peak_transient(grad_and_accum, activation_bytes)
@@ -184,13 +189,18 @@ pub(crate) fn detached_phase_b_need(
         activation_bytes: effective_activation_bytes,
         pool_bytes: crate::alloc::max_cached_bytes() as u64,
     };
-    if topo.model_arch == "qwen4exp" && need.total() > (84u64 << 30) {
+    check_qwen4_peak(&topo.model_arch, &need)?;
+    Ok(need)
+}
+
+fn check_qwen4_peak(model_arch: &str, need: &Need) -> Result<()> {
+    if model_arch == "qwen4exp" && need.total() > (84u64 << 30) {
         return Err(Error::Unsupported(format!(
             "lora-train: Qwen4 estimated training peak {:.2} GiB exceeds 84.00 GiB",
             need.total() as f64 / (1u64 << 30) as f64,
         )));
     }
-    Ok(need)
+    Ok(())
 }
 
 fn resume_state_parts(
@@ -233,6 +243,8 @@ pub fn detached_resume_need(
         None,
         offload_active,
         total_trainable,
+        0,
+        0,
         ema_fp,
         &schedule,
         state.batch,
@@ -266,6 +278,8 @@ pub fn run_detached_resume_preflight_with_base_weights(
         base_weight_override,
         offload_active,
         total_trainable,
+        0,
+        0,
         ema_fp,
         &schedule,
         state.batch,
@@ -385,6 +399,8 @@ pub fn detached_fresh_ema_need(
         base_weight_override,
         offload_active,
         ema_fp.total_elements,
+        0,
+        0,
         Some(ema_fp),
         schedule,
         batch,
@@ -435,15 +451,40 @@ pub fn detached_null_basis_need(
     base_weight_override: Option<u64>,
     offload_active: bool,
     plan: &crate::lora::null_basis::NullBasisPlan,
-    ema: Option<EmaMemoryFootprint>,
     schedule: &TrainingCheckpointSchedule,
     batch: usize,
     width: usize,
     facts: &Facts,
 ) -> Result<Need> {
-    let mut need = detached_phase_b_need(model_path, device, base_weight_override, offload_active,
-        plan.trainable_elements(), ema, schedule, batch, false, false, (width, width), Some(facts))?;
-    need.trainable_state_bytes = need.trainable_state_bytes.saturating_add(plan.basis_bytes());
-    need.activation_bytes = need.activation_bytes.saturating_add(plan.fold_scratch_bytes(schedule));
-    Ok(need)
+    let basis_bytes = plan.basis_bytes();
+    let steady = detached_phase_b_need(
+        model_path,
+        device,
+        base_weight_override,
+        offload_active,
+        plan.trainable_elements(),
+        basis_bytes,
+        plan.fold_scratch_bytes(schedule),
+        None,
+        schedule,
+        batch,
+        false,
+        false,
+        (width, width),
+        Some(facts),
+    )?;
+    // Both fresh install and detached restore copy the host bases into arrays.
+    let install = Need {
+        base_weight_bytes: steady.base_weight_bytes,
+        trainable_state_bytes: basis_bytes,
+        activation_bytes: basis_bytes,
+        pool_bytes: steady.pool_bytes,
+    };
+    if install.total() > steady.total() {
+        let topo = inspect_train_header(model_path, offload_active)?;
+        check_qwen4_peak(&topo.model_arch, &install)?;
+        Ok(install)
+    } else {
+        Ok(steady)
+    }
 }

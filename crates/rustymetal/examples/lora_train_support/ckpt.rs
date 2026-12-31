@@ -36,9 +36,17 @@ pub(super) struct LoraCheckpointCtx<'a> {
     pub(super) dataset_len: usize,
     pub(super) schedule: LrSchedule,
     pub(super) active_plan: SavedTrainPlan,
+    pub(super) nb_outputs: Option<&'a super::nb_outputs::BankOutputs>,
 }
 
 impl LoraCheckpointCtx<'_> {
+    pub(super) fn check_bank_outputs(&self) -> Result<()> {
+        if let Some(outputs) = self.nb_outputs {
+            outputs.check()?;
+        }
+        Ok(())
+    }
+
     fn build_meta(&self, cur_next: usize) -> Result<TrainerCheckpointMeta> {
         let (bm_sha, tok_sha, ds_sha) = self
             .digests
@@ -71,6 +79,7 @@ impl LoraCheckpointCtx<'_> {
         memory: &TrainingMemoryTrace,
         telemetry: &mut TrainingTelemetrySession,
     ) -> Result<()> {
+        self.check_bank_outputs()?;
         memory.training("checkpoint_save", completed, None);
         let t_save = Instant::now();
         let wrote = if self.save_trainer_state {
@@ -105,6 +114,9 @@ impl LoraCheckpointCtx<'_> {
             if self.save_trainer_state && trainer.ema().is_some() {
                 files.push(EMA_STATE_FILE);
             }
+            if self.save_trainer_state && model.adapter.as_ref().is_some_and(|a| a.nb_basis_sha256().is_some()) {
+                files.push(rustymetal::lora::NB_LORA_STATE_FILE);
+            }
             let latest = (self.save_trainer_state && self.periodic_cfg.is_enabled())
                 .then(|| self.out.join(CHECKPOINTS_DIR).join(LATEST_CHECKPOINT_FILE));
             let mut bytes_written = checkpoint_written_bytes(self.out, &files, latest.as_deref());
@@ -137,6 +149,7 @@ impl LoraCheckpointCtx<'_> {
         memory: &TrainingMemoryTrace,
         telemetry: &mut TrainingTelemetrySession,
     ) -> Result<PeriodicSaveResult> {
+        self.check_bank_outputs()?;
         memory.training("checkpoint_save", completed, None);
         let t_save = Instant::now();
         let meta = self.build_meta(cur_next)?;

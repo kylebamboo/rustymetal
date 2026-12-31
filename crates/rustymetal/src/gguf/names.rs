@@ -111,9 +111,14 @@ pub(crate) fn projection_header_shapes(
         None
     };
     for tensor in g.tensors() {
+        if g.is_nvfp4_scale_of(&tensor.name) {
+            continue;
+        }
         let (layer, part) = layer_part(&tensor.name);
         let mut shape = tensor.shape();
-        if let Some(i) = layer.filter(|&i| i < c.num_layers) {
+        if let Some(i) = layer.filter(|&i| i < c.num_layers)
+            && tensor.name == format!("blk.{i}.{part}.weight")
+        {
             if let Some([(a, na), (b, nb)]) = c.hybrid.as_ref()
                 .and_then(|h| super::hybrid::stacked_parts(part, &h.linear))
             {
@@ -130,11 +135,11 @@ pub(crate) fn projection_header_shapes(
                 }
                 continue;
             }
-            if arch == Arch::MuseGlimmer && part == "attn_gate" && tensor.name.ends_with(".weight") {
+            if arch == Arch::MuseGlimmer && part == "attn_gate" {
                 shapes.insert(format!("model.layers.{i}.self_attn.gate_proj.weight"), shape);
                 continue;
             }
-            if folded.as_ref().is_some_and(|f| !f[i]) && part == "attn_q" && tensor.name.ends_with(".weight") {
+            if folded.as_ref().is_some_and(|f| !f[i]) && part == "attn_q" {
                 let gate = g.info(&format!("blk.{i}.attn_gate.weight"))
                     .filter(|gate| gate.ty == tensor.ty && gate.shape() == shape);
                 if gate.is_none() || shape.len() != 2 {

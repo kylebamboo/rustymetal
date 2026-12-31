@@ -234,6 +234,9 @@ impl LoraTrainer {
     /// (`completed_steps == 0`), eagerly allocating and evaluating `+0.0_f32` shadows.
     pub fn enable_ema(&mut self, model: &LlamaModel, config: EmaConfig) -> Result<()> {
         self.no_pending()?;
+        if model.adapter.as_ref().is_some_and(|a| a.nb_basis_sha256().is_some()) {
+            return Err(Error::InvalidArgument("NB-LoRA cannot be combined with Tail-EMA".into()));
+        }
         if self.dropout_step != 0 || self.opt.steps() != 0 {
             return Err(Error::InvalidArgument("ema: cannot enable EMA after optimizer steps have completed".into()));
         }

@@ -2,6 +2,7 @@
 
 #[path = "../../support/nb_lora_fixture.rs"]
 mod fixture;
+mod projection_headers;
 
 use crate::{TmpPath, run_code};
 use fixture::{D, TARGETS, columns, w0, write_bank, write_model};
@@ -68,6 +69,11 @@ pub(super) fn flags() {
             );
         }
     }
+    for bank in [vec!["--null-basis", "-bank"], vec!["--null-basis=-bank"]] {
+        let mut call = vec!["lora-train"];
+        call.extend(bank);
+        refused(&call, "lora-train", flags[0].2);
+    }
     for id in ["-1", "+1", "1.0", "1,2", "4294967296", "١"] {
         refused(
             &["lora-train", &format!("--null-basis-id={id}")],
@@ -99,6 +105,10 @@ pub(super) fn flags() {
         (&["--train-norms"], "--train-norms"),
         (&["--train-lm-head"], "--train-lm-head"),
         (&["--modules-to-save=lm_head"], "--modules-to-save"),
+        (&["--ema-decay=0.9"], "--ema-decay"),
+        (&["--ema-start-step", "1"], "--ema-start-step"),
+        (&["--ema-warmup-steps", "1"], "--ema-warmup-steps"),
+        (&["--ema-update-every=1"], "--ema-update-every"),
         (&["--targets=Routed-Experts"], "--targets routed-experts"),
         (&["--optimizer=riemannion"], "--optimizer riemannion"),
         (&["--optimizer", "riemannion"], "--optimizer riemannion"),
@@ -150,6 +160,16 @@ pub(super) fn headers_and_preflight() {
     };
     make_bank(&bank, &model, &[(u32::MAX, &[0, 1])], 4, false);
     success(&admit(TARGETS));
+    let mut low_mem = admit(TARGETS).to_vec();
+    low_mem.push("--low-mem");
+    assert!(success(&low_mem).contains(" + pool 0.2 GiB"));
+    let mut loop_args = admit(TARGETS).to_vec();
+    loop_args.push("--loop-aux-exit-weight=0.1");
+    refused(
+        &loop_args,
+        "lora-train",
+        "--loop-aux-exit-weight 0.1 requires a single-span looped model with num_passes >= 2 (found 0 span(s))",
+    );
     for (target, path) in [
         ("o_proj", "self_attn.o_proj"),
         ("down_proj", "mlp.down_proj"),
@@ -222,6 +242,16 @@ pub(super) fn headers_and_preflight() {
         "--null-basis bank aliases a training or merged output file",
     );
     fs::remove_file(out.join(NB_LORA_STATE_FILE)).unwrap();
+    let merged = root.join("merged");
+    fs::create_dir(&merged).unwrap();
+    fs::hard_link(&bank, merged.join("processor_config.json")).unwrap();
+    let mut merged_args = admit("q_proj").to_vec();
+    merged_args.extend(["--save-merged", s(&merged)]);
+    refused(
+        &merged_args,
+        "lora-train",
+        "--null-basis bank aliases a training or merged output file",
+    );
 
     #[cfg(unix)]
     {
@@ -254,21 +284,7 @@ pub(super) fn headers_and_preflight() {
         );
     }
 
-    let gguf = root.join("headers.gguf");
-    write_gguf_header(&gguf);
-    let mut args = admit("q_proj");
-    args[8] = s(&gguf);
-    let gguf_data = root.join("gguf-data.jsonl");
-    fs::write(&gguf_data, "{\"prompt\":\"a\",\"response\":\"bcdef\"}\n").unwrap();
-    let mut args = args.to_vec();
-    args.extend(["--data", s(&gguf_data)]);
-    success(&args);
-    args.extend(["--save-merged", s(&out)]);
-    refused(
-        &args,
-        "lora-train",
-        "--save-merged requires a dense safetensors model directory",
-    );
+    projection_headers::check(&root, &bank, &out);
 
     let bad_bank = root.join("bad.safetensors");
     write_bank(
@@ -323,60 +339,6 @@ pub(super) fn headers_and_preflight() {
         "lora-train",
         "packed 3-D MoE expert targets are unsupported",
     );
-}
-
-fn write_gguf_header(path: &Path) {
-    use rustymetal::gguf::{ArrayValue, GgmlType, Value};
-    use rustymetal::gguf_write::{GgufWriter, TensorSpec};
-    let mut metadata = vec![
-        ("general.architecture".into(), Value::String("llama".into())),
-        (
-            "llama.attention.layer_norm_rms_epsilon".into(),
-            Value::F32(1e-5),
-        ),
-        ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
-        ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
-        (
-            "tokenizer.ggml.tokens".into(),
-            Value::Array(ArrayValue::String(
-                (33u8..97)
-                    .map(|i| char::from(i).to_string())
-                    .enumerate()
-                    .map(|(i, tok)| {
-                        if i < 26 {
-                            char::from(b'a' + i as u8).to_string()
-                        } else {
-                            format!("tok{tok}")
-                        }
-                    })
-                    .collect(),
-            )),
-        ),
-        (
-            "tokenizer.ggml.merges".into(),
-            Value::Array(ArrayValue::String(Vec::new())),
-        ),
-    ];
-    for (k, v) in [
-        ("block_count", 2),
-        ("embedding_length", 32),
-        ("feed_forward_length", 32),
-        ("attention.head_count", 2),
-    ] {
-        metadata.push((format!("llama.{k}"), Value::U32(v)));
-    }
-    let specs: Vec<_> = (0..2)
-        .map(|i| TensorSpec {
-            name: format!("blk.{i}.attn_q.weight"),
-            ty: GgmlType::F32,
-            dims: vec![D, D],
-        })
-        .collect();
-    let mut writer = GgufWriter::new(fs::File::create(path).unwrap(), &metadata, specs).unwrap();
-    for _ in 0..2 {
-        writer.write_tensor(&vec![0; D * D * 4]).unwrap();
-    }
-    writer.finish().unwrap();
 }
 
 pub(super) fn resume_contract() {
@@ -441,6 +403,31 @@ pub(super) fn resume_contract() {
     assert_eq!(code, Some(75), "{stderr}");
     assert!(yielded.join(NB_LORA_STATE_FILE).is_file());
     let st = peek_trainer_state_metadata(&out).unwrap();
+    let manifest = out.join(TRAINER_STATE_FILE);
+    let mut ema_state = st.clone();
+    ema_state.ema = Some(rustymetal::lora::checkpoint::EmaCheckpointState {
+        decay_bits: 0.9_f32.to_bits(),
+        start_step: 1,
+        updates: 2,
+        ema_payload_sha256: "0".repeat(64),
+    });
+    fs::write(&manifest, ema_state.to_json()).unwrap();
+    refused(
+        &[
+            "lora-train",
+            "--cpu",
+            "--preflight-only",
+            "--skip-preflight",
+            "--resume",
+            s(&out),
+            "--null-basis",
+            s(&bank),
+            s(&model),
+        ],
+        "lora-train",
+        "invalid NB-LoRA checkpoint: NB-LoRA cannot be combined with Tail-EMA",
+    );
+    fs::write(&manifest, st.to_json()).unwrap();
     let mut resume = vec![
         "lora-train",
         "--cpu",

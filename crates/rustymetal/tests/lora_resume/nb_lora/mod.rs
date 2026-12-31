@@ -2,6 +2,8 @@
 
 #[path = "../../support/nb_lora_fixture.rs"]
 mod fixture;
+mod admission;
+mod oracle;
 mod parity;
 mod persistence;
 

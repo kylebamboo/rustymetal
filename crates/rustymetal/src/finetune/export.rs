@@ -53,6 +53,18 @@ const METADATA_FILES: [&str; 14] = [
     "video_preprocessor_config.json",
 ];
 
+/// Whether a filename can be written or retired by a Hugging Face checkpoint export.
+#[doc(hidden)]
+pub fn is_checkpoint_export_filename(name: &str) -> bool {
+    let exported = |name: &str| {
+        METADATA_FILES.contains(&name) || name == INDEX_FILE || writer::is_weight_file(name)
+    };
+    exported(name)
+        || name.strip_prefix('.')
+            .and_then(|name| name.rsplit_once(".tmp-"))
+            .is_some_and(|(target, _)| exported(target))
+}
+
 /// Write every dense weight of `model` to `out_dir` in Hugging Face safetensors layout (splitting
 /// fused projections back into separate tensors), sharding at [`DEFAULT_SHARD_BYTES`] (4 GiB) if
 /// needed. Writes all files to temporary names first and commits only after every file succeeds.

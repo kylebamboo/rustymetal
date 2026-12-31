@@ -9,6 +9,9 @@ pub(in super::super) struct NbArgs {
     pub mode: Option<NullBasisMode>,
 }
 
+pub(in super::super) const DEFERRED_EMA_FLAGS: [&str; 2] =
+    ["--ema-warmup-steps", "--ema-update-every"];
+
 pub(in super::super) fn cli(message: impl std::fmt::Display) -> Error {
     Error::InvalidArgument(format!("lora-train: {message}"))
 }
@@ -31,7 +34,7 @@ impl NbArgs {
         let value = inline
             .map(str::to_owned)
             .or_else(next)
-            .filter(|v| inline.is_some() || !v.starts_with('-'))
+            .filter(|v| (inline.is_some() && flag != "--null-basis") || !v.starts_with('-'))
             .unwrap_or_default();
         match flag {
             "--null-basis" => {
@@ -80,6 +83,12 @@ impl NbArgs {
                     "--null-basis-id and --null-basis-mode require --null-basis",
                 ));
             }
+            if let Some(flag) = flags
+                .iter()
+                .find(|f| DEFERRED_EMA_FLAGS.contains(&f.as_str()))
+            {
+                return Err(cli(format_args!("unknown flag {flag}")));
+            }
             if riemannion {
                 return Err(cli("unknown flag --optimizer"));
             }
@@ -94,9 +103,14 @@ impl NbArgs {
             "--train-norms",
             "--train-lm-head",
             "--modules-to-save",
+            "--ema-decay",
+            "--ema-start-step",
             "--targets routed-experts",
             "--optimizer riemannion",
-        ] {
+        ]
+        .into_iter()
+        .chain(DEFERRED_EMA_FLAGS)
+        {
             let present = match flag {
                 "--targets routed-experts" => {
                     targets.is_some_and(|t| t.trim().eq_ignore_ascii_case("routed-experts"))

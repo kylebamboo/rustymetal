@@ -196,6 +196,7 @@ pub(super) fn run_train_loop(ctx: TrainLoopCtx<'_>) -> Result<TrainLoopOut> {
             && guard.should_eval(completed_steps)
         {
             memory.training("loop_depth_eval", completed_steps, None);
+            ckpt.check_bank_outputs()?;
             let rep = guard.evaluate_with(completed_steps, || {
                 loop_guard::eval_inkling2_probe_set(model, probe_examples)
             })?;

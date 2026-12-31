@@ -309,6 +309,11 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--save-trainer-state" => save_trainer_state_flag = true,
             "--ema-decay" => ema_cli.parse_decay("lora-train", inline_val.take(), || args.next())?,
             "--ema-start-step" => ema_cli.parse_start_step("lora-train", inline_val.take(), || args.next())?,
+            s if support::nb_args::DEFERRED_EMA_FLAGS.contains(&s) => {
+                if inline_val.take().is_none() {
+                    args.next_if(|v| !v.starts_with('-'));
+                }
+            }
             "--save-every" => periodic_cfg.save_every = Some(int(val("a step interval"))),
             "--keep-last-checkpoints" => {
                 periodic_cfg.keep_last_checkpoints =

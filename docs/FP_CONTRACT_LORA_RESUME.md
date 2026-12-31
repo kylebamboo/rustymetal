@@ -587,8 +587,10 @@ zero, and round once to F32, nearest even. Require finite results,
 column norms within `max(1e-5, 4*sqrt(D)*f32::EPSILON)`. The full host
 orthonormality check also runs for `k <= 512`. Direct mode validates all
 supplied columns with the host check and accepts `1 <= k <= D`.
-Here `ortho_tol(k) = max(1e-5, 4*k*f32::EPSILON)`. With dropout off, leakage
-is bounded by `||A_nb||_F * (ortho_tol(max(k,p)) + 4*D*f32::EPSILON)`.
+Here `ortho_tol(k) = max(1e-5, 4*k*f32::EPSILON)`. With dropout off and a
+finite Exact fold, leakage is bounded by
+`||A_nb||_F * (ortho_tol(max(k,p)) + 4*D*f32::EPSILON) + 4*k*sqrt(r*D)*f32::MIN_POSITIVE`.
+The additive term accounts for underflow in the Exact flush-to-zero fold.
 
 The basis SHA-256 hashes the bytes `rustymetal.nb-lora-basis.v1\0`, the
 little-endian u64 slot count, and each slot in ascending physical layer and
@@ -610,3 +612,5 @@ refolded A bit against the detached PEFT tensor before installation.
 Metadata-only preflight verifies the saved binding and sidecar without
 deriving a complement. Training resume checks the effective basis identity
 before weight mapping, including with `--skip-preflight`.
+
+NB-LoRA and Tail-EMA are mutually exclusive in Slice 1.

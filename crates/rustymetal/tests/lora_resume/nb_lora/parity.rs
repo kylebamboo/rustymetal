@@ -187,10 +187,9 @@ fn check_leakage(adapter: &LoraAdapter, p: usize) {
                     leak_sq += dot * dot;
                 }
             }
-            let tol = reference::procrustes::ortho_tol_f32(k.max(p))
-                + 4.0 * D as f64 * f64::from(f32::EPSILON);
+            let bound = super::oracle::leakage_bound(a_norm, l.rank(), k, p);
             assert!(
-                leak_sq.sqrt() <= a_norm * tol,
+                leak_sq.sqrt() <= bound,
                 "layer {layer} {module:?}: leakage {}",
                 leak_sq.sqrt()
             );

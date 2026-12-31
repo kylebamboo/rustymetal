@@ -389,6 +389,9 @@ where
     }
     let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to checkpoint".into()))?;
     ad.check_model(model)?;
+    if ema_opt.is_some() && ad.nb_basis_sha256().is_some() {
+        return Err(Error::InvalidArgument("NB-LoRA cannot be combined with Tail-EMA".into()));
+    }
     if let Some(plan) = &meta.train_plan {
         plan.validate_matches_model(model)?;
     }

@@ -129,6 +129,27 @@ mod tests {
     }
 
     #[test]
+    fn nb_lora_non_coordinate_complement_bit_golden() {
+        let expected = [
+            0xbfe3333333333333,
+            0xbfe999999999999a,
+            0x3fe47ae147ae147b,
+            0xbfdeb851eb851eb8,
+            0xbfdeb851eb851eb8,
+            0x3fd70a3d70a3d708,
+        ];
+        for leading_zero in [0.0, -0.0] {
+            let Some(q) = householder_complement(&[leading_zero, 0.6, 0.8], 3, 1) else {
+                panic!("expected a non-coordinate complement");
+            };
+            assert_eq!(
+                q.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn empty_or_deficient_complement_is_refused() {
         let rank_one = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
         assert!(householder_complement(&rank_one, 4, 2).is_none());

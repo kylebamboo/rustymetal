@@ -62,6 +62,7 @@ impl NullBasisHeaders {
 
     pub fn from_gguf(plan: &GgufHeaderPlan) -> Result<Self> {
         let view = plan.metadata_view(crate::Device::Cpu);
+        view.reject_hadamard_folded_weights()?;
         let metadata = view.model_config()?;
         let mut config = metadata.config;
         if let Some(nanbeige) = metadata.nanbeige {
@@ -76,6 +77,22 @@ impl NullBasisHeaders {
     }
 
     pub(super) fn geometry(&self, layer: usize, m: Module) -> Option<(usize, usize, bool)> {
+        let (name, modules): (&str, &[Module]) = match m {
+            Module::Q | Module::K | Module::V => {
+                ("self_attn.qkv_proj", &[Module::Q, Module::K, Module::V])
+            }
+            Module::Gate | Module::Up if !m.is_moe_expert(&self.config, layer) => {
+                ("mlp.gate_up_proj", &[Module::Gate, Module::Up])
+            }
+            _ => ("", &[]),
+        };
+        if !modules.is_empty()
+            && let Some(fused) = self
+                .shapes
+                .get(&format!("model.layers.{layer}.{name}.weight"))
+        {
+            return self.fused_geometry(layer, m, modules, fused);
+        }
         let path = format!("{}.weight", m.path_at(&self.config, layer));
         if let Some(shape) = self.shapes.get(&path) {
             return match shape.as_slice() {
@@ -91,6 +108,42 @@ impl NullBasisHeaders {
             return Some((fin, fout, true));
         }
         None
+    }
+
+    fn fused_geometry(
+        &self,
+        layer: usize,
+        module: Module,
+        modules: &[Module],
+        shape: &[usize],
+    ) -> Option<(usize, usize, bool)> {
+        let config = &self.config;
+        let d = config.hidden_size;
+        let [rows, fin] = shape else { return None };
+        if *fin != d
+            || (module == Module::Q || module == Module::K || module == Module::V)
+                && config
+                    .hybrid
+                    .as_ref()
+                    .is_some_and(|h| h.layer_output_gate(layer))
+            || modules.iter().any(|m| {
+                self.shapes
+                    .contains_key(&format!("{}.weight", m.path_at(config, layer)))
+            })
+        {
+            return None;
+        }
+        let q = || config.num_heads.checked_mul(config.head_dim);
+        let kv = || config.num_kv_heads.checked_mul(config.head_dim);
+        let (total, output) = match module {
+            Module::Q => (q()?.checked_add(kv()?.checked_mul(2)?)?, q()?),
+            Module::K | Module::V => (q()?.checked_add(kv()?.checked_mul(2)?)?, kv()?),
+            _ => (
+                config.intermediate_size.checked_mul(2)?,
+                config.intermediate_size,
+            ),
+        };
+        (*rows == total && output != 0).then_some((d, output, false))
     }
 
     pub fn check_folded_headers(
