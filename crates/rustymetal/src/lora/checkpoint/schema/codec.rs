@@ -156,7 +156,9 @@ impl TrainerState {
     /// Strict RFC 8259 deserialization: rejects any missing required key or unknown key at any
     /// nesting level while accepting legacy v1 manifests that omit `wsp_patch_digest`.
     pub fn from_json(j: &Json) -> Result<Self> {
-        Self::from_json_with_presence(j).map(|(state, _)| state)
+        let (state, _) = Self::from_json_with_presence(j)?;
+        state.verify_optimizer_tag(false)?;
+        Ok(state)
     }
 
     pub(in crate::lora::checkpoint) fn from_json_with_presence(j: &Json) -> Result<(Self, bool)> {
