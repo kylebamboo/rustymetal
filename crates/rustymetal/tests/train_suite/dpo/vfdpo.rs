@@ -452,6 +452,11 @@ fn check_schedule(dev: Device, spec: &VfdpoRolloutSpec, root: &std::path::Path) 
     let mut resumed_model = new_model(resumed_device, false);
     let expect = ResumeExpectations::new(digest.clone(), digest.clone(), digest, 2);
     if spec.schedule == RolloutSchedule::Fast {
+        let mut cpu_model = new_model(Device::Cpu, false);
+        assert_runtime_mismatch(DpoTrainer::from_checkpoint_with_objective(
+            root, &mut cpu_model, cfg, &expect, Some(&objective),
+        ));
+        assert!(cpu_model.adapter.is_none());
         let _changed = changed_fast_thresholds();
         assert_runtime_mismatch(DpoTrainer::from_checkpoint_with_objective(
             root, &mut resumed_model, cfg, &expect, Some(&objective),
@@ -543,6 +548,63 @@ fn check_schedule(dev: Device, spec: &VfdpoRolloutSpec, root: &std::path::Path) 
             .collect(),
     );
     result
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn fast_rollout_disables_m5_tensor_ops() {
+    use rustymetal::{
+        M5TensorOverrideGuard, T1Thresholds, T1ThresholdsGuard, m5_tensor_dispatch_count,
+    };
+
+    let _telemetry = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = super::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _thresholds = T1ThresholdsGuard::new(T1Thresholds::DEFAULT).unwrap();
+    let mut model = new_model(Device::Gpu, true);
+    let spec = settings(RolloutSchedule::Fast);
+    let prompts = [[1; 32], [6; 32]];
+
+    let mut emit = |override_guard: fn() -> M5TensorOverrideGuard| {
+        let _override = override_guard();
+        assert_eq!(
+            VfdpoRolloutSpec::current_fast_schedule_id(Device::Gpu),
+            spec.fast_schedule_id,
+        );
+        let before = m5_tensor_dispatch_count();
+        let slots = vfdpo_test_support::emitted_token_logp_bits(
+            &mut model,
+            &spec,
+            &[&prompts[0], &prompts[1]],
+        )
+        .unwrap();
+        assert_eq!(m5_tensor_dispatch_count() - before, 0);
+        assert_eq!(slots.len(), spec.per_step as usize);
+        assert!(
+            slots.iter().all(|slot| slot.len() == spec.max_tokens as usize)
+        );
+        slots
+    };
+    assert_eq!(
+        emit(M5TensorOverrideGuard::force),
+        emit(M5TensorOverrideGuard::disable)
+    );
+    assert!(spec.fast_schedule_id.unwrap().ends_with(
+        "|Fast/Flash/Fast/native-default/no-m5-tensor-v1"
+    ));
+
+    // Confirm that this fixture can dispatch tensor ops without the rollout guard.
+    if rustymetal::context().unwrap().caps.metal4 {
+        let _force = M5TensorOverrideGuard::force();
+        (model.exec_mode, model.attn_impl, model.matmul_impl) =
+            (ExecMode::Fast, AttnImpl::Flash, MatmulImpl::Fast);
+        model
+            .apply_checkpoint_schedule(TrainingCheckpointSchedule::Interval(0))
+            .unwrap();
+        let before = m5_tensor_dispatch_count();
+        let mut cache = model.new_cache();
+        model.forward(&prompts[0], &mut cache, true).unwrap().eval().unwrap();
+        assert!(m5_tensor_dispatch_count() > before);
+    }
 }
 
 pub(super) fn run() {

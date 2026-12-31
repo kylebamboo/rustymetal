@@ -50,6 +50,24 @@ fn step_range_grammar_and_window_bounds() {
 }
 
 #[test]
+fn ref_cache_destination_skips_empty_inputs() {
+    let dir = TempDir::new("ref-cache-paths");
+    let cache = Path::new("ref-cache.safetensors");
+    let empty = Path::new("");
+
+    paths::validate_ref_cache_destination(cache, &[empty], dir.path(), None).unwrap();
+    paths::validate_ref_cache_destination(cache, &[], dir.path(), Some(empty)).unwrap();
+    let err =
+        paths::validate_ref_cache_destination(cache, &[empty, Path::new(".")], dir.path(), None)
+            .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::InvalidArgument(s) if s ==
+            "dpo-train: --cache-ref-logprobs path overlaps a training input or output"
+    ));
+}
+
+#[test]
 fn path_overlap_detects_symlinks_hardlinks_nested_and_yield_sentinel() {
     let dir = TempDir::new("paths");
     let root = dir.path();

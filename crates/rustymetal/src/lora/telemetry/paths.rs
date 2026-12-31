@@ -431,6 +431,9 @@ pub fn validate_ref_cache_destination(
         other => other,
     };
     for path in inputs.iter().copied().chain(resume) {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
         if paths_overlap(cache, path)? {
             return Err(overlap());
         }

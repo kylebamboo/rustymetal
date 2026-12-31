@@ -165,8 +165,8 @@ pub(super) fn load_trainer_checkpoint_inner(
     }
 
     if let Some(PreferenceObjective::Vfdpo { rollout, .. }) = &state.preference_objective {
-        crate::dpo::vfdpo::check_base_model(model, rollout)?;
         rollout.checked_fast_thresholds(model.device)?;
+        crate::dpo::vfdpo::check_base_model(model, rollout)?;
     }
 
     // 0. Recheck consumed `train_plan` / CLI settings at restore time (guards against manifest

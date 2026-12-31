@@ -115,9 +115,10 @@ these fields in typed order after Tail-EMA. Resume restores omitted settings
 and checks explicit parameters and effective anchor and schedule before mapping
 weights and again before install. Exact can resume across devices. Fast checks
 the live GPU, build and T1 threshold tuple against the saved identity before
-adapter install and at rollout entry. All slots in that rollout use the
-verified threshold tuple. Periodic, yield and final checkpoints retain this
-binding.
+adapter install and at rollout entry. All slots use the verified threshold
+tuple with M5 tensor ops disabled, as recorded by the
+`Fast/Flash/Fast/native-default/no-m5-tensor-v1` policy suffix. Periodic,
+yield and final checkpoints retain this binding.
 
 The Exact test compares token IDs, row scalars, residuals, gradients and
 split-resume results bitwise. The T3 central finite-difference check freezes

@@ -108,6 +108,7 @@ pub(super) fn emit(
             .collect(),
         Some(thresholds) => {
             let _thresholds = T1ThresholdsGuard::new(thresholds)?;
+            let _m5_disabled = crate::M5TensorOverrideGuard::disable();
             let fast = FastRolloutGuard::enter(model);
             (0..spec.per_step)
                 .map(|slot| {

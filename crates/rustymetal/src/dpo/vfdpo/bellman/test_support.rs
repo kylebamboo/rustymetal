@@ -28,6 +28,24 @@ pub fn with_mismatched_sample_temperature<T>(temperature: f32, f: impl FnOnce() 
     f()
 }
 
+/// Capture emitted token IDs and log-probability bits from the production rollout.
+#[cfg(target_os = "macos")]
+pub fn emitted_token_logp_bits(
+    model: &mut crate::nn::LlamaModel,
+    spec: &VfdpoRolloutSpec,
+    prompts: &[&[u32]],
+) -> Result<Vec<Vec<(u32, u32)>>> {
+    let trajectories = crate::dpo::vfdpo::rollout::emit(model, spec, prompts, 0, |_, _| false)?;
+    Ok(trajectories
+        .iter()
+        .map(|slot| {
+            slot.rows()
+                .map(|(_, token, logp)| (token, logp.to_bits()))
+                .collect()
+        })
+        .collect())
+}
+
 fn exact_spec() -> VfdpoRolloutSpec {
     VfdpoRolloutSpec {
         alpha_bits: 0.25_f32.to_bits(),

@@ -224,7 +224,7 @@ fn live_fast_schedule(device: Device) -> Option<(String, T1Thresholds)> {
     let identity = crate::preflight::autotune::CheckpointProfileIdentity::current(&facts);
     let thresholds = active_t1_thresholds();
     let id = format!(
-        "metal|{}|{}|{:016x}|Fast/Flash/Fast/native-default",
+        "metal|{}|{}|{:016x}|Fast/Flash/Fast/native-default/no-m5-tensor-v1",
         identity.gpu_device_signature, identity.rustymetal_git_sha, thresholds.pack()
     );
     Some((id, thresholds))
