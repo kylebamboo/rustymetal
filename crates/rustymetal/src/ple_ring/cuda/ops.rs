@@ -5,10 +5,13 @@
 #![allow(dead_code)]
 
 use crate::ple_ring::{RING_SLOTS, ple_ring_elem_bytes};
+use core::sync::atomic::{AtomicU64, Ordering};
 use kernels::metal::cuda::{CaptureStatus, ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC};
 use kernels::metal::{Error, Pod, Result};
 use reference::dtype::Dtype;
 use std::sync::Arc;
+
+static NEXT_RING_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Pinned diagnostic for stream-capture violations.
 pub const ERR_CAPTURE_FORBIDDEN: &str = ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC;
@@ -175,7 +178,6 @@ pub(super) struct RingState<O: CudaRingOps> {
     pub(super) device_slot_in_use: [bool; 2],
     pub(super) compute_event_valid: [bool; 2],
     pub(super) compute_launch_uncertain: [bool; 2],
-    pub(super) next_epoch: u64,
     pub(super) needs_h2d_sync: bool,
     pub(super) needs_compute_sync: bool,
     pub(super) poisoned: bool,
@@ -194,7 +196,6 @@ impl<O: CudaRingOps> RingState<O> {
             device_slot_in_use: [false, false],
             compute_event_valid: [false, false],
             compute_launch_uncertain: [false, false],
-            next_epoch: 1,
             needs_h2d_sync: false,
             needs_compute_sync: false,
             poisoned: false,
@@ -207,10 +208,15 @@ impl<O: CudaRingOps> RingState<O> {
             || (0..2).any(|i| self.device_slot_in_use[i] && !self.compute_event_valid[i]);
     }
 
+    /// Allocate a process-unique non-zero publication epoch so generations from one ring can never
+    /// collide with another ring through the `(slot, generation)` [`TableRingChannel`] surface.
     pub(super) fn alloc_epoch(&mut self) -> u64 {
-        let ep = self.next_epoch;
-        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
-        ep
+        loop {
+            let ep = NEXT_RING_EPOCH.fetch_add(1, Ordering::Relaxed);
+            if ep != 0 {
+                return ep;
+            }
+        }
     }
 }
 

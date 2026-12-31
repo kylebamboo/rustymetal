@@ -262,7 +262,7 @@ impl CudaDeviceSlotCap {
         self.backing.flags().check_usable()?;
         self.check_device_match(&ev.device_arc())?;
         self.check_device_match(&compute_queue.device_arc())?;
-        self.core.validate_record_compute_consumed()?;
+        self.core.validate_record_compute_consumed(compute_queue.stream_id())?;
         let permit = compute_queue.acquire_ordinary_permit()?;
         let inner = self.backing.device_inner();
         inner.make_current()?;
@@ -290,19 +290,39 @@ impl CudaDeviceSlotCap {
     /// Clear compute dependency ONLY using an unforgeable C0 [`StreamDrainProof`] minted by
     /// `compute_queue.synchronize_with_proof()` strictly after `record_compute_consumed`.
     pub fn clear_compute_with_proof(&mut self, proof: &StreamDrainProof) -> Result<bool> {
-        self.core.clear_compute_with_proof(proof)
+        let cleared = self.core.clear_compute_with_proof(proof)?;
+        if cleared {
+            self.last_compute_stream = None;
+        }
+        Ok(cleared)
     }
 
     /// Clear compute dependency ONLY using an unforgeable C0 [`EventDrainProof`] minted by
     /// `compute_consumed_event.synchronize_with_proof()` matching the exact recording generation.
     pub fn clear_compute_with_event_proof(&mut self, proof: &EventDrainProof) -> Result<bool> {
-        self.core.clear_compute_with_event_proof(proof)
+        let cleared = self.core.clear_compute_with_event_proof(proof)?;
+        if cleared {
+            self.last_compute_stream = None;
+        }
+        Ok(cleared)
     }
 
     /// Clear transitive compute dependency and/or pending H2D DMA ONLY using an unforgeable C0
     /// [`StreamDrainProof`] minted by `h2d_queue.synchronize_with_proof()`.
     pub fn clear_h2d_with_proof(&mut self, proof: &StreamDrainProof) -> Result<bool> {
-        self.core.clear_h2d_with_proof(proof)
+        let cleared = self.core.clear_h2d_with_proof(proof)?;
+        if cleared {
+            self.last_compute_stream = None;
+        }
+        if self.core.pending_h2d_write().is_none()
+            && !matches!(
+                self.core.fence_state(),
+                super::slot_cap::SlotFenceState::FencedForStream { .. }
+            )
+        {
+            self.last_h2d_stream = None;
+        }
+        Ok(cleared)
     }
 
     /// Permanently quarantine this slot and its backing: leaves the claimed range permanently

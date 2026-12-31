@@ -5,7 +5,6 @@
 
 use super::mock_tests::harness::{MockCudaOps, TLS_CTX};
 use super::*;
-use crate::ple_ring::{RING_SLOTS, RingSlotError, TableRingChannel};
 use core::cell::Cell;
 use kernels::metal::Error;
 use kernels::metal::cuda::{
@@ -20,7 +19,7 @@ use std::sync::{Arc, Barrier};
 /// Non-periodic byte payload mixing high byte-index bits and `step` plus explicit IEEE-754 / BF16
 /// special words (`+0.0`, `-0.0`, `+Inf`, `-Inf`, quiet/signaling NaN payloads, and +/- subnormals)
 /// seeded both within the first 256 B and near the tail of large slots (so any 256 B clamp fails).
-fn fill_pattern(dtype: Dtype, step: u64, byte_len: usize) -> Vec<u8> {
+pub(super) fn fill_pattern(dtype: Dtype, step: u64, byte_len: usize) -> Vec<u8> {
     let mut out = vec![0u8; byte_len];
     let s = step as usize;
     for (i, b) in out.iter_mut().enumerate() {
@@ -124,7 +123,12 @@ fn cuda_ring_2000_step_overlap_tls_ctx_clobber_cancel_and_dtypes() {
 
         // Missing ready-event wait check: before prepare_gpu_layer_wait, step 0's payload MUST NOT
         // yet be visible to the compute stream!
-        let pre_wait = ops.read_device_slice(
+        let ready_ev0 = ring.test_h2d_ready_event(0).unwrap();
+        let gen0 = ops.event_record_gen(ready_ev0).unwrap();
+        let pre_wait = ops.read_compute_visible_slice(
+            &compute_q,
+            ready_ev0,
+            gen0,
             ring.device_ring_buffer().unwrap(),
             ring.slot_device_offset(0).unwrap(),
             active_bytes,
@@ -138,11 +142,19 @@ fn cuda_ring_2000_step_overlap_tls_ctx_clobber_cancel_and_dtypes() {
             let s = CudaTableRingCore::<MockCudaOps>::slot_for_step(step);
             assert_eq!(cur_tok.slot(), s);
             let expected_pat = fill_pattern(dtype, step, active_bytes);
+            let ready_ev = ring.test_h2d_ready_event(s).unwrap();
+            let cur_gen = ops.event_record_gen(ready_ev).expect("ready event must be recorded");
 
             let lease = ring.prepare_gpu_layer_wait(&cur_tok).unwrap();
             {
                 let st = ops.st.lock().unwrap();
-                let &(_ev_id, wait_gen) = st.ready_wait_log.last().expect("ready wait must be logged");
+                let &(wait_q_id, wait_ev_id, wait_gen) =
+                    st.ready_wait_log.last().expect("ready wait must be logged");
+                assert_eq!(
+                    (wait_q_id, wait_ev_id, wait_gen),
+                    (compute_q.id, ready_ev.id, cur_gen),
+                    "step {step}: compute_queue must wait on slot {s}'s exact ready event and current gen"
+                );
                 assert!(wait_gen > last_wait_gen, "ready-event generation must advance every step");
                 last_wait_gen = wait_gen;
             }
@@ -176,8 +188,16 @@ fn cuda_ring_2000_step_overlap_tls_ctx_clobber_cancel_and_dtypes() {
             let selected_slot = decoded.ple_slot_idx as usize;
             assert_eq!(selected_slot, s);
 
+            let sel_ready_ev = ring.test_h2d_ready_event(selected_slot).unwrap();
             let dev_off = ring.slot_device_offset(selected_slot).unwrap();
-            let got = ops.read_device_slice(ring.device_ring_buffer().unwrap(), dev_off, active_bytes);
+            let got = ops.read_compute_visible_slice(
+                &compute_q,
+                sel_ready_ev,
+                cur_gen,
+                ring.device_ring_buffer().unwrap(),
+                dev_off,
+                active_bytes,
+            );
             assert_eq!(got, expected_pat, "0-ULP mismatch at step {step} ({dtype:?})");
             lease.mark_gpu_layer_queued().unwrap();
         }
@@ -304,7 +324,8 @@ fn cuda_ring_cross_ring_token_and_staged_handle_refused() {
 
     let tok_a = ring_a.wait_and_borrow_host_slot(0, 16).unwrap().publish(1).unwrap();
     let tok_b = ring_b.wait_and_borrow_host_slot(0, 16).unwrap().publish(1).unwrap();
-    assert_eq!((tok_a.slot(), tok_a.epoch()), (tok_b.slot(), tok_b.epoch()));
+    assert_eq!((tok_a.slot(), tok_a.step_id()), (tok_b.slot(), tok_b.step_id()));
+    assert_ne!(tok_a.epoch(), tok_b.epoch(), "publication generations must be process-unique across rings");
 
     assert_eq!(ring_b.cancel_published_slot(&tok_a).err().unwrap(), Error::InvalidArgument(ERR_PUBLISHED_TOKEN_WRONG_RING.into()));
     assert_eq!(ring_b.prepare_gpu_layer_wait(&tok_a).err().unwrap(), Error::InvalidArgument(ERR_PUBLISHED_TOKEN_WRONG_RING.into()));
@@ -419,10 +440,19 @@ fn cuda_ring_retry_after_cancel_and_recovered_record_error_reconciles_fence() {
     let pat3 = fill_pattern(Dtype::F32, 3, 16);
     g.write_bytes(0, &pat3).unwrap();
     let t2 = g.publish(3).unwrap();
+    let ready_ev0 = ring.test_h2d_ready_event(0).unwrap();
+    let gen3 = ops.event_record_gen(ready_ev0).unwrap();
     // Compute must NOT observe pat3 until prepare_gpu_layer_wait waits on h2d_ready_events[0].
-    assert_ne!(ops.read_device_slice(ring.device_ring_buffer().unwrap(), 0, 16), pat3);
+    assert_ne!(
+        ops.read_compute_visible_slice(&cq, ready_ev0, gen3, ring.device_ring_buffer().unwrap(), 0, 16),
+        pat3
+    );
     let lease2 = ring.prepare_gpu_layer_wait(&t2).unwrap();
-    assert_eq!(ops.read_device_slice(ring.device_ring_buffer().unwrap(), 0, 16), pat3);
+    assert_eq!(ops.st.lock().unwrap().ready_wait_log.last(), Some(&(cq.id, ready_ev0.id, gen3)));
+    assert_eq!(
+        ops.read_compute_visible_slice(&cq, ready_ev0, gen3, ring.device_ring_buffer().unwrap(), 0, 16),
+        pat3
+    );
     lease2.mark_gpu_layer_queued().unwrap();
 
     // Path B: consume -> republish -> recovered event_record failure (h2d sync Ok) -> borrow -> republish.
@@ -436,8 +466,13 @@ fn cuda_ring_retry_after_cancel_and_recovered_record_error_reconciles_fence() {
     let pat5 = fill_pattern(Dtype::F32, 5, 16);
     g.write_bytes(0, &pat5).unwrap();
     let t5 = g.publish(5).unwrap();
+    let gen5 = ops.event_record_gen(ready_ev0).unwrap();
     let lease5 = ring.prepare_gpu_layer_wait(&t5).unwrap();
-    assert_eq!(ops.read_device_slice(ring.device_ring_buffer().unwrap(), 0, 16), pat5);
+    assert_eq!(ops.st.lock().unwrap().ready_wait_log.last(), Some(&(cq.id, ready_ev0.id, gen5)));
+    assert_eq!(
+        ops.read_compute_visible_slice(&cq, ready_ev0, gen5, ring.device_ring_buffer().unwrap(), 0, 16),
+        pat5
+    );
     lease5.mark_gpu_layer_queued().unwrap();
 
     // Path C: Direct C0 fence check — idempotent retry allowed, wrong-stream/re-recorded event refused.
@@ -657,80 +692,4 @@ fn cuda_ring_borrowed_overflow_and_c0_capability_guards() {
 
     let ro = ops.new_borrowed_buf(&dev, 256, true);
     assert!(CudaTableRingCore::new_borrowed_with_ops(ops, dev, cq, ro, 0, 16, Dtype::F32).is_err());
-}
-
-fn exercise_generic_table_ring_channel<C: TableRingChannel>(
-    ch: &mut C,
-    dtype: Dtype,
-    elems: usize,
-    publish_guard: impl Fn(C::WriteGuard<'_>, u64) -> u64,
-) {
-    assert_eq!(ch.transport_mode(), StagingTransportMode::CudaPinnedToGraphFixed);
-    assert_eq!(ch.slot_count(), RING_SLOTS);
-    assert!(!ch.is_slot_in_flight(0));
-    assert!(!ch.is_slot_in_flight(1));
-
-    // Wrong dtype, out-of-range slot, and over-capacity errors map to typed RingSlotError.
-    assert!(matches!(ch.acquire_write_slot(0, Dtype::U32, elems), Err(RingSlotError::InvalidDtype(_))));
-    assert!(matches!(ch.acquire_write_slot(RING_SLOTS, dtype, elems), Err(RingSlotError::SlotOutOfRange { .. })));
-    assert!(matches!(ch.acquire_write_slot(0, dtype, elems + 1), Err(RingSlotError::PayloadExceedsCapacity { .. })));
-
-    // Dropping WriteGuard without publish cleanly restores Idle.
-    {
-        let _g = ch.acquire_write_slot(0, dtype, elems).unwrap();
-    }
-    assert!(!ch.is_slot_in_flight(0));
-
-    // Publish slot 0 -> in-flight, stale cancel/release refused, matching release_read_slot succeeds.
-    let gen0 = {
-        let g = ch.acquire_write_slot(0, dtype, elems).unwrap();
-        publish_guard(g, 1)
-    };
-    assert!(ch.is_slot_in_flight(0));
-    assert!(matches!(ch.acquire_write_slot(0, dtype, elems), Err(RingSlotError::SlotInFlight { slot: 0 })));
-    assert!(matches!(ch.cancel_published_slot(0, gen0 + 9), Err(RingSlotError::StaleGeneration { slot: 0, .. })));
-    assert!(matches!(ch.release_read_slot(0, gen0 + 9), Err(RingSlotError::StaleGeneration { slot: 0, .. })));
-    ch.release_read_slot(0, gen0).unwrap();
-    assert!(!ch.is_slot_in_flight(0));
-
-    // Publish slot 1 and cancel via TableRingChannel::cancel_published_slot.
-    let gen1 = {
-        let g = ch.acquire_write_slot(1, dtype, elems).unwrap();
-        publish_guard(g, 2)
-    };
-    assert!(ch.is_slot_in_flight(1));
-    ch.cancel_published_slot(1, gen1).unwrap();
-    assert!(!ch.is_slot_in_flight(1));
-    assert!(matches!(ch.cancel_published_slot(1, gen1), Err(RingSlotError::SlotNotPublished { slot: 1 })));
-
-    // Re-publish slot 0 after release_read_slot (exercises C0 compute fence wait -> copy -> release).
-    let gen0_next = {
-        let g = ch.acquire_write_slot(0, dtype, elems).unwrap();
-        publish_guard(g, 3)
-    };
-    assert!(gen0_next > gen0);
-    ch.release_read_slot(0, gen0_next).unwrap();
-    assert!(!ch.is_slot_in_flight(0));
-}
-
-#[test]
-fn cuda_ring_implements_table_ring_channel_trait_preserving_c0_fence_safety() {
-    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-    fn _assert_live_impls_trait<C: TableRingChannel>() {}
-    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-    let _ = _assert_live_impls_trait::<CudaPinnedGraphTableChannel>;
-
-    let ops = MockCudaOps::new();
-    let dev = ops.new_device();
-    let cq = ops.new_queue_for(&dev);
-    let mut ring = CudaTableRingCore::new_owned_with_ops(ops.clone(), dev, cq, 16, Dtype::BF16).unwrap();
-    exercise_generic_table_ring_channel(&mut ring, Dtype::BF16, 16, |mut g, step| {
-        let pat = fill_pattern(Dtype::BF16, step, 32);
-        g.write_bytes(0, &pat).unwrap();
-        let (binding, tok) = g.publish_binding(step).unwrap();
-        assert_eq!(binding.generation, tok.epoch());
-        assert_eq!(binding.transport, StagingTransportMode::CudaPinnedToGraphFixed);
-        binding.generation
-    });
-    assert_eq!(ops.st.lock().unwrap().ready_wait_log.len(), 2);
 }

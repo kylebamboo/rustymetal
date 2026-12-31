@@ -9,6 +9,8 @@
 #![allow(dead_code)]
 
 mod channel;
+#[cfg(test)]
+mod channel_tests;
 mod guards;
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 mod live;
@@ -165,6 +167,21 @@ impl<O: CudaRingOps> CudaTableRingCore<O> {
 
     pub fn device_ring_buffer(&self) -> Option<&O::DeviceBuf> {
         self.resources.as_ref().map(|r| r.device_ring.buffer())
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_h2d_queue(&self) -> Option<&O::Queue> {
+        self.resources.as_ref().map(|r| &r.h2d_queue)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_h2d_ready_event(&self, slot: usize) -> Option<&O::Event> {
+        self.resources.as_ref().and_then(|r| r.h2d_ready_events.get(slot))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_h2d_host_free_event(&self, slot: usize) -> Option<&O::Event> {
+        self.resources.as_ref().and_then(|r| r.h2d_host_free_events.get(slot))
     }
 
     pub fn slot_device_offset(&self, slot: usize) -> Result<usize> {

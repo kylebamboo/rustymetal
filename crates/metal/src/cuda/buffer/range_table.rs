@@ -96,7 +96,6 @@ impl Drop for OrdinaryWriteGuard<'_> {
 struct TentativeClaimRollback<'a> {
     table: &'a SlotRangeTable,
     ranges: Vec<(usize, usize)>,
-    restore_untracked_async: bool,
     active: bool,
 }
 
@@ -106,9 +105,6 @@ impl Drop for TentativeClaimRollback<'_> {
             return;
         }
         self.active = false;
-        if self.restore_untracked_async {
-            self.table.has_untracked_async.store(true, Ordering::SeqCst);
-        }
         let mut st = self.table.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut removed = 0usize;
         for &(s, e) in &self.ranges {
@@ -227,18 +223,21 @@ impl SlotRangeTable {
         }
         self.claim_waiters.fetch_sub(1, Ordering::SeqCst);
 
-        let had_untracked = self.has_untracked_async.swap(false, Ordering::SeqCst);
+        if self.has_untracked_async.swap(false, Ordering::SeqCst) {
+            st.async_gen = st.async_gen.saturating_add(1);
+            let write_gen = st.async_gen;
+            record_pending_async(&mut st.pending_async, 0, usize::MAX, write_gen);
+        }
         let overlaps_pending = st
             .pending_async
             .iter()
             .any(|&(a, b, _)| ranges_to_add.iter().any(|&(s, e)| s < b && a < e));
         let drain_cutoff = st.async_gen;
-        if had_untracked || overlaps_pending {
+        if overlaps_pending {
             drop(st);
             let mut rollback = TentativeClaimRollback {
                 table: self,
                 ranges: ranges_to_add.to_vec(),
-                restore_untracked_async: had_untracked,
                 active: true,
             };
             drain_prior_async()?;

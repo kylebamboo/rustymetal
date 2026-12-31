@@ -74,7 +74,10 @@ pub(super) mod harness {
         pub device_allocs: HashMap<u64, Vec<u8>>,
         pub pending_h2d: Vec<PendingH2dCopy>,
         pub event_records: HashMap<u64, MockEventRecord>,
-        pub ready_wait_log: Vec<(u64, u64)>,
+        /// `(waiting_queue_id, event_id) -> (record_gen, recorded_seq)` of the latest wait issued.
+        pub queue_event_waits: HashMap<(u64, u64), (u64, u64)>,
+        /// Ordered log of `(waiting_queue_id, event_id, record_gen)` recorded by `queue_wait_event`.
+        pub ready_wait_log: Vec<(u64, u64, u64)>,
         pub queue_capture: HashMap<u64, CaptureStatus>,
         pub events_complete: HashMap<u64, bool>,
         pub mem_alloc_host: usize,
@@ -172,11 +175,61 @@ pub(super) mod harness {
             })
         }
 
-        /// Read bytes currently visible to the compute stream (only flushed once `compute_queue`
-        /// waits on the matching `h2d_ready_events` generation or `h2d_queue` synchronizes).
-        pub fn read_device_slice(&self, buf: &MockDeviceBuf, off: usize, len: usize) -> Vec<u8> {
+        /// Return the current recording generation of `event`, if recorded.
+        pub fn event_record_gen(&self, event: &MockEvent) -> Option<u64> {
             let st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
-            st.device_allocs.get(&buf.id).map(|b| b[off..off + len].to_vec()).unwrap_or_default()
+            st.event_records.get(&event.id).map(|r| r.record_gen)
+        }
+
+        /// Read device bytes visible to `compute_queue` ONLY when `compute_queue` has waited on
+        /// the selected slot's exact `ready_event` at exact publication generation `expected_gen`
+        /// (plus any bytes already globally committed by an explicit `h2d_queue` host synchronize).
+        pub fn read_compute_visible_slice(
+            &self,
+            compute_queue: &MockQueue,
+            ready_event: &MockEvent,
+            expected_gen: u64,
+            buf: &MockDeviceBuf,
+            off: usize,
+            len: usize,
+        ) -> Vec<u8> {
+            let st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut out = st
+                .device_allocs
+                .get(&buf.id)
+                .map(|b| b[off..off + len].to_vec())
+                .unwrap_or_default();
+            if out.is_empty() {
+                return out;
+            }
+            let Some(&(waited_gen, waited_seq)) =
+                st.queue_event_waits.get(&(compute_queue.id, ready_event.id))
+            else {
+                return out;
+            };
+            let Some(rec) = st.event_records.get(&ready_event.id) else {
+                return out;
+            };
+            if waited_gen != expected_gen || rec.record_gen != expected_gen {
+                return out;
+            }
+            for item in &st.pending_h2d {
+                if item.h2d_queue_id == rec.queue_id
+                    && item.buf_id == buf.id
+                    && item.write_seq <= waited_seq
+                {
+                    let item_end = item.dst_start + item.payload.len();
+                    let ov_start = off.max(item.dst_start);
+                    let ov_end = (off + len).min(item_end);
+                    if ov_start < ov_end {
+                        let dst = &mut out[ov_start - off..ov_end - off];
+                        let src =
+                            &item.payload[ov_start - item.dst_start..ov_end - item.dst_start];
+                        dst.copy_from_slice(src);
+                    }
+                }
+            }
+            out
         }
 
         fn check_ctx(&self, expected: u64) -> Result<()> {
@@ -432,8 +485,8 @@ pub(super) mod harness {
                 .get(&event.id)
                 .copied()
                 .ok_or_else(|| Error::InvalidArgument("waiting on unrecorded ready event".into()))?;
-            st.flush_h2d_up_to(rec.queue_id, rec.recorded_seq);
-            st.ready_wait_log.push((event.id, rec.record_gen));
+            st.queue_event_waits.insert((queue.id, event.id), (rec.record_gen, rec.recorded_seq));
+            st.ready_wait_log.push((queue.id, event.id, rec.record_gen));
             Ok(())
         }
 
@@ -557,10 +610,17 @@ pub(super) mod harness {
                 .ok_or_else(|| Error::Internal("missing host buf".into()))?[src_off..src_off + bytes]
                 .to_vec();
             let write_seq = st.next_seq();
+            let dst_start = cap.claim.start + rel_dst_off;
+            st.pending_h2d.retain(|p| {
+                !(p.h2d_queue_id == h2d_queue.id
+                    && p.buf_id == cap.buf_id
+                    && p.dst_start == dst_start
+                    && p.payload.len() == payload.len())
+            });
             st.pending_h2d.push(PendingH2dCopy {
                 h2d_queue_id: h2d_queue.id,
                 buf_id: cap.buf_id,
-                dst_start: cap.claim.start + rel_dst_off,
+                dst_start,
                 payload,
                 write_seq,
             });
@@ -577,7 +637,7 @@ pub(super) mod harness {
         ) -> Result<()> {
             self.check_ctx(compute_queue.ctx_id)?;
             cap.flags.check_usable()?;
-            cap.core.validate_record_compute_consumed()?;
+            cap.core.validate_record_compute_consumed(compute_queue.id)?;
             let (should_panic, should_fail) = {
                 let st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
                 (st.faults.panic_record_compute_consumed, st.faults.fail_record_compute_consumed)

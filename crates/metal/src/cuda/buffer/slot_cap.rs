@@ -176,6 +176,11 @@ impl SlotCapCore {
                 {
                     return Err(Error::InvalidArgument(ERR_SLOT_EVENT_MISMATCH.into()));
                 }
+                if let Some(pending) = self.pending_h2d_write
+                    && pending.stream_id != h2d_stream_id
+                {
+                    return Err(Error::InvalidArgument(ERR_SLOT_STREAM_MISMATCH.into()));
+                }
                 Ok(true)
             }
             SlotFenceState::FencedForStream {
@@ -193,6 +198,11 @@ impl SlotCapCore {
                     return Err(Error::InvalidArgument(ERR_SLOT_EVENT_MISMATCH.into()));
                 }
                 if h2d_stream_id != expected_stream {
+                    return Err(Error::InvalidArgument(ERR_SLOT_STREAM_MISMATCH.into()));
+                }
+                if let Some(pending) = self.pending_h2d_write
+                    && pending.stream_id != h2d_stream_id
+                {
                     return Err(Error::InvalidArgument(ERR_SLOT_STREAM_MISMATCH.into()));
                 }
                 Ok(false)
@@ -260,6 +270,11 @@ impl SlotCapCore {
                 ));
             }
         }
+        if let Some(pending) = self.pending_h2d_write
+            && pending.stream_id != h2d_stream_id
+        {
+            return Err(Error::InvalidArgument(ERR_SLOT_STREAM_MISMATCH.into()));
+        }
         let Some(rel_end) = rel_dst_off.checked_add(bytes) else {
             return Err(Error::OutOfBounds { offset: rel_dst_off, len: bytes, capacity: slot_len });
         };
@@ -283,13 +298,25 @@ impl SlotCapCore {
     }
 
     /// Validate `record_compute_consumed` before driver `cuEventRecord`.
-    pub fn validate_record_compute_consumed(&self) -> Result<()> {
-        if matches!(self.fence, SlotFenceState::Quarantined) {
-            return Err(Error::Internal(
+    ///
+    /// Rejects switching to a different `compute_stream_id` while an active compute dependency
+    /// remains on another stream (`ConsumedAwaitingFence` / `FencedForStream`), while preserving
+    /// same-stream FIFO reuse.
+    pub fn validate_record_compute_consumed(&self, compute_stream_id: u64) -> Result<()> {
+        match self.fence {
+            SlotFenceState::Quarantined => Err(Error::Internal(
                 "cuda_slot: device slot capability is permanently quarantined".into(),
-            ));
+            )),
+            SlotFenceState::ConsumedAwaitingFence { compute_stream_id: cur, .. }
+            | SlotFenceState::FencedForStream { compute_stream_id: cur, .. }
+                if cur != compute_stream_id =>
+            {
+                Err(Error::InvalidArgument(ERR_SLOT_STREAM_MISMATCH.into()))
+            }
+            SlotFenceState::InitialUnconsumed
+            | SlotFenceState::ConsumedAwaitingFence { .. }
+            | SlotFenceState::FencedForStream { .. } => Ok(()),
         }
-        Ok(())
     }
 
     /// Record that `cuEventRecord(ev, compute_queue)` succeeded at `(event_record_gen, recorded_seq)`.
