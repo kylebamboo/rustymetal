@@ -484,8 +484,96 @@ fn normalize_standalone_long_flag(lit: &str) -> Option<&str> {
     }
 }
 
-/// Count standalone `"--[a-z][a-z0-9-]*=?"` (normal or raw) literals outside top-level `const *HELP*/*USAGE*`.
-pub(crate) fn extract_parsed_long_flag_counts(code: &str) -> BTreeMap<String, usize> {
+fn is_str_ref_ty(ty: &str) -> bool {
+    let Some(rest) = ty.trim().strip_prefix('&') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let rest = match rest.strip_prefix("'static") {
+        Some(r) if r.bytes().next().is_some_and(|b| b.is_ascii_whitespace()) => r.trim_start(),
+        _ => rest,
+    };
+    rest == "str"
+}
+
+/// Extract top-level (`brace_depth == 0`) `const <NAME>: &str = "--..."` long-flag bindings
+/// from comment- and `#[cfg(test)]`-stripped source.
+pub(crate) fn extract_flag_consts(code: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for item in find_const_items(code) {
+        if item.brace_depth != 0 {
+            continue;
+        }
+        let slice = &code[item.start..item.end];
+        let Some(colon) = slice.find(':') else {
+            continue;
+        };
+        let rest = &slice[colon + 1..slice.len().saturating_sub(1)];
+        let Some((ty, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        if !is_str_ref_ty(ty) {
+            continue;
+        }
+        let rhs = rhs.trim();
+        if !rhs.is_empty()
+            && let Some((decoded, next)) = decode_string_literal(rhs, 0)
+            && rhs[next..].trim().is_empty()
+            && let Some(flag) = normalize_standalone_long_flag(&decoded)
+        {
+            out.insert(item.name, flag.to_string());
+        }
+    }
+    out
+}
+
+/// Match `flags::<NAME>` at `code[i..]` with ASCII + UTF-8 identifier-boundary checks and
+/// without a trailing `::` (module path segment).
+fn match_flags_const_ref(code: &str, i: usize) -> Option<(&str, usize)> {
+    let (b, n) = (code.as_bytes(), code.len());
+    if !b[i..].starts_with(b"flags") {
+        return None;
+    }
+    if i > 0 && (is_ident_byte(b[i - 1]) || b[i - 1] >= 0x80 || b[i - 1] == b'\'') {
+        return None;
+    }
+    let mut j = i + 5;
+    if j < n && (is_ident_byte(b[j]) || b[j] >= 0x80) {
+        return None;
+    }
+    while j < n && b[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j + 1 >= n || b[j] != b':' || b[j + 1] != b':' {
+        return None;
+    }
+    j += 2;
+    while j < n && b[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    let name_start = j;
+    while j < n && is_ident_byte(b[j]) {
+        j += 1;
+    }
+    if j == name_start || (j < n && b[j] >= 0x80) {
+        return None;
+    }
+    let mut after = j;
+    while after < n && b[after].is_ascii_whitespace() {
+        after += 1;
+    }
+    if after + 1 < n && b[after] == b':' && b[after + 1] == b':' {
+        return None;
+    }
+    Some((&code[name_start..j], j))
+}
+
+/// Count standalone `"--[a-z][a-z0-9-]*=?"` (normal or raw) literals and resolved
+/// `flags::<NAME>` references outside top-level `const *HELP*/*USAGE*`.
+pub(crate) fn extract_parsed_long_flag_counts_with_consts(
+    code: &str,
+    flag_consts: &BTreeMap<String, String>,
+) -> BTreeMap<String, usize> {
     let skip: Vec<(usize, usize)> = find_const_items(code)
         .into_iter()
         .filter(|item| item.brace_depth == 0 && (item.name.contains("HELP") || item.name.contains("USAGE")))
@@ -506,6 +594,13 @@ pub(crate) fn extract_parsed_long_flag_counts(code: &str) -> BTreeMap<String, us
                 *counts.entry(flag.to_string()).or_insert(0) += 1;
             }
             i = next;
+        } else if !flag_consts.is_empty()
+            && let Some((name, next)) = match_flags_const_ref(code, i)
+        {
+            if let Some(flag) = flag_consts.get(name) {
+                *counts.entry(flag.clone()).or_insert(0) += 1;
+            }
+            i = next;
         } else {
             i += 1;
         }
@@ -513,8 +608,20 @@ pub(crate) fn extract_parsed_long_flag_counts(code: &str) -> BTreeMap<String, us
     counts
 }
 
+/// Count standalone `"--[a-z][a-z0-9-]*=?"` (normal or raw) literals outside top-level `const *HELP*/*USAGE*`.
+pub(crate) fn extract_parsed_long_flag_counts(code: &str) -> BTreeMap<String, usize> {
+    extract_parsed_long_flag_counts_with_consts(code, &BTreeMap::new())
+}
+
 pub(crate) fn extract_parsed_long_flags(code: &str) -> BTreeSet<String> {
     extract_parsed_long_flag_counts(code).into_keys().collect()
+}
+
+pub(crate) fn extract_parsed_long_flags_with_consts(
+    code: &str,
+    flag_consts: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    extract_parsed_long_flag_counts_with_consts(code, flag_consts).into_keys().collect()
 }
 
 pub(crate) fn contains_flag_token(hay: &str, needle: &str) -> bool {

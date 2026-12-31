@@ -16,9 +16,10 @@ mod scanner;
 
 use analysis::{extract_json_lookup_keys, find_cfg_test_files};
 use scanner::{
-    contains_flag_token, decode_string_literal, extract_fn_body, extract_help_consts,
-    extract_parsed_long_flag_counts, extract_parsed_long_flags,
-    find_const_items, help_documents_flag, non_test_code, skip_char_literal, split_outside_quotes,
+    contains_flag_token, decode_string_literal, extract_flag_consts, extract_fn_body,
+    extract_help_consts, extract_parsed_long_flag_counts, extract_parsed_long_flags,
+    extract_parsed_long_flags_with_consts, find_const_items, help_documents_flag, non_test_code,
+    skip_char_literal, split_outside_quotes,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -51,10 +52,16 @@ fn report(violations: Vec<String>, rule: &str) {
     assert!(violations.is_empty(), "{rule}:\n  {}", violations.join("\n  "));
 }
 
-fn check_command_help(cmd: &str, codes: &[&str], help: &str, allowlist: &[&str]) -> Vec<String> {
+fn check_command_help(
+    cmd: &str,
+    codes: &[&str],
+    help: &str,
+    allowlist: &[&str],
+    flag_consts: &BTreeMap<String, String>,
+) -> Vec<String> {
     let mut parsed = BTreeSet::new();
     for text in codes {
-        parsed.extend(extract_parsed_long_flags(&non_test_code(text)));
+        parsed.extend(extract_parsed_long_flags_with_consts(&non_test_code(text), flag_consts));
     }
     let allow: BTreeSet<&str> = allowlist.iter().copied().collect();
     let mut v = Vec::new();
@@ -260,6 +267,12 @@ fn read_rel(path: &str) -> String {
 
 #[test]
 fn cli_help_documents_every_parsed_long_flag() {
+    let cli_flags = extract_flag_consts(&non_test_code(&read_rel("crates/rustymetal/src/bin/cli/flags.rs")));
+    assert_eq!(
+        cli_flags.get("MODELS_DIR").map(String::as_str),
+        Some("--models-dir"),
+        "expected top-level flags::MODELS_DIR in bin/cli/flags.rs"
+    );
     let offload_cli = read_rel("crates/rustymetal/src/offload/cli.rs");
     let extent_cli = read_rel("crates/rustymetal/src/extent/cli.rs");
     let serve_main = read_rel("crates/rustymetal/examples/serve/main.rs");
@@ -338,7 +351,7 @@ fn cli_help_documents_every_parsed_long_flag() {
     let mut v = Vec::new();
     for (cmd, codes, help, allow) in specs {
         assert!(!help.trim().is_empty(), "{cmd}: failed to extract HELP text");
-        v.extend(check_command_help(cmd, codes, help, allow));
+        v.extend(check_command_help(cmd, codes, help, allow, &cli_flags));
     }
     if !contains_flag_token(&launch_help, "-p") {
         v.push("launch: parsed short flag -p missing from LAUNCH_HELP".into());
@@ -413,16 +426,17 @@ fn cli_flag_duplication_and_parallel_knob_ratchets() {
 
 #[test]
 fn cli_hygiene_catches_each_forbidden_form() {
+    let no_consts = BTreeMap::new();
     // 1. Flag token boundary, --[no-] expansion, and stale allowlist detection
     let help = "options:\n  --draft-model PATH\n  --ple-damp F\n  --[no-]context-shift\n";
     let code = r#"fn parse(a: &str) { match a { "--missing" | "--draft" | "--ple" | "--context-shift" | "--no-context-shift" => {} _ => {} } }"#;
-    let v = check_command_help("demo", &[code], help, &[]);
+    let v = check_command_help("demo", &[code], help, &[], &no_consts);
     assert!(v.iter().any(|m| m.contains("--missing")), "{v:?}");
     assert!(v.iter().any(|m| m.contains("--draft")), "prefix match must not hide --draft: {v:?}");
     assert!(v.iter().any(|m| m.contains("--ple")), "prefix match must not hide --ple: {v:?}");
     assert!(!v.iter().any(|m| m.contains("context-shift")), "--[no-] must cover both: {v:?}");
 
-    let v_stale = check_command_help("demo", &[code], help, &["--ghost", "--context-shift"]);
+    let v_stale = check_command_help("demo", &[code], help, &["--ghost", "--context-shift"], &no_consts);
     assert!(v_stale.iter().any(|m| m.contains("stale allowlist entry --ghost")), "{v_stale:?}");
     assert!(v_stale.iter().any(|m| m.contains("stale allowlist entry --context-shift")), "{v_stale:?}");
 
@@ -441,7 +455,7 @@ fn cli_hygiene_catches_each_forbidden_form() {
     let char_and_raw_code = non_test_code(char_and_raw);
     assert!(!char_and_raw_code.contains("--lowrank-edit"), "comment after char quote must be stripped");
     let raw_help = extract_help_consts(&char_and_raw_code, &["HELP"]);
-    let v_char = check_command_help("char-raw", &[char_and_raw], &raw_help, &[]);
+    let v_char = check_command_help("char-raw", &[char_and_raw], &raw_help, &[], &no_consts);
     assert!(v_char.iter().any(|m| m.contains("--after-char-quote")), "{v_char:?}");
     assert!(v_char.iter().any(|m| m.contains("--raw-undoc")), "{v_char:?}");
     assert!(v_char.iter().any(|m| m.contains("--raw-no-hash")), "{v_char:?}");
@@ -464,6 +478,7 @@ fn cli_hygiene_catches_each_forbidden_form() {
         &[extract_fn_body(&cross_code, "run_cli")],
         &extract_help_consts(&cross_code, &["LAUNCH_HELP"]),
         &[],
+        &no_consts,
     );
     assert!(v_cross.iter().any(|m| m.contains("--force")), "DISCONNECT_HELP must not satisfy launch: {v_cross:?}");
     assert!(v_cross.iter().any(|m| m.contains("--shadowed")), "function-local LAUNCH_HELP must not satisfy launch: {v_cross:?}");
@@ -599,4 +614,60 @@ fn cli_hygiene_catches_each_forbidden_form() {
     assert!(v_dup.iter().any(|m| m.contains("src/shared.rs") && m.contains("--lowrank-edit")), "non-mod.rs file-scope #[path] mod must resolve sibling over shadow: {v_dup:?}");
     assert!(!v_dup.iter().any(|m| m.contains("real_mod/tests.rs")), "#[cfg(test)] mod tests; must be skipped: {v_dup:?}");
     assert!(!v_dup.iter().any(|m| m.contains("comment_only.rs")), "{v_dup:?}");
+}
+
+#[test]
+fn cli_hygiene_resolves_shared_flag_consts() {
+    let synth_flags = concat!(
+        "pub(crate) const MODELS_DIR: &str = \"--models-dir\";\n",
+        "pub(crate) const RAW_FLAG: &'static str = r#\"--raw-flag=\"#;\n",
+        "pub(crate) const NOT_A_FLAG: &str = \"plain\";\n",
+        "pub(crate) const COUNT: usize = 1;\n",
+        "fn helper() { const LOCAL: &str = \"--local\"; let _ = LOCAL; }\n",
+        "#[cfg(test)] mod tests { const TEST_ONLY: &str = \"--test-only\"; }\n",
+    );
+    let parsed = extract_flag_consts(&non_test_code(synth_flags));
+    assert_eq!(parsed.get("MODELS_DIR").map(String::as_str), Some("--models-dir"));
+    assert_eq!(parsed.get("RAW_FLAG").map(String::as_str), Some("--raw-flag"));
+    for skip in ["NOT_A_FLAG", "COUNT", "LOCAL", "TEST_ONLY"] {
+        assert!(!parsed.contains_key(skip), "must ignore {skip}: {parsed:?}");
+    }
+
+    let real = extract_flag_consts(&non_test_code(&read_rel("crates/rustymetal/src/bin/cli/flags.rs")));
+    assert_eq!(real.get("MODELS_DIR").map(String::as_str), Some("--models-dir"));
+
+    let parser = r#"fn parse(flag: &str) { match flag { flags::MODELS_DIR => {} _ => {} } }"#;
+    let v_miss = check_command_help("synth", &[parser], "options:\n  --host H\n", &[], &real);
+    assert!(v_miss.iter().any(|m| m.contains("--models-dir")), "{v_miss:?}");
+    assert!(check_command_help("synth", &[parser], "options:\n  --models-dir DIR\n", &[], &real).is_empty());
+
+    let non_refs = concat!(
+        "const HELP: &str = \"options: flags::MODELS_DIR\";\n",
+        "const USAGE: &str = flags::MODELS_DIR;\n",
+        "#[cfg(test)] mod tests { fn t() { let _ = flags::MODELS_DIR; } }\n",
+        "fn parse(a: &str) {\n",
+        "    // flags::MODELS_DIR\n",
+        "    /* flags::MODELS_DIR */\n",
+        "    let _ = (\"flags::MODELS_DIR\", r#\"flags::MODELS_DIR\"#, '\"');\n",
+        "    let _ = (my_flags::MODELS_DIR, éflags::MODELS_DIR, flags::MODELS_DIR_EXTRA, flags::MODELS_DIRé, flags::MODELS_DIR::sub, a);\n",
+        "}\n",
+    );
+    let v_ign = check_command_help("non-refs", &[non_refs], "options:\n", &[], &real);
+    assert!(v_ign.is_empty(), "{v_ign:?}");
+
+    let after_q = "fn parse(a: &str) { let _ = '\"'; if a == flags::MODELS_DIR {} }";
+    assert!(check_command_help("q", &[after_q], "options:\n", &[], &real).iter().any(|m| m.contains("--models-dir")));
+
+    let daemon = non_test_code(&read_rel("crates/rustymetal/src/bin/cli/daemon.rs"));
+    let tune = non_test_code(&read_rel("crates/rustymetal/src/bin/cli/tune/mod.rs"));
+    let redact = |h: String| h.replace("--models-dir", "--redacted");
+    let d_help = extract_help_consts(&daemon, &["HELP", "START_HELP", "STOP_HELP", "STATUS_HELP", "RESTART_HELP", "LOGS_HELP"]);
+    for (cmd, codes, help, allow) in [
+        ("daemon start", &[extract_fn_body(&daemon, "parse_start_opts")][..], extract_help_consts(&daemon, &["START_HELP"]), &[][..]),
+        ("daemon", &[daemon.as_str()][..], d_help, &["--models-config"][..]),
+        ("tune", &[tune.as_str()][..], extract_help_consts(&tune, &["HELP"]), &[][..]),
+    ] {
+        let v = check_command_help(cmd, codes, &redact(help), allow, &real);
+        assert!(v.iter().any(|m| m.contains("--models-dir")), "{cmd}: {v:?}");
+    }
 }
