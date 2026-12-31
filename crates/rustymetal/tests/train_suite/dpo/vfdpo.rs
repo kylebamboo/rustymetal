@@ -203,10 +203,10 @@ fn snapshot(model: &LlamaModel, trainer: &DpoTrainer) -> (u32, u32, Vec<Vec<u32>
         .unwrap()
         .params()
         .iter()
-        .chain(trainer.opt.state())
+        .chain(trainer.optimizer().state())
         .map(|a| a.to_bits().unwrap())
         .collect();
-    (trainer.opt.steps(), trainer.dropout_step(), bits)
+    (trainer.optimizer().steps(), trainer.dropout_step(), bits)
 }
 
 fn offline_and_online_oracle(
@@ -305,7 +305,7 @@ fn offline_and_online_oracle(
         .map(|(a, b)| a.try_binary(&b, BinaryOp::Add).unwrap())
         .collect::<Vec<_>>();
     let norm = scalar(&grad_norm(&grads).unwrap());
-    let mut opt = offline.opt.clone();
+    let mut opt = offline.adamw().unwrap().clone();
     let masters = opt.step(&params, &grads).unwrap();
     let bits = masters
         .iter()
@@ -494,7 +494,7 @@ fn check_schedule(dev: Device, spec: &VfdpoRolloutSpec, root: &std::path::Path) 
     };
     assert_eq!(tokens(&expected_draws), tokens(&resumed_draws));
     if spec.schedule == RolloutSchedule::Exact {
-        assert!(!trainer.opt.state().is_empty());
+        assert!(!trainer.optimizer().state().is_empty());
         let committed = snapshot(&model, &trainer);
         let err = vfdpo_test_support::with_mismatched_sample_temperature(1.0, || {
             trainer.step_batch_indexed(&mut model, &batch, &[0, 1])
@@ -607,10 +607,21 @@ fn fast_rollout_disables_m5_tensor_ops() {
     }
 }
 
+fn check_large_row_sampling_mutant(device: Device) {
+    let scaled = Array::from_slice(&[ops::div(16_777_216.0, TEMP); 2], &[1, 2], device).unwrap();
+    let zeros = Array::from_slice(&[0.0; 2], &[1, 2], device).unwrap();
+    let key = Key::new(16).fold_in(0x56464450).fold_in(2).fold_in(1).fold_in(0);
+    // The scripted row selects ID 1. Adding Gumbels to the unshifted logits
+    // rounds to a tie and selects ID 0 with the same draw key.
+    assert_eq!(categorical(&zeros, key).unwrap().to_bits().unwrap(), [1]);
+    assert_eq!(categorical(&scaled, key).unwrap().to_bits().unwrap(), [0]);
+}
+
 pub(super) fn run() {
     let _chunk = ForceChunk(LOSS_CHUNK_ROWS_FORCE.load(Ordering::Relaxed));
     LOSS_CHUNK_ROWS_FORCE.store(1, Ordering::Relaxed);
     for device in [Device::Cpu, Device::Gpu] {
+        check_large_row_sampling_mutant(device);
         vfdpo_test_support::check_scripted_rows(device).unwrap();
     }
     let mut model = new_model(Device::Cpu, true);

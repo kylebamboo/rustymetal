@@ -2,9 +2,10 @@
 
 use super::{
     DpoAccum, DpoAccumulationEvent, DpoMicroBatchMetrics, DpoTrainer, PreferenceBatch, RewardStats,
+    trainable,
 };
 use crate::dpo::DpoStepStats;
-use crate::lora::{leaf_ids, trainable};
+use crate::lora::leaf_ids;
 use crate::nn::LlamaModel;
 use crate::{Array, BinaryOp, Error, Result};
 

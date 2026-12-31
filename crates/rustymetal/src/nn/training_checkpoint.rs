@@ -4,7 +4,7 @@
 
 use super::{ArchId, FeedForward, LlamaModel, Mixer};
 use crate::moe::Experts;
-use crate::{Error, Result};
+use crate::{AttnImpl, Error, ExecMode, MatmulImpl, Result};
 use std::cmp::Reverse;
 
 /// Exact CLI suffix for models outside the Slice-1 selective checkpointing set.
@@ -151,7 +151,49 @@ pub fn deterministic_mask_from_geometries(
     Ok(mask)
 }
 
+/// Temporarily run native Fast inference with the training checkpoint schedule suspended.
+pub(crate) struct FastRolloutGuard<'a> {
+    pub(crate) model: &'a mut LlamaModel,
+    mode: ExecMode,
+    attention: AttnImpl,
+    matmul: MatmulImpl,
+    checkpoint_every: usize,
+    checkpoint_mask: Option<Vec<bool>>,
+    sac_enabled: bool,
+}
+
+impl<'a> FastRolloutGuard<'a> {
+    pub(crate) fn enter(model: &'a mut LlamaModel) -> Self {
+        Self {
+            mode: std::mem::replace(&mut model.exec_mode, ExecMode::Fast),
+            attention: std::mem::replace(&mut model.attn_impl, AttnImpl::Flash),
+            matmul: std::mem::replace(&mut model.matmul_impl, MatmulImpl::Fast),
+            checkpoint_every: std::mem::take(&mut model.checkpoint_every),
+            checkpoint_mask: model.checkpoint_mask.take(),
+            sac_enabled: std::mem::take(&mut model.sac_enabled),
+            model,
+        }
+    }
+}
+
+impl Drop for FastRolloutGuard<'_> {
+    fn drop(&mut self) {
+        self.model.exec_mode = self.mode;
+        self.model.attn_impl = self.attention;
+        self.model.matmul_impl = self.matmul;
+        self.model.checkpoint_every = self.checkpoint_every;
+        self.model.checkpoint_mask = self.checkpoint_mask.take();
+        self.model.sac_enabled = self.sac_enabled;
+    }
+}
+
 impl LlamaModel {
+    pub(crate) fn uses_exact_training_kernels(&self) -> bool {
+        self.exec_mode == ExecMode::Exact
+            && self.attn_impl == AttnImpl::Exact
+            && self.matmul_impl == MatmulImpl::Exact
+    }
+
     /// Active per-layer selective activation checkpointing mask, if configured (`None` = legacy
     /// `checkpoint_every` interval mode or SAC; mutate via [`LlamaModel::apply_checkpoint_schedule`]).
     pub fn checkpoint_mask(&self) -> Option<&[bool]> {

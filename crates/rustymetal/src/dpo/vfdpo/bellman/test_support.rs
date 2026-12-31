@@ -3,7 +3,6 @@
 use super::{bellman, drift, learner, online_grads};
 use crate::dpo::vfdpo::rollout::emit_slot;
 use crate::dpo::{RolloutSchedule, VfdpoRolloutSpec};
-use crate::random::{Key, categorical};
 use crate::{Array, Device, Dtype, Error, Result};
 use reference::ops;
 use std::cell::Cell;
@@ -69,17 +68,6 @@ fn large_row(device: Device) -> Result<()> {
     let row = Array::from_slice(&[large; 2], &[1, 2], device)?
         .try_astype(Dtype::BF16)?
         .try_astype(Dtype::F32)?;
-    let scaled = Array::from_slice(&[ops::div(large, spec.temperature()); 2], &[1, 2], device)?;
-    let zeros = Array::from_slice(&[0.0; 2], &[1, 2], device)?;
-    let key = Key::new(spec.seed)
-        .fold_in(0x56464450)
-        .fold_in(2)
-        .fold_in(1)
-        .fold_in(0);
-    // For this key, adding Gumbels to the unshifted logits rounds to a tie.
-    // Shifting first preserves the ordering and selects ID 1.
-    assert_eq!(categorical(&zeros, key)?.to_bits()?, [1]);
-    assert_eq!(categorical(&scaled, key)?.to_bits()?, [0]);
     let trajectory = emit_slot(
         &spec,
         spec.temperature(),

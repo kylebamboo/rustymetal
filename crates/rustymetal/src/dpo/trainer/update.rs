@@ -95,6 +95,7 @@ impl DpoTrainer {
         }
         let stats = DpoStepStats {
             loss,
+            vfdpo: None,
             grad_norm,
             chosen_reward: rs.rw_mean,
             rejected_reward: rs.rl_mean,

@@ -279,6 +279,48 @@ pub(super) fn run_contract() {
     }
     binding_refusals(&tmp, out);
     gguf_placements(&tmp, &init, out);
+    vfdpo_optimizer_resume(&tmp);
+}
+
+fn vfdpo_optimizer_resume(tmp: &Path) {
+    use rustymetal::lora::checkpoint::{PreferenceObjective, peek_trainer_state_metadata};
+
+    let model = tmp.join("vfdpo-model");
+    crate::write_tiny_model(&model);
+    let config_path = model.join("config.json");
+    let base = fs::read_to_string(&config_path).unwrap();
+    fs::write(&config_path, format!("{{\"max_position_embeddings\":64,{}", &base[1..])).unwrap();
+    let init = tmp.join("vfdpo-init");
+    fs::create_dir(&init).unwrap();
+    config(&init, "");
+    factors(&init, Q0, 32);
+    let data = tmp.join("vfdpo-pairs.jsonl");
+    fs::write(&data, "{\"prompt\":\"a\",\"chosen\":\"bc\",\"rejected\":\"cd\"}\n").unwrap();
+    let first = tmp.join("vfdpo-first");
+    let second = tmp.join("vfdpo-second");
+    let common = ["dpo-train", "--cpu", "--raw", "--data", data.to_str().unwrap(), model.to_str().unwrap()];
+    let warm_start = [
+        "--loss=vfdpo", "--optimizer=riemannion", "--init-adapter", init.to_str().unwrap(),
+        "--allow-base-ref", "--rollout-max-tokens=2", "--steps=2", "--out", first.to_str().unwrap(),
+    ];
+    let run = |tail: &[&str], extra: &[&str]| {
+        let args = [&common[..], tail, extra].concat();
+        let (code, _, stderr) = run_code(&args);
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        stderr
+    };
+    let report = run(&warm_start, &["--preflight-only"]);
+    assert!(report.contains("online bytes (exact-cacheless-prefix-v1)"), "{report}");
+    assert!(!first.exists());
+    run(&warm_start, &["--max-steps-this-run=1"]);
+    run(&["--resume", first.to_str().unwrap(), "--out", second.to_str().unwrap()], &[]);
+    let first = peek_trainer_state_metadata(&first).unwrap();
+    let second = peek_trainer_state_metadata(&second).unwrap();
+    assert_eq!(second.completed_steps, 2);
+    assert_eq!(second.optimizer_kind, "riemannion");
+    assert!(second.riemannion.is_some());
+    assert!(matches!(second.preference_objective, Some(PreferenceObjective::Vfdpo { .. })));
+    assert_eq!(second.preference_objective, first.preference_objective);
 }
 
 fn binding_refusals(tmp: &Path, out: &str) {

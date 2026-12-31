@@ -21,7 +21,8 @@ use crate::preflight::{
 use crate::{Device, Error, Result};
 use std::path::Path;
 
-fn detached_base_weight_bytes(
+#[doc(hidden)]
+pub fn detached_base_weight_bytes(
     model_path: &Path,
     device: Device,
     base_weight_override: Option<u64>,

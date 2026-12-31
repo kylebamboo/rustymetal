@@ -2,12 +2,9 @@
 //! DPO (single-model zero-extra-RAM reference pass with auto content-addressed ref cache), SimPO,
 //! and ORPO training over LoRA, QLoRA, DoRA, QDoRA, and LoRA+ adapters (`docs/FP_CONTRACT_DPO.md`).
 
-use rustymetal::dpo::requires_sequential_backward_for_active;
 use rustymetal::lora::{
-    DeltaNormClamp, DeltaNormMode, DpoMemoryMode, EmaCliConfig, LoraConfig, ScheduleTrainShape,
-    estimate_memory_for_schedule, parse_merge_dtype,
+    DeltaNormClamp, DeltaNormMode, EmaCliConfig, LoraConfig, parse_merge_dtype,
 };
-use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
 use rustymetal::optim::LrScheduleKind;
 use rustymetal::lora::train_probe::TrainPlanCliConfig;
 use rustymetal::{Error, Result};
@@ -15,12 +12,13 @@ use rustymetal::{Error, Result};
 use rustymetal::lora::yield_ctl;
 #[path = "dpo_train_support/mod.rs"]
 mod dpo_support;
+#[allow(unused_imports)]
+pub(crate) use dpo_support::setup::phase_b_need;
 use dpo_support::{
     DpoArgs, objective_args::{DpoObjectiveInput, ObjectiveArgs, ReferenceArgs, cli_error, take_preference_value},
-    rollout_args::{RolloutArgs, STEPS as VFDPO_STEPS, decimal},
+    rollout_args::{RolloutArgs, STEPS as VFDPO_STEPS, decimal, selects_vfdpo},
 };
 use rustymetal::dpo::PreferenceLossKind;
-use rustymetal::lora::checkpoint::PreferenceObjective;
 use rustymetal::lora::train_probe::optimizer_cli as optimizer;
 
 const HELP: &str = "\
@@ -156,64 +154,6 @@ fn main() -> Result<()> {
 /// wins; otherwise `--grad-checkpoint` or `--low-mem` selects `1`; otherwise `0` (off).
 pub fn resolve_checkpoint_every(explicit: Option<usize>, grad_checkpoint: bool, low_mem: bool) -> usize {
     explicit.unwrap_or(usize::from(grad_checkpoint || low_mem))
-}
-
-/// Build the post-load Phase B preflight [`Need`](rustymetal::preflight::Need) using the resolved
-/// `checkpoint_every` interval (`is_dpo: true`), reusing the real M6 DPO sequential predicate.
-#[allow(dead_code)]
-pub(crate) fn phase_b_need(
-    model: &LlamaModel,
-    cfg: &LoraConfig,
-    checkpoint_every: usize,
-    seq_len: usize,
-    batch: usize,
-) -> Result<rustymetal::preflight::Need> {
-    let schedule = TrainingCheckpointSchedule::Interval(checkpoint_every);
-    phase_b_need_for_schedule(model, cfg, &schedule, seq_len, seq_len, batch, false)
-}
-
-/// Schedule-aware DPO Phase B preflight [`Need`](rustymetal::preflight::Need), routing through
-/// M6 `requires_sequential_backward_for_active`.
-#[allow(dead_code)]
-pub(crate) fn phase_b_need_for_schedule(
-    model: &LlamaModel,
-    cfg: &LoraConfig,
-    schedule: &TrainingCheckpointSchedule,
-    chosen_seq_len: usize,
-    rejected_seq_len: usize,
-    batch: usize,
-    needs_online_ref: bool,
-) -> Result<rustymetal::preflight::Need> {
-    let seq_bwd = requires_sequential_backward_for_active(model, schedule.is_active());
-    let dpo = if seq_bwd {
-        DpoMemoryMode::Sequential {
-            chosen_seq_len,
-            rejected_seq_len,
-            retained_grad_bytes: 0,
-            needs_online_ref,
-        }
-    } else {
-        DpoMemoryMode::Joint {
-            chosen_seq_len,
-            rejected_seq_len,
-        }
-    };
-    let mem_est = estimate_memory_for_schedule(
-        model,
-        cfg,
-        schedule,
-        ScheduleTrainShape {
-            seq_len: chosen_seq_len.max(rejected_seq_len),
-            batch,
-            dpo,
-        },
-    )?;
-    Ok(rustymetal::preflight::Need {
-        base_weight_bytes: mem_est.resident_base_weight_bytes,
-        trainable_state_bytes: mem_est.master_and_optim_bytes.saturating_add(mem_est.grad_and_accum_bytes),
-        activation_bytes: mem_est.activation_bytes.saturating_add(mem_est.logit_bytes),
-        pool_bytes: mem_est.pool_bytes,
-    })
 }
 
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
@@ -473,15 +413,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             _ => Error::InvalidArgument(message.into()),
         });
     }
-    // Use a verified preview only to select VfDPO-specific flag parsing. Report
-    // resume failures after the existing plan, adapter-source and telemetry checks.
-    let vfdpo = match objective.kind {
-        Some(kind) => kind == PreferenceLossKind::Vfdpo,
-        None => resume.as_deref().is_some_and(|dir| {
-            TrainPlanCliConfig::peek_resume_state("dpo-train", std::path::Path::new(dir), true)
-                .is_ok_and(|state| matches!(state.preference_objective, Some(PreferenceObjective::Vfdpo { .. })))
-        }),
-    };
+    let vfdpo = selects_vfdpo(objective.kind, resume.as_deref().map(std::path::Path::new));
     if vfdpo {
         for flag in ["--fast-train", "--autotune", "--recalibrate"] {
             if seen_flags.iter().any(|s| s == flag) {

@@ -8,7 +8,7 @@ mod probe_runner;
 mod refs;
 pub(super) mod rollout_args;
 mod rollout_setup;
-mod setup;
+pub(super) mod setup;
 mod train_loop;
 
 use data::{PreferenceData, widths};
@@ -287,7 +287,8 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         return rollout_setup::report_detached(
             path, header, data, spec, rollout_prompt, state, init_adapter.as_deref().map(Path::new),
             &cfg, layers_spec.as_deref(), targets_spec.as_deref(), &schedule,
-            state.map_or(batch_opt.unwrap_or(1), |s| s.batch), resolved_ema_cfg.is_some(), &facts, skip_preflight,
+            state.map_or(batch_opt.unwrap_or(1), |s| s.batch), resolved_ema_cfg.is_some(),
+            &optimizer, device, &facts, skip_preflight,
         );
     }
     let weight_digest = prepared.as_ref().and_then(PreferenceData::weights_digest);

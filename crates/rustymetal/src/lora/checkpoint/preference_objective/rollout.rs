@@ -1,5 +1,8 @@
 use super::{ERR_PREFERENCE_OBJECTIVE_MISMATCH, exact_keys, invalid};
-use crate::json::Json;
+use super::super::fs::{MAX_JSON_BYTES, ensure_safe_existing_dir, read_capped_regular_file};
+use crate::json::{self, Json};
+use crate::lora::{CONFIG_FILE, LoraConfig, Targets};
+use std::path::Path;
 use crate::sha256::Sha256;
 use crate::{Device, Error, Result, T1Thresholds, active_t1_thresholds};
 
@@ -228,4 +231,20 @@ fn live_fast_schedule(device: Device) -> Option<(String, T1Thresholds)> {
         identity.gpu_device_signature, identity.rustymetal_git_sha, thresholds.pack()
     );
     Some((id, thresholds))
+}
+
+/// Inspect PEFT configuration before mapping a VfDPO base or adapter.
+pub fn check_vfdpo_adapter_config(dir: &Path) -> Result<()> {
+    ensure_safe_existing_dir(dir)?;
+    let bytes = read_capped_regular_file(&dir.join(CONFIG_FILE), MAX_JSON_BYTES)?;
+    let config = json::parse_bytes(&bytes)?;
+    let unsupported = super::unsupported_rollout;
+    let lora = LoraConfig::from_json(&config).map_err(|_| unsupported())?;
+    if lora.use_dora || lora.dora_skip_normed || !lora.modules_to_save.is_empty()
+        || lora.routed_experts.is_some()
+        || matches!(&lora.target_modules, Targets::Modules(targets) if targets.iter().any(|t| t.to_ascii_lowercase().contains("expert")))
+    {
+        return Err(unsupported());
+    }
+    Ok(())
 }

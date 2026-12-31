@@ -7,9 +7,11 @@ use rustymetal::dpo::{RolloutSchedule, VfdpoRolloutSpec};
 use rustymetal::json::{self, Json};
 use rustymetal::kvcache::{KvCacheConfig, KvDims, KvUse};
 use rustymetal::lora::checkpoint::TrainerState;
+use rustymetal::lora::train_probe::detached_base_weight_bytes;
 use rustymetal::lora::train_probe::headers::{
     gguf_train_head_vocab, inspect_hf_train_head_vocab, inspect_train_header,
 };
+use rustymetal::lora::train_probe::optimizer_cli::Selection;
 use rustymetal::lora::{
     DpoMemoryMode, EmaMemoryFootprint, LoraConfig, ScheduleTrainShape, TrainingMemorySpec,
     estimate_ema_footprint_from_headers_with_plan, estimate_exact_activations_and_logits,
@@ -246,10 +248,14 @@ pub(super) fn report_detached(
     schedule: &TrainingCheckpointSchedule,
     batch: usize,
     ema_enabled: bool,
+    optimizer: &Selection,
+    device: Device,
     facts: &Facts,
     skip_preflight: bool,
 ) -> Result<()> {
-    let fp = if let Some(state) = state {
+    let fp = if let Some((_, fp)) = optimizer.memory {
+        fp
+    } else if let Some(state) = state {
         EmaMemoryFootprint::from_manifest(&state.params, false)
     } else {
         let mut cfg = cfg.clone();
@@ -300,10 +306,21 @@ pub(super) fn report_detached(
     } else {
         0
     };
+    let base_override = optimizer.planned_base_weight_bytes();
+    let base_weight_bytes = if schedule.is_sac() || base_override.is_some() {
+        detached_base_weight_bytes(path, device, base_override, schedule.is_sac(), Some(facts))?
+    } else {
+        preflight::estimate_weight_bytes(path)?.saturating_mul(preflight::weight_multiplier())
+    };
+    let optimizer_and_grad_bytes = optimizer.memory.map_or(trainable.saturating_mul(20), |(r, _)| {
+        r.master_and_optim_bytes()
+            .saturating_add(trainable.saturating_mul(8))
+            .saturating_add(r.staging_and_workspace_bytes)
+            .saturating_add(r.allocation_padding_bytes(ema_enabled))
+    });
     let need = Need {
-        base_weight_bytes: preflight::estimate_weight_bytes(path)?
-            .saturating_mul(preflight::weight_multiplier()),
-        trainable_state_bytes: trainable.saturating_mul(20).saturating_add(ema_persistent),
+        base_weight_bytes,
+        trainable_state_bytes: optimizer_and_grad_bytes.saturating_add(ema_persistent),
         activation_bytes: offline.max(online).max(ema_scratch),
         pool_bytes: rustymetal::alloc::max_cached_bytes() as u64,
     };

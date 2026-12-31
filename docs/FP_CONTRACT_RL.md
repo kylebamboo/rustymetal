@@ -117,8 +117,9 @@ weights and again before install. Exact can resume across devices. Fast checks
 the live GPU, build and T1 threshold tuple against the saved identity before
 adapter install and at rollout entry. All slots use the verified threshold
 tuple with M5 tensor ops disabled, as recorded by the
-`Fast/Flash/Fast/native-default/no-m5-tensor-v1` policy suffix. Periodic,
-yield and final checkpoints retain this binding.
+`Fast/Flash/Fast/native-default/no-m5-tensor-v1` policy suffix. Fast emission
+suspends the training checkpoint schedule, including SAC, and restores it
+before Exact replay. Periodic, yield and final checkpoints retain this binding.
 
 The Exact test compares token IDs, row scalars, residuals, gradients and
 split-resume results bitwise. The T3 central finite-difference check freezes

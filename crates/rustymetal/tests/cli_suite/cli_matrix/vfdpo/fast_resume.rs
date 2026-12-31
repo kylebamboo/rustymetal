@@ -2,7 +2,7 @@ use super::{MISMATCH, read_jsonl, refuses, success};
 use crate::MISSING;
 use rustymetal::json::Json;
 use rustymetal::lora::checkpoint::{
-    PreferenceObjective, RolloutSchedule, peek_trainer_state_metadata,
+    PreferenceObjective, RolloutSchedule, SavedTrainPlan, peek_trainer_state_metadata,
 };
 use std::path::Path;
 
@@ -16,6 +16,7 @@ pub(super) fn check(work: &Path, model: &str, data: &str) {
     success(&[
         "dpo-train",
         "--loss=vfdpo",
+        "--sac",
         "--rollout-temp=0.75",
         "--rollout-max-tokens=2",
         "--steps=2",
@@ -32,6 +33,7 @@ pub(super) fn check(work: &Path, model: &str, data: &str) {
     ]);
 
     let state = peek_trainer_state_metadata(&first).unwrap();
+    assert!(matches!(state.train_plan, Some(SavedTrainPlan::Sac)));
     let Some(PreferenceObjective::Vfdpo { rollout, .. }) = state.preference_objective.as_ref()
     else {
         panic!("expected a bound Fast rollout");
@@ -63,6 +65,7 @@ pub(super) fn check(work: &Path, model: &str, data: &str) {
     success(&[&resume[..], &[model]].concat());
     let last = peek_trainer_state_metadata(&second).unwrap();
     assert_eq!(last.preference_objective, state.preference_objective);
+    assert_eq!(last.train_plan, state.train_plan);
     assert_eq!(last.completed_steps, 2);
 
     let events = read_jsonl(&telemetry);

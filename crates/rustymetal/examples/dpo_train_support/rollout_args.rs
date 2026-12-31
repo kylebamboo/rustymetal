@@ -136,3 +136,21 @@ impl RolloutArgs {
         }))
     }
 }
+
+/// Preview the saved objective for mode-specific flag parsing. The deferred resume
+/// checks report errors after the plan, adapter-source and telemetry checks.
+pub(in super::super) fn selects_vfdpo(
+    kind: Option<PreferenceLossKind>,
+    resume: Option<&std::path::Path>,
+) -> bool {
+    use rustymetal::lora::checkpoint::PreferenceObjective;
+    use rustymetal::lora::train_probe::TrainPlanCliConfig;
+
+    match kind {
+        Some(kind) => kind == PreferenceLossKind::Vfdpo,
+        None => resume.is_some_and(|dir| {
+            TrainPlanCliConfig::peek_resume_state("dpo-train", dir, true)
+                .is_ok_and(|state| matches!(state.preference_objective, Some(PreferenceObjective::Vfdpo { .. })))
+        }),
+    }
+}

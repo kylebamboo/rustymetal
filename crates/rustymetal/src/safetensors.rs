@@ -269,9 +269,14 @@ pub(crate) type Header = (usize, Vec<TensorInfo>, Vec<(String, String)>);
 /// Parse only the safetensors header of `path` using plain [`std::fs::File`] I/O (zero `mmap`,
 /// zero `unsafe`). Returns `(data_start, tensors, metadata)`.
 pub(crate) fn parse_header_from_file(path: &Path) -> Result<Header> {
-    let mut file = crate::filemap::open_file_nonblocking(path)
+    let mut file = open_header_file(path)
         .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     parse_header_from_fd(&mut file, path)
+}
+
+/// Open a file for bounded header parsing and optional streaming of its payload.
+pub(crate) fn open_header_file(path: &Path) -> std::io::Result<std::fs::File> {
+    crate::filemap::open_file_nonblocking(path)
 }
 
 pub(crate) fn parse_header_from_fd(f: &mut std::fs::File, path: &Path) -> Result<Header> {

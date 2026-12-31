@@ -7,7 +7,8 @@ use rustymetal::lora::train_probe::headers::TrainHeaderTopology;
 use rustymetal::lora::train_probe::run_detached_fresh_plan_preflight;
 use rustymetal::lora::{
     DpoMemoryMode, EmaMemoryFootprint, Ia3Config, LoraAdapter, LoraConfig, ScheduleTrainShape,
-    estimate_ema_footprint_from_headers_with_plan, estimate_memory_for_schedule_with_optimizer,
+    estimate_ema_footprint_from_headers_with_plan, estimate_memory_for_schedule,
+    estimate_memory_for_schedule_with_optimizer,
     parse_layers_spec,
 };
 use rustymetal::nn::{ERR_SAC_UNSUPPORTED_MODEL, LlamaModel, TrainingCheckpointSchedule};
@@ -32,6 +33,64 @@ pub(super) fn load_training_model(
         return g.load_model();
     }
     LlamaModel::load(path, device)
+}
+
+/// Build the post-load Phase B preflight [`Need`](rustymetal::preflight::Need) using the resolved
+/// `checkpoint_every` interval (`is_dpo: true`), reusing the real M6 DPO sequential predicate.
+#[allow(dead_code)]
+pub(crate) fn phase_b_need(
+    model: &LlamaModel,
+    cfg: &LoraConfig,
+    checkpoint_every: usize,
+    seq_len: usize,
+    batch: usize,
+) -> Result<rustymetal::preflight::Need> {
+    let schedule = TrainingCheckpointSchedule::Interval(checkpoint_every);
+    phase_b_need_for_schedule(model, cfg, &schedule, seq_len, seq_len, batch, false)
+}
+
+/// Schedule-aware DPO Phase B preflight [`Need`](rustymetal::preflight::Need), routing through
+/// M6 `requires_sequential_backward_for_active`.
+#[allow(dead_code)]
+fn phase_b_need_for_schedule(
+    model: &LlamaModel,
+    cfg: &LoraConfig,
+    schedule: &TrainingCheckpointSchedule,
+    chosen_seq_len: usize,
+    rejected_seq_len: usize,
+    batch: usize,
+    needs_online_ref: bool,
+) -> Result<rustymetal::preflight::Need> {
+    let seq_bwd = requires_sequential_backward_for_active(model, schedule.is_active());
+    let dpo = if seq_bwd {
+        DpoMemoryMode::Sequential {
+            chosen_seq_len,
+            rejected_seq_len,
+            retained_grad_bytes: 0,
+            needs_online_ref,
+        }
+    } else {
+        DpoMemoryMode::Joint {
+            chosen_seq_len,
+            rejected_seq_len,
+        }
+    };
+    let mem_est = estimate_memory_for_schedule(
+        model,
+        cfg,
+        schedule,
+        ScheduleTrainShape {
+            seq_len: chosen_seq_len.max(rejected_seq_len),
+            batch,
+            dpo,
+        },
+    )?;
+    Ok(rustymetal::preflight::Need {
+        base_weight_bytes: mem_est.resident_base_weight_bytes,
+        trainable_state_bytes: mem_est.master_and_optim_bytes.saturating_add(mem_est.grad_and_accum_bytes),
+        activation_bytes: mem_est.activation_bytes.saturating_add(mem_est.logit_bytes),
+        pool_bytes: mem_est.pool_bytes,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

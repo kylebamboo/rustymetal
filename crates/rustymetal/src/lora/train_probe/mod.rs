@@ -33,6 +33,8 @@ pub use cli::{
     run_detached_fresh_plan_preflight, run_detached_resume_preflight,
     run_detached_resume_preflight_with_base_weights, run_detached_riemannion_preflight,
 };
+#[doc(hidden)]
+pub use detached::detached_base_weight_bytes;
 pub use profile::{
     TRAIN_PROFILE_MAX_BYTES, TrainProfileV1, default_train_profile_dir,
     format_cache_unavailable_warning, format_ignore_cache_warning, read_train_profile,

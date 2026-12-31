@@ -306,7 +306,7 @@ pub fn validate_ref_cache_header(path: &Path, key: &RefCacheKey) -> Result<()> {
     let pfx = format!("--cache-ref-logprobs {}: ", path.display());
     check_expected_key(key, &pfx)?;
     let io = |e: std::io::Error| Error::Io(format!("{pfx}{e}"));
-    let mut file = crate::filemap::open_file_nonblocking(path).map_err(io)?;
+    let mut file = safetensors::open_header_file(path).map_err(io)?;
     let (data_start, tensors, metadata) = safetensors::parse_header_from_fd(&mut file, path)
         .map_err(|e| prefix_err(&pfx, e))?;
     let pair = check_cache_header(&metadata, &tensors, key, &pfx)?;

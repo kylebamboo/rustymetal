@@ -9,7 +9,7 @@ pub(super) use bellman::online_update;
 
 use crate::nn::{ArchId, LlamaModel};
 use crate::tokenizer::Tokenizer;
-use crate::{Array, AttnImpl, Device, Error, ExecMode, MatmulImpl, Result};
+use crate::{Array, Device, Error, Result};
 
 pub(super) const UNSUPPORTED: &str = "unsupported vfDPO rollout configuration";
 
@@ -30,16 +30,14 @@ pub(crate) fn check_base_model(model: &LlamaModel, spec: &VfdpoRolloutSpec) -> R
     let supported = model.arch_id() == ArchId::Standard
         && !model.arch_caps().ffn.has_moe
         && model.config.sliding_window.is_none()
-        && matches!(model.config.rope_scaling, crate::rope::Scaling::None)
+        && matches!(model.config.rope_scaling, reference::rope::Scaling::None)
         && model.config.layer_attn.is_none()
         && model.config.attn_temp_scale.is_none()
         && !model.f32_residual
         && !model.embed.is_host_offloaded()
         && model.media.is_none()
         && model.steer.is_none()
-        && model.exec_mode == ExecMode::Exact
-        && model.attn_impl == AttnImpl::Exact
-        && model.matmul_impl == MatmulImpl::Exact
+        && model.uses_exact_training_kernels()
         && (spec.schedule == RolloutSchedule::Exact
             || (cfg!(target_os = "macos") && model.device == Device::Gpu))
         && spec

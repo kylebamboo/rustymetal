@@ -1,8 +1,8 @@
 //! Slot-local rollout histories and Fast mode lifetime.
 
 use super::{VfdpoRolloutSpec, check_model, exact_logits, invalid_rollout};
-use crate::nn::LlamaModel;
-use crate::{Array, AttnImpl, Error, ExecMode, MatmulImpl, Result, T1ThresholdsGuard};
+use crate::nn::{LlamaModel, training_checkpoint::FastRolloutGuard};
+use crate::{Array, Error, Result, T1ThresholdsGuard};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Termination {
@@ -38,38 +38,6 @@ impl Trajectory {
                     Termination::Horizon => self.len() == spec.max_tokens as usize,
                 }
         })
-    }
-}
-
-struct FastRolloutGuard<'a> {
-    model: &'a mut LlamaModel,
-    mode: ExecMode,
-    attention: AttnImpl,
-    matmul: MatmulImpl,
-    checkpoint_every: usize,
-    checkpoint_mask: Option<Vec<bool>>,
-}
-
-impl<'a> FastRolloutGuard<'a> {
-    fn enter(model: &'a mut LlamaModel) -> Self {
-        Self {
-            mode: std::mem::replace(&mut model.exec_mode, ExecMode::Fast),
-            attention: std::mem::replace(&mut model.attn_impl, AttnImpl::Flash),
-            matmul: std::mem::replace(&mut model.matmul_impl, MatmulImpl::Fast),
-            checkpoint_every: std::mem::take(&mut model.checkpoint_every),
-            checkpoint_mask: model.checkpoint_mask.take(),
-            model,
-        }
-    }
-}
-
-impl Drop for FastRolloutGuard<'_> {
-    fn drop(&mut self) {
-        self.model.exec_mode = self.mode;
-        self.model.attn_impl = self.attention;
-        self.model.matmul_impl = self.matmul;
-        self.model.checkpoint_every = self.checkpoint_every;
-        self.model.checkpoint_mask = self.checkpoint_mask.take();
     }
 }
 
