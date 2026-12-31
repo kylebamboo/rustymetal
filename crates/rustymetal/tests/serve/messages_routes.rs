@@ -9,15 +9,15 @@ use rustymetal::serve::{
     ModelEntryConfig, PreloadedModel, RouterConfig, RouterShutdownHandle, ServeConfig, ShutdownHandle,
     serve_router_preloaded, serve_with_listener,
 };
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn raw_http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String, String) {
+fn open_http(addr: SocketAddr, method: &str, path: &str, body: &str) -> TcpStream {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
     s.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
@@ -28,6 +28,14 @@ fn raw_http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Str
     )
     .unwrap();
     s.flush().unwrap();
+    s
+}
+
+fn raw_http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String, String) {
+    read_http_response(open_http(addr, method, path, body))
+}
+
+fn read_http_response(mut s: TcpStream) -> (u16, String, String) {
     let mut resp = String::new();
     s.read_to_string(&mut resp).unwrap();
     let (head, payload) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
@@ -95,7 +103,7 @@ fn spawn_single(cfg: ServeConfig) -> (ShutdownHandle, std::thread::JoinHandle<()
         let (_, res) = serve_with_listener(listener, &model, &tok, cfg, Some(tx)).unwrap();
         res.unwrap();
     });
-    (rx.recv().unwrap(), jh)
+    (rx.recv_timeout(IO_TIMEOUT).expect("single-model serve did not start"), jh)
 }
 
 fn spawn_router_single(slots: usize, max_queue_depth: usize) -> (RouterShutdownHandle, std::thread::JoinHandle<()>) {
@@ -135,6 +143,40 @@ fn wait_until(what: &str, limit: Duration, mut pred: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn read_sse_status(stream: TcpStream, request: &str) -> BufReader<TcpStream> {
+    // Force the status line to span multiple reads, even when TCP delivers it in one segment.
+    let mut reader = BufReader::with_capacity(8, stream);
+    let mut status = String::new();
+    reader
+        .read_line(&mut status)
+        .unwrap_or_else(|err| panic!("{request}: reading SSE status: {err}"));
+    assert!(status.starts_with("HTTP/1.1 200 ") && status.ends_with("\r\n"), "{request}: {status:?}");
+    reader
+}
+
+fn release_sse(mut reader: BufReader<TcpStream>, request: &str) {
+    // Send FIN to the disconnect watcher, then wait for the server to close its side.
+    // Reading to EOF lets the generation worker return its ingress permit before the next probe.
+    reader.get_ref().shutdown(Shutdown::Write).unwrap();
+    io::copy(&mut reader, &mut io::sink())
+        .unwrap_or_else(|err| panic!("{request}: waiting for SSE worker to return: {err}"));
+}
+
+fn generation_load(addr: SocketAddr) -> (u64, u64, u64) {
+    let (code, _, metrics) = raw_http(addr, "GET", "/metrics", "");
+    assert_eq!(code, 200, "GET /metrics: {metrics}");
+    let metric = |name: &str| {
+        let prefix = format!("rustymetal:{name} ");
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("/metrics missing {name}"))
+            .parse::<u64>()
+            .unwrap()
+    };
+    (metric("requests_processing"), metric("requests_deferred"), metric("requests_completed_total"))
 }
 
 #[test]
@@ -318,6 +360,12 @@ fn router_and_single_model_messages_routes_under_overloaded_ingress() {
     jh.join().unwrap();
 
     // --- Part 2: Single-model server under overloaded generation lane ---
+    struct StopSingle(ShutdownHandle);
+    impl Drop for StopSingle {
+        fn drop(&mut self) {
+            self.0.shutdown();
+        }
+    }
     let (sh, sjh) = spawn_single(ServeConfig {
         slots: 1,
         ctx_size: 2048,
@@ -326,66 +374,123 @@ fn router_and_single_model_messages_routes_under_overloaded_ingress() {
         alias: "tiny".into(),
         reasoning_split: false,
         max_queue_depth: 1,
+        metrics: true,
         ..ServeConfig::default()
     });
-    let saddr = sh.local_addr();
+    let server = StopSingle(sh);
+    let addr = server.0.local_addr();
+    for load_threads in [0, 2] {
+        std::thread::scope(|scope| {
+            let _stop_load: Vec<_> = (0..load_threads)
+                .map(|_| {
+                    let (started_tx, started_rx) = mpsc::channel();
+                    let (stop, stop_rx) = mpsc::channel::<()>();
+                    scope.spawn(move || {
+                        started_tx.send(()).unwrap();
+                        while stop_rx.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                            std::hint::spin_loop();
+                        }
+                    });
+                    started_rx.recv_timeout(IO_TIMEOUT).unwrap();
+                    stop
+                })
+                .collect();
+            for paths in [["/v1/messages", "/messages"], ["/messages", "/v1/messages"]] {
+                exercise_single_messages_overload(addr, paths, load_threads);
+            }
+        });
+    }
+    drop(server);
+    wait_until("single-model server to shut down after drain", IO_TIMEOUT, || sjh.is_finished());
+    sjh.join().unwrap();
+}
+
+fn exercise_single_messages_overload(addr: SocketAddr, paths: [&str; 2], load_threads: usize) {
+    let scenario = format!("single model, {load_threads} CPU load threads, {} first", paths[0]);
     let long_body = r#"{"stream":true,"temperature":0.0,"max_tokens":1500,"prompt":"hello world"}"#;
-    let mut s1 = TcpStream::connect(saddr).unwrap();
-    s1.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
-    write!(
-        s1,
-        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{long_body}",
-        long_body.len()
-    )
-    .unwrap();
-    s1.flush().unwrap();
-    let mut first_buf = [0u8; 64];
-    let n = s1.read(&mut first_buf).unwrap();
-    assert!(n > 0 && std::str::from_utf8(&first_buf[..n]).unwrap_or("").starts_with("HTTP/1.1 200"));
-
-    let mut s2 = TcpStream::connect(saddr).unwrap();
-    write!(
-        s2,
-        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{long_body}",
-        long_body.len()
-    )
-    .unwrap();
-    s2.flush().unwrap();
-
     let tiny_msg = r#"{"model":"tiny","max_tokens":2,"messages":[{"role":"user","content":"hi"}]}"#;
     let tiny_count = r#"{"model":"tiny","messages":[{"role":"user","content":"hi"}]}"#;
-    let mut saturated = false;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let (code, head, payload) = raw_http(saddr, "POST", "/v1/messages", tiny_msg);
-        if code == 429 {
-            assert!(head.contains("Retry-After: 1"), "single overloaded /v1/messages: {head}");
-            assert_anthropic_error(&json::parse(&payload).unwrap(), "rate_limit_error", "full");
-            saturated = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    let wait_for_idle = || {
+        wait_until(&format!("{scenario}: generation to drain"), IO_TIMEOUT, || {
+            let (active, queued, _) = generation_load(addr);
+            (active, queued) == (0, 0)
+        });
+    };
+    wait_for_idle();
+    let (_, _, completed) = generation_load(addr);
+    let wait_for_blockers = |expected_queued| {
+        wait_until(&format!("{scenario}: one active and {expected_queued} queued blockers"), IO_TIMEOUT, || {
+            let (active, queued, now_completed) = generation_load(addr);
+            assert_eq!(now_completed, completed, "{scenario}: a blocker finished before saturation");
+            (active, queued) == (1, expected_queued)
+        });
+    };
+    let first = read_sse_status(
+        open_http(addr, "POST", "/v1/completions", long_body),
+        &format!("{scenario}: first blocker"),
+    );
+    // SSE headers can flush before admission. Wait for the slot before filling the queue.
+    wait_for_blockers(0);
+    let second = open_http(addr, "POST", "/v1/completions", long_body);
+    wait_for_blockers(1);
+
+    let probe_while_full = |path: &str, body: &str| {
+        let full = (1, 1, completed);
+        assert_eq!(generation_load(addr), full, "{scenario}: lost a blocker before POST {path} (active, queued, completed)");
+        let response = raw_http(addr, "POST", path, body);
+        assert_eq!(generation_load(addr), full, "{scenario}: lost a blocker during POST {path} (active, queued, completed)");
+        response
+    };
+    for path in paths {
+        let (code, head, payload) = probe_while_full(path, tiny_msg);
+        assert_eq!(code, 429, "{scenario}: saturated POST {path}: {payload}");
+        let retry_after = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find_map(|(name, value)| name.eq_ignore_ascii_case("Retry-After").then(|| value.trim()));
+        assert_eq!(retry_after, Some("1"), "{scenario}: saturated POST {path}: {head}");
+        // The model queue can also return 429. Require the ingress-specific error message.
+        assert_anthropic_error(&json::parse(&payload).unwrap(), "rate_limit_error", "server generation queue is full");
     }
-    assert!(saturated, "expected 429 on /v1/messages when single-model generation lane is saturated");
-
-    let (code, head, payload) = raw_http(saddr, "POST", "/messages", tiny_msg);
-    assert_eq!(code, 429, "single overloaded /messages: {payload}");
-    assert!(head.contains("Retry-After: 1"), "single overloaded /messages: {head}");
-    assert_anthropic_error(&json::parse(&payload).unwrap(), "rate_limit_error", "full");
-
-    for path in ["/v1/messages/count_tokens", "/messages/count_tokens"] {
-        let (code, _, payload) = raw_http(saddr, "POST", path, tiny_count);
-        assert_eq!(code, 200, "single overloaded POST {path}: {payload}");
+    for path in paths.map(|path| format!("{path}/count_tokens")) {
+        let (code, _, payload) = probe_while_full(&path, tiny_count);
+        assert_eq!(code, 200, "{scenario}: saturated POST {path}: {payload}");
         assert!(json::parse(&payload).unwrap().get("input_tokens").and_then(Json::as_u64).unwrap() > 0);
     }
-    for path in ["/v1/messages/unknown", "/messages/unknown"] {
-        let (code, _, payload) = raw_http(saddr, "POST", path, "");
-        assert_eq!(code, 404, "single overloaded POST {path}: {payload}");
-        assert_openai_error(&json::parse(&payload).unwrap(), 404, "not_found_error", path);
+    for path in paths.map(|path| format!("{path}/unknown")) {
+        let (code, _, payload) = probe_while_full(&path, "");
+        assert_eq!(code, 404, "{scenario}: saturated POST {path}: {payload}");
+        assert_openai_error(&json::parse(&payload).unwrap(), 404, "not_found_error", &path);
     }
 
-    drop(s1);
-    drop(s2);
-    sh.shutdown();
-    sjh.join().unwrap();
+    release_sse(first, &format!("{scenario}: first blocker"));
+    let second = read_sse_status(second, &format!("{scenario}: second blocker"));
+    wait_until(&format!("{scenario}: second blocker to occupy the slot alone"), IO_TIMEOUT, || {
+        let (active, queued, _) = generation_load(addr);
+        (active, queued) == (1, 0)
+    });
+    let (_, _, completed) = generation_load(addr);
+    // The freed worker can queue the next Messages request while the second blocker holds the slot.
+    let path = paths[0];
+    let accepted = open_http(addr, "POST", path, tiny_msg);
+    wait_until(&format!("{scenario}: POST {path} to queue after releasing one worker"), IO_TIMEOUT, || {
+        let (active, queued, now_completed) = generation_load(addr);
+        assert_eq!((active, now_completed), (1, completed), "{scenario}: remaining blocker finished before POST {path} queued");
+        queued == 1
+    });
+    release_sse(second, &format!("{scenario}: second blocker"));
+    assert_message_response(read_http_response(accepted), &format!("{scenario}: POST {path} admitted after releasing one worker"));
+
+    wait_for_idle();
+    for path in paths {
+        assert_message_response(raw_http(addr, "POST", path, tiny_msg), &format!("{scenario}: idle POST {path}"));
+    }
+    wait_for_idle();
+}
+
+fn assert_message_response((code, _, payload): (u16, String, String), request: &str) {
+    assert_eq!(code, 200, "{request}: {payload}");
+    let body = json::parse(&payload).unwrap();
+    assert_eq!(body.get("type").and_then(Json::as_str), Some("message"), "{request}: {body:?}");
+    assert_eq!(body.get("role").and_then(Json::as_str), Some("assistant"), "{request}: {body:?}");
 }
