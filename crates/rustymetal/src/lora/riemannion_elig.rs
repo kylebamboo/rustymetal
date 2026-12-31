@@ -1,7 +1,7 @@
 //! Admission shared by the adapter trainers and the CLI.
 
 use super::{LoraAdapter, LoraConfig};
-use crate::gguf::{GgufHeaderPlan, GgufPlacement};
+use crate::gguf::{Arch, GgufHeaderPlan, GgufPlacement};
 use crate::nn::LlamaModel;
 use crate::optim::{AdamW, RIEMANNION_FULL_RANK, Riemannion, RiemannionConfig, TrainerOptimizer};
 use crate::preflight::autotune::headers::read_regular_bounded_optional;
@@ -185,10 +185,11 @@ pub(super) fn inspect_riemannion_init(
                 || !t.name.contains(".lora_") && !t.name.ends_with(".ia3_l")
         });
     validate_riemannion_flags(ia3, dora, packed, saved, ratio, clamp, false)?;
-    let (base, planned_gguf) = if crate::gguf::is_gguf(model) {
+    let (base, folded_query_gates, planned_gguf) = if crate::gguf::is_gguf(model) {
         let refuse = || riemannion_refusal("non-resident or looped base layers");
         let (plan, placement) = gguf_plan(model, device)?.ok_or_else(refuse)?;
-        let meta = plan.metadata_view(device).model_config()?;
+        let headers = plan.metadata_view(device);
+        let meta = headers.model_config()?;
         let looped = meta.nanbeige.is_some_and(|n| n.loops > 1)
             || meta
                 .inkling2
@@ -198,7 +199,10 @@ pub(super) fn inspect_riemannion_init(
         if looped {
             return Err(refuse());
         }
-        (meta.config, Some((plan, placement)))
+        let folded = (meta.arch == Arch::MiniCpm5Moe)
+            .then(|| headers.folded_attention_gates("minicpm5_moe", meta.config.num_layers))
+            .transpose()?;
+        (meta.config, folded, Some((plan, placement)))
     } else {
         let path = model.join(crate::safetensors::hf_files::CONFIG_FILE);
         let root = read_regular_json(&path)?;
@@ -221,52 +225,49 @@ pub(super) fn inspect_riemannion_init(
         } else {
             super::ema_cli::hf_training_config(&root)?
         };
-        (config, None)
+        (config, None, None)
     };
     let cfg = LoraConfig::from_json(&j)?;
-    let by_name: std::collections::BTreeMap<&str, _> =
-        tensors.iter().map(|t| (t.name.as_str(), t)).collect();
-    // A warm-start inherits ranks from the actual stored factors.
-    let mut pairs = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut factors = std::collections::BTreeMap::new();
     let full_rank = || Error::InvalidArgument(RIEMANNION_FULL_RANK.into());
     for t in &tensors {
-        let Some(prefix) = t.name.strip_suffix(".lora_A.weight") else {
-            continue;
-        };
-        let b_name = format!("{prefix}.lora_B.weight");
-        let Some(b) = by_name.get(b_name.as_str()) else {
-            return Err(Error::InvalidArgument(RIEMANNION_FULL_RANK.into()));
-        };
-        if t.dtype != "F32" || b.dtype != "F32" {
-            return Err(Error::InvalidArgument(RIEMANNION_FULL_RANK.into()));
-        }
-        let (layer, module, _, expert) =
+        let (layer, module, which, expert) =
             super::io::parse_name(&t.name, base.num_layers).ok_or_else(full_rank)?;
         if expert
             || module.is_moe_expert(&base, layer)
-            || !module.exists(&base, layer)
-            || !cfg.targets_at(&base, layer, module)
-            || !seen.insert((layer, module.index()))
+            || t.dtype != "F32"
+            || factors.insert((layer, module.index(), which), t).is_some()
         {
             return Err(full_rank());
         }
-        let path = prefix
-            .strip_prefix(super::PEFT_PREFIX)
-            .ok_or_else(full_rank)?;
-        let (rank, alpha) = cfg.rank_alpha(path);
-        let [want_a, want_b] = super::io::dense_factor_shapes(rank, module.dims_at(&base, layer));
-        if t.shape != want_a
-            || b.shape != want_b
-            || LoraConfig::scale(rank, alpha, cfg.use_rslora).is_err()
-        {
-            return Err(full_rank());
-        }
-        let pair = super::RiemannionMemory::pair(&t.shape, &b.shape)?;
-        pairs.push(pair);
     }
-    if pairs.is_empty() || pairs.len().saturating_mul(2) != tensors.len() {
-        return Err(Error::InvalidArgument(RIEMANNION_FULL_RANK.into()));
+    let mut pairs = Vec::new();
+    for layer in 0..base.num_layers {
+        let output_gate = folded_query_gates
+            .as_ref()
+            .and_then(|folded| folded.get(layer))
+            .map(|folded| !folded);
+        for module in super::io::expected_modules(&cfg, &base, layer) {
+            let a = factors
+                .remove(&(layer, module.index(), 0))
+                .ok_or_else(full_rank)?;
+            let b = factors
+                .remove(&(layer, module.index(), 1))
+                .ok_or_else(full_rank)?;
+            let (rank, alpha) = cfg.rank_alpha_at(&base, layer, module);
+            let dims = module.dims_at_with_output_gate(&base, layer, output_gate);
+            let [want_a, want_b] = super::io::dense_factor_shapes(rank, dims);
+            if a.shape != want_a
+                || b.shape != want_b
+                || LoraConfig::scale(rank, alpha, cfg.use_rslora).is_err()
+            {
+                return Err(full_rank());
+            }
+            pairs.push(super::RiemannionMemory::pair(&a.shape, &b.shape)?);
+        }
+    }
+    if pairs.is_empty() || !factors.is_empty() {
+        return Err(full_rank());
     }
     let specs: Vec<_> = tensors
         .iter()

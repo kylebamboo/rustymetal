@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 impl Gguf {
     /// A missing gate is valid only when explicitly declared for this layer.
-    pub(super) fn folded_attention_gates(&self, arch: &str, layers: usize) -> Result<Vec<bool>> {
+    pub(crate) fn folded_attention_gates(&self, arch: &str, layers: usize) -> Result<Vec<bool>> {
         let key = format!("{arch}.attention.attn_gate_folded");
         let folded = match self.get(&key) {
             None => vec![false; layers],

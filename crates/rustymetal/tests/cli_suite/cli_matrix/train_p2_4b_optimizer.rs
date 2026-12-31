@@ -8,6 +8,10 @@ use rustymetal::lora::{
 use rustymetal::{Array, Device};
 use std::{fs, path::Path};
 
+const FULL_RANK: &str = "riemannion requires full-rank LoRA factors";
+const Q0: &str = "base_model.model.model.layers.0.self_attn.q_proj";
+const Q1: &str = "base_model.model.model.layers.1.self_attn.q_proj";
+
 fn refuses(cmd: &str, prefix: &str, model: &str, out: &str, args: &[&str], suffix: &str) {
     let mut all = vec![cmd, model, "--out", out, "--cpu"];
     all.extend_from_slice(args);
@@ -28,19 +32,36 @@ fn config(dir: &Path, extra: &str) {
 }
 
 fn factors(dir: &Path, prefix: &str, width: usize) {
-    let mut data = vec![0.0; width];
-    data[0] = 1.0;
-    let a = Array::from_slice(&data, &[1, width], Device::Cpu).unwrap();
-    let b = Array::from_slice(&data, &[width, 1], Device::Cpu).unwrap();
-    rustymetal::safetensors::save(
-        dir.join(WEIGHTS_FILE),
-        &[
-            (format!("{prefix}.lora_A.weight").as_str(), &a),
-            (format!("{prefix}.lora_B.weight").as_str(), &b),
-        ],
-        &[],
-    )
-    .unwrap();
+    factor_pairs(dir, &[(prefix, width, width, 1)]);
+}
+
+fn factor_pairs(dir: &Path, pairs: &[(&str, usize, usize, usize)]) {
+    let tensors: Vec<_> = pairs
+        .iter()
+        .flat_map(|&(prefix, input, output, rank)| {
+            let mut a = vec![0.0; rank * input];
+            let mut b = vec![0.0; output * rank];
+            for i in 0..rank {
+                a[i * input + i] = 1.0;
+                b[i * rank + i] = 1.0;
+            }
+            [
+                (
+                    format!("{prefix}.lora_A.weight"),
+                    Array::from_slice(&a, &[rank, input], Device::Cpu).unwrap(),
+                ),
+                (
+                    format!("{prefix}.lora_B.weight"),
+                    Array::from_slice(&b, &[output, rank], Device::Cpu).unwrap(),
+                ),
+            ]
+        })
+        .collect();
+    let refs: Vec<_> = tensors
+        .iter()
+        .map(|(name, tensor)| (name.as_str(), tensor))
+        .collect();
+    rustymetal::safetensors::save(dir.join(WEIGHTS_FILE), &refs, &[]).unwrap();
 }
 
 pub(super) fn run_contract() {
@@ -185,7 +206,9 @@ pub(super) fn run_contract() {
             ("model.layers.0.self_attn.q_proj", 32),
             ("base_model.model.model.layers.0.self_attn.unknown_proj", 32),
             ("base_model.model.model.layers.2.self_attn.q_proj", 32),
-            ("base_model.model.model.layers.0.self_attn.q_proj", 31),
+            (Q0, 31),
+            // Both layers are selected, but only layer 0 has a pair.
+            (Q0, 32),
         ] {
             factors(&init, name, width);
             refuses(
@@ -194,23 +217,19 @@ pub(super) fn run_contract() {
                 model.to_str().unwrap(),
                 out,
                 &init_arg,
-                "riemannion requires full-rank LoRA factors",
+                FULL_RANK,
             );
         }
         config(
             &init,
-            r#","rank_pattern":{"^model.layers.0.self_attn.q_proj":1},"alpha_pattern":{"^model.layers.0.self_attn.q_proj":2}"#,
+            r#","layers_to_transform":[0],"rank_pattern":{"^model.layers.0.self_attn.q_proj":1},"alpha_pattern":{"^model.layers.0.self_attn.q_proj":2}"#,
         );
         let config_file = init.join(CONFIG_FILE);
         let contents = fs::read_to_string(&config_file)
             .unwrap()
             .replace("\"r\":1", "\"r\":2");
         fs::write(&config_file, contents).unwrap();
-        factors(
-            &init,
-            "base_model.model.model.layers.0.self_attn.q_proj",
-            32,
-        );
+        factors(&init, Q0, 32);
         let mut args = vec![
             cmd,
             model.to_str().unwrap(),
@@ -253,7 +272,8 @@ pub(super) fn run_contract() {
     ] {
         let mut args = vec![cmd, MISSING, "--out", out, "--cpu", "--resume", MISSING];
         args.extend(tail);
-        let (_, _, stderr) = run_code(&args);
+        let (code, _, stderr) = run_code(&args);
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
         assert!(stderr.contains(message), "{args:?}: {stderr}");
         assert!(!Path::new(out).exists());
     }
@@ -319,7 +339,7 @@ fn binding_refusals(tmp: &Path, out: &str) {
 }
 
 fn gguf_placements(tmp: &Path, init: &Path, out: &str) {
-    use crate::gguf_writer::{Md, T, build_sparse, strs};
+    use crate::gguf_writer::{Md, T, build, build_sparse, strs};
     use rustymetal::gguf::GgmlType;
     let tokens: Vec<_> = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?-:'ĊĠ"
         .chars()
@@ -377,16 +397,22 @@ fn gguf_placements(tmp: &Path, init: &Path, out: &str) {
     };
     let tiny = tmp.join("resident.gguf");
     write_model(&tiny, 0);
-    let tail = [
-        "--out",
-        out,
-        "--preflight-only",
-        "--skip-preflight",
-        "--raw",
+    let init_flags = [
         "--optimizer=riemannion",
         "--init-adapter",
         init.to_str().unwrap(),
     ];
+    let tail = [
+        &[
+            "--out",
+            out,
+            "--preflight-only",
+            "--skip-preflight",
+            "--raw",
+        ][..],
+        &init_flags,
+    ]
+    .concat();
     for (cmd, flags) in [
         ("lora-train", &["--cpu", "--offload", "none"][..]),
         ("dpo-train", &["--cpu", "--allow-base-ref"][..]),
@@ -414,6 +440,77 @@ fn gguf_placements(tmp: &Path, init: &Path, out: &str) {
                 )
             );
             assert!(!Path::new(out).exists());
+        }
+    }
+
+    config(init, "");
+    for cmd in ["lora-train", "dpo-train"] {
+        refuses(
+            cmd,
+            cmd,
+            tiny.to_str().unwrap(),
+            out,
+            &init_flags,
+            FULL_RANK,
+        );
+    }
+
+    let mixed = tmp.join("mixed-minicpm5.gguf");
+    let keys: Vec<_> = metadata
+        .iter()
+        .map(|(key, _)| key.replace("qwen3.", "minicpm5_moe."))
+        .collect();
+    let mut mixed_metadata: Vec<_> = keys
+        .iter()
+        .zip(&metadata)
+        .map(|(key, (_, val))| (key.as_str(), val.clone()))
+        .collect();
+    mixed_metadata[0].1 = Md::Str("minicpm5_moe".into());
+    mixed_metadata.push((
+        "minicpm5_moe.attention.attn_gate_folded",
+        Md::Arr(7, vec![Md::Bool(true), Md::Bool(false)]),
+    ));
+    let query = |name: &str| T {
+        name: name.into(),
+        ty: GgmlType::F32,
+        dims: vec![32, 32],
+        data: vec![0; 32 * 32 * 4],
+    };
+    fs::write(
+        &mixed,
+        build(
+            &mixed_metadata,
+            &[
+                weights("token_embd.weight"),
+                weights("output.weight"),
+                query("blk.0.attn_q.weight"),
+                query("blk.1.attn_q.weight"),
+                query("blk.1.attn_gate.weight"),
+            ],
+            32,
+        ),
+    )
+    .unwrap();
+    config(
+        init,
+        r#","rank_pattern":{"^model.layers.1.self_attn.q_proj":2},"alpha_pattern":{"^model.layers.1.self_attn.q_proj":4}"#,
+    );
+    for (cmd, flags) in [
+        ("lora-train", &["--cpu", "--offload", "none"][..]),
+        ("dpo-train", &["--cpu", "--allow-base-ref"][..]),
+    ] {
+        let model = mixed.to_str().unwrap();
+        let args = [&[cmd, model][..], flags, &tail].concat();
+        factor_pairs(init, &[(Q0, 32, 32, 1), (Q1, 32, 64, 2)]);
+        let (code, stdout, stderr) = run_code(&args);
+        assert_eq!(code, Some(0), "{args:?}: {stdout}\n{stderr}");
+        assert!(!Path::new(out).exists());
+        for (folded_width, gated_width, gated_rank) in [(64, 64, 2), (32, 32, 2), (32, 64, 1)] {
+            factor_pairs(
+                init,
+                &[(Q0, 32, folded_width, 1), (Q1, 32, gated_width, gated_rank)],
+            );
+            refuses(cmd, cmd, model, out, &init_flags, FULL_RANK);
         }
     }
 }

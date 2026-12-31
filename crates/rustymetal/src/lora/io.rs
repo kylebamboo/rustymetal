@@ -395,13 +395,11 @@ impl LoraAdapter {
         let id = next_adapter_id();
         let mut layers = vec![];
         let mut pending_mag: Vec<[Option<Array>; Module::COUNT]> = (0..c.num_layers).map(|_| Default::default()).collect();
-        for (i, slots) in a_b.into_iter().enumerate() {
+        for (i, mut slots) in a_b.into_iter().enumerate() {
             let li = u32::try_from(i).map_err(|_| Error::Unsupported("more than 2^32 layers".into()))?;
             let mut out: [Option<LoraLayer>; Module::COUNT] = Default::default();
-            for (m, [a, b, mag]) in Module::ALL.into_iter().zip(slots) {
-                if !config.targets_at(c, i, m) || !m.exists(c, i) {
-                    continue;
-                }
+            for m in expected_modules(&config, c, i) {
+                let [a, b, mag] = std::mem::take(&mut slots[m.index()]);
                 let (r, alpha) = config.rank_alpha_at(c, i, m);
                 let scale = LoraConfig::scale(r, alpha, config.use_rslora)?;
                 let slot = Some(DropoutSlot { adapter_id: id, layer: li, module: m.index() as u32 });
@@ -475,6 +473,14 @@ impl LoraAdapter {
         super::routed::check_slots(c, &config, &layers, saved.is_empty())?;
         Ok(LoraAdapter { config, ia3_cfg: None, layers, saved, prefix, id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers), nb_basis_sha256: None })
     }
+}
+
+pub(super) fn expected_modules<'a>(
+    config: &'a LoraConfig,
+    base: &'a crate::nn::Config,
+    layer: usize,
+) -> impl Iterator<Item = Module> + 'a {
+    Module::ALL.into_iter().filter(move |&m| config.targets_at(base, layer, m) && m.exists(base, layer))
 }
 
 pub(super) fn dense_factor_shapes(rank: usize, (input, output): (usize, usize)) -> [[usize; 2]; 2] {

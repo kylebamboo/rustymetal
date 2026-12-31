@@ -174,17 +174,23 @@ impl Module {
     /// layers and `c.layer_attn[layer]` when heterogeneous per-layer attention geometry is set,
     /// otherwise [`Module::dims`]).
     pub fn dims_at(self, c: &Config, layer: usize) -> (usize, usize) {
-        if self == Module::Q && let Some(h) = &c.hybrid {
-            let hd = c.layer_attn.as_ref().and_then(|v| v.get(layer)).map_or(c.head_dim, |la| la.head_dim);
+        self.dims_at_with_output_gate(c, layer, None)
+    }
+
+    /// Resolve projection geometry with a per-layer query gate from the model or its headers.
+    pub(in crate::lora) fn dims_at_with_output_gate(self, c: &Config, layer: usize, output_gate: Option<bool>) -> (usize, usize) {
+        let la = c.layer_attn.as_ref().and_then(|v| v.get(layer));
+        if self == Module::Q {
+            let hd = la.map_or(c.head_dim, |la| la.head_dim);
             let q = c.num_heads * hd;
-            return (c.hidden_size, if h.layer_output_gate(layer) { 2 * q } else { q });
+            let gated = output_gate.unwrap_or_else(|| c.hybrid.as_ref().is_some_and(|h| h.layer_output_gate(layer)));
+            return (c.hidden_size, if gated { 2 * q } else { q });
         }
-        if let Some(la) = c.layer_attn.as_ref().and_then(|v| v.get(layer)) {
+        if let Some(la) = la {
             let d = c.hidden_size;
             let q = c.num_heads * la.head_dim;
             let kv = la.num_kv_heads * la.head_dim;
             match self {
-                Module::Q => return (d, q),
                 Module::K => return if la.has_k_proj { (d, kv) } else { (0, 0) },
                 Module::V => return if la.has_v_proj { (d, kv) } else { (0, 0) },
                 Module::O => return (q, d),
@@ -256,14 +262,7 @@ impl Module {
             }
             return self.dims_at(&model.config, layer);
         }
-        let c = &model.config;
-        if matches!(self, Module::Q)
-            && let Some(a) = model.layers.get(layer).and_then(|l| l.attn())
-        {
-            let hd = c.layer_attn.as_ref().and_then(|v| v.get(layer)).map_or(c.head_dim, |la| la.head_dim);
-            let q = c.num_heads * hd;
-            return (c.hidden_size, if a.output_gate { 2 * q } else { q });
-        }
-        self.dims_at(c, layer)
+        let output_gate = model.layers.get(layer).and_then(|l| l.attn()).map(|a| a.output_gate);
+        self.dims_at_with_output_gate(&model.config, layer, output_gate)
     }
 }
