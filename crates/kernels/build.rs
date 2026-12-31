@@ -2,15 +2,22 @@
 
 #[path = "src/cuda_embed/build_support.rs"]
 mod build_support;
+#[path = "src/cuda_embed/digest.rs"]
+mod digest;
+#[path = "src/cuda_embed/fast_manifest.rs"]
+mod fast_manifest;
 
 use std::{env, io, path::PathBuf, process::ExitCode};
 
 fn build() -> io::Result<()> {
     println!("cargo:rerun-if-changed=src/cuda");
+    println!("cargo:rerun-if-changed=src/cuda/fast");
     println!("cargo:rerun-if-changed=src/cuda_embed/build_support.rs");
     println!("cargo:rerun-if-changed=src/cuda_embed/digest.rs");
+    println!("cargo:rerun-if-changed=src/cuda_embed/fast_manifest.rs");
     for name in [
         "RUSTYMETAL_CUDA_ARCHS",
+        "RUSTYMETAL_CUDA_FAST_SUFFIX_ARCHS",
         "CUDA_PATH",
         "CUDA_HOME",
         "NVCC",
@@ -22,13 +29,28 @@ fn build() -> io::Result<()> {
     let out = env::var_os("OUT_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| io::Error::other("OUT_DIR is missing"))?;
-    build_support::write_sources(&out, std::path::Path::new("src/cuda"))?;
+    let cuda_root = std::path::Path::new("src/cuda");
+    build_support::write_sources(&out, cuda_root)?;
+    fast_manifest::write_fast_sources(&out, cuda_root)?;
     build_support::build(
         &out,
-        std::path::Path::new("src/cuda"),
+        cuda_root,
         |name| env::var_os(name),
         |path| {
             println!("cargo:rerun-if-changed={}", path.display());
+        },
+    )?;
+    fast_manifest::build_fast_suffixes(
+        &out,
+        cuda_root,
+        |name| env::var_os(name),
+        || {
+            build_support::find_nvcc(|name| env::var_os(name), cfg!(windows), |nvcc| {
+                build_support::nvcc_command(nvcc)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            })
         },
     )
 }

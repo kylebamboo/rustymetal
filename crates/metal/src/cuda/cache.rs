@@ -5,6 +5,8 @@
 //! (`RXCU` magic + version + kind + payload length + payload SHA-256). Writes use a temporary
 //! sibling file + atomic exclusive rename via [`crate::dir_ops`], rejecting symlinks.
 
+pub mod fast;
+
 use crate::cuda::compile::{CompiledArtifact, CompiledArtifactKind};
 use crate::sys::fs::{OpenNofollowOptions, create_dir_private, open_dir_nofollow as sys_open_dir_nofollow, open_nofollow};
 use crate::sys::{open_dir_at_nofollow, rename_exclusive_at, unlink_at};

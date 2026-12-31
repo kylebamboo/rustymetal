@@ -408,6 +408,126 @@ pub fn probe_cuda_props_with<S: CudaMetadataSource>(
     })
 }
 
+/// Per-context checked CUDA attributes collected lazily on the Fast route only.
+///
+/// Every attribute is `Option` so unknown or failed driver queries disable affected specialized
+/// rows rather than defaulting to zero or reusing another context's capabilities.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CudaFastContextCaps {
+    /// Unique identifier for the owning retained CUDA context.
+    pub context_id: u64,
+    pub sm_major: Option<i32>,
+    pub sm_minor: Option<i32>,
+    pub driver_version: Option<i32>,
+    pub warp_size: Option<i32>,
+    pub multiprocessor_count: Option<i32>,
+    pub max_threads_per_block: Option<i32>,
+    pub max_shared_mem_per_block: Option<i32>,
+    pub max_shared_mem_per_block_optin: Option<i32>,
+    pub max_block_dim: Option<super::ffi::Dim3>,
+    pub max_grid_dim: Option<super::ffi::Dim3>,
+}
+
+impl CudaFastContextCaps {
+    /// Resolve architectural capabilities strictly from checked `(sm_major, sm_minor)`.
+    pub const fn arch_caps(&self) -> Option<CudaArchCaps> {
+        CudaArchCaps::from_checked_cc(self.sm_major, self.sm_minor)
+    }
+
+    /// True iff all resource-limit attributes required for checked Fast launch validation were
+    /// queried cleanly and have positive valid bounds (`warp_size == 32`).
+    pub fn has_required_resource_attrs(&self) -> bool {
+        let Some(warp) = self.warp_size else { return false };
+        let Some(max_threads) = self.max_threads_per_block else { return false };
+        let Some(smem) = self.effective_shared_mem_limit() else { return false };
+        let Some(block) = self.max_block_dim else { return false };
+        let Some(grid) = self.max_grid_dim else { return false };
+        let Some(sms) = self.multiprocessor_count else { return false };
+        warp == 32
+            && max_threads > 0
+            && smem > 0
+            && sms > 0
+            && block.x > 0
+            && block.y > 0
+            && block.z > 0
+            && grid.x > 0
+            && grid.y > 0
+            && grid.z > 0
+    }
+
+    /// Checked per-block static/dynamic shared memory ceiling (strictly positive).
+    pub fn effective_shared_mem_limit(&self) -> Option<usize> {
+        let base = self.max_shared_mem_per_block.filter(|&v| v > 0)?;
+        let optin = self.max_shared_mem_per_block_optin.filter(|&v| v > 0).unwrap_or(base);
+        usize::try_from(base.max(optin)).ok()
+    }
+}
+
+/// Collect checked per-context CUDA Fast capability and resource attributes via
+/// [`CudaMetadataSource`] (shared between live `Device` and host-only tests).
+pub fn collect_fast_context_caps_with<S: CudaMetadataSource>(
+    source: &mut S,
+    dev: i32,
+    context_id: u64,
+) -> CudaFastContextCaps {
+    use super::ffi::{
+        CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+        CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+        CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X,
+        CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y,
+        CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z,
+        CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
+        CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y,
+        CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z,
+        CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+        CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+        CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+        CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+        CU_DEVICE_ATTRIBUTE_WARP_SIZE,
+        Dim3,
+    };
+    let pos_u32 = |v: Option<i32>| v.filter(|&n| n > 0).and_then(|n| u32::try_from(n).ok());
+    let bx = pos_u32(source.device_attribute(dev, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X));
+    let by = pos_u32(source.device_attribute(dev, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y));
+    let bz = pos_u32(source.device_attribute(dev, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z));
+    let gx = pos_u32(source.device_attribute(dev, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X));
+    let gy = pos_u32(source.device_attribute(dev, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y));
+    let gz = pos_u32(source.device_attribute(dev, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z));
+    CudaFastContextCaps {
+        context_id,
+        sm_major: source
+            .device_attribute(dev, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .filter(|&v| v >= 0),
+        sm_minor: source
+            .device_attribute(dev, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .filter(|&v| v >= 0),
+        driver_version: source.driver_version().filter(|&v| v > 0),
+        warp_size: source
+            .device_attribute(dev, CU_DEVICE_ATTRIBUTE_WARP_SIZE)
+            .filter(|&v| v > 0),
+        multiprocessor_count: source
+            .device_attribute(dev, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+            .filter(|&v| v > 0),
+        max_threads_per_block: source
+            .device_attribute(dev, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)
+            .filter(|&v| v > 0),
+        max_shared_mem_per_block: source
+            .device_attribute(dev, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)
+            .filter(|&v| v > 0),
+        max_shared_mem_per_block_optin: source
+            .device_attribute(dev, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
+            .filter(|&v| v > 0),
+        max_block_dim: match (bx, by, bz) {
+            (Some(x), Some(y), Some(z)) => Some(Dim3::new(x, y, z)),
+            _ => None,
+        },
+        max_grid_dim: match (gx, gy, gz) {
+            (Some(x), Some(y), Some(z)) => Some(Dim3::new(x, y, z)),
+            _ => None,
+        },
+    }
+}
+
 #[cfg(test)]
 #[path = "caps_tests.rs"]
 mod tests;

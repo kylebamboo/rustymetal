@@ -57,6 +57,7 @@ pub use buffer::slot_cap::{
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use command::{
     CaptureGuard, CommandBuffer, CommandQueue, ComputeEncoder, CudaEvent, CudaGraph, CudaGraphExec,
+    FastCheckedBind,
 };
 pub use command::{CaptureMode, CaptureStatus};
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
@@ -64,11 +65,15 @@ pub use compile::{CompileOptions, ComputePipeline, Function, Library, NvrtcCompi
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use device::{BinaryArchive, Device, PipelineArchive};
 
+pub use cache::fast::{
+    FAST_CACHE_MAGIC, FAST_CACHE_VERSION, FastCacheLookup, FastCacheMetadata, FastPtxCache,
+    FastPtxCacheKey, FastPtxCacheKeyInput, decode_fast_entry, encode_fast_entry,
+};
 pub use cache::{CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_VERSION, PtxCache, PtxCacheKey};
 pub use caps::{
-    CudaArchCaps, CudaDriverModel, CudaFloorStatus, CudaMetadataSource, CudaMmaFamily,
-    CudaProbeProps, CudaRouteKind, DeviceProbeProps, MetalProbeProps, ModeRoutePolicy,
-    probe_cuda_props_with,
+    CudaArchCaps, CudaDriverModel, CudaFastContextCaps, CudaFloorStatus, CudaMetadataSource,
+    CudaMmaFamily, CudaProbeProps, CudaRouteKind, DeviceProbeProps, MetalProbeProps,
+    ModeRoutePolicy, collect_fast_context_caps_with, probe_cuda_props_with,
 };
 pub use capture_state::{
     BufferFlags, CaptureNoAllocGuard, ContextAdmission, ERR_CAPTURE_DYNAMIC_NTK,
@@ -76,14 +81,23 @@ pub use capture_state::{
     GraphRetainedCore, OrdinaryPermit, ScbSlotState, ScbTwoSlotState, StreamCaptureReservation,
     StreamGate, capture_no_alloc_active, check_capture_no_alloc, enter_capture_no_alloc,
 };
+pub use compile::fast::{
+    FastArchTarget, FastCompilePlan, FastNvrtcFailure, NvrtcSuffixAcceptanceCache,
+    classify_nvrtc_failure, suffix_acceptance_witness, suffix_acceptance_witness_symbol,
+};
+pub use compile::fast_image::{
+    NativeToolReport, ParsedPtxHeader, PtxValidationError, parse_ptx_header, validate_fast_ptx,
+    verify_native_tool_report,
+};
 pub use compile::{
     CompiledArtifact, CompiledArtifactKind, NvrtcCompileOptions, NvrtcResult, check_nvrtc,
     nvrtc_error_name,
 };
 pub use ffi::{
     CUcontext, CUdevice, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec, CUmodule,
-    CUresult, CUstream, CUuuid, CudaDeviceProps, Dim3, check_cuda, cuda_error_name,
-    prepare_ptx_bytes, validate_module_image,
+    CUresult, CUstream, CUuuid, CudaDeviceProps, CudaModuleLoadError, CudaModuleLoadErrorKind,
+    Dim3, check_cuda, classify_module_load_result, cuda_error_name, prepare_ptx_bytes,
+    validate_module_image,
 };
 pub use slot::{InlineSlot, MAX_INLINE_BYTES, MAX_SLOTS, SlotArg, SlotTable};
 

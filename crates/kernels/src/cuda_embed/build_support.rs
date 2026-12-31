@@ -1,9 +1,6 @@
 //! Shared by the build script and CPU-only tests.
 
-#[path = "digest.rs"]
-mod digest;
-
-pub(super) use digest::sha256_hex;
+pub use super::digest::sha256_hex;
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -12,13 +9,13 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub(crate) const DEFAULT_ARCHS: &str = "sm_80,sm_86,sm_89,sm_90,sm_120";
+pub const DEFAULT_ARCHS: &str = "sm_80,sm_86,sm_89,sm_90,sm_120";
 const FATBIN_DIR: &str = "cuda-fatbins";
 const MISSING_NVCC: &str = "nvcc not found (set CUDA_PATH or NVCC; set RUSTYMETAL_CUDA_ALLOW_NVRTC_ONLY=1 for non-release check builds)";
 const RELEASE_OVERRIDE: &str = "RUSTYMETAL_CUDA_ALLOW_NVRTC_ONLY=1 is forbidden for release builds";
 
 #[derive(Clone, Copy)]
-pub(super) enum Tier {
+pub enum Tier {
     ExactT2,
     FastT1,
 }
@@ -48,7 +45,7 @@ impl Source {
     }
 }
 
-pub(super) fn build(
+pub fn build(
     out: &Path,
     root: &Path,
     env: impl Fn(&str) -> Option<OsString>,
@@ -82,7 +79,7 @@ pub(super) fn build(
     )
 }
 
-pub(super) fn build_with(
+pub fn build_with(
     out: &Path,
     root: &Path,
     env: impl Fn(&str) -> Option<OsString>,
@@ -168,11 +165,11 @@ pub(super) fn build_with(
     publish_manifest(out, &entries, false, &compiler, &archs)
 }
 
-pub(super) fn normalize_compiler(version: &str) -> String {
+pub fn normalize_compiler(version: &str) -> String {
     version.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub(super) fn find_nvcc(
+pub fn find_nvcc(
     env: impl Fn(&str) -> Option<OsString>,
     windows_host: bool,
     mut probe: impl FnMut(&Path) -> bool,
@@ -217,7 +214,7 @@ pub(super) fn find_nvcc(
         .find(|path| seen.insert(path.clone()) && probe(path))
 }
 
-pub(super) fn nvcc_command(nvcc: &Path) -> Command {
+pub fn nvcc_command(nvcc: &Path) -> Command {
     let mut command = Command::new(nvcc);
     command
         .env_remove("NVCC_PREPEND_FLAGS")
@@ -225,7 +222,7 @@ pub(super) fn nvcc_command(nvcc: &Path) -> Command {
     command
 }
 
-pub(super) fn parse_archs(value: Option<&OsStr>) -> io::Result<Vec<&str>> {
+pub fn parse_archs(value: Option<&OsStr>) -> io::Result<Vec<&str>> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -249,7 +246,7 @@ pub(super) fn parse_archs(value: Option<&OsStr>) -> io::Result<Vec<&str>> {
     Ok(archs)
 }
 
-pub(super) fn nvcc_args(tier: Tier, archs: &[&str], source: &Path, output: &Path) -> Vec<OsString> {
+pub fn nvcc_args(tier: Tier, archs: &[&str], source: &Path, output: &Path) -> Vec<OsString> {
     let flags: &[&str] = match tier {
         Tier::ExactT2 => &[
             "--fmad=false",
@@ -411,7 +408,7 @@ pub struct EmbeddedCudaDomain {{\n    pub name: &'static str,\n    pub tier: Emb
 }
 
 /// The same tracked files are available to explicit NVRTC probes and dev-only stub builds.
-pub(super) fn write_sources(out: &Path, root: &Path) -> io::Result<()> {
+pub fn write_sources(out: &Path, root: &Path) -> io::Result<()> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;

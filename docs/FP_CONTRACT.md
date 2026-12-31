@@ -304,6 +304,14 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   standalone `FastGatherGgufAct`/`Matmul` ops unpermuted.
   [Standalone MoE kernels](fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only).
   [Permuted MoE contract](fp-contract/moe.md#fast-permuted-x_perm---a_perm---y_perm---inv_perm-combine-t1-only).
+- **CUDA Architecture-Suffixed Fast GEMM (`sm_90a` / `sm_100a` / `sm_120a`, T1 only):**
+  Dedicated `ExecMode::Fast` suffix dispatch (`wgmma.mma_async` on `sm_90a`, `tcgen05.mma` + TMEM
+  on `sm_100a`, warp `mma.sync` on `sm_120a`; `cluster = 1`, multicast OFF, swizzle OFF in
+  baseline) behind a strict `ExecMode::Exact` firewall (Exact branches before Fast caps, registry,
+  manifest, or cache and never inherits Fast Blackwell `12.8` / PTX `8.7` floors). Qualification-only
+  on contiguous row-major dense `F16 × F16 -> F16` (`|got - ref| <= 5e-3 + 5e-3 * |ref|`, `0 ULP`
+  repeat determinism) until a matching portable CUDA Fast warp-MMA baseline demonstrates `>= 10%`
+  paired median GPU-time payback: [fp-contract/cuda-fast.md](fp-contract/cuda-fast.md#2-architecture-suffixed-fast-gemm-contract-table).
 - **Measured quality (`Qwen3-8B Q4_K_M`, 1,020 tokens):** `|ΔPPL| = 0.00034`, full-vocab mean
   `KLD = 7.24e-7`, `100.000%` top-1 token match vs `--exact`, with `1.36×–1.56×` GPU prefill speedup.
 

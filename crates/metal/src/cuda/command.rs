@@ -726,7 +726,7 @@ pub(super) mod runtime {
 }
 
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-pub use encoder::ComputeEncoder;
+pub use encoder::{ComputeEncoder, FastCheckedBind};
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use super::graph::{CaptureGuard, CudaEvent, CudaGraph, CudaGraphExec};
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]

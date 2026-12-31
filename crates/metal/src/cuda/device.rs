@@ -17,8 +17,8 @@ use super::ffi::{
     CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES, CU_MEMHOSTREGISTER_DEVICEMAP,
     CU_MEMHOSTREGISTER_PORTABLE, CU_MEMHOSTREGISTER_READ_ONLY, CU_STREAM_NON_BLOCKING,
     CUDA_ERROR_OUT_OF_MEMORY, CUDA_SUCCESS, CUcontext, CUdevice, CUdeviceptr, CUevent, CUgraph,
-    CUmodule, CUstream, CudaDriverApi, CudaDeviceProps, Dim3, check_cuda, driver,
-    prepare_ptx_bytes, validate_module_image,
+    CUmodule, CUstream, CudaDeviceProps, CudaDriverApi, CudaModuleLoadError, Dim3, check_cuda,
+    driver, prepare_ptx_bytes, validate_module_image,
 };
 use crate::{Error, GpuFamily, HostMem, MTLSize, Pod, ResourceOptions, Result, SpillFlags};
 use core::ffi::{c_char, c_int, c_void};
@@ -29,13 +29,17 @@ use std::sync::Arc;
 // ---------------------------------------------------------------------------------------
 // Shared primary-context owner (keeps CUcontext alive while any child resource lives)
 
+static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(crate) struct DeviceInner {
     pub api: &'static CudaDriverApi,
     pub device: CUdevice,
     pub ctx: CUcontext,
+    pub context_id: u64,
     pub props: CudaDeviceProps,
     pub allocated_bytes: AtomicU64,
     pub admission: Arc<ContextAdmission>,
+    pub fast_caps: std::sync::OnceLock<super::caps::CudaFastContextCaps>,
 }
 
 impl DeviceInner {
@@ -146,9 +150,11 @@ impl Device {
             api,
             device: dev,
             ctx,
+            context_id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
             props,
             allocated_bytes: AtomicU64::new(0),
             admission: ContextAdmission::new(),
+            fast_caps: std::sync::OnceLock::new(),
         });
         inner.make_current()?;
         Ok(Self { inner })
@@ -165,6 +171,21 @@ impl Device {
 
     pub fn props(&self) -> &CudaDeviceProps {
         &self.inner.props
+    }
+
+    /// Lazily query checked per-context Fast capabilities and resource limits.
+    ///
+    /// Never called during `Device::new` or on the `ExecMode::Exact` path; each retained context
+    /// memoizes its own checked `Option` attributes via `LiveCudaMetadataSource`.
+    pub fn fast_context_caps(&self) -> &super::caps::CudaFastContextCaps {
+        self.inner.fast_caps.get_or_init(|| {
+            let mut src = LiveCudaMetadataSource { api: self.inner.api };
+            super::caps::collect_fast_context_caps_with(
+                &mut src,
+                self.inner.device,
+                self.inner.context_id,
+            )
+        })
     }
 
     pub fn compute_capability(&self) -> (i32, i32) {
@@ -419,13 +440,27 @@ impl Device {
         Ok((self.load_module_bytes(&artifact.bytes)?, version, digest))
     }
 
-    /// Load a compiled PTX (NUL-terminated) or CUBIN/fatbin image via `cuModuleLoadDataEx`.
-    pub fn load_module_bytes(&self, image: &[u8]) -> Result<Library> {
+    /// Load a compiled PTX (NUL-terminated) or CUBIN/fatbin image via `cuModuleLoadDataEx`,
+    /// returning raw classified status codes (`222`/`209`) before JIT log wrapping.
+    pub fn load_module_bytes_classified(
+        &self,
+        image: &[u8],
+    ) -> core::result::Result<Library, CudaModuleLoadError> {
         const JIT_ERR_BUF_LEN: usize = 8192;
         const _: () = assert!(JIT_ERR_BUF_LEN <= u32::MAX as usize);
 
-        validate_module_image(image)?;
-        self.inner.make_current()?;
+        if let Err(e) = validate_module_image(image) {
+            return Err(CudaModuleLoadError::from_raw(
+                super::ffi::CUDA_ERROR_INVALID_VALUE,
+                e.to_string(),
+            ));
+        }
+        if let Err(e) = self.inner.make_current() {
+            return Err(CudaModuleLoadError::from_raw(
+                super::ffi::CUDA_ERROR_INVALID_CONTEXT,
+                e.to_string(),
+            ));
+        }
         let mut module: CUmodule = core::ptr::null_mut();
         let mut err_buf = vec![0u8; JIT_ERR_BUF_LEN];
         let mut jit_opts = [CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES];
@@ -451,12 +486,17 @@ impl Device {
             let written = (jit_vals[1] as usize).min(err_buf.len());
             let nul = err_buf[..written].iter().position(|&b| b == 0).unwrap_or(written);
             let log = String::from_utf8_lossy(&err_buf[..nul]).trim().to_string();
-            if !log.is_empty() {
-                return Err(Error::ShaderCompile { log });
-            }
-            check_cuda(rc, "cuModuleLoadDataEx")?;
+            return Err(CudaModuleLoadError::from_raw(rc, log));
         }
         Ok(Library::from_raw(module, Arc::clone(&self.inner)))
+    }
+
+    /// Load a compiled PTX (NUL-terminated) or CUBIN/fatbin image via `cuModuleLoadDataEx`.
+    pub fn load_module_bytes(&self, image: &[u8]) -> Result<Library> {
+        validate_module_image(image)?;
+        self.inner.make_current()?;
+        self.load_module_bytes_classified(image)
+            .map_err(CudaModuleLoadError::into_legacy_error)
     }
 
     /// Load precompiled PTX text directly via `cuModuleLoadDataEx` without invoking NVRTC.

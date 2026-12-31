@@ -17,6 +17,7 @@ mod context_init;
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 mod cuda_runtime;
 pub mod cuda_embed;
+pub mod cuda_fast;
 mod domains;
 mod generated;
 mod params;

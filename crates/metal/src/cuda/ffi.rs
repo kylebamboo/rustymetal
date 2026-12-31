@@ -285,6 +285,56 @@ pub fn check_cuda(code: CUresult, op: &'static str) -> Result<()> {
     }
 }
 
+/// Raw CUDA module-load error classification performed before `ShaderCompile` log wrapping.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CudaModuleLoadErrorKind {
+    /// Raw `CUDA_ERROR_UNSUPPORTED_PTX_VERSION` (`222`).
+    UnsupportedPtxVersion,
+    /// Raw `CUDA_ERROR_NO_BINARY_FOR_GPU` (`209`).
+    NoBinaryForGpu,
+    /// Any other non-zero `CUresult` from `cuModuleLoadDataEx`.
+    Other,
+}
+
+/// Classify raw `cuModuleLoadDataEx` status codes before wrapping JIT logs as `ShaderCompile`.
+pub const fn classify_module_load_result(code: CUresult) -> Option<CudaModuleLoadErrorKind> {
+    if code == CUDA_SUCCESS {
+        return None;
+    }
+    match code {
+        CUDA_ERROR_UNSUPPORTED_PTX_VERSION => Some(CudaModuleLoadErrorKind::UnsupportedPtxVersion),
+        CUDA_ERROR_NO_BINARY_FOR_GPU => Some(CudaModuleLoadErrorKind::NoBinaryForGpu),
+        _ => Some(CudaModuleLoadErrorKind::Other),
+    }
+}
+
+/// Classified error returned at the raw `cuModuleLoadDataEx` boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaModuleLoadError {
+    pub code: CUresult,
+    pub kind: CudaModuleLoadErrorKind,
+    pub log: String,
+}
+
+impl CudaModuleLoadError {
+    /// Construct from a non-zero `CUresult` and decoded JIT error log.
+    pub fn from_raw(code: CUresult, log: String) -> Self {
+        let kind = classify_module_load_result(code).unwrap_or(CudaModuleLoadErrorKind::Other);
+        Self { code, kind, log }
+    }
+
+    /// Convert into legacy `Device::load_module_bytes` error semantics (non-empty JIT log wins,
+    /// otherwise delegates to `check_cuda`).
+    pub fn into_legacy_error(self) -> Error {
+        if !self.log.is_empty() {
+            return Error::ShaderCompile { log: self.log };
+        }
+        check_cuda(self.code, "cuModuleLoadDataEx")
+            .err()
+            .unwrap_or_else(|| Error::Internal("cuModuleLoadDataEx failed".into()))
+    }
+}
+
 /// Validate a CUDA module image before passing it to `cuModuleLoadDataEx`.
 ///
 /// Accepts bounds-checked 64-bit little-endian ELF CUBIN images (`\x7fELF`, `ELFCLASS64`,

@@ -18,6 +18,13 @@ use core::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// Proof token returned only after [`ComputeEncoder::try_bind_fast_pipeline`] verifies an active
+/// encoder, matching context, reflected `cuFuncGetParamInfo` ABI, and launch resource limits.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FastCheckedBind {
+    _sealed: (),
+}
+
 /// Indexed-slot compute dispatch encoder mapping `[SlotArg; 32]` onto `cuLaunchKernel`.
 pub struct ComputeEncoder {
     pub(super) stream: Arc<StreamInner>,
@@ -72,6 +79,106 @@ impl ComputeEncoder {
                 true
             }
         }
+    }
+
+    /// Checked Fast pipeline bind validating active encoder state, context identity, reflected
+    /// parameter layout (`cuFuncGetParamInfo`), and launch geometry/shared-memory limits BEFORE
+    /// mutating encoder state or retaining the module.
+    pub fn try_bind_fast_pipeline(
+        &self,
+        p: &ComputePipeline,
+        expected_param_sizes: &[usize],
+        groups: MTLSize,
+        threads_per_group: MTLSize,
+        dynamic_smem: usize,
+    ) -> crate::Result<FastCheckedBind> {
+        if !self.is_active() {
+            return Err(Error::InvalidArgument(
+                "CUDA Fast checked bind refused: compute encoder is inactive or ended".into(),
+            ));
+        }
+        if !Arc::ptr_eq(&self.stream.device, p.device_arc()) {
+            return Err(Error::InvalidArgument(
+                "CUDA Fast checked bind refused: pipeline belongs to a different CUDA context".into(),
+            ));
+        }
+        let param_sizes = p.param_sizes_arc().ok_or_else(|| {
+            Error::Unsupported(
+                "CUDA driver lacks cuFuncGetParamInfo; refusing unchecked Fast bind".into(),
+            )
+        })?;
+        if param_sizes.as_ref() != expected_param_sizes {
+            return Err(Error::InvalidArgument(format!(
+                "CUDA Fast parameter layout mismatch: reflected {:?} != expected {:?}",
+                param_sizes.as_ref(),
+                expected_param_sizes
+            )));
+        }
+        let props = &self.stream.device.props;
+        let to_u32 = |v: usize, label: &str| -> crate::Result<u32> {
+            u32::try_from(v)
+                .map_err(|_| Error::InvalidArgument(format!("CUDA {label} {v} exceeds u32::MAX")))
+        };
+        let (gx, gy, gz) = (
+            to_u32(groups.width, "grid.x")?,
+            to_u32(groups.height, "grid.y")?,
+            to_u32(groups.depth, "grid.z")?,
+        );
+        let (bx, by, bz) = (
+            to_u32(threads_per_group.width, "block.x")?,
+            to_u32(threads_per_group.height, "block.y")?,
+            to_u32(threads_per_group.depth, "block.z")?,
+        );
+        if gx == 0 || gy == 0 || gz == 0 || bx == 0 || by == 0 || bz == 0 {
+            return Err(Error::InvalidArgument("CUDA Fast launch geometry must be non-zero".into()));
+        }
+        let gl = props.max_grid_dim;
+        if gx > gl.x || gy > gl.y || gz > gl.z {
+            return Err(Error::Unsupported(format!("CUDA grid ({gx}, {gy}, {gz}) exceeds {gl:?}")));
+        }
+        let bl = props.max_block_dim;
+        let threads =
+            (bx as usize).checked_mul(by as usize).and_then(|n| n.checked_mul(bz as usize));
+        if bx > bl.x
+            || by > bl.y
+            || bz > bl.z
+            || threads.is_none_or(|n| n > p.max_total_threads_per_threadgroup())
+        {
+            return Err(Error::Unsupported(format!(
+                "CUDA block ({bx}, {by}, {bz}) exceeds pipeline/device limit"
+            )));
+        }
+        let smem_limit = props
+            .max_shared_mem_per_block
+            .max(props.max_shared_mem_per_block_optin)
+            .max(0) as usize;
+        if p.static_threadgroup_memory_length()
+            .checked_add(dynamic_smem)
+            .is_none_or(|n| n > smem_limit)
+        {
+            return Err(Error::Unsupported(format!(
+                "CUDA Fast shared memory exceeds device limit ({smem_limit} B)"
+            )));
+        }
+        let module = p.module_arc();
+        match self.mode {
+            CommandMode::Ordinary { .. } => {
+                self.retained.borrow_mut().modules.push(Arc::clone(&module));
+            }
+            CommandMode::Capture { .. } => {
+                self.stream.retain_capture_module(Arc::clone(&module))?;
+            }
+        }
+        self.slots.borrow_mut().clear();
+        self.dynamic_smem.set(dynamic_smem);
+        *self.pipeline.borrow_mut() = Some(BoundPipeline {
+            func: p.raw_func(),
+            _module: module,
+            param_sizes: Some(param_sizes),
+            max_threads: p.max_total_threads_per_threadgroup(),
+            static_smem: p.static_threadgroup_memory_length(),
+        });
+        Ok(FastCheckedBind { _sealed: () })
     }
 
     pub fn set_pipeline(&self, p: &ComputePipeline) {
