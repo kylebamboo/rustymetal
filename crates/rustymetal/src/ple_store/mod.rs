@@ -45,6 +45,8 @@ pub use shard_resolver::{
     ple_only_tensor_table_id, resolve_external_overrides, validate_absent_ple_split,
     validate_ple_scale,
 };
+#[cfg(test)]
+pub(crate) use wtinylfu::CachePolicySnapshot;
 pub use wtinylfu::{
     NARROW_SLAB_CELL_BYTES, ShardedRowCache, WTINYLFU_SHARDS, WTINYLFU_WAYS_PER_SET,
 };
@@ -312,6 +314,11 @@ impl StreamedPleStore {
 
     pub fn cache_total_footprint_bytes(&self) -> usize {
         self.cache.total_footprint_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_policy_snapshot_for_test(&self) -> CachePolicySnapshot {
+        self.cache.policy_snapshot_for_test()
     }
 
     #[doc(hidden)]

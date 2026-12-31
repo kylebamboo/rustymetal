@@ -227,7 +227,7 @@ fn cache_commit_defers_past_uma_publication_fault_and_overlay_epoch_bump() {
     };
     let budget = ShardedRowCache::min_active_budget_bytes();
 
-    // Subcase A: UMA publication fault leaves cache completely unchanged (no hit/miss/admission).
+    // Subcase A: UMA publication fault leaves cache completely unchanged (no hit/miss/policy/admission).
     {
         let table = PleTable::from_streamed_descriptor(desc.clone(), budget, Dtype::F32, u64::MAX).unwrap();
         // Warm row 0 via owned finish.
@@ -235,6 +235,7 @@ fn cache_commit_defers_past_uma_publication_fault_and_overlay_epoch_bump() {
         let _ = t0.finish(Device::Cpu).unwrap();
         assert_eq!(table.streamed_cache_contains(0, 0), Some(true));
         assert_eq!(table.streamed_cache_contains(0, 1), Some(false));
+        let snap_before = table.streamed_cache_policy_snapshot_for_test().unwrap();
 
         let ring = Mutex::new(MetalUmaTableChannel::<UnpooledArrayStorage>::new(4096));
         let t1 = table.submit_step_rows(0, &[Some(0), Some(1)], 1, 2, cols, Dtype::F32).unwrap().unwrap();
@@ -252,10 +253,27 @@ fn cache_commit_defers_past_uma_publication_fault_and_overlay_epoch_bump() {
             .err()
             .expect("UMA alloc fault must fail");
         assert!(err.to_string().contains("injected UMA alloc failure"));
+        assert_eq!(table.streamed_cache_contains(0, 0), Some(true), "warm row must remain resident on fault");
         assert_eq!(table.streamed_cache_contains(0, 1), Some(false), "cold row must not admit on publication fault");
+        let snap_after = table.streamed_cache_policy_snapshot_for_test().unwrap();
+        assert_eq!(snap_after.hits, snap_before.hits, "cache_hits must not change on publication fault");
+        assert_eq!(snap_after.misses, snap_before.misses, "cache_misses must not change on publication fault");
+        assert_eq!(
+            snap_after, snap_before,
+            "recency, tier, bytes_used, and frequency-sketch policy state must remain unchanged on publication fault"
+        );
+
+        // Sanity: a succeeding step commits hit + miss + admission and mutates the policy snapshot.
+        let t_ok = table.submit_step_rows(0, &[Some(0), Some(1)], 1, 2, cols, Dtype::F32).unwrap().unwrap();
+        let _ = t_ok.finish(Device::Cpu).unwrap();
+        let snap_committed = table.streamed_cache_policy_snapshot_for_test().unwrap();
+        assert_eq!(snap_committed.hits, snap_before.hits + 1);
+        assert_eq!(snap_committed.misses, snap_before.misses + 1);
+        assert_eq!(table.streamed_cache_contains(0, 1), Some(true));
+        assert_ne!(snap_committed, snap_before);
     }
 
-    // Subcase B: Overlay apply+restore during in-flight step leaves hits, misses, and cold row unchanged!
+    // Subcase B: Overlay apply+restore during in-flight step leaves hits, misses, policy, and cold row unchanged!
     {
         let mut store = StreamedPleStore::open(BTreeMap::from([(0u16, desc)]), budget, Dtype::F32, u64::MAX).unwrap();
         store.submit_step(&[(0, Some(0))], 1, 1, cols, Dtype::F32).unwrap();
@@ -270,6 +288,7 @@ fn cache_commit_defers_past_uma_publication_fault_and_overlay_epoch_bump() {
         let hits_before = store.cache_hits();
         let misses_before = store.cache_misses();
         let used_before = store.cache_bytes_used();
+        let snap_before = store.cache_policy_snapshot_for_test();
 
         let vals = store.finish_step(Device::Cpu).unwrap().to_vec().unwrap();
         assert_eq!(vals[0], 11.0);
@@ -277,6 +296,11 @@ fn cache_commit_defers_past_uma_publication_fault_and_overlay_epoch_bump() {
         assert_eq!(store.cache_hits(), hits_before, "hits must not mutate after overlay epoch bump");
         assert_eq!(store.cache_misses(), misses_before, "misses must not mutate after overlay epoch bump");
         assert_eq!(store.cache_bytes_used(), used_before, "cache bytes must not change after epoch bump");
+        assert_eq!(
+            store.cache_policy_snapshot_for_test(),
+            snap_before,
+            "policy state must not mutate after overlay epoch bump"
+        );
         assert!(
             !store.cache_contains(&RowKey { table_id: 0, row_idx: 2 }),
             "cold row must not admit after overlay epoch bump"
@@ -315,7 +339,7 @@ fn inactive_batch_pad_zeroes_dirty_reused_slots_in_active_dtype() {
     let rows = 4usize;
     let row_vals: [[f32; 4]; 4] = [
         [-0.0_f32, -3.5, 7.25, -0.0],
-        [1.5_f32, -2.25, 3.0, 4.5],
+        [-0.0_f32, -2.25, -0.0_f32, 4.5],
         [9.25_f32, -0.5, 2.75, -6.125],
         [-1.0_f32, 0.25, -4.0, 8.5],
     ];
@@ -351,11 +375,21 @@ fn inactive_batch_pad_zeroes_dirty_reused_slots_in_active_dtype() {
             Ok((vec![out.clone()], out))
         };
 
-        // Publish 1 (slot 0): dirty with -0.0 and nonzero values, then retire.
+        // Publish 1 (slot 0): dirty lane 1 with both -0.0 and nonzero words, then retire.
         let t0 = table.submit_step_rows(0, &[Some(0), Some(1)], 2, 1, cols, dt).unwrap().unwrap();
         let out0 = t0.finish_with_metal_consumer(Device::Gpu, &ring, mul_one).unwrap();
         assert_eq!(out0.ring_binding.unwrap().slot, 0);
         let id0 = out0.rows_storage_id.unwrap();
+        let dirty_bits = out0.output.to_bits().unwrap();
+        let neg_zero_bits = match dt {
+            Dtype::F32 => 0x8000_0000_u32,
+            Dtype::F16 | Dtype::BF16 => 0x8000_u32,
+            Dtype::U32 => unreachable!(),
+        };
+        assert_eq!(dirty_bits[cols], neg_zero_bits, "dirty lane 1 must contain -0.0 before reuse for {dt:?}");
+        assert_eq!(dirty_bits[cols + 2], neg_zero_bits, "dirty lane 1 must contain -0.0 before reuse for {dt:?}");
+        assert_ne!(dirty_bits[cols + 1], 0, "dirty lane 1 must contain nonzero word before reuse for {dt:?}");
+        assert_ne!(dirty_bits[cols + 3], 0, "dirty lane 1 must contain nonzero word before reuse for {dt:?}");
         drop(out0);
 
         // Publish 2 (slot 1): dirty with nonzero values, then retire.

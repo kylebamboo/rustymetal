@@ -285,6 +285,20 @@ impl PleTable {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn streamed_cache_policy_snapshot_for_test(
+        &self,
+    ) -> Option<crate::ple_store::CachePolicySnapshot> {
+        let PleBacking::Streamed(m) = &self.backing else {
+            return None;
+        };
+        Some(
+            m.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .cache_policy_snapshot_for_test(),
+        )
+    }
+
     /// Submit a batched optional-row step (`Option<u64>` per slot; `None` -> canonical `+0.0`).
     /// Returns `Ok(None)` for resident tables (`HostMap` / `Dense`).
     #[allow(dead_code)]

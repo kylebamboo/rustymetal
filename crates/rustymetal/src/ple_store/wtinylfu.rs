@@ -4,6 +4,8 @@
 #![deny(unsafe_code)]
 
 use super::cache_2q::{RowKey, RowWords};
+#[cfg(test)]
+use super::wtinylfu_shard::ShardPolicySnapshot;
 use super::wtinylfu_shard::{
     PROTECTED_MAX_WAYS, Set, Shard, TIER_PROBATION, TIER_PROTECTED, TIER_WINDOW, WayMeta,
     hash_row_key, shard_fixed_meta_bytes, sketch_width_for_sets,
@@ -25,6 +27,16 @@ pub struct ShardedRowCache {
     shards: Vec<Shard>,
     hits: u64,
     misses: u64,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachePolicySnapshot {
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) bytes_used: usize,
+    pub(crate) live_entries: usize,
+    pub(crate) shards: Vec<ShardPolicySnapshot>,
 }
 
 impl ShardedRowCache {
@@ -134,6 +146,21 @@ impl ShardedRowCache {
 
     pub fn total_footprint_bytes(&self) -> usize {
         self.shards.iter().map(Shard::total_footprint_bytes).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn policy_snapshot_for_test(&self) -> CachePolicySnapshot {
+        CachePolicySnapshot {
+            hits: self.hits,
+            misses: self.misses,
+            bytes_used: self.bytes_used(),
+            live_entries: self.len(),
+            shards: self
+                .shards
+                .iter()
+                .map(Shard::policy_snapshot_for_test)
+                .collect(),
+        }
     }
 
     /// Deterministic `(shard_idx, set_idx)` location for `key` (useful for same-set eviction tests).

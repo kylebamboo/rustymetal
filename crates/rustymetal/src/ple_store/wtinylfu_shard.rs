@@ -209,6 +209,15 @@ pub(super) struct Shard {
     evict_cursor: usize,
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShardPolicySnapshot {
+    pub(crate) sets: Vec<[(u16, u64, u8, u8); WTINYLFU_WAYS_PER_SET]>,
+    pub(crate) sketch_nibbles: Vec<u8>,
+    pub(crate) sketch_doorkeeper: Vec<u8>,
+    pub(crate) sketch_accesses: usize,
+}
+
 impl Shard {
     pub(super) fn new(sets_per_shard: usize, shard_budget: usize) -> Option<Self> {
         let sketch_w = sketch_width_for_sets(sets_per_shard);
@@ -263,6 +272,26 @@ impl Shard {
     pub(super) fn total_footprint_bytes(&self) -> usize {
         self.fixed_meta_bytes
             .saturating_add(self.charged_backing_bytes())
+    }
+
+    #[cfg(test)]
+    pub(super) fn policy_snapshot_for_test(&self) -> ShardPolicySnapshot {
+        let sets = self
+            .sets
+            .iter()
+            .map(|set| {
+                core::array::from_fn(|i| {
+                    let w = set.ways[i];
+                    (w.table_id, w.row_idx, w.tier(), w.recency())
+                })
+            })
+            .collect();
+        ShardPolicySnapshot {
+            sets,
+            sketch_nibbles: self.sketch.nibbles.clone(),
+            sketch_doorkeeper: self.sketch.doorkeeper.clone(),
+            sketch_accesses: self.sketch.accesses,
+        }
     }
 
     pub(super) fn set_index(&self, h2: u64) -> usize {
