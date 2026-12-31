@@ -197,6 +197,8 @@ pub(super) fn rl_train_flags() {
         assert_eq!(stderr, "rl-train: unknown flag --reward-url\n");
     }
     flags::check_header_and_path_flags();
+    #[cfg(unix)]
+    flags::check_concrete_input_paths();
 }
 
 fn missing_projection(original: &[u8]) -> Vec<u8> {
@@ -644,32 +646,7 @@ pub(super) fn rl_train_resume() {
     fs::write(&tokenizer, original_tokenizer).unwrap();
     fs::write(&weights, original).unwrap();
 
-    let alias_out = f.root.join("resume-alias");
-    let alias_resume = alias_out.join(rustymetal::lora::WEIGHTS_FILE);
-    fs::create_dir_all(&alias_resume).unwrap();
-    for name in [
-        rustymetal::lora::CONFIG_FILE,
-        rustymetal::lora::WEIGHTS_FILE,
-        rustymetal::lora::TRAINER_STATE_FILE,
-        rustymetal::lora::OPTIMIZER_STATE_FILE,
-    ] {
-        fs::copy(first.join(name), alias_resume.join(name)).unwrap();
-    }
-    let (code, _, err) = f.run(
-        &alias_out,
-        &command,
-        &[
-            "--resume",
-            alias_resume.to_str().unwrap(),
-            "--preflight-only",
-        ],
-    );
-    assert_eq!(code, Some(2), "{err}");
-    assert_eq!(
-        err,
-        "rl-train: --resume path overlaps a managed --out artifact\n"
-    );
-    assert_eq!(f.logs().len(), logs);
+    flags::check_resume_aliases(&f, &first, &command);
 
     let (code, _, err) = f.run(&next, &f.command("equal"), &["--resume", resume]);
     assert_eq!(code, Some(2));
@@ -724,8 +701,20 @@ pub(super) fn rl_train_resume() {
     assert_eq!(finished.epoch, 2);
     assert_eq!(finished.rl_objective, meta.rl_objective);
     assert_eq!(read_latest_checkpoint(&next).unwrap().path, ".");
-    assert!(next.join("checkpoints/step-000006").is_dir());
+    let snapshot = next.join("checkpoints/step-000006");
+    assert!(snapshot.is_dir());
     assert!(!next.join("checkpoints/step-000004").exists());
+    let (code, _, err) = f.run(
+        &next,
+        &command,
+        &[
+            "--resume",
+            snapshot.to_str().unwrap(),
+            "--save-every=2",
+            "--preflight-only",
+        ],
+    );
+    assert_eq!(code, Some(0), "{err}");
     let (code, _, err) = f.run(
         &first,
         &command,

@@ -7,9 +7,7 @@ mod run;
 use args::Args;
 use rustymetal::dpo::RolloutSchedule;
 use rustymetal::dpo::rl::{JsonlDaemonRewardProvider, peek_rl_checkpoint, rollout_schedule};
-use rustymetal::lora::checkpoint::{
-    ERR_RL_OBJECTIVE_MISMATCH, PeriodicCheckpointConfig, RlObjective,
-};
+use rustymetal::lora::checkpoint::{ERR_RL_OBJECTIVE_MISMATCH, RlObjective};
 use rustymetal::lora::telemetry::TelemetryCliConfig;
 use rustymetal::lora::yield_ctl::YieldConfig;
 use rustymetal::{Device, Error, Result};
@@ -29,8 +27,17 @@ pub(super) fn run(raw: Vec<String>) -> Result<i32> {
     }
     args.check_adapter_flags()?;
     let preflight_only = args.flag("--preflight-only");
-    let state = args
-        .path("--resume")
+    let periodic = args.periodic()?;
+    let output = args
+        .path("--out")
+        .map(|out| paths::ManagedOutputs::inspect(out, periodic.is_enabled()))
+        .transpose()?;
+    let resume = args.path("--resume");
+    // Check checkpoint aliases before the shared reader's general symlink refusal.
+    if let Some((out, dir)) = output.as_ref().zip(resume) {
+        out.validate_resume(dir)?;
+    }
+    let state = resume
         .map(|path| peek_rl_checkpoint(path, preflight_only))
         .transpose()?;
     if args.flag("--raw") && state.as_ref().is_some_and(|state| !state.raw_mode) {
@@ -63,7 +70,6 @@ pub(super) fn run(raw: Vec<String>) -> Result<i32> {
         return Err(error(ERR_RL_OBJECTIVE_MISMATCH));
     }
 
-    let periodic = args.periodic()?;
     let (schedule, cap, ratio) =
         args.schedule(state.as_ref(), config.updates_per_cohort, periodic)?;
     if state
@@ -105,19 +111,15 @@ pub(super) fn run(raw: Vec<String>) -> Result<i32> {
     reserved.extend(args.path("--init-adapter"));
     reserved.extend(yield_cfg.yield_on_file.as_deref());
     telemetry.validate_paths(CMD, &reserved)?;
-    if let Some(out) = out {
-        PeriodicCheckpointConfig::validate_destination_preload(out)?;
-        paths::validate(
-            out,
-            &[
-                ("MODEL", Some(model_path)),
-                ("--data", Some(input_data)),
-                ("--init-adapter", args.path("--init-adapter")),
-                ("--resume", args.path("--resume")),
-                ("--yield-on-file", yield_cfg.yield_on_file.as_deref()),
-            ],
-            periodic.is_enabled(),
-        )?;
+    if let Some(output) = output {
+        output.validate_path("--data", input_data)?;
+        if let Some(path) = yield_cfg.yield_on_file.as_deref() {
+            output.validate_path("--yield-on-file", path)?;
+        }
+        if let Some(dir) = args.path("--init-adapter") {
+            output.validate_init_adapter(dir)?;
+        }
+        output.validate_model(model_path)?;
     }
 
     let mut lora = args.lora()?;

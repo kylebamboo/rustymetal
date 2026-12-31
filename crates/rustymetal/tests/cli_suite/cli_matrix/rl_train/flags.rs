@@ -131,3 +131,204 @@ pub(super) fn check_header_and_path_flags() {
     }
     assert!(!out.exists());
 }
+
+#[cfg(unix)]
+pub(super) fn check_concrete_input_paths() {
+    use rustymetal::lora::{CONFIG_FILE, WEIGHTS_FILE};
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new("rl-concrete-paths");
+    let command = f.command("good");
+    let started = f.root.join("judge-starts");
+    let script = fs::read_to_string(&f.script).unwrap();
+    fs::write(
+        &f.script,
+        format!(
+            "with open({:?}, 'a', encoding='utf-8') as startup:\n    startup.write('1')\n{script}",
+            started.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let train = [
+        "--raw",
+        "--steps=4",
+        "--group-size=2",
+        "--rollout-max-tokens=1",
+    ];
+    let out = f.root.join("out");
+    let base = f.model.join("model.safetensors");
+    let original = fs::read(&base).unwrap();
+    fs::create_dir(&out).unwrap();
+    let final_weights = out.join(WEIGHTS_FILE);
+    fs::rename(&base, &final_weights).unwrap();
+    symlink(&final_weights, &base).unwrap();
+    let (code, _, err) = f.run(&out, &command, &train);
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(
+        err,
+        "rl-train: MODEL path overlaps a managed --out artifact\n"
+    );
+    assert_eq!(fs::read(&base).unwrap(), original);
+    assert!(base.is_symlink());
+    assert!(!started.exists());
+
+    // An index may choose a shard with no conventional model filename.
+    let snapshot = out.join("checkpoints/step-000002");
+    fs::create_dir_all(&snapshot).unwrap();
+    let periodic_weights = snapshot.join(WEIGHTS_FILE);
+    fs::rename(&final_weights, &periodic_weights).unwrap();
+    fs::remove_file(&base).unwrap();
+    let shard = f.model.join("part-one.safetensors");
+    fs::hard_link(&periodic_weights, &shard).unwrap();
+    let index = f.model.join("model.safetensors.index.json");
+    fs::write(
+        &index,
+        r#"{"weight_map":{"model.embed_tokens.weight":"part-one.safetensors"}}"#,
+    )
+    .unwrap();
+    let periodic = ["--save-every=2", "--keep-last-checkpoints=1"];
+    let (code, _, err) = f.run(&out, &command, &[train.as_slice(), &periodic].concat());
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(
+        err,
+        "rl-train: MODEL path overlaps a managed --out artifact\n"
+    );
+    assert_eq!(fs::read(&periodic_weights).unwrap(), original);
+    assert!(!started.exists());
+    fs::remove_file(&index).unwrap();
+    fs::rename(&shard, &base).unwrap();
+    fs::remove_file(&periodic_weights).unwrap();
+
+    // A pruned step can contain an input link that resolves outside the checkpoint tree.
+    symlink(&f.data, snapshot.join("prompts.jsonl")).unwrap();
+    let alias = f.root.join("step-alias");
+    symlink(&snapshot, &alias).unwrap();
+    let (code, _, err) = run_code(
+        &[
+            &[
+                "rl-train",
+                f.model.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+                "--data",
+                alias.join("prompts.jsonl").to_str().unwrap(),
+                "--reward-cmd",
+                &command,
+                "--cpu",
+                "--skip-preflight",
+            ][..],
+            &train,
+            &periodic,
+        ]
+        .concat(),
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(
+        err,
+        "rl-train: --data path overlaps a managed --out artifact\n"
+    );
+    assert!(snapshot.join("prompts.jsonl").is_symlink());
+    assert!(!started.exists());
+
+    let nested = f.model.join("runs/trial");
+    let (code, _, err) = f.run(&nested, &command, &[train.as_slice(), &periodic].concat());
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(fs::read(&base).unwrap(), original);
+    assert!(nested.join("checkpoints/step-000002").is_dir());
+    let launches = fs::read(&started).unwrap();
+    assert_eq!(launches, b"1");
+
+    let init = f.root.join("init");
+    fs::create_dir(&init).unwrap();
+    fs::copy(nested.join(CONFIG_FILE), init.join(CONFIG_FILE)).unwrap();
+    let nested_weights = nested.join(WEIGHTS_FILE);
+    let adapter = fs::read(&nested_weights).unwrap();
+    symlink(&nested_weights, init.join(WEIGHTS_FILE)).unwrap();
+    let (code, _, err) = f.run(
+        &nested,
+        &command,
+        &[
+            train.as_slice(),
+            &["--init-adapter", init.to_str().unwrap()],
+        ]
+        .concat(),
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(
+        err,
+        "rl-train: --init-adapter path overlaps a managed --out artifact\n"
+    );
+    assert_eq!(fs::read(&nested_weights).unwrap(), adapter);
+    assert_eq!(fs::read(&started).unwrap(), launches);
+}
+
+#[cfg(unix)]
+pub(super) fn check_resume_aliases(f: &Fixture, first: &std::path::Path, command: &str) {
+    let logs = f.logs().len();
+    let alias_out = f.root.join("resume-alias");
+    let alias_resume = alias_out.join(rustymetal::lora::WEIGHTS_FILE);
+    fs::create_dir_all(&alias_resume).unwrap();
+    for name in [
+        rustymetal::lora::CONFIG_FILE,
+        rustymetal::lora::WEIGHTS_FILE,
+        rustymetal::lora::TRAINER_STATE_FILE,
+        rustymetal::lora::OPTIMIZER_STATE_FILE,
+    ] {
+        fs::copy(first.join(name), alias_resume.join(name)).unwrap();
+    }
+    let (code, _, err) = f.run(
+        &alias_out,
+        command,
+        &[
+            "--resume",
+            alias_resume.to_str().unwrap(),
+            "--preflight-only",
+        ],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(
+        err,
+        "rl-train: --resume path overlaps a managed --out artifact\n"
+    );
+    assert_eq!(f.logs().len(), logs);
+
+    let external_resume = f.root.join("external-resume");
+    fs::create_dir(&external_resume).unwrap();
+    for name in [
+        rustymetal::lora::CONFIG_FILE,
+        rustymetal::lora::WEIGHTS_FILE,
+        rustymetal::lora::TRAINER_STATE_FILE,
+    ] {
+        fs::copy(first.join(name), external_resume.join(name)).unwrap();
+    }
+    let external_out = f.root.join("external-out");
+    fs::create_dir(&external_out).unwrap();
+    let output_optimizer = external_out.join(rustymetal::lora::OPTIMIZER_STATE_FILE);
+    fs::copy(
+        first.join(rustymetal::lora::OPTIMIZER_STATE_FILE),
+        &output_optimizer,
+    )
+    .unwrap();
+    let optimizer = fs::read(&output_optimizer).unwrap();
+    let resume_optimizer = external_resume.join(rustymetal::lora::OPTIMIZER_STATE_FILE);
+    for symlink in [true, false] {
+        if symlink {
+            std::os::unix::fs::symlink(&output_optimizer, &resume_optimizer).unwrap();
+        } else {
+            fs::hard_link(&output_optimizer, &resume_optimizer).unwrap();
+        }
+        let (code, _, err) = f.run(
+            &external_out,
+            command,
+            &["--resume", external_resume.to_str().unwrap()],
+        );
+        assert_eq!(code, Some(2), "{err}");
+        assert_eq!(
+            err,
+            "rl-train: --resume path overlaps a managed --out artifact\n"
+        );
+        assert_eq!(fs::read(&output_optimizer).unwrap(), optimizer);
+        assert_eq!(f.logs().len(), logs);
+        fs::remove_file(&resume_optimizer).unwrap();
+    }
+}

@@ -2,11 +2,16 @@
 
 use crate::json::{self, Json};
 use crate::lora::checkpoint::RolloutSchedule;
+use crate::lora::telemetry::paths::DiscoveryBudget;
 use crate::lora::train_probe::headers::{
     gguf_train_head_vocab, inspect_hf_train_head_vocab, inspect_train_header,
 };
 use crate::lora::{TrainingMemorySpec, estimate_vfdpo_online_bytes};
-use crate::nn::{Config, TrainingCheckpointSchedule, training_checkpoint::fast_rollout_kv_bytes};
+use crate::nn::{
+    BoundedShardsOutcome, Config, TrainingCheckpointSchedule, Weights,
+    training_checkpoint::fast_rollout_kv_bytes,
+};
+use crate::safetensors::hf_files::{CONFIG_FILE, INDEX_FILE};
 use crate::{Dtype, Error, Result};
 use std::path::Path;
 
@@ -15,6 +20,63 @@ pub struct RolloutHeader {
     pub vocab: usize,
     pub eos: Vec<u32>,
     pub memory: TrainingMemorySpec,
+}
+
+/// Visit the files read by rollout admission and model loading, without mapping their payloads.
+pub fn visit_model_inputs(path: &Path, mut visit: impl FnMut(&Path) -> Result<()>) -> Result<()> {
+    let budget = DiscoveryBudget::DEFAULT;
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        visit(path)?;
+        let header =
+            crate::gguf::parse_header_from_file_bounded(path, budget.max_gguf_header_bytes)?;
+        return match crate::gguf::split_sibling_paths_bounded(
+            path,
+            &header,
+            budget.max_split_shards,
+        ) {
+            crate::gguf::SplitSiblingsOutcome::Complete(paths) => {
+                paths.iter().try_for_each(|path| visit(path))
+            }
+            crate::gguf::SplitSiblingsOutcome::Incomplete { reason, .. } => {
+                Err(Error::Format(reason))
+            }
+        };
+    }
+    if !path.is_dir() {
+        return visit(path);
+    }
+    // Check the index before opening it, including when a trainer intends to replace its target.
+    for name in [
+        INDEX_FILE,
+        CONFIG_FILE,
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "chat_template.json",
+        "chat_template.jinja",
+        "hf_quant_config.json",
+    ] {
+        visit(&path.join(name))?;
+    }
+    let shards = match Weights::discover_shards_bounded_with_reader(
+        path,
+        budget.max_index_bytes,
+        budget.max_dir_entries,
+        false,
+        &mut |dir| std::fs::read_dir(dir).map(|entries| entries.map(|e| e.map(|e| e.path()))),
+    ) {
+        BoundedShardsOutcome::Complete(shards) => shards,
+        BoundedShardsOutcome::Incomplete { reason, .. } => return Err(Error::Format(reason)),
+    };
+    // Admission also reads indexed headers or, without an index, all safetensors headers for
+    // weight sizing and dtype inference. Include those paths alongside the loader selection.
+    let mut files = crate::preflight::weight_shard_paths(path)?;
+    files.extend(shards);
+    files.sort_unstable();
+    files.dedup();
+    files.iter().try_for_each(|path| visit(path))
 }
 
 pub fn inspect(

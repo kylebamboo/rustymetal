@@ -498,6 +498,20 @@ fn indexed_shards(dir: &Path) -> Option<Vec<String>> {
     (!names.is_empty()).then(|| names.into_iter().collect())
 }
 
+/// Files whose metadata or tensor headers are read by the HF weight estimate.
+pub(crate) fn weight_shard_paths(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+    if let Some(names) = indexed_shards(dir) {
+        return Ok(names.into_iter().map(|s| dir.join(s)).collect());
+    }
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+        .collect();
+    paths.sort();
+    Ok(paths)
+}
+
 /// `(prefix, total_shards)` when `name` is the first shard of a split GGUF (`*-00001-of-0000N.gguf`).
 fn split_gguf(name: &str) -> Option<(&str, u32)> {
     let stem = name.strip_suffix(".gguf")?;
@@ -583,18 +597,7 @@ fn gguf_bytes_split(path: &Path) -> Option<(u64, u64)> {
 pub fn estimate_weight_split(path: &Path, map_files: bool) -> Result<(u64, u64)> {
     let meta = std::fs::metadata(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     if meta.is_dir() {
-        let shard_paths: Vec<std::path::PathBuf> = match indexed_shards(path) {
-            Some(names) => names.into_iter().map(|s| path.join(s)).collect(),
-            None => {
-                let rd = std::fs::read_dir(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-                let mut v: Vec<_> = rd
-                    .filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
-                    .collect();
-                v.sort();
-                v
-            }
-        };
+        let shard_paths = weight_shard_paths(path)?;
         if shard_paths.is_empty() {
             return Err(Error::Io(format!("{}: no safetensors shards found", path.display())));
         }
