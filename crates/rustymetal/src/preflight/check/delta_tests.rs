@@ -346,7 +346,12 @@ fn preflight_check_header_safety_mla_mtp_doubling_glm4_lite_and_glm5_indexer() {
         Some(18_874_368 + 8_388_608)
     );
 
-    // 3. GLM5 with trained indexer metadata but missing MTP indexer tensor evidence -> `Unavailable`.
+    // 3. GLM5 with active MTP indexer (`index_head_count > 0` + `blk.2.indexer_q.weight`) but
+    //    missing `blk.2.indexer_k.weight` -> `Unavailable` aux. Must never coerce aux to 0:
+    //    (a) verified usable budget == trunk-only lower bound -> `fit == Unknown`, `kv_bytes/total_bytes == None`,
+    //        `W_KV_ESTIMATE_UNAVAILABLE`, status `SuboptimalFallback` (NOT `AutoTuned`);
+    //    (b) verified WDDM usable budget < trunk-only lower bound -> `fit == Exceeds`,
+    //        `E_VRAM_WDDM_SPILL` fires using lower bound, NO `E_DRAFTER_VRAM_SQUEEZE`.
     let glm5_unverified = dir.join("glm5-mtp-unverified.gguf");
     write_gguf(
         &glm5_unverified,
@@ -366,11 +371,189 @@ fn preflight_check_header_safety_mla_mtp_doubling_glm4_lite_and_glm5_indexer() {
         &[
             ("token_embd.weight", GgmlType::F16, &[64, 4], &[0u8; 512]),
             ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &vec![0u8; 2 << 20]),
+            ("blk.2.indexer_q.weight", GgmlType::F16, &[128, 512], &vec![0u8; 128 * 512 * 2]),
         ],
     );
     let insp_unv = inspect_model_headers(&glm5_unverified, None).unwrap();
     assert_eq!(insp_unv.inline_mtp_aux, InlineMtpAuxSpec::Unavailable);
     assert_eq!(insp_unv.inline_mtp_aux.checked_bytes(Some(8193), 1), None);
+
+    let trunk_kv_unv = checked_kv_residency_bytes(&insp_unv.kv_topology, 8193, 1, 512, None).unwrap();
+    let lower_bound_unv = insp_unv.inventory.resident_weight_bytes + trunk_kv_unv + SCRATCH_BYTES;
+
+    // 3a. Verified usable budget equal to trunk-only lower bound: Unknown (never Fits / AUTO_TUNED).
+    let rep_unv_eq = inspect_and_diagnose_with(
+        &CheckRequest { ctx_tokens: Some(8193), ..CheckRequest::for_cli(glm5_unverified.clone()) },
+        || linux_probe(linux_total_for_usable(lower_bound_unv)),
+        None,
+    );
+    assert_eq!(rep_unv_eq.memory.kv_bytes, None);
+    assert_eq!(rep_unv_eq.memory.total_bytes, None);
+    assert_eq!(rep_unv_eq.memory.fit, FitStatus::Unknown);
+    assert_eq!(rep_unv_eq.status, Severity::SuboptimalFallback);
+    assert!(rep_unv_eq.diagnostics.iter().any(|d| d.code == "W_KV_ESTIMATE_UNAVAILABLE"));
+    assert!(rep_unv_eq.diagnostics.iter().all(|d| d.code != "E_VRAM_WDDM_SPILL" && d.code != "E_DRAFTER_VRAM_SQUEEZE"));
+
+    // 3b. Verified WDDM usable budget below trunk-only lower bound: Exceeds + WDDM spill, no squeeze.
+    let rep_unv_wddm = inspect_and_diagnose_with(
+        &CheckRequest { ctx_tokens: Some(8193), ..CheckRequest::for_cli(glm5_unverified) },
+        || wddm_probe(wddm_total_for_usable(lower_bound_unv - (1u64 << 20))),
+        None,
+    );
+    assert_eq!(rep_unv_wddm.memory.kv_bytes, None);
+    assert_eq!(rep_unv_wddm.memory.total_bytes, None);
+    assert_eq!(rep_unv_wddm.memory.fit, FitStatus::Exceeds);
+    assert_eq!(rep_unv_wddm.status, Severity::Blocked);
+    assert!(rep_unv_wddm.diagnostics.iter().any(|d| d.code == "W_KV_ESTIMATE_UNAVAILABLE"));
+    assert!(rep_unv_wddm.diagnostics.iter().any(|d| d.code == "E_VRAM_WDDM_SPILL" && d.severity == Severity::Blocked));
+    assert!(rep_unv_wddm.diagnostics.iter().all(|d| d.code != "E_DRAFTER_VRAM_SQUEEZE"));
+
+    // 4. Declared-two / present-one GLM5 fixture: slot 1 (`blk.2`) complete, slot 2 (`blk.3`)
+    //    has Q/K indexer sidecars WITHOUT `blk.3.nextn.eh_proj.weight` (loader stops at slot 1).
+    //    Must bill ONLY slot 1 (`18_874_368 + 8_388_608 B`), zero phantom second-slot residency.
+    let glm5_two_decl_one_present = dir.join("glm5-mtp-decl2-pres1.gguf");
+    write_gguf(
+        &glm5_two_decl_one_present,
+        &[
+            ("general.architecture", Value::String("glm5next".into())),
+            ("glm5next.block_count", Value::U32(4)),
+            ("glm5next.nextn_predict_layers", Value::U32(2)),
+            ("glm5next.embedding_length", Value::U32(128)),
+            ("glm5next.attention.head_count", Value::U32(2)),
+            ("glm5next.attention.head_count_kv", Value::U32(2)),
+            ("glm5next.attention.kv_lora_rank", Value::U32(512)),
+            ("glm5next.rope.dimension_count", Value::U32(64)),
+            ("glm5next.attention.index_head_count", Value::U32(4)),
+            ("glm5next.attention.index_head_dim", Value::U32(128)),
+            ("glm5next.attention.index_kpool", Value::U32(1)),
+        ],
+        &[
+            ("token_embd.weight", GgmlType::F16, &[64, 4], &[0u8; 512]),
+            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &vec![0u8; 2 << 20]),
+            ("blk.2.indexer_q.weight", GgmlType::F16, &[128, 512], &vec![0u8; 128 * 512 * 2]),
+            ("blk.2.indexer_k.weight", GgmlType::F16, &[128, 128], &vec![0u8; 128 * 128 * 2]),
+            ("blk.3.indexer_q.weight", GgmlType::F16, &[128, 512], &vec![0u8; 128 * 512 * 2]),
+            ("blk.3.indexer_k.weight", GgmlType::F16, &[128, 128], &vec![0u8; 128 * 128 * 2]),
+        ],
+    );
+    let insp_d2p1 = inspect_model_headers(&glm5_two_decl_one_present, None).unwrap();
+    assert_eq!(
+        insp_d2p1.inline_mtp_aux.checked_bytes(Some(8193), 1),
+        Some(18_874_368 + 8_388_608)
+    );
+
+    // 5. GLM5 active slot without `indexer_q.weight` (even with `index_head_count > 0`) and
+    //    active slot with `index_head_count = 0` + stray indexer tensors both bill latent-only.
+    let glm5_no_q = dir.join("glm5-mtp-no-idxq.gguf");
+    write_gguf(
+        &glm5_no_q,
+        &[
+            ("general.architecture", Value::String("glm5next".into())),
+            ("glm5next.block_count", Value::U32(3)),
+            ("glm5next.nextn_predict_layers", Value::U32(1)),
+            ("glm5next.embedding_length", Value::U32(128)),
+            ("glm5next.attention.head_count", Value::U32(2)),
+            ("glm5next.attention.head_count_kv", Value::U32(2)),
+            ("glm5next.attention.kv_lora_rank", Value::U32(512)),
+            ("glm5next.rope.dimension_count", Value::U32(64)),
+            ("glm5next.attention.index_head_count", Value::U32(4)),
+            ("glm5next.attention.index_head_dim", Value::U32(128)),
+            ("glm5next.attention.index_kpool", Value::U32(1)),
+        ],
+        &[
+            ("token_embd.weight", GgmlType::F16, &[64, 4], &[0u8; 512]),
+            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &vec![0u8; 2 << 20]),
+        ],
+    );
+    let insp_no_q = inspect_model_headers(&glm5_no_q, None).unwrap();
+    assert_eq!(insp_no_q.inline_mtp_aux.checked_bytes(Some(8193), 1), Some(18_874_368));
+
+    let glm5_zero_heads = dir.join("glm5-mtp-zero-idx-heads.gguf");
+    write_gguf(
+        &glm5_zero_heads,
+        &[
+            ("general.architecture", Value::String("glm5next".into())),
+            ("glm5next.block_count", Value::U32(3)),
+            ("glm5next.nextn_predict_layers", Value::U32(1)),
+            ("glm5next.embedding_length", Value::U32(128)),
+            ("glm5next.attention.head_count", Value::U32(2)),
+            ("glm5next.attention.head_count_kv", Value::U32(2)),
+            ("glm5next.attention.kv_lora_rank", Value::U32(512)),
+            ("glm5next.rope.dimension_count", Value::U32(64)),
+            ("glm5next.attention.index_head_count", Value::U32(0)),
+            ("glm5next.attention.index_head_dim", Value::U32(128)),
+            ("glm5next.attention.index_kpool", Value::U32(1)),
+        ],
+        &[
+            ("token_embd.weight", GgmlType::F16, &[64, 4], &[0u8; 512]),
+            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &vec![0u8; 2 << 20]),
+            ("blk.2.indexer_q.weight", GgmlType::F16, &[128, 512], &vec![0u8; 128 * 512 * 2]),
+            ("blk.2.indexer_k.weight", GgmlType::F16, &[128, 128], &vec![0u8; 128 * 128 * 2]),
+        ],
+    );
+    let insp_zero_h = inspect_model_headers(&glm5_zero_heads, None).unwrap();
+    assert_eq!(insp_zero_h.inline_mtp_aux.checked_bytes(Some(8193), 1), Some(18_874_368));
+
+    // 6. `glm4_moe_lite` declared-2 / present-1 (slot 2 missing `eh_proj`) bills 1 latent block only.
+    let glm4_d2p1 = dir.join("glm4-moe-lite-decl2-pres1.gguf");
+    write_gguf(
+        &glm4_d2p1,
+        &[
+            ("general.architecture", Value::String("glm4_moe_lite".into())),
+            ("glm4_moe_lite.block_count", Value::U32(4)),
+            ("glm4_moe_lite.nextn_predict_layers", Value::U32(2)),
+            ("glm4_moe_lite.embedding_length", Value::U32(128)),
+            ("glm4_moe_lite.attention.head_count", Value::U32(2)),
+            ("glm4_moe_lite.attention.head_count_kv", Value::U32(2)),
+            ("glm4_moe_lite.attention.kv_lora_rank", Value::U32(512)),
+            ("glm4_moe_lite.rope.dimension_count", Value::U32(64)),
+        ],
+        &[
+            ("token_embd.weight", GgmlType::F16, &[64, 4], &[0u8; 512]),
+            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &vec![0u8; 2 << 20]),
+        ],
+    );
+    let insp_g4_d2p1 = inspect_model_headers(&glm4_d2p1, None).unwrap();
+    assert_eq!(insp_g4_d2p1.inline_mtp_aux.checked_bytes(Some(8193), 1), Some(18_874_368));
+
+    // 7. Sealed-capable non-MLA checkpoint with `Unavailable` active MTP aux under `--kv-quant auto`:
+    //    must NOT coerce `aux == 0` to pick a mode; keeps `kv_quant.resolved == None` & `fit == Unknown`.
+    let sealed_unv = dir.join("llama-sealed-mtp-unverified-auto.gguf");
+    write_gguf(
+        &sealed_unv,
+        &[
+            ("general.architecture", Value::String("llama".into())),
+            ("llama.block_count", Value::U32(3)),
+            ("llama.nextn_predict_layers", Value::U32(1)),
+            ("llama.embedding_length", Value::U32(256)),
+            ("llama.attention.head_count", Value::U32(4)),
+            ("llama.attention.head_count_kv", Value::U32(2)),
+            ("llama.attention.key_length", Value::U32(64)),
+            ("llama.attention.value_length", Value::U32(64)),
+        ],
+        &[
+            ("token_embd.weight", GgmlType::F16, &[64, 4], &[0u8; 512]),
+            ("blk.0.attn_q.weight", GgmlType::F16, &[64, 4], &[0u8; 512]),
+            ("blk.2.nextn.eh_proj.weight", GgmlType::F16, &[1024, 1024], &vec![0u8; 2 << 20]),
+        ],
+    );
+    let mut insp_sealed = inspect_model_headers(&sealed_unv, None).unwrap();
+    insp_sealed.inline_mtp_aux = InlineMtpAuxSpec::Unavailable;
+    let rep_sealed_auto = assemble_report(
+        &CheckRequest {
+            ctx_tokens: Some(4096),
+            kv_quant: Some(reference::kvcache::Quant::Auto),
+            ..CheckRequest::for_cli(sealed_unv)
+        },
+        &insp_sealed,
+        || linux_probe(linux_total_for_usable(2u64 << 30)),
+    );
+    assert_eq!(rep_sealed_auto.kv_quant.resolved, None);
+    assert_eq!(rep_sealed_auto.memory.kv_bytes, None);
+    assert_eq!(rep_sealed_auto.memory.total_bytes, None);
+    assert_eq!(rep_sealed_auto.memory.fit, FitStatus::Unknown);
+    assert_eq!(rep_sealed_auto.status, Severity::SuboptimalFallback);
+    assert!(rep_sealed_auto.diagnostics.iter().any(|d| d.code == "W_KV_ESTIMATE_UNAVAILABLE"));
 }
 
 #[test]

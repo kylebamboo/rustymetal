@@ -377,10 +377,8 @@ where
     } else {
         Some(0)
     };
-    let verified_aux = aux_bytes.unwrap_or(0);
-    let weight_and_scratch = weight_bytes
-        .checked_add(SCRATCH_BYTES)
-        .and_then(|v| v.checked_add(verified_aux));
+    let weight_and_scratch =
+        aux_bytes.and_then(|aux| weight_bytes.checked_add(SCRATCH_BYTES)?.checked_add(aux));
 
     let kv_eval = evaluate_kv(
         &model.kv_topology,
@@ -421,20 +419,34 @@ where
 
     // Reflect verified resident inline MTP cache aux in the KV contribution & fit calculation
     // before deriving `fit`, preserving the v1 total equation `weight + kv + scratch`.
-    let kv_bytes = match trunk_kv_bytes {
-        Some(tkv) => match tkv.checked_add(verified_aux) {
+    // Never coerce unavailable/overflowed active MTP aux into `0`.
+    let kv_bytes = match (trunk_kv_bytes, aux_bytes) {
+        (Some(tkv), Some(aux)) => match tkv.checked_add(aux) {
             Some(sum) => Some(sum),
             None => {
-                diagnostics.push(Diagnostic {
-                    severity: Severity::SuboptimalFallback,
-                    code: "W_KV_ESTIMATE_UNAVAILABLE",
-                    message: "KV cache plus inline MTP auxiliary residency overflowed 64-bit integer range".into(),
-                    recommendation: "reduce --ctx-size for valid 64-bit KV residency sizing".into(),
-                });
+                if !diagnostics.iter().any(|d| d.code == "W_KV_ESTIMATE_UNAVAILABLE") {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::SuboptimalFallback,
+                        code: "W_KV_ESTIMATE_UNAVAILABLE",
+                        message: "KV cache plus inline MTP auxiliary residency overflowed 64-bit integer range".into(),
+                        recommendation: "reduce --ctx-size for valid 64-bit KV residency sizing".into(),
+                    });
+                }
                 None
             }
         },
-        None => None,
+        (_, None) => {
+            if !diagnostics.iter().any(|d| d.code == "W_KV_ESTIMATE_UNAVAILABLE") {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::SuboptimalFallback,
+                    code: "W_KV_ESTIMATE_UNAVAILABLE",
+                    message: "inline MTP auxiliary cache residency could not be verified from checkpoint headers".into(),
+                    recommendation: "verify inline MTP indexer/latent geometry or disable MTP (--no-mtp) to confirm full memory fit".into(),
+                });
+            }
+            None
+        }
+        (None, Some(_)) => None,
     };
 
     // If a detected host lacks verified usable capacity (e.g. unknown Metal wired limit), note it.
@@ -451,9 +463,23 @@ where
     }
 
     let total_bytes = kv_bytes.and_then(|kv| weight_bytes.checked_add(kv)?.checked_add(SCRATCH_BYTES));
-    let fit = match (total_bytes, dev.usable_bytes) {
-        (Some(total), Some(usable)) if total <= usable => FitStatus::Fits,
-        (Some(_), Some(_)) => FitStatus::Exceeds,
+    if kv_bytes.is_some()
+        && total_bytes.is_none()
+        && !diagnostics.iter().any(|d| d.code == "W_KV_ESTIMATE_UNAVAILABLE")
+    {
+        diagnostics.push(Diagnostic {
+            severity: Severity::SuboptimalFallback,
+            code: "W_KV_ESTIMATE_UNAVAILABLE",
+            message: "total memory estimate overflowed 64-bit integer range".into(),
+            recommendation: "reduce --ctx-size for valid 64-bit residency sizing".into(),
+        });
+    }
+    let lower_bound_total =
+        trunk_kv_bytes.and_then(|tkv| weight_bytes.checked_add(tkv)?.checked_add(SCRATCH_BYTES));
+    let fit = match (total_bytes, lower_bound_total, dev.usable_bytes) {
+        (Some(total), _, Some(usable)) if total <= usable => FitStatus::Fits,
+        (Some(_), _, Some(_)) => FitStatus::Exceeds,
+        (None, Some(lower_bound), Some(usable)) if lower_bound > usable => FitStatus::Exceeds,
         _ => FitStatus::Unknown,
     };
 
@@ -480,9 +506,10 @@ where
     // Unquantized KV headroom advisory when quantized KV is selected yet `none` also fits cleanly.
     if fit == FitStatus::Fits
         && kv_resolved.as_deref().is_some_and(|m| m != "none")
-        && let (Some(unquant_kv), Some(usable)) = (unquant_kv_bytes, dev.usable_bytes)
+        && let (Some(unquant_kv), Some(usable), Some(aux)) =
+            (unquant_kv_bytes, dev.usable_bytes, aux_bytes)
         && let Some(unquant_total) = unquant_kv
-            .checked_add(verified_aux)
+            .checked_add(aux)
             .and_then(|kv| weight_bytes.checked_add(kv))
             .and_then(|s| s.checked_add(SCRATCH_BYTES))
         && unquant_total <= usable
@@ -501,8 +528,10 @@ where
 
     // WDDM spill and §6 inline-MTP `E_DRAFTER_VRAM_SQUEEZE` emission matrix.
     // Keep trunk-only `non_weight = trunk_kv + SCRATCH_BYTES` so `check_vram_squeeze` adds `aux` once.
+    let exceed_estimate = total_bytes.or(lower_bound_total);
     if fit == FitStatus::Exceeds
-        && let (Some(total), Some(usable), Some(trunk_kv)) = (total_bytes, dev.usable_bytes, trunk_kv_bytes)
+        && let (Some(total), Some(usable), Some(trunk_kv)) =
+            (exceed_estimate, dev.usable_bytes, trunk_kv_bytes)
     {
         if dev.backend == BackendKind::CudaWindowsWddm {
             let total_vram = dev.total_vram_bytes.unwrap_or(usable);

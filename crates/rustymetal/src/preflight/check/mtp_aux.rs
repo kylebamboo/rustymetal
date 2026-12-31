@@ -184,10 +184,6 @@ pub(in crate::preflight) fn build_gguf_inline_mtp_aux(
     let get = |k: &str| h.get(&format!("{arch}.{k}"));
     let get_u64 = |k: &str| get(k).and_then(GgufValue::as_u64);
     let id = HeaderArch::from_tag(arch);
-    let mtp_blocks = get_u64("nextn_predict_layers")
-        .and_then(|v| usize::try_from(v).ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(1);
 
     if arch == "qwen4exp" {
         let Some(g) = topo.groups.iter().find(|g| matches!(g.kind, KvGroupKind::Global)) else {
@@ -250,33 +246,80 @@ pub(in crate::preflight) fn build_gguf_inline_mtp_aux(
         if latent == 0 {
             return InlineMtpAuxSpec::Unavailable;
         }
-        // Scan `h.tensors` once (`O(|h.tensors|)`) for MTP block indexer tensors (`idx >= phys_layers`).
-        let mut mtp_idx: BTreeMap<usize, (bool, Option<usize>)> = BTreeMap::new();
+        let declared_mtp = get_u64("nextn_predict_layers")
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        if declared_mtp == 0 {
+            return InlineMtpAuxSpec::Zero;
+        }
+        #[derive(Default)]
+        struct MtpBlockTensors {
+            has_eh_proj: bool,
+            has_idx_q: bool,
+            idx_k_dim: Option<usize>,
+        }
+        // Single pass over `h.tensors` to find contiguous NextN blocks (`blk.<i>.nextn.eh_proj.weight`)
+        // and per-block indexer evidence, matching `gguf/glm5/blocks.rs:354,452-466` and
+        // `gguf/deepseek2.rs:405-410`.
+        let mut mtp_blocks_seen: BTreeMap<usize, MtpBlockTensors> = BTreeMap::new();
+        let mut has_any_idx_tensor = false;
+        let mut trunk_has_idx_tensor = false;
         for t in &h.tensors {
+            if t.name.ends_with(".indexer_q.weight")
+                || t.name.ends_with(".indexer_k.weight")
+                || t.name.ends_with(".indexer_weights.weight")
+            {
+                has_any_idx_tensor = true;
+            }
             let Some((idx, suf)) = parse_blk_suffix(&t.name) else { continue };
             if idx < meta.phys_layers {
+                if matches!(suf, "indexer_q.weight" | "indexer_k.weight" | "indexer_weights.weight") {
+                    trunk_has_idx_tensor = true;
+                }
+                continue;
+            }
+            if idx - meta.phys_layers >= declared_mtp {
                 continue;
             }
             match suf {
+                "nextn.eh_proj.weight" => {
+                    mtp_blocks_seen.entry(idx).or_default().has_eh_proj = true;
+                }
                 "indexer_q.weight" => {
-                    mtp_idx.entry(idx).or_insert((false, None)).0 = true;
+                    mtp_blocks_seen.entry(idx).or_default().has_idx_q = true;
                 }
                 "indexer_k.weight" => {
-                    // GGUF linear dims are `[in_features, out_features]`; `out_features == index_head_dim`.
-                    let k_dim = t.dims.get(1).copied();
-                    mtp_idx.entry(idx).or_insert((false, None)).1 = k_dim;
+                    // GGUF 2-D linear dims are `[in_features, out_features]`; `out_features == index_head_dim`.
+                    let k_dim = (t.dims.len() == 2).then(|| t.dims[1]);
+                    mtp_blocks_seen.entry(idx).or_default().idx_k_dim = k_dim;
                 }
                 _ => {}
             }
         }
-        let cfg_idx_heads = get_u64("attention.index_head_count")
-            .or_else(|| get_u64("index_head_count"))
-            .unwrap_or(0);
-        let has_trained_indexer = !mtp_idx.is_empty()
-            || ((is_g5 || arch == "glm_moe_dsa") && (meta.dsa_index_bpt > 0 || cfg_idx_heads > 0));
-        if !has_trained_indexer {
+        // Loaded NextN prefix starts at `phys_layers` and stops at the first missing `eh_proj`.
+        let mut active_blocks = 0usize;
+        while active_blocks < declared_mtp {
+            let Some(im) = meta.phys_layers.checked_add(active_blocks) else { break };
+            if mtp_blocks_seen.get(&im).is_some_and(|e| e.has_eh_proj) {
+                active_blocks += 1;
+            } else {
+                break;
+            }
+        }
+        if active_blocks == 0 {
+            return InlineMtpAuxSpec::Zero;
+        }
+        let has_dsa_meta = get("attention.index_head_count").is_some()
+            || get("index_head_count").is_some()
+            || get("attention.indexer_types").is_some()
+            || get("indexer_types").is_some();
+        let is_promoted_ds2 = arch == "deepseek2" && (has_dsa_meta || has_any_idx_tensor);
+        let uses_glm5_loader = is_g5
+            || (arch == "glm_moe_dsa" && (has_dsa_meta || has_any_idx_tensor))
+            || is_promoted_ds2;
+        if !uses_glm5_loader {
             return InlineMtpAuxSpec::MlaKv {
-                blocks: mtp_blocks,
+                blocks: active_blocks,
                 latent_dim: latent,
                 store_dtype: topo.store_dtype,
                 indexer_blocks: 0,
@@ -284,24 +327,53 @@ pub(in crate::preflight) fn build_gguf_inline_mtp_aux(
                 index_kpool: None,
             };
         }
-        // GLM5 / DSA with trained MTP indexer: derive exact per-block geometry from MTP tensors +
-        // explicit metadata, or fail closed (`Unavailable`) if any MTP block cannot be verified.
-        let cfg_idx_dim = get_u64("attention.index_head_dim")
-            .or_else(|| get_u64("index_head_dim"))
-            .and_then(|v| usize::try_from(v).ok())
-            .filter(|&d| d > 0);
-        let Some(kpool) = meta.caps.index_kpool.filter(|&r| r >= 1) else {
-            return InlineMtpAuxSpec::Unavailable;
-        };
-        if mtp_idx.is_empty() {
-            return InlineMtpAuxSpec::Unavailable;
-        }
-        let mut resolved_dim = cfg_idx_dim;
-        for &(has_q, k_dim) in mtp_idx.values() {
-            if !has_q {
-                return InlineMtpAuxSpec::Unavailable;
+        let meta_idx_heads =
+            get_u64("attention.index_head_count").or_else(|| get_u64("index_head_count"));
+        let idx_heads_positive = if is_promoted_ds2 {
+            match meta_idx_heads {
+                Some(0) => return InlineMtpAuxSpec::Unavailable,
+                Some(_) => true,
+                None if trunk_has_idx_tensor => true,
+                None => return InlineMtpAuxSpec::Unavailable,
             }
-            let Some(kd) = k_dim.filter(|&d| d > 0) else {
+        } else {
+            meta_idx_heads.is_some_and(|n| n > 0)
+        };
+        if !idx_heads_positive {
+            return InlineMtpAuxSpec::MlaKv {
+                blocks: active_blocks,
+                latent_dim: latent,
+                store_dtype: topo.store_dtype,
+                indexer_blocks: 0,
+                index_dim: 0,
+                index_kpool: None,
+            };
+        }
+        let cfg_idx_dim_raw =
+            get_u64("attention.index_head_dim").or_else(|| get_u64("index_head_dim"));
+        let cfg_idx_dim = match cfg_idx_dim_raw {
+            None => None,
+            Some(0) => return InlineMtpAuxSpec::Unavailable,
+            Some(v) => match usize::try_from(v) {
+                Ok(d) => Some(d),
+                Err(_) => return InlineMtpAuxSpec::Unavailable,
+            },
+        };
+        let is_looped_glm5 = arch == "glm_loop"
+            || arch == "glm_loop_text"
+            || get("loop_start").is_some()
+            || get_u64("loop_cycles").is_some_and(|c| c > 1);
+        let default_idx_dim = if arch == "glm_loop" { 128 } else { 64 };
+        let mut resolved_dim = cfg_idx_dim.or_else(|| (!is_promoted_ds2).then_some(default_idx_dim));
+        let mut active_idx_blocks = 0usize;
+        for offset in 0..active_blocks {
+            let im = meta.phys_layers + offset;
+            let Some(entry) = mtp_blocks_seen.get(&im) else { continue };
+            if !entry.has_idx_q {
+                continue;
+            }
+            active_idx_blocks += 1;
+            let Some(kd) = entry.idx_k_dim.filter(|&d| d > 0) else {
                 return InlineMtpAuxSpec::Unavailable;
             };
             match resolved_dim {
@@ -310,14 +382,37 @@ pub(in crate::preflight) fn build_gguf_inline_mtp_aux(
                 Some(_) => return InlineMtpAuxSpec::Unavailable,
             }
         }
-        let Some(index_dim) = resolved_dim else {
+        if active_idx_blocks == 0 {
+            return InlineMtpAuxSpec::MlaKv {
+                blocks: active_blocks,
+                latent_dim: latent,
+                store_dtype: topo.store_dtype,
+                indexer_blocks: 0,
+                index_dim: 0,
+                index_kpool: None,
+            };
+        }
+        let raw_kpool = get_u64("attention.index_kpool").or_else(|| get_u64("index_kpool"));
+        if is_looped_glm5 && raw_kpool.is_some_and(|kp| kp != 1) {
+            return InlineMtpAuxSpec::Unavailable;
+        }
+        let default_kpool = if is_looped_glm5 || is_promoted_ds2 { 1usize } else { 4usize };
+        let kpool = match raw_kpool {
+            None => meta.caps.index_kpool.filter(|&r| r >= 1).unwrap_or(default_kpool),
+            Some(0) => return InlineMtpAuxSpec::Unavailable,
+            Some(v) => match usize::try_from(v) {
+                Ok(r) => r,
+                Err(_) => return InlineMtpAuxSpec::Unavailable,
+            },
+        };
+        let Some(index_dim) = resolved_dim.filter(|&d| d > 0) else {
             return InlineMtpAuxSpec::Unavailable;
         };
         return InlineMtpAuxSpec::MlaKv {
-            blocks: mtp_blocks,
+            blocks: active_blocks,
             latent_dim: latent,
             store_dtype: topo.store_dtype,
-            indexer_blocks: mtp_idx.len(),
+            indexer_blocks: active_idx_blocks,
             index_dim,
             index_kpool: Some(kpool),
         };
