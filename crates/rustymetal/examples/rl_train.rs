@@ -1,5 +1,5 @@
 #[path = "rl_train_support/mod.rs"]
-mod support;
+pub(crate) mod support;
 
 use rustymetal::{Error, Result};
 
@@ -25,7 +25,8 @@ Objective:
   --cispo-eps-high            Refused with GS-CISPO
   --component-weight KEY=W    GDPO component weight, repeatable
   --prm-adapter DIR           Frozen PEFT PRM with native trainer_state.json provenance
-  --prm-beta B                Positive normal F32 token reward scale (default 0.1, inherited on resume)
+  --prm-beta B                Positive normal F32 token reward scale, requires --prm-adapter
+                              Default 0.1, inherited on resume
 
 Data and local judge:
   --data FILE                 Prompt JSONL with optional prompt_id
@@ -47,6 +48,7 @@ Run and checkpoint:
   --min-hold-secs N           Minimum hold before yielding (default 300)
   --telemetry-jsonl FILE      Append one optimizer record per committed cohort
   --preflight-only            Estimate memory before mapping weights or spawning judge
+                              PRIME reports sequential, candidate batch, and host staging estimates
   --skip-preflight            Override the memory admission result
   --cpu                       CPU Exact
   -h, --help                  Show this help

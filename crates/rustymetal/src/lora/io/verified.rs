@@ -146,11 +146,7 @@ impl VerifiedPeft {
     /// F32 elements retained and largest host staging allocation, including metadata and one
     /// temporary decoded factor. Header parsing happens before this estimate is used.
     pub(crate) fn max_rank(&self) -> usize {
-        self.config
-            .rank_pattern
-            .iter()
-            .map(|(_, rank)| *rank)
-            .fold(self.config.r, usize::max)
+        self.config.max_rank()
     }
 
     pub(crate) fn memory(&self) -> Option<(u64, u64, u64)> {

@@ -2,6 +2,11 @@
 
 use super::{Json, Result, Sha256, invalid};
 
+pub(super) const PRM_KEY: &str = "prm";
+const SCORE_CONTRACT_KEY: &str = "score_contract";
+const BETA_BITS_KEY: &str = "beta_bits";
+const ADAPTER_CONFIG_KEY: &str = "adapter_config_sha256";
+const ADAPTER_MODEL_KEY: &str = "adapter_model_sha256";
 const SCORE_CONTRACT: &str = "prime-token-v1";
 
 /// Content identity of the frozen PRIME adapter and the exact reward scale.
@@ -37,17 +42,17 @@ impl PrmIdentity {
     pub(super) fn from_json(value: &Json) -> Result<Self> {
         let fields = value.as_object().ok_or_else(invalid)?;
         let string = |key| value.get(key).and_then(Json::as_str).ok_or_else(invalid);
-        if fields.len() != 4 || string("score_contract")? != SCORE_CONTRACT {
+        if fields.len() != 4 || string(SCORE_CONTRACT_KEY)? != SCORE_CONTRACT {
             return Err(invalid());
         }
         let beta_bits = value
-            .get("beta_bits")
+            .get(BETA_BITS_KEY)
             .and_then(Json::as_u64)
             .and_then(|bits| u32::try_from(bits).ok())
             .ok_or_else(invalid)?;
         Self::new(
-            string("adapter_config_sha256")?.into(),
-            string("adapter_model_sha256")?.into(),
+            string(ADAPTER_CONFIG_KEY)?.into(),
+            string(ADAPTER_MODEL_KEY)?.into(),
             f32::from_bits(beta_bits),
         )
     }
@@ -55,23 +60,26 @@ impl PrmIdentity {
     pub(super) fn to_json(&self) -> Json {
         Json::Object(vec![
             (
-                "adapter_config_sha256".into(),
+                ADAPTER_CONFIG_KEY.into(),
                 Json::String(self.config_sha256.clone()),
             ),
             (
-                "adapter_model_sha256".into(),
+                ADAPTER_MODEL_KEY.into(),
                 Json::String(self.model_sha256.clone()),
             ),
             (
-                "beta_bits".into(),
+                BETA_BITS_KEY.into(),
                 Json::from_u64(u64::from(self.beta_bits)),
             ),
-            ("score_contract".into(), Json::String(SCORE_CONTRACT.into())),
+            (
+                SCORE_CONTRACT_KEY.into(),
+                Json::String(SCORE_CONTRACT.into()),
+            ),
         ])
     }
 
     pub(super) fn bind(&self, hash: &mut Sha256) {
-        hash.update_len_prefixed(b"prm");
+        hash.update_len_prefixed(PRM_KEY.as_bytes());
         hash.update_len_prefixed(self.config_sha256.as_bytes());
         hash.update_len_prefixed(self.model_sha256.as_bytes());
         hash.update_u32_le(self.beta_bits);
@@ -97,11 +105,11 @@ fn nested_prm_identity_is_strict_and_bound() -> Result<()> {
         );
         let mut altered = fields.to_vec();
         altered[index].1 = match key.as_str() {
-            "score_contract" => Json::String("prime-token-v2".into()),
-            "beta_bits" => Json::from_u64(u64::from(0.2f32.to_bits())),
+            SCORE_CONTRACT_KEY => Json::String("prime-token-v2".into()),
+            BETA_BITS_KEY => Json::from_u64(u64::from(0.2f32.to_bits())),
             _ => Json::String("c".repeat(64)),
         };
-        if key == "score_contract" {
+        if key == SCORE_CONTRACT_KEY {
             assert!(PrmIdentity::from_json(&Json::Object(altered)).is_err());
         } else {
             let mut hash = Sha256::new();

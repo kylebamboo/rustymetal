@@ -31,7 +31,7 @@ pub use fs::{
 };
 pub use load::load_trainer_checkpoint;
 pub(crate) use load::load_with_objective;
-pub use preference_objective::{ERR_LORA_PREFERENCE_RESUME, ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceObjective, PreferenceReferenceKind, RolloutSchedule, VfdpoRolloutSpec, check_vfdpo_adapter_config};
+pub use preference_objective::{ERR_LORA_PREFERENCE_RESUME, ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceObjective, PreferenceReferenceKind, RolloutSchedule, VfdpoRolloutSpec, check_vfdpo_adapter_config, read_vfdpo_adapter_config};
 pub use periodic::{
     CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, LATEST_CHECKPOINT_FORMAT, LATEST_CHECKPOINT_VERSION,
     LatestCheckpoint, PeriodicCheckpointConfig, PeriodicSaveResult, parse_canonical_step_dir,

@@ -49,7 +49,7 @@ pub(crate) const PEFT_PREFIX: &str = "base_model.model.";
 mod active;
 mod adapter;
 mod bank;
-pub(crate) use bank::{ROLES, SequenceBank};
+pub(crate) use bank::{INVALID_SEQUENCE_BANK, ROLES, SequenceBank, invalid_sequence_bank};
 mod batch;
 pub mod checkpoint;
 mod config;

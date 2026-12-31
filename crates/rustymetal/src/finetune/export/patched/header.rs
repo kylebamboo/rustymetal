@@ -8,7 +8,6 @@ use crate::json::{self, Json};
 use crate::safetensors::keys;
 use crate::{Dtype, Error, Result};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -114,7 +113,10 @@ fn config_declares_quant(j: &Json) -> bool {
 fn dir_has_quantized_inkling2_tensors(src_dir: &Path) -> bool {
     let index_path = src_dir.join(INDEX_FILE);
     let shard_paths: Vec<std::path::PathBuf> = if index_path.is_file() {
-        let Ok(raw) = std::fs::read(&index_path) else { return false };
+        let Ok(raw) = crate::filemap::read_model_input_bounded(&index_path, crate::filemap::MAX_HF_INDEX_BYTES)
+        else {
+            return false;
+        };
         let Ok(j) = json::parse_bytes(&raw) else { return false };
         let Some(map_obj) = j.get("weight_map").and_then(Json::as_object) else { return false };
         let mut names: Vec<String> = map_obj
@@ -160,7 +162,7 @@ pub fn is_quantized_or_mixed_hf_dir(src_dir: &Path) -> bool {
     if src_dir.join("hf_quant_config.json").is_file() {
         return true;
     }
-    if let Ok(cfg_bytes) = std::fs::read(src_dir.join("config.json"))
+    if let Ok(cfg_bytes) = crate::filemap::read_model_input_bounded(&src_dir.join("config.json"), 16 << 20)
         && let Ok(j) = json::parse_bytes(&cfg_bytes)
     {
         if config_declares_quant(&j) {
@@ -185,7 +187,7 @@ fn check_src_not_quantised(src_dir: &Path) -> Result<()> {
 pub(crate) fn parse_shard_header(path: &Path) -> Result<ParsedShardHeader> {
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let fmt = |m: String| Error::Format(format!("{}: {m}", path.display()));
-    let mut file = File::open(path).map_err(io)?;
+    let mut file = crate::filemap::open_file_nonblocking(path).map_err(io)?;
     let md = file.metadata().map_err(io)?;
     if !md.is_file() {
         return Err(Error::InvalidArgument(format!("{}: expected a regular file", path.display())));

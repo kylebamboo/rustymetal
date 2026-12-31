@@ -17,7 +17,11 @@ pub struct FrozenPrm {
 }
 
 impl FrozenPrm {
-    pub(super) fn new(adapter: LoraAdapter, identity: PrmIdentity, skip_memory: bool) -> Self {
+    pub(in crate::dpo::rl) fn new(
+        adapter: LoraAdapter,
+        identity: PrmIdentity,
+        skip_memory: bool,
+    ) -> Self {
         Self {
             adapter: Arc::new(adapter),
             identity,
@@ -35,20 +39,11 @@ impl FrozenPrm {
         slots: &[crate::dpo::rl::rollout::Slot],
         advantage: &mut [f32],
     ) -> Result<()> {
-        // AdamW replaces parameter leaves. These Arc-backed snapshots retain the opening
-        // policy and frozen PRM storage through the final score eval.
-        let policy = Arc::new(
-            model
-                .adapter
-                .as_ref()
-                .ok_or(PrimeError::SequenceBank)?
-                .clone(),
-        );
         crate::grad::without_tracing(|| {
             let _dropout = lora::dropout_eval_guard();
             let _cleared = lora::clear_adapter_override();
             let graph = DetachedRefGuard::enter_prime(model)?;
-            let rank = max_rank(&policy, &self.adapter);
+            let rank = self.adapter.config.max_rank();
             let mut offset = 0;
             for slot in slots {
                 crate::dpo::rl::reward::check_interrupt()?;
@@ -61,8 +56,8 @@ impl FrozenPrm {
                     rank,
                     self.skip_memory,
                 )?;
-                let [_, prm, base] =
-                    score_sequential(graph.model, tokens, first, labels, &policy, &self.adapter)?;
+                let [prm, base] =
+                    score_prm_and_base(graph.model, tokens, first, labels, &self.adapter)?;
                 for (prm, base) in prm.into_iter().zip(base) {
                     let value = advantage.get_mut(offset).ok_or(PrimeError::SequenceBank)?;
                     *value = compose(*value, prm, base, self.identity.beta())?;
@@ -77,19 +72,17 @@ impl FrozenPrm {
     }
 }
 
-fn max_rank(policy: &LoraAdapter, prm: &LoraAdapter) -> usize {
-    [policy, prm]
-        .into_iter()
-        .map(|adapter| {
-            let config = &adapter.config;
-            config
-                .rank_pattern
-                .iter()
-                .map(|(_, rank)| *rank)
-                .fold(config.r, usize::max)
-        })
-        .max()
-        .unwrap_or(0)
+fn score_prm_and_base(
+    model: &LlamaModel,
+    tokens: &[u32],
+    first: usize,
+    labels: &[u32],
+    prm: &Arc<LoraAdapter>,
+) -> Result<[Vec<f32>; 2]> {
+    Ok([
+        score_role(model, tokens, first, labels, Some(prm))?,
+        score_role(model, tokens, first, labels, None)?,
+    ])
 }
 
 fn score_sequential(
@@ -100,12 +93,21 @@ fn score_sequential(
     policy: &Arc<LoraAdapter>,
     prm: &Arc<LoraAdapter>,
 ) -> Result<[Vec<f32>; 3]> {
-    let role = |adapter: Option<&Arc<LoraAdapter>>| {
-        let _active = lora::override_adapter(adapter.cloned());
-        let hidden = crate::checkpoint::hidden_exact_for_scoring(model, tokens)?;
-        score_hidden(model, &hidden, first, labels)
-    };
-    Ok([role(Some(policy))?, role(Some(prm))?, role(None)?])
+    let policy = score_role(model, tokens, first, labels, Some(policy))?;
+    let [prm, base] = score_prm_and_base(model, tokens, first, labels, prm)?;
+    Ok([policy, prm, base])
+}
+
+fn score_role(
+    model: &LlamaModel,
+    tokens: &[u32],
+    first: usize,
+    labels: &[u32],
+    adapter: Option<&Arc<LoraAdapter>>,
+) -> Result<Vec<f32>> {
+    let _active = lora::override_adapter(adapter.cloned());
+    let hidden = crate::checkpoint::hidden_exact_for_scoring(model, tokens)?;
+    score_hidden(model, &hidden, first, labels)
 }
 
 fn score_hidden(
@@ -151,6 +153,20 @@ pub fn score_triplet_for_verification(
     generation: u32,
     order: Option<[usize; 3]>,
 ) -> Result<[Vec<f32>; 3]> {
+    visit_triplet_for_verification(model, prm, tokens, start, generation, order, |_, _| Ok(()))
+}
+
+/// Run the triplet candidate and visit each layer's [role, token, hidden] output.
+#[doc(hidden)]
+pub fn visit_triplet_for_verification(
+    model: &mut LlamaModel,
+    prm: &LoraAdapter,
+    tokens: &[u32],
+    start: usize,
+    generation: u32,
+    order: Option<[usize; 3]>,
+    mut visit: impl FnMut(&Array, [usize; 3]) -> Result<()>,
+) -> Result<[Vec<f32>; 3]> {
     let policy = Arc::new(
         model
             .adapter
@@ -174,7 +190,7 @@ pub fn score_triplet_for_verification(
             input.len(),
             labels.len(),
             if order.is_some() { 3 } else { 1 },
-            max_rank(&policy, &prm),
+            policy.config.max_rank().max(prm.config.max_rank()),
             true,
         )?;
         let Some(order) = order else {
@@ -188,10 +204,16 @@ pub fn score_triplet_for_verification(
             graph.model.layers.len(),
             graph.model.device,
         )?;
-        let hidden =
-            crate::checkpoint::hidden_exact_triplet(graph.model, input, &bank, generation)?;
+        let offsets = bank.offsets_by_role();
+        let hidden = crate::checkpoint::hidden_exact_triplet(
+            graph.model,
+            input,
+            &bank,
+            generation,
+            |hidden| visit(hidden, offsets),
+        )?;
         crate::eval(&[&hidden])?;
-        let [p, r, b] = bank.offsets_by_role();
+        let [p, r, b] = offsets;
         Ok([
             score_hidden(graph.model, &hidden, p + first, labels)?,
             score_hidden(graph.model, &hidden, r + first, labels)?,

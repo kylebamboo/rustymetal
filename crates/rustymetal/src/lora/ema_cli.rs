@@ -412,8 +412,12 @@ pub fn validate_save_merged_ema_overlap(
 /// Bounded read of read-only model / `--init-adapter` JSON files following HuggingFace Hub
 /// cache symlinks (`../../blobs/<sha256>`) while rejecting FIFOs, sockets, directories, and
 /// oversized files non-blockingly.
-fn read_bounded_input_file(path: &Path, cap: usize) -> Result<Vec<u8>> {
-    let file = open_read_nonblock(path)
+fn read_bounded_input_file(
+    path: &Path,
+    cap: usize,
+    open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+) -> Result<Vec<u8>> {
+    let file = open(path)
         .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     let fmd = file
         .metadata()
@@ -551,7 +555,11 @@ fn load_header_model_config(
         };
         return Ok((mc.config, hints));
     }
-    let raw = read_bounded_input_file(&model_path.join("config.json"), MAX_JSON_BYTES)?;
+    let raw = read_bounded_input_file(
+        &model_path.join("config.json"),
+        MAX_JSON_BYTES,
+        crate::filemap::open_file_nonblocking,
+    )?;
     let j = json::parse_bytes(&raw)?;
     let c = hf_training_config(&j)?;
     let text = j
@@ -661,7 +669,11 @@ pub fn estimate_ema_footprint_from_headers_with_plan(
     let (model_cfg, hints) = load_header_model_config(model_path, gguf_plan)?;
 
     if let Some(idir) = init_adapter {
-        let raw = read_bounded_input_file(&idir.join(CONFIG_FILE), MAX_JSON_BYTES)?;
+        let raw = read_bounded_input_file(
+            &idir.join(CONFIG_FILE),
+            MAX_JSON_BYTES,
+            open_read_nonblock,
+        )?;
         let j = json::parse_bytes(&raw)?;
         if j.get("peft_type").and_then(Json::as_str) == Some("IA3") {
             let ic = Ia3Config::from_json(&j)?;

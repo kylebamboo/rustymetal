@@ -116,6 +116,17 @@ fn load_trainer_checkpoint_inner(
         })?;
 
     if state.rl_objective.as_ref() != rl {
+        if let Some((saved, requested)) = state.rl_objective.as_ref().zip(rl)
+            && saved.config() == requested.config()
+            && saved.argv_sha256() == requested.argv_sha256()
+        {
+            use crate::dpo::rl::prime::PrimeError;
+            return Err(match (saved.prm(), requested.prm()) {
+                (Some(_), None) => PrimeError::ResumeAdapter,
+                (None, Some(_)) => PrimeError::ResumeEnable,
+                _ => PrimeError::ResumeIdentity,
+            }.into());
+        }
         let cmd = expect.cli_cmd.unwrap_or(if rl.is_some() { "rl-train" } else { "lora resume" });
         return Err(Error::InvalidArgument(cli_msg(Some(cmd), super::ERR_RL_OBJECTIVE_MISMATCH)));
     }

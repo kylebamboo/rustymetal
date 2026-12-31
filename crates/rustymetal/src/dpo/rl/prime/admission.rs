@@ -7,12 +7,13 @@ use crate::lora::checkpoint::{
 use crate::lora::train_probe::rollout_header::{RolloutHeader, visit_model_inputs};
 use crate::lora::{TRAINER_STATE_FILE, VerifiedPeft};
 use crate::nn::{Config, LlamaModel};
-use crate::{Device, Error, Result};
+use crate::{Error, Result};
 use crate::{filemap, gguf};
 use kernels::metal::sys::fs::{
     FileId, FileStamp, file_id, file_stamp, open_dir_nofollow, path_file_id_nofollow,
 };
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Metadata-only admission result. The frozen factors are read from the retained input at load.
@@ -30,7 +31,7 @@ pub struct PrmInput {
 impl PrmInput {
     pub fn refuse_split_model(path: &Path) -> Result<()> {
         if is_gguf(path) {
-            let mut fd = open_bounded_checkpoint_file(path)?;
+            let mut fd = open_model_file(path)?;
             let (header, _) = gguf::parse_header_from_open_file(&mut fd, path)?;
             if gguf::is_split_model(path, &header)? {
                 return Err(PrimeError::SplitGguf.into());
@@ -40,6 +41,17 @@ impl PrmInput {
     }
 
     pub fn open(dir: &Path, model: &Path, beta: f32, saved: Option<&PrmIdentity>) -> Result<Self> {
+        Self::open_with_model_check(dir, model, beta, saved, || Ok(()))
+    }
+
+    /// Check model geometry from the same verified inventory before streaming its payload.
+    pub fn open_with_model_check(
+        dir: &Path,
+        model: &Path,
+        beta: f32,
+        saved: Option<&PrmIdentity>,
+        check_model: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
         if !beta.is_normal() || beta <= 0.0 {
             return Err(PrimeError::InvalidBeta.into());
         }
@@ -75,7 +87,7 @@ impl PrmInput {
         if saved.is_some_and(|expected| expected != &identity) {
             return Err(PrimeError::ResumeIdentity.into());
         }
-        let model = ModelInputs::open(model)?;
+        let model = ModelInputs::open(model, check_model)?;
         let declared = (provenance.base_model_sha256, provenance.tokenizer_sha256);
         if model.digests != declared && model.native_gguf.as_ref() != Some(&declared) {
             return Err(PrimeError::BaseIdentity.into());
@@ -103,16 +115,7 @@ impl PrmInput {
     }
 
     pub fn with_model_inputs<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.model.recheck()?;
-        let output =
-            filemap::with_verified_inputs(&self.model.files, f).map_err(|error| match error {
-                Error::Io(message) if message.ends_with(filemap::INPUT_CHANGED) => {
-                    PrimeError::BaseIdentity.into()
-                }
-                other => other,
-            })?;
-        self.model.recheck()?;
-        Ok(output)
+        self.model.with_inputs(f)
     }
 
     pub fn inspect(
@@ -120,23 +123,31 @@ impl PrmInput {
         header: &RolloutHeader,
         width: usize,
         completion_tokens: usize,
-        device: Device,
+        policy_rank: usize,
     ) -> Result<PrmBudget> {
         let config = if is_gguf(&self.model.path) {
             dense_gguf_config(header)?
         } else {
-            let bytes = filemap::read_model_input(&self.model.path.join("config.json"))
+            self.with_model_inputs(|| {
+                let bytes = filemap::read_model_input_bounded(
+                    &self.model.path.join("config.json"),
+                    MAX_JSON_BYTES as u64,
+                )
                 .map_err(|_| PrimeError::BaseIdentity)?;
-            if bytes.len() > MAX_JSON_BYTES {
-                return Err(PrimeError::BaseIdentity.into());
-            }
-            Config::from_json(&crate::json::parse_bytes(&bytes)?)?
+                Config::from_json(&crate::json::parse_bytes(&bytes)?)
+            })?
         };
         self.peft
             .validate_inventory(&config)
             .map_err(|_| PrimeError::Contents)?;
         self.model.recheck()?;
-        PrmBudget::for_header(&self.peft, &header.memory, width, completion_tokens, device)
+        PrmBudget::for_header(
+            &self.peft,
+            &header.memory,
+            width,
+            completion_tokens,
+            policy_rank,
+        )
     }
 
     pub fn load(mut self, model: &LlamaModel, skip_memory: bool) -> Result<FrozenPrm> {
@@ -175,9 +186,14 @@ struct ModelInputs {
 }
 
 impl ModelInputs {
-    fn open(path: &Path) -> Result<Self> {
+    fn open(path: &Path, check_model: impl FnOnce() -> Result<()>) -> Result<Self> {
         PrmInput::refuse_split_model(path)?;
         let files = Self::inventory(path)?;
+        let checked = filemap::with_verified_inputs(&files, check_model);
+        if Self::inventory(path)? != files {
+            return Err(PrimeError::BaseIdentity.into());
+        }
+        checked.map_err(model_input_error)?;
         let (digests, native_gguf) = if is_gguf(path) {
             let mut file =
                 filemap::with_verified_inputs(&files, || filemap::open_model_input(path))
@@ -185,7 +201,7 @@ impl ModelInputs {
             let len = file.metadata().map_err(|_| PrimeError::BaseIdentity)?.len();
             let mut hash = crate::sha256::Sha256::new();
             if hash
-                .update_reader(&mut file)
+                .update_reader(&mut (&mut file).take(len.saturating_add(1)))
                 .map_err(|_| PrimeError::BaseIdentity)?
                 != len
             {
@@ -201,7 +217,8 @@ impl ModelInputs {
             (
                 filemap::with_verified_inputs(&files, || {
                     crate::dpo::ref_cache::strict_model_and_tokenizer_sha256(path)
-                })?,
+                })
+                .map_err(model_input_error)?,
                 None,
             )
         };
@@ -225,8 +242,16 @@ impl ModelInputs {
             };
             inventory.insert(file.into(), value);
             Ok(())
-        })?;
+        })
+        .map_err(model_input_error)?;
         Ok(inventory)
+    }
+
+    fn with_inputs<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.recheck()?;
+        let result = filemap::with_verified_inputs(&self.files, f);
+        self.recheck()?;
+        result.map_err(model_input_error)
     }
 
     fn recheck(&self) -> Result<()> {
@@ -239,12 +264,28 @@ impl ModelInputs {
 }
 
 fn stamp(path: &Path) -> Result<FileStamp> {
-    let file = open_bounded_checkpoint_file(path)?;
-    let stamp = file_stamp(&file).map_err(|error| Error::Io(error.to_string()))?;
+    let file = open_model_file(path)?;
+    let stamp = file_stamp(&file).map_err(|_| PrimeError::BaseIdentity)?;
     if path_file_id_nofollow(path).ok() != Some(stamp.id) {
         return Err(PrimeError::BaseIdentity.into());
     }
     Ok(stamp)
+}
+
+fn open_model_file(path: &Path) -> Result<File> {
+    open_bounded_checkpoint_file(path).map_err(|_| PrimeError::BaseIdentity.into())
+}
+
+fn model_input_error(error: Error) -> Error {
+    match &error {
+        Error::Io(message) | Error::Format(message)
+            if message.ends_with(filemap::INPUT_CHANGED)
+                || message.contains(": file size changed during hashing") =>
+        {
+            PrimeError::BaseIdentity.into()
+        }
+        _ => error,
+    }
 }
 
 fn is_gguf(path: &Path) -> bool {

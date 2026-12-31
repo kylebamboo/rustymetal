@@ -1,10 +1,13 @@
 use super::{args::Args, error, paths::ManagedOutputs};
-use rustymetal::Result;
 use rustymetal::dpo::rl::prime::{DEFAULT_PRM_BETA, PrimeError};
 use rustymetal::lora::checkpoint::{PrmIdentity, RlObjective};
 use rustymetal::lora::telemetry::paths_overlap;
 use rustymetal::lora::{CONFIG_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
+use rustymetal::{Error, Result};
 use std::path::Path;
+
+pub(super) const PRM_ADAPTER: &str = "--prm-adapter";
+pub(super) const PRM_BETA: &str = "--prm-beta";
 
 pub(super) fn parse_beta(value: &str) -> Result<f32> {
     value
@@ -19,14 +22,14 @@ pub(super) fn settings<'a>(
     saved: Option<&'a RlObjective>,
 ) -> Result<Option<(&'a Path, f32, Option<&'a PrmIdentity>)>> {
     let saved_prm = saved.and_then(RlObjective::prm);
-    let beta = args.value("--prm-beta").map(parse_beta).transpose()?;
-    let dir = args.path("--prm-adapter");
+    let beta = args.value(PRM_BETA).map(parse_beta).transpose()?;
+    let dir = args.path(PRM_ADAPTER);
     if saved_prm.is_some() && dir.is_none() {
         return Err(PrimeError::ResumeAdapter.into());
     }
     let Some(dir) = dir else {
         if beta.is_some() {
-            return Err(error("--prm-beta requires --prm-adapter"));
+            return Err(error(format_args!("{PRM_BETA} requires {PRM_ADAPTER}")));
         }
         return Ok(None);
     };
@@ -64,8 +67,11 @@ pub(super) fn validate_outputs(
         let managed = ManagedOutputs::inspect(out, periodic)?;
         for name in files {
             managed
-                .validate_path("--prm-adapter", &dir.join(name))
-                .map_err(|_| PrimeError::OutputAlias)?;
+                .validate_path(PRM_ADAPTER, &dir.join(name))
+                .map_err(|err| match err {
+                    Error::InvalidArgument(_) => PrimeError::OutputAlias.into(),
+                    other => other,
+                })?;
         }
     }
     if let Some(telemetry) = telemetry {

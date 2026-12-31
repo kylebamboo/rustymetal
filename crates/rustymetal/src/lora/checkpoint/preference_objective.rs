@@ -1,7 +1,7 @@
 //! Optional v1 manifest record for Exact preference training.
 
 mod rollout;
-pub use rollout::{RolloutSchedule, VfdpoRolloutSpec, check_vfdpo_adapter_config};
+pub use rollout::{RolloutSchedule, VfdpoRolloutSpec, check_vfdpo_adapter_config, read_vfdpo_adapter_config};
 
 use crate::json::Json;
 use crate::sha256::Sha256;

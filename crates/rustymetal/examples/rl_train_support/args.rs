@@ -1,4 +1,7 @@
-use super::error;
+use super::{
+    error,
+    prime::{PRM_ADAPTER, PRM_BETA},
+};
 use rustymetal::dpo::rl::{
     DEFAULT_REWARD_TIMEOUT_MS, RewardCommand, RlConfig, prime::PrimeError,
     validate_reward_timeout_ms,
@@ -48,6 +51,11 @@ impl Args {
             let value = if takes_value {
                 match inline {
                     Some(value) => value.to_owned(),
+                    None if flag == PRM_ADAPTER
+                        && raw.peek().is_some_and(|item| item.starts_with('-')) =>
+                    {
+                        return Err(missing(flag));
+                    }
                     None if flag == "--reward-arg"
                         || raw.peek().is_some_and(|item| !is_switch(item)) =>
                     {
@@ -62,10 +70,10 @@ impl Args {
                 String::new()
             };
             match flag {
-                "--prm-adapter" if value.is_empty() => {
+                PRM_ADAPTER if value.is_empty() => {
                     return Err(PrimeError::AdapterDirectory.into());
                 }
-                "--prm-beta" => {
+                PRM_BETA => {
                     super::prime::parse_beta(&value)?;
                 }
                 _ => {}
@@ -381,8 +389,8 @@ fn takes_value(flag: &str) -> Option<bool> {
         | "--overlong-buffer"
         | "--overlong-penalty"
         | "--component-weight"
-        | "--prm-adapter"
-        | "--prm-beta"
+        | PRM_ADAPTER
+        | PRM_BETA
         | "--reward-cmd"
         | "--reward-arg"
         | "--reward-timeout-ms"
@@ -422,10 +430,10 @@ fn takes_value(flag: &str) -> Option<bool> {
 }
 
 fn missing(flag: &str) -> Error {
-    if flag == "--prm-adapter" {
+    if flag == PRM_ADAPTER {
         return PrimeError::AdapterDirectory.into();
     }
-    if flag == "--prm-beta" {
+    if flag == PRM_BETA {
         return PrimeError::InvalidBeta.into();
     }
     if flag == "--telemetry-jsonl" {

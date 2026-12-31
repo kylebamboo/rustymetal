@@ -22,21 +22,26 @@ pub(super) fn error(message: impl std::fmt::Display) -> Error {
     Error::InvalidArgument(format!("{CMD}: {message}"))
 }
 
-pub(super) fn run(raw: Vec<String>) -> Result<i32> {
+pub(crate) fn run(raw: Vec<String>) -> Result<i32> {
     let args = Args::parse(raw)?;
     if args.flag("--help") {
         println!("{}", super::HELP);
         return Ok(0);
     }
     args.check_adapter_flags()?;
+    let resume = args.path("--resume");
+    let fresh_prime = if resume.is_none() {
+        prime::settings(&args, None)?
+    } else {
+        None
+    };
     let preflight_only = args.flag("--preflight-only");
     let periodic = args.periodic()?;
-    prime::validate_output_root(args.path("--prm-adapter"), args.path("--out"))?;
+    prime::validate_output_root(args.path(prime::PRM_ADAPTER), args.path("--out"))?;
     let output = args
         .path("--out")
         .map(|out| paths::ManagedOutputs::inspect(out, periodic.is_enabled()))
         .transpose()?;
-    let resume = args.path("--resume");
     // Check checkpoint aliases before the shared reader's general symlink refusal.
     if let Some((out, dir)) = output.as_ref().zip(resume) {
         out.validate_resume(dir)?;
@@ -49,7 +54,11 @@ pub(super) fn run(raw: Vec<String>) -> Result<i32> {
     }
     let saved = state.as_ref().and_then(|state| state.rl_objective.as_ref());
     let mut config = args.objective(saved.map(RlObjective::config))?;
-    let prime = prime::settings(&args, saved)?;
+    let prime = if resume.is_some() {
+        prime::settings(&args, saved)?
+    } else {
+        fresh_prime
+    };
     let device = if args.flag("--cpu") {
         Device::Cpu
     } else {
@@ -137,7 +146,11 @@ pub(super) fn run(raw: Vec<String>) -> Result<i32> {
     }
 
     let prm = prime
-        .map(|(dir, beta, identity)| PrmInput::open(dir, model_path, beta, identity))
+        .map(|(dir, beta, identity)| {
+            PrmInput::open_with_model_check(dir, model_path, beta, identity, || {
+                preflight::inspect_header(&args, model_path).map(|_| ())
+            })
+        })
         .transpose()?;
     if let Some((prm, saved)) = prm.as_ref().zip(state.as_ref()) {
         let (base, tokenizer) = prm.model_digests();

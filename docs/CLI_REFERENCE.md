@@ -421,7 +421,7 @@ Use `--raw` for unwrapped prompts.
 | `--overlong-buffer 0`, `--overlong-penalty 1` | The buffer lies between zero and the horizon. Zero disables shaping. A positive buffer enables a linear penalty on the last buffer-width tokens. An explicit penalty requires a positive buffer. |
 | `--component-weight KEY=W` | Enables GDPO with up to 64 unique component keys (1–128 bytes, no control characters or `=`) and finite nonnegative weights. At least one weight is positive. Repeat to set additional weights. The judge can also return up to 1,024 ordered token-span deltas per rollout. |
 | `--reward-cmd COMMAND`, `--reward-arg ARG`, `--reward-timeout-ms 30000` | Direct local argv (rejecting NUL/CR/LF and unquoted shell metacharacters), with optional repeatable literal arguments. `--reward-arg` and `--reward-timeout-ms` require `--reward-cmd`. The shared read/write deadline per attempt is 100 to 600,000 ms. |
-| `--prm-adapter DIR`, `--prm-beta B` | Enable PRIME with frozen PEFT factors and a positive normal F32 reward scale. A fresh run defaults to 0.1. Resume inherits the saved bits and requires the matching PRM directory. |
+| `--prm-adapter DIR`, `--prm-beta B` | Enable PRIME with frozen PEFT factors and a positive normal F32 reward scale. `--prm-beta` requires `--prm-adapter`, and a fresh run defaults to 0.1. Resume inherits the saved bits and requires the matching PRM directory. |
 | `--steps 60`, `--save-every N`, `--max-steps-this-run N`, `--keep-last-checkpoints N` | Steps, save cadence and invocation cap must align with the updates per cohort. Retention requires a periodic save interval. |
 | `--resume DIR`, `--init-adapter DIR`, `--save-trainer-state`, `--yield-on-file PATH`, `--min-hold-secs 300` | Restore a whole cohort checkpoint or start a fresh optimizer from a plain PEFT adapter. Resume, capped runs, periodic saves and cooperative yield enable trainer state. The yield exit code is 75. |
 | `--out DIR`, `--preflight-only`, `--skip-preflight`, `--telemetry-jsonl FILE` | Preflight estimates memory before weights map or the judge starts. Output is optional for preflight-only; `--telemetry-jsonl` cannot be combined with `--preflight-only`. Managed output files and periodic checkpoint trees must be disjoint from concrete HF/split-GGUF model files, PEFT/resume inputs, `--data`, and `--yield-on-file` across traversed symlink hops (up to 40 hops), except during in-place resume (disjoint outputs nested below a model directory are allowed). Skip overrides memory admission while still validating model headers and LoRA targets. Telemetry flushes one `opt_step` record per committed cohort, including `N`, `T`, schedule, drift and attempt counts. |
@@ -453,7 +453,10 @@ sequence weighting. Supply `adapter_config.json`, `adapter_model.safetensors`
 and the PRM's native `trainer_state.json`. The PRM needs no optimizer file.
 Provenance must match the base and tokenizer. Split GGUF and PRM paths
 overlapping training outputs are refused. A resumed run may relocate the
-directory if both PEFT hashes still match. [PRIME floating-point contract](FP_CONTRACT_RL.md#prime-implicit-prm)
+directory if both PEFT hashes still match. Preflight reports sequential and
+candidate batched peaks, host peaks including staging, and the frozen PRM's
+resident and host staging bytes. CPU runs check Metal limits for model and
+adapter storage. [PRIME floating-point contract](FP_CONTRACT_RL.md#prime-implicit-prm)
 
 ```bash
 rustymetal rl-train MODEL --data prompts.jsonl --reward-cmd 'python3 judge.py' \

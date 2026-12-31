@@ -14,7 +14,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod verified_inputs;
-pub(crate) use verified_inputs::{INPUT_CHANGED, InputStamps, open_model_input, read_model_input, with_verified_inputs};
+pub(crate) use verified_inputs::{
+    INPUT_CHANGED, InputStamps, open_model_input, read_model_input, read_model_input_bounded,
+    verified_inputs_active, with_verified_inputs,
+};
+
+/// Bounded read limit for an HF safetensors shard index.
+pub(crate) const MAX_HF_INDEX_BYTES: u64 = 64 << 20;
 mod windows;
 pub(crate) use windows::MIN_OS_PAGE_BYTES;
 use windows::{merge_ranges, plan_windows_with_barriers};

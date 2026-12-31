@@ -132,7 +132,7 @@ impl RlObjective {
             fields.push(("fast_schedule_id".into(), s(id)));
         }
         if let Some(prm) = &self.prm {
-            fields.push(("prm".into(), prm.to_json()));
+            fields.push((prime::PRM_KEY.into(), prm.to_json()));
         }
         Json::Object(fields)
     }
@@ -196,7 +196,7 @@ impl RlObjective {
                 .collect::<Result<_>>()?,
         };
         let record = Self::new(config, s("reward_argv_sha256")?.into()).map_err(|_| invalid())?;
-        let prm = value.get("prm").map(PrmIdentity::from_json).transpose()?;
+        let prm = value.get(prime::PRM_KEY).map(PrmIdentity::from_json).transpose()?;
         if object.len() != 18 + usize::from(schedule == RolloutSchedule::Fast) + usize::from(prm.is_some())
             || s("reward_mode")? != record.reward_mode()
         {

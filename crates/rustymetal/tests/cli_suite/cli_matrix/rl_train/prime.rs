@@ -36,6 +36,14 @@ pub(crate) fn reward_flags() {
             &["--prm-adapter=prm"][..],
             "--prm-adapter requires an outcome reward provider",
         ),
+        (
+            &["--prm-adapter", "--prm-batch-score", "--help"][..],
+            "--prm-adapter expects a PEFT adapter directory",
+        ),
+        (
+            &["--prm-adapter=-fixture"][..],
+            "--prm-adapter requires an outcome reward provider",
+        ),
         (&["--prm-batch-score"][..], "unknown flag --prm-batch-score"),
         (
             &["--prm-batch-score=yes"][..],
@@ -49,6 +57,16 @@ pub(crate) fn reward_flags() {
         refusal(&["--prm-beta", value], suffix);
         refusal(&[&format!("--prm-beta={value}")], suffix);
     }
+    let f = Fixture::new("prime-orphan-beta");
+    fail(
+        run_code(&[
+            "rl-train",
+            "--prm-beta=0.1",
+            "--out",
+            f.data.to_str().unwrap(),
+        ]),
+        "--prm-beta requires --prm-adapter",
+    );
     for alias in ["rl-train", "rl_train", "rl"] {
         let (code, help, stderr) = run_code(&[alias, "--help"]);
         assert_eq!(code, Some(0), "{stderr}");
@@ -146,6 +164,139 @@ pub(crate) fn pre_mapping_identity() {
         );
         fs::write(&path, bytes).unwrap();
     }
+    // Unsupported topology and invalid layer selection must win over missing
+    // weight payloads or a digest mismatch.
+    let config = f.model.join("config.json");
+    let original_config = fs::read_to_string(&config).unwrap();
+    let weight = f.model.join("model.safetensors");
+    let held = f.root.join("held.safetensors");
+    fs::rename(&weight, &held).unwrap();
+    fs::write(
+        &config,
+        original_config.replace("\"qwen3\"", "\"unsupported-prime\""),
+    )
+    .unwrap();
+    let (code, _, stderr) = run_code(&args);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("unsupported"), "{stderr}");
+    assert!(!stderr.contains("provenance does not match"), "{stderr}");
+    fs::write(&config, original_config).unwrap();
+    fs::rename(&held, &weight).unwrap();
+    let payload = fs::read(&weight).unwrap();
+    let mut drifted = payload.clone();
+    *drifted.last_mut().unwrap() ^= 1;
+    fs::write(&weight, drifted).unwrap();
+    let (code, _, stderr) = run_code(&[args.as_slice(), &["--layers=1024"]].concat());
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("layer") && !stderr.contains("provenance"),
+        "{stderr}"
+    );
+    fs::write(&weight, payload).unwrap();
+
+    #[cfg(unix)]
+    {
+        fs::rename(&weight, &held).unwrap();
+        std::os::unix::fs::symlink(&held, &weight).unwrap();
+        fail(
+            run_code(&args),
+            "PRM adapter provenance does not match the base model or tokenizer",
+        );
+        fs::remove_file(&weight).unwrap();
+        fs::rename(&held, &weight).unwrap();
+    }
+
+    let forced = [args.as_slice(), &["--rank=4294967295"]].concat();
+    let suffix = "PRM scoring exceeds the available memory budget";
+    let forced_output = run_code(&forced);
+    assert!(
+        forced_output.1.contains("PRIME sequential_bytes="),
+        "{forced_output:?}"
+    );
+    fail(forced_output, suffix);
+    let start_marker = f.root.join("judge-started");
+    let startup_probe = f.root.join("startup-probe.py");
+    fs::write(
+        &startup_probe,
+        "import pathlib, sys\npathlib.Path(sys.argv[1]).touch()\n",
+    )
+    .unwrap();
+    let startup_command = format!(
+        "python3 '{}' '{}'",
+        startup_probe.display(),
+        start_marker.display()
+    );
+    let mut forced_train = [
+        &forced[1..8],
+        &forced[9..],
+        &["--out", out.to_str().unwrap()],
+    ]
+    .concat();
+    forced_train[6] = &startup_command;
+    let maps = rustymetal::weight_file_mappings_created();
+    let err =
+        crate::rl_train_bin::support::run(forced_train.iter().map(ToString::to_string).collect());
+    assert!(matches!(err, Err(rustymetal::Error::InvalidArgument(msg)) if msg == suffix));
+    assert_eq!(rustymetal::weight_file_mappings_created(), maps);
+    assert!(!start_marker.exists());
+    let (code, _, stderr) = run_code(&[forced.as_slice(), &["--skip-preflight"]].concat());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!f.log.exists());
+
+    // A supported single GGUF uses the same digest domain from save through
+    // detached PRIME admission and load.
+    let gguf = f.root.join("single.gguf");
+    crate::prime_gguf::write(&gguf).unwrap();
+    let mut gguf_args = args;
+    gguf_args[1] = gguf.to_str().unwrap();
+    let gguf_prm = f.root.join("gguf-prm");
+    let gguf_prm_str = gguf_prm.to_str().unwrap();
+    let (code, _, stderr) = run_code(
+        &[
+            &gguf_args[..8],
+            &RUN[1..],
+            &[
+                "--out",
+                gguf_prm_str,
+                "--max-steps-this-run=2",
+                "--skip-preflight",
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    fs::remove_file(&f.log).unwrap();
+    gguf_args[10] = gguf_prm_str;
+    let (code, stdout, stderr) = run_code(&gguf_args);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("PRIME sequential_bytes="), "{stdout}");
+    assert!(!f.log.exists());
+    let gguf_out = f.root.join("gguf-out");
+    let (code, _, stderr) = run_code(
+        &[
+            &gguf_args[..8],
+            &gguf_args[9..],
+            &RUN[1..],
+            &[
+                "--out",
+                gguf_out.to_str().unwrap(),
+                "--max-steps-this-run=2",
+                "--skip-preflight",
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        peek_trainer_state_metadata(&gguf_out)
+            .unwrap()
+            .rl_objective
+            .unwrap()
+            .prm()
+            .is_some()
+    );
+    fs::remove_file(&f.log).unwrap();
+
     for (filename, key, val) in [
         ("explicit.gguf", "split.count", 2),
         ("secondary.gguf", "split.no", 1),
@@ -234,6 +385,55 @@ pub(crate) fn resume_contract() {
     let saved = peek_trainer_state_metadata(&first).unwrap();
     let prm_identity = saved.rl_objective.unwrap().prm().unwrap().clone();
     assert_eq!(prm_identity.beta().to_bits(), 0.1f32.to_bits());
+    // The direct library load uses the same PRM-only diagnostics without the CLI prefix.
+    use rustymetal::dpo::rl::{RlTrainer, prime::PrmInput};
+    use rustymetal::lora::checkpoint::ResumeExpectations;
+    use rustymetal::{Device, Error};
+    let saved_prime = peek_trainer_state_metadata(&first).unwrap();
+    let plain_state = peek_trainer_state_metadata(&prm).unwrap();
+    let expect = ResumeExpectations::new(
+        plain_state.base_model_sha256.clone(),
+        plain_state.tokenizer_sha256.clone(),
+        plain_state.dataset_sha256.clone(),
+        plain_state.dataset_len,
+    );
+    let objective = saved_prime.rl_objective.unwrap();
+    let plain = plain_state.rl_objective.unwrap();
+    let retained = PrmInput::open(&prm, &f.model, 0.2, None).unwrap();
+    let drifted = objective
+        .clone()
+        .with_prm(Some(retained.identity().clone()));
+    let mut base = rustymetal::nn::LlamaModel::load(&f.model, Device::Cpu).unwrap();
+    for (dir, requested, suffix) in [
+        (
+            &first,
+            &plain,
+            "PRIME --resume requires --prm-adapter <dir>",
+        ),
+        (
+            &prm,
+            &objective,
+            "--prm-adapter cannot be enabled when resuming a checkpoint saved without PRIME",
+        ),
+        (
+            &first,
+            &drifted,
+            "reward model identity does not match the checkpoint",
+        ),
+    ] {
+        let refused = RlTrainer::from_checkpoint(dir, &mut base, &expect, requested);
+        assert!(matches!(refused, Err(Error::InvalidArgument(message)) if message == suffix));
+        assert!(base.adapter.is_none());
+    }
+    let mut trainer = RlTrainer::from_checkpoint(&prm, &mut base, &expect, &plain)
+        .unwrap()
+        .trainer;
+    let frozen = retained.load(&base, true).unwrap();
+    assert!(
+        matches!(trainer.set_prm(frozen), Err(Error::InvalidArgument(message))
+        if message == "--prm-adapter cannot be enabled when resuming a checkpoint saved without PRIME")
+    );
+
     let resume = ["--resume", first.to_str().unwrap()];
     fail(
         f.run(&resumed, &cmd, &resume),

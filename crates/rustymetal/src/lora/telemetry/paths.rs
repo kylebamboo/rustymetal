@@ -12,8 +12,6 @@ use crate::{Error, Result};
 use kernels::metal::sys::fs::{FileId, path_file_id};
 use std::path::{Component, Path, PathBuf};
 
-/// Upper bound on `model.safetensors.index.json` size read during pre-load overlap discovery.
-const MAX_PRELOAD_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 /// Upper bound on direct directory entries inspected during pre-load discovery.
 const MAX_PRELOAD_DIR_ENTRIES: usize = 4096;
 /// Upper bound on periodic `checkpoints/step-*` subdirectories inspected pre-load.
@@ -31,7 +29,7 @@ pub(crate) struct DiscoveryBudget {
 
 impl DiscoveryBudget {
     pub(crate) const DEFAULT: Self = Self {
-        max_index_bytes: MAX_PRELOAD_INDEX_BYTES,
+        max_index_bytes: crate::filemap::MAX_HF_INDEX_BYTES,
         max_dir_entries: MAX_PRELOAD_DIR_ENTRIES,
         max_ckpt_dirs: MAX_PRELOAD_CKPT_DIRS,
         max_split_shards: MAX_PRECHECK_SPLIT_SHARDS,

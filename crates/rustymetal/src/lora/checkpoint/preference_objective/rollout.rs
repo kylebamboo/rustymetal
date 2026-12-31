@@ -235,6 +235,11 @@ fn live_fast_schedule(device: Device) -> Option<(String, T1Thresholds)> {
 
 /// Inspect PEFT configuration before mapping a VfDPO base or adapter.
 pub fn check_vfdpo_adapter_config(dir: &Path) -> Result<()> {
+    read_vfdpo_adapter_config(dir).map(|_| ())
+}
+
+/// Inspect the plain PEFT configuration without loading its factors.
+pub fn read_vfdpo_adapter_config(dir: &Path) -> Result<LoraConfig> {
     ensure_safe_existing_dir(dir)?;
     let bytes = read_capped_regular_file(&dir.join(CONFIG_FILE), MAX_JSON_BYTES)?;
     let config = json::parse_bytes(&bytes)?;
@@ -246,5 +251,5 @@ pub fn check_vfdpo_adapter_config(dir: &Path) -> Result<()> {
     {
         return Err(unsupported());
     }
-    Ok(())
+    Ok(lora)
 }

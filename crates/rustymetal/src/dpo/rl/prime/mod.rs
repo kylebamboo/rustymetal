@@ -6,7 +6,7 @@ mod score;
 
 pub use admission::PrmInput;
 pub use budget::PrmBudget;
-pub use score::{FrozenPrm, score_triplet_for_verification};
+pub use score::{FrozenPrm, score_triplet_for_verification, visit_triplet_for_verification};
 
 use crate::Error;
 
@@ -43,7 +43,7 @@ impl PrimeError {
             Self::Contents => "PRM adapter contents do not match its provenance",
             Self::SplitGguf => "PRM scoring does not support split GGUF models",
             Self::OutputAlias => "--prm-adapter aliases a training output",
-            Self::SequenceBank => "invalid sequence adapter bank",
+            Self::SequenceBank => crate::lora::INVALID_SEQUENCE_BANK,
             Self::Memory => "PRM scoring exceeds the available memory budget",
             Self::ResumeAdapter => "PRIME --resume requires --prm-adapter <dir>",
             Self::ResumeEnable => {

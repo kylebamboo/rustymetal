@@ -339,7 +339,7 @@ fn select_dir_weight_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     let index_path = dir.join("model.safetensors.index.json");
     let mut from_index = None;
     if index_path.exists() {
-        let text = crate::filemap::read_model_input(&index_path).map_err(|e| Error::Io(format!("{}: {e}", index_path.display())))?;
+        let text = crate::filemap::read_model_input_bounded(&index_path, crate::filemap::MAX_HF_INDEX_BYTES).map_err(|e| Error::Io(format!("{}: {e}", index_path.display())))?;
         let j = json::parse_bytes(&text)?;
         let map = j
             .get("weight_map")

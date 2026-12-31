@@ -462,7 +462,10 @@ pub(crate) use crate::safetensors::is_skipped_multimodal_safetensor;
 
 fn safetensors_bytes_split(path: &Path) -> Option<(u64, u64)> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = crate::filemap::open_file_nonblocking(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut len_buf = [0u8; 8];
     f.read_exact(&mut len_buf).ok()?;
     let header_len = usize::try_from(u64::from_le_bytes(len_buf)).ok()?;
@@ -495,7 +498,8 @@ fn safetensors_bytes_split(path: &Path) -> Option<(u64, u64)> {
 }
 
 fn indexed_shards(dir: &Path) -> Option<Vec<String>> {
-    let bytes = std::fs::read(dir.join("model.safetensors.index.json")).ok()?;
+    let path = dir.join("model.safetensors.index.json");
+    let bytes = crate::filemap::read_model_input_bounded(&path, crate::filemap::MAX_HF_INDEX_BYTES).ok()?;
     let json = crate::json::parse_bytes(&bytes).ok()?;
     let map = json.get("weight_map")?.as_object()?;
     let mut names = std::collections::BTreeSet::new();
@@ -568,16 +572,23 @@ pub(crate) fn tensor_repacked_bytes(t: &crate::gguf::TensorInfo) -> u64 {
 /// Header-only `(repacked_metal_weight_bytes, raw_ple_weight_bytes)` summed across all shards of a
 /// GGUF file (without faulting tensor pages). Returns `None` if `path` is not a parseable GGUF
 /// header (callers fall back to raw file sizes).
-fn gguf_bytes_split(path: &Path) -> Option<(u64, u64)> {
+fn gguf_bytes_split(path: &Path) -> Result<Option<(u64, u64)>> {
     use crate::gguf::{GgmlType, Gguf, nvfp4_scale_base, read_split_tensor_header};
 
-    let header = read_split_tensor_header(path);
+    let header;
     let mapped_header;
-    let tensors = match &header {
-        Ok(header) => &header.tensors[..],
+    let tensors = match read_split_tensor_header(path) {
+        Ok(parsed) => {
+            header = parsed;
+            &header.tensors[..]
+        }
+        Err(error) if crate::filemap::verified_inputs_active() => return Err(error),
         // Keep the existing estimate for model headers beyond the bounded reader's limits.
         Err(_) => {
-            mapped_header = Gguf::open_header_only(path, crate::Device::Cpu).ok()?;
+            let Ok(header) = Gguf::open_header_only(path, crate::Device::Cpu) else {
+                return Ok(None);
+            };
+            mapped_header = header;
             mapped_header.tensors()
         }
     };
@@ -595,7 +606,7 @@ fn gguf_bytes_split(path: &Path) -> Option<(u64, u64)> {
             metal = metal.saturating_add(tensor_repacked_bytes(t));
         }
     }
-    Some((metal, ple))
+    Ok(Some((metal, ple)))
 }
 
 /// Phase A `(metal_weight_bytes, host_only_owned_ple_bytes)` from headers/metadata only:
@@ -619,7 +630,7 @@ pub fn estimate_weight_split(path: &Path, map_files: bool) -> Result<(u64, u64)>
         }
         Ok((metal, if map_files { 0 } else { ple }))
     } else if path.extension().and_then(|s| s.to_str()) == Some("gguf") {
-        let (metal, ple) = gguf_bytes_split(path).unwrap_or_else(|| (gguf_bytes(path, meta.len()), 0));
+        let (metal, ple) = gguf_bytes_split(path)?.unwrap_or_else(|| (gguf_bytes(path, meta.len()), 0));
         Ok((metal, if map_files { 0 } else { ple }))
     } else if path.extension().and_then(|s| s.to_str()) == Some("safetensors") {
         let (m, pl) = safetensors_bytes_split(path).unwrap_or((meta.len(), 0));

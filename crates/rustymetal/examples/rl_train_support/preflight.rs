@@ -6,7 +6,7 @@ use rustymetal::dpo::rl::prime::{PrimeError, PrmInput};
 use rustymetal::dpo::rl::{RlConfig, RlPrompt, parse_rl_prompts, rl_dataset_sha256};
 use rustymetal::gguf::{Gguf, parse_header_from_file};
 use rustymetal::lora::checkpoint::{
-    ERR_RL_OBJECTIVE_MISMATCH, TrainerState, check_vfdpo_adapter_config,
+    ERR_RL_OBJECTIVE_MISMATCH, TrainerState, read_vfdpo_adapter_config,
 };
 use rustymetal::lora::train_probe::rollout_header;
 use rustymetal::lora::{
@@ -36,6 +36,18 @@ fn unsupported() -> Error {
     error("unsupported GS-CISPO training configuration")
 }
 
+pub(super) fn inspect_header(
+    args: &Args,
+    model: &Path,
+) -> Result<(rollout_header::RolloutHeader, Option<Vec<usize>>)> {
+    let header = rollout_header::inspect(model, unsupported, rustymetal::wsp::read_bounded_file)?;
+    let layers = args
+        .value("--layers")
+        .map(|layers| parse_layers_spec(layers, header.memory.layers.len()))
+        .transpose()?;
+    Ok((header, layers))
+}
+
 pub(super) fn admit(
     args: &Args,
     model: &Path,
@@ -45,10 +57,8 @@ pub(super) fn admit(
     device: Device,
     prm: Option<&PrmInput>,
 ) -> Result<Data> {
-    let header = rollout_header::inspect(model, unsupported, rustymetal::wsp::read_bounded_file)?;
-    if let Some(layers) = args.value("--layers") {
-        lora.layers_to_transform = Some(parse_layers_spec(layers, header.memory.layers.len())?);
-    }
+    let (header, layers) = inspect_header(args, model)?;
+    lora.layers_to_transform = layers;
     let tokenizer = if is_gguf(model) {
         Tokenizer::from_gguf_header(&parse_header_from_file(model)?)?
     } else {
@@ -85,16 +95,36 @@ pub(super) fn admit(
             return Err(error(ERR_RL_OBJECTIVE_MISMATCH));
         }
     }
+    let mut policy_rank = lora.max_rank();
+    if let Some(state) = state {
+        policy_rank = state
+            .params
+            .iter()
+            .filter(|param| param.name.ends_with(".lora_A.weight"))
+            .filter_map(|param| param.shape.first().copied())
+            .max()
+            .unwrap_or(policy_rank);
+    }
     if let Some(adapter) = args.path("--resume").or(args.path("--init-adapter")) {
         let manifest_only = args.flag("--preflight-only")
             && state.is_some()
             && !adapter.join(rustymetal::lora::CONFIG_FILE).exists();
         if !manifest_only {
-            check_vfdpo_adapter_config(adapter).map_err(|_| unsupported())?;
+            let adapter_config = read_vfdpo_adapter_config(adapter).map_err(|_| unsupported())?;
+            policy_rank = adapter_config.max_rank();
         }
     }
     preflight(
-        args, model, &header, &prompts, config, lora, state, device, prm,
+        args,
+        model,
+        &header,
+        &prompts,
+        config,
+        lora,
+        state,
+        device,
+        prm,
+        policy_rank,
     )?;
     Ok(Data {
         tokenizer,
@@ -116,6 +146,7 @@ fn preflight(
     state: Option<&TrainerState>,
     device: Device,
     prm: Option<&PrmInput>,
+    policy_rank: usize,
 ) -> Result<()> {
     let footprint = if let Some(state) = state {
         EmaMemoryFootprint::from_manifest(&state.params, false)
@@ -157,7 +188,7 @@ fn preflight(
         activation_bytes: online.saturating_add(cohort_bytes).saturating_add(32 << 20),
         pool_bytes: rustymetal::alloc::max_cached_bytes() as u64,
     };
-    let facts = if device == Device::Cpu {
+    let facts = if device == Device::Cpu && prm.is_none() {
         preflight::probe_cpu()
     } else {
         preflight::probe()
@@ -166,20 +197,20 @@ fn preflight(
         let width = longest
             .checked_add(config.rollout_max_tokens as usize - 1)
             .ok_or(PrimeError::Memory)?;
-        let budget = prm.inspect(header, width, config.rollout_max_tokens as usize, device)?;
+        let budget = prm.inspect(
+            header,
+            width,
+            config.rollout_max_tokens as usize,
+            policy_rank,
+        )?;
         let training_peak = need.activation_bytes;
         need.trainable_state_bytes = need
             .trainable_state_bytes
             .checked_add(budget.resident_bytes)
             .ok_or(PrimeError::Memory)?;
         need.activation_bytes = training_peak.max(budget.sequential_bytes);
-        if !args.flag("--skip-preflight")
-            && preflight::assess_with_host_only(&need, budget.staging_bytes, &facts).level
-                == preflight::Level::Refuse
-        {
-            return Err(PrimeError::Memory.into());
-        }
-        if args.flag("--preflight-only") {
+        let verdict = budget.check_startup(&need, &facts, args.flag("--skip-preflight"));
+        if args.flag("--preflight-only") || verdict.is_err() {
             let batch = Need {
                 activation_bytes: training_peak.max(budget.batch_bytes),
                 ..need.clone()
@@ -194,6 +225,7 @@ fn preflight(
                 budget.staging_bytes,
             );
         }
+        verdict?;
     }
     preflight::run_with_facts(
         &need,

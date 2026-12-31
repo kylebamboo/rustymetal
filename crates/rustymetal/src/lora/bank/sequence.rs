@@ -6,6 +6,7 @@ use crate::{Array, Device, Dtype, Error, Result};
 
 const VERSION: u32 = 1;
 pub(crate) const ROLES: usize = 3;
+pub(crate) const INVALID_SEQUENCE_BANK: &str = "invalid sequence adapter bank";
 
 pub(crate) struct SequenceBank<'a> {
     version: u32,
@@ -92,6 +93,12 @@ impl<'a> SequenceBank<'a> {
         Ok(())
     }
 
+    pub(crate) fn check_model(&self, model: &crate::nn::LlamaModel) -> Result<()> {
+        self.heads
+            .iter()
+            .try_for_each(|head| head.check_model(model).map_err(|_| invalid()))
+    }
+
     pub(crate) fn offsets_by_role(&self) -> [usize; ROLES] {
         let mut offsets = [0; ROLES];
         for (&role, &offset) in self.roles.iter().zip(&self.offsets) {
@@ -149,8 +156,8 @@ impl<'a> SequenceBank<'a> {
     }
 }
 
-fn invalid() -> Error {
-    Error::InvalidArgument("invalid sequence adapter bank".into())
+pub(crate) fn invalid() -> Error {
+    Error::InvalidArgument(INVALID_SEQUENCE_BANK.into())
 }
 
 #[cfg(test)]
@@ -228,7 +235,13 @@ mod tests {
             let mut bank = SequenceBank::new(7, 2, [0, 1, 2], [&policy, &prm], 1, device)?;
             let out = bank.adapt(0, Module::Q, &x, base.clone())?.to_bits()?;
             assert_eq!(&out[..4], &[1.0f32.to_bits(); 4]);
-            assert!(out[4..8].iter().all(|&bits| f32::from_bits(bits).is_nan()));
+            let stock = prm
+                .get(0, Module::Q)
+                .ok_or_else(invalid)?
+                .apply(&x.try_slice(0, 1, 2)?, &base.try_slice(0, 1, 2)?)?
+                .to_bits()?;
+            assert!(stock.iter().all(|&bits| f32::from_bits(bits).is_nan()));
+            assert_eq!(&out[4..8], stock);
             let expected = base.to_bits()?;
             assert_eq!(&out[8..], &expected[8..]);
             bank.routes[1].lora_head_scale[0] = -0.0;

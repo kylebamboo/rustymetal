@@ -1,5 +1,8 @@
 //! Transactional cohort training over a plain, installed adapter.
 
+#[cfg(test)]
+mod prime_tests;
+
 use super::advantage::advantages;
 use super::objective::loss_and_head_seeds;
 use super::reward::check_interrupt;
@@ -70,9 +73,10 @@ impl RlTrainer {
 
     /// Attach a verified frozen PRM before the first cohort or after loading a PRIME checkpoint.
     pub fn set_prm(&mut self, prm: super::prime::FrozenPrm) -> Result<()> {
-        if self.prm_identity.as_ref().is_some_and(|identity| identity != prm.identity())
-            || (self.completed_steps() > 0 && self.prm_identity.is_none())
-        {
+        if self.completed_steps() > 0 && self.prm_identity.is_none() {
+            return Err(super::prime::PrimeError::ResumeEnable.into());
+        }
+        if self.prm_identity.as_ref().is_some_and(|identity| identity != prm.identity()) {
             return Err(super::prime::PrimeError::ResumeIdentity.into());
         }
         self.prm_identity = Some(prm.identity().clone());
@@ -253,6 +257,8 @@ impl RlTrainer {
                     &advantage,
                     reference.as_deref(),
                 )?;
+                #[cfg(test)]
+                prime_tests::record_update(&policy, &advantage, &seeds);
                 let params = candidate.params();
                 let grads = rollout::gradients(model, &params, slots, &seeds, t)?;
                 let norm = grad_norm(&grads)?;

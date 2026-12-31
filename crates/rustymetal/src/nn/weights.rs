@@ -49,7 +49,7 @@ impl Weights {
         let index_path = dir.join(INDEX_FILE);
         let mut from_index = None;
         if index_path.exists() {
-            let text = crate::filemap::read_model_input(&index_path).map_err(|e| Error::Io(format!("{}: {e}", index_path.display())))?;
+            let text = crate::filemap::read_model_input_bounded(&index_path, crate::filemap::MAX_HF_INDEX_BYTES).map_err(|e| Error::Io(format!("{}: {e}", index_path.display())))?;
             let j = json::parse_bytes(&text)?;
             let map = j.get("weight_map").and_then(Json::as_object).ok_or_else(|| Error::Format("index without weight_map".into()))?;
             let mut names: Vec<&str> = map.iter().map(|(_, f)| f.as_str().ok_or_else(|| Error::Format("weight_map value".into()))).collect::<Result<_>>()?;

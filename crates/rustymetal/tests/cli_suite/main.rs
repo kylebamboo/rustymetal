@@ -7,6 +7,12 @@ pub(crate) use gguf_writer::tmp_path;
 #[path = "../../examples/eval_ppl/main.rs"]
 pub(crate) mod eval_ppl_bin;
 
+#[path = "../../examples/rl_train.rs"]
+#[allow(dead_code)]
+mod rl_train_bin;
+#[path = "../support/prime_gguf.rs"]
+mod prime_gguf;
+
 // Exercise the binary's private tune and share APIs, using the same source modules as the CLI.
 #[path = "../../src/bin/cli"]
 #[allow(dead_code)]

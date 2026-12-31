@@ -225,6 +225,14 @@ pub(crate) fn parse_peft_expert_target(t: &str) -> Option<(Option<usize>, usize,
 const UNSUPPORTED_PATHS: [&str; 2] = ["model.embed_tokens", "lm_head"];
 
 impl LoraConfig {
+    /// Largest configured default or per-target rank.
+    pub fn max_rank(&self) -> usize {
+        self.rank_pattern
+            .iter()
+            .map(|(_, rank)| *rank)
+            .fold(self.r, usize::max)
+    }
+
     /// Adapt every linear projection of every decoder block (`"all-linear"`): attention + FFN
     /// on dense models, plus linear-attention projections on hybrids.
     pub fn all_linear() -> Self {

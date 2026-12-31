@@ -1,9 +1,9 @@
 //! Cacheless Exact trunk entry for detached full-sequence scoring.
 
 use super::{GenericEnv, GenericKv, generic_layer_with_kv, hidden_uncached_with_fast};
-use crate::lora::{Module, ROLES, SequenceBank};
+use crate::lora::{Module, ROLES, SequenceBank, invalid_sequence_bank as invalid};
 use crate::nn::{Block, FeedForward, LlamaModel, Mixer};
-use crate::{Array, Error, MatmulImpl, Result};
+use crate::{Array, MatmulImpl, Result};
 
 pub(crate) fn hidden_exact_for_scoring(model: &LlamaModel, tokens: &[u32]) -> Result<Array> {
     let (x, env) = inputs(model, tokens, 1)?;
@@ -15,8 +15,10 @@ pub(crate) fn hidden_exact_triplet(
     tokens: &[u32],
     bank: &SequenceBank<'_>,
     generation: u32,
+    mut observe_layer: impl FnMut(&Array) -> Result<()>,
 ) -> Result<Array> {
     bank.validate(tokens.len(), generation)?;
+    bank.check_model(model)?;
     let (mut hidden, env) = inputs(model, tokens, ROLES)?;
     for (index, layer) in model.layers.iter().enumerate() {
         if !matches!(layer.mixer, Mixer::Attention(_)) {
@@ -30,13 +32,22 @@ pub(crate) fn hidden_exact_triplet(
             false,
             GenericKv::Sequence(bank),
         )?;
+        observe_layer(&hidden)?;
     }
     hidden.try_reshape(&[ROLES * tokens.len(), model.config.hidden_size])
 }
 
 fn inputs(model: &LlamaModel, tokens: &[u32], batch: usize) -> Result<(Array, GenericEnv)> {
     let t = tokens.len();
-    if t == 0
+    if model.arch_id() != crate::nn::ArchId::Standard
+        || model.layers.is_empty()
+        || model.nanbeige.is_some()
+        || model.config.sliding_window.is_some()
+        || model.config.layer_attn.is_some()
+        || model.f32_residual
+        || model.media.is_some()
+        || model.steer.is_some()
+        || t == 0
         || u32::try_from(t).is_err()
         || model.effective_matmul() != MatmulImpl::Exact
         || model.checkpoint_schedule_active()
@@ -108,8 +119,4 @@ pub(super) fn feed_forward(
     };
     let h = Array::try_swiglu(gate, up)?;
     bank.adapt(layer, Module::Down, &h, mlp.down.forward_with(&h, exact)?)
-}
-
-fn invalid() -> Error {
-    Error::InvalidArgument("invalid sequence adapter bank".into())
 }
