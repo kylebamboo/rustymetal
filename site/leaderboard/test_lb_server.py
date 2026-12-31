@@ -569,6 +569,8 @@ class LeaderboardServerIntegrationTests(unittest.TestCase):
                 self.assertIn("- 128K summary sync dropped from 24.97 s to 0.237 s (105x).", lines)
                 self.assertIn("## v0.5.4 M3 Ultra 14-model benchmark matrix", lines)
                 self.assertTrue(any("3a2544c4" in ln for ln in lines))
+                self.assertIn("## v0.5.5 M3 Ultra 14-model benchmark matrix", lines)
+                self.assertTrue(any("cd22230b" in ln for ln in lines))
 
     def test_etag_304_feeds_and_static_web_xss_hygiene(self) -> None:
         self._post_json(make_valid_payload())
