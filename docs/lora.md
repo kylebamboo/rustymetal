@@ -1,4 +1,4 @@
-# Post-training: LoRA, QLoRA, LoRA+, DoRA / QDoRA, IA³, DPO / SimPO / ORPO & full fine-tuning
+# Post-training: LoRA, QLoRA, LoRA+, DoRA / QDoRA, IA³, DPO / SimPO / ORPO / APO-Down / Token-Weighted & full fine-tuning
 
 `rustymetal::lora` and `rustymetal::dpo` train deterministic `f32` adapters on a frozen `LlamaModel`
 (Llama, Llama 4, Mistral, Mixtral, Phi-4, DeepSeek-R1-Distill-Qwen, Qwen2/2.5/3, Qwen3.5/3.6/3.8 hybrids,
@@ -20,7 +20,9 @@ Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 | **DoRA / QDoRA** (`use_dora`) | Dense (`DoRA`) or quantised (`QDoRA`) | `rustymetal lora-train --dora --loraplus-lr-ratio 8 --rank 16 --alpha 32 --lr 2e-4 --steps 100 --data train.jsonl --out dora-adapter <model>` |
 | **IA³** (`peft_type = "IA3"`) | Dense, MLX 4/8-bit, or GGUF | `rustymetal lora-train --ia3 --lr 1e-3 --lr-schedule cosine --warmup-steps 10 --steps 100 --data train.jsonl --out ia3-adapter <model>` |
 | **DPO** (`--loss dpo`, 1-model $\pi_{\text{ref}}$) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss dpo --beta 0.1 [--dora] [--loraplus-lr-ratio 8] --lr 5e-5 --steps 100 --data prefs.jsonl --out dpo-adapter [--init-adapter sft-adapter --ref-from-init-adapter] <model>` |
+| **APO-Down** (`--loss apo-down`, anchored $\pi_{\text{ref}}$) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss apo-down --beta 0.1 --init-adapter sft-adapter --ref-from-init-adapter --lr 5e-5 --steps 100 --data prefs.jsonl --out apo-adapter <model>` |
 | **SimPO** (`--loss simpo`, ref-free) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss simpo --beta 2.0 --gamma 0.5 --lr 5e-5 --steps 100 --data prefs.jsonl --out simpo-adapter <model>` |
+| **Token-weighted** (`--loss token-weighted`, ref-free) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss token-weighted --beta 2.0 --gamma 0.5 --lr 5e-5 --steps 100 --data weighted.jsonl --out tw-adapter <model>` |
 | **ORPO** (`--loss orpo`, joint SFT+odds) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss orpo --lambda 0.1 [--dora] --lr 8e-5 --steps 100 --data prefs.jsonl --out orpo-adapter <model>` |
 | **Full-parameter SFT** | Dense `bf16`/`f16`/`f32` dir | `rustymetal full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-decay 0.01 --freeze-embed --batch 1 --accum 8 --steps 50 --data train.jsonl --out ft-dir <bf16-dir>` |
 | **Adapter merge** (`LoRA`/`DoRA`/`IA³`) | Any adapter -> dense `bf16`/`f16`/`f32` dir (or in-memory dense float Qwen4 GGUF) | `rustymetal lora-merge --base <bf16-dir> --adapter <adapter-dir> --out <merged-dir> [--dtype bf16]` |
@@ -29,11 +31,13 @@ Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 
 *(Note: `"peft_type": "PREFIX_TUNING"` is refused fail-closed with `Error::Unsupported` because virtual past-KV prefixes are incompatible with recurrent `GatedDeltaNet` states, Qwen4 QSA/PLE caches, and looped Inkling 2 KV slots.)*
 
-For DPO (`--loss dpo`), reference NLL caching is **enabled by default** via an auto content-addressed
+For DPO and APO-Down (`--loss dpo|apo-down`), reference NLL caching is **enabled by default** via an auto content-addressed
 file `<out>/ref_nlls_<data_sha16>_<ref_sha16>.safetensors` (override with `--cache-ref-logprobs FILE`,
-or opt out with `--no-ref-cache`). Combining `--init-adapter DIR` with `--loss dpo` fails closed
+or opt out with `--no-ref-cache`). Combining `--init-adapter DIR` with `--loss dpo` or `--loss apo-down` fails closed
 (`exit 2`) unless you pass `--ref-from-init-adapter` (recommended for SFT->DPO; scores the frozen
-init adapter and persists `dpo_ref_meta.json` on resumable runs) or explicit `--allow-base-ref`.
+init adapter and persists `dpo_ref_meta.json` — plus `trainer_state.json["preference_objective"]` on
+`apo-down` — on resumable runs) or explicit `--allow-base-ref`. Token-weighted (`--loss token-weighted`)
+is reference-free and requires `--data` with per-token `chosen_weights` and `rejected_weights`.
 [DPO reference cache contract](FP_CONTRACT_DPO.md#4-reference-nll-cache---cache-ref-logprobs)
 
 ## Quick start
@@ -204,7 +208,7 @@ in-process (`0-ULP` resumable with `--resume <out>/checkpoints/step-DDDDDD`; `lo
 stages snapshot-local `loop_depth_ref.json` when `--loop-depth-eval-jsonl` is active, and
 `dpo-train` persists `dpo_ref_meta.json` plus any validated `AttachedInitAdapter` reference cache into `<out>` when absent there).
 To train from an existing adapter with a fresh optimizer and
-schedule, use `--init-adapter DIR` (on `dpo-train --loss dpo`, also pass `--ref-from-init-adapter`
+schedule, use `--init-adapter DIR` (on `dpo-train --loss dpo|apo-down`, also pass `--ref-from-init-adapter`
 or `--allow-base-ref`). See the [LoRA resume contract](FP_CONTRACT_LORA_RESUME.md) for the files
 and checks used during resume.
 
@@ -502,8 +506,8 @@ rustymetal generate my-model "<prompt>"
 - Dropout (`lora_dropout`) is bit-exact during training ([FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md)) and never applied at inference.
 - **Supported post-training surface:** LoRA, QLoRA, LoRA+ (`--loraplus-lr-ratio`), DoRA & QDoRA
   (`--dora`, row-chunked `||W + s BA||_2` with zero persistent dequant cache), IA³ (`--ia3`),
-  preference optimization (`rustymetal dpo-train`: `DPO` with zero-extra-RAM `DetachedRefGuard`,
-  `SimPO`, and `ORPO`), MoE `attn` / `shared-expert` / `experts` (`3-D switch_mlp` & `2-D PEFT`),
+  preference optimization (`rustymetal dpo-train`: `DPO` and `APO-Down` with zero-extra-RAM
+  `DetachedRefGuard` / v1 ref cache, `SimPO`, `ORPO`, and `token-weighted`), MoE `attn` / `shared-expert` / `experts` (`3-D switch_mlp` & `2-D PEFT`),
   Philox dropout, `modules_to_save` (`RMSNorm` + untied dense `lm_head`), deterministic dense
   `lora-merge` (`LoRA`, `DoRA`, and `IA³`), and `rustymetal full-train`. Merging into quantised
   (MLX affine or GGUF) base weights is refused fail-closed; merge against the dense

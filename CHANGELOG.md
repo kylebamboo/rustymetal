@@ -7,6 +7,39 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Exact APO-Down (`--loss apo-down`), token-weighted preferences (`--loss token-weighted`),
+  shifted-partition packed head scoring, and v1 `preference_objective` checkpoint binding for
+  `rustymetal dpo-train`
+  (`crates/rustymetal/src/dpo/{objective,weights,loss,checkpoint,trainer/{mod,ema,probe,sequential}}.rs`,
+  `crates/rustymetal/src/lora/{batch,batch/{head_route,head_scores}}.rs`,
+  `crates/rustymetal/src/lora/checkpoint/{preference_objective,identity,load,mod,schema}.rs`,
+  `crates/rustymetal/src/lora/train_probe/{cli,headers,headers/head_vocab}.rs`,
+  `crates/rustymetal/examples/{dpo_train,dpo_train_support/{objective_args,data,refs,mod,ckpt,probe_runner,train_loop}}.rs`):
+  - Adds the 128-row chunked shifted-partition head scorer (`lora::target_log_probs`,
+    `dpo::score_preference_side`, `PackedPreferenceScores`, `ScoreTail::Shifted`) returning packed
+    FP32 `logp` and optional row `lse` with exact replay VJP and dense narrow-then-widen hidden
+    cotangent parity.
+  - Adds `PreferenceLossKind::ApoDown` (`DpoConfig::apo_down`, exact zero-offset
+    `sigmoid(rw) - sigmoid(rw - rl)` over the existing v1 reference cache or `--no-ref-cache`
+    live detached base, with attached-init step-0 `check_apo_down_step0` `<= 5e-3` zero-reward
+    verification across every distinct scheduled index in update 0) and
+    `PreferenceLossKind::TokenWeighted` (`DpoConfig::token_weighted`, `WeightedPreferencePair`,
+    `PreferenceBatch::new_weighted`, `weights_sha256`, reference-free per-side weight-mass
+    normalized margin objective with pre-mapping head-vocabulary validation via
+    `inspect_hf_train_head_vocab` / `gguf_train_head_vocab`), plus pre-update non-finite operand
+    refusals across both joint and sequential backward.
+  - Binds optional `trainer_state.json["preference_objective"]` (`PreferenceObjective`,
+    `PreferenceReferenceKind`, `DpoTrainer::{save_checkpoint_with_objective, from_checkpoint_with_objective}`)
+    into the v1 `checkpoint_id` after `train_plan` and optional Tail-EMA (`ema`), preserves
+    byte-identical legacy/EMA-only checkpoints, refuses `preference_objective` checkpoints in
+    `lora-train --resume` (`ERR_LORA_PREFERENCE_RESUME`), and classifies combined EMA +
+    `preference_objective` resume identity failures via `verify_cli_checkpoint_id` /
+    `peek_trainer_state_for_resume` so orphaned or invalid EMA sidecars surface before objective
+    mismatch errors.
+    [DPO contract](docs/FP_CONTRACT_DPO.md#shifted-head-scores-and-selective-objectives) ·
+    [LoRA resume contract](docs/FP_CONTRACT_LORA_RESUME.md) ·
+    [CLI reference](docs/CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags) ·
+    [Training guide](docs/lora.md)
 - Streamed PLE/Engram `TableRingChannel`, 64-shard W-TinyLFU `ShardedRowCache`, `ScatterPrefetchPool`,
   unified `NgramIndexPlan`, and `reference::ngram` deterministic N-gram hash/prime generators
   (`crates/reference/src/ngram.rs`, `crates/rustymetal/src/ple_ring{,/host}.rs`,

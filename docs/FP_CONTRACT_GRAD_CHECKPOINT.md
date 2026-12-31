@@ -495,16 +495,26 @@ all-false mask matches interval `0`. Selective activation checkpointing with a p
 refused with `dpo-train: selective activation checkpointing requires a frozen lm_head` (`exit 2`).
 Sequential backward keeps only **one** sequence's `L` checkpoint boundaries live at a time:
 
-1. forward-only policy NLL evaluation via `dpo::trainer::prefixflow::policy_nlls` (ordinary
-   `DpoTrainer` calls pass `probe = None`, executing unchanged `pair_nll_sums` +
-   `eval(&[&nll_w, &nll_l])` with no tracing and no saved boundaries);
-2. `value_and_grad` of `terms_from_nlls` with respect to `[nll_w, nll_l]` alone, giving
-   `loss_sum`, `(rw, rl)` and the scalar cotangents `(g_w, g_l)` (`F32 [B]` each), `eval`;
-3. `vjp` on the chosen side (`side_nll_sums(..., chosen = true)` under dropout slot `mb * 2`) with
-   `g_w` -> `grads_w`, evaluated in reversed root order (frees every chosen boundary);
-4. `vjp` on the rejected side (dropout slot `mb * 2 + 1`) with `g_l` -> `grads_l`, summed per leaf
-   as `l.try_binary(w, Add)` in the same leaf add order as `grad.rs::backward`, evaluated in
-   reversed root order, then `widen_saved_grads`.
+1. forward-only policy score evaluation: for `PreferenceLossKind::TokenWeighted`, evaluates
+   `side_scores(..., chosen = true)` and `side_scores(..., chosen = false)` (packed shifted-partition
+   completion `logp` rows via `target_log_probs(..., false)?.0`, `crates/rustymetal/src/dpo/loss.rs:187-196`)
+   and `eval(&[&w, &l])`; for pair-NLL objectives (`Dpo`, `Simpo`, `Orpo`, `ApoDown`), calls
+   `dpo::trainer::prefixflow::policy_nlls` (ordinary `DpoTrainer` calls pass `probe = None`,
+   executing `pair_nll_sums` + `eval(&[&nll_w, &nll_l])` with no tracing and no saved boundaries,
+   `crates/rustymetal/src/dpo/trainer/sequential.rs:31-38`);
+2. `value_and_grad` of `terms_from_scores` (`src/dpo/loss.rs:341-356`, `src/dpo/trainer/sequential.rs:40-54`)
+   with respect to `[w, l]` alone, giving `loss_sum`, `(rw, rl)`, and the two side cotangent seeds
+   (`seeds[0]`, `seeds[1]`): scalar pair-NLL cotangents `(g_w, g_l)` (`F32 [B]` each) for
+   pair-NLL/APO-Down objectives or packed shifted-`logp` VJP seeds (`F32 [N_w]`, `F32 [N_l]`) for
+   `TokenWeighted`, followed by `terms.check_operands` and `eval`;
+3. `vjp` on the chosen side (`side_scores(..., chosen = true)` under dropout slot `mb * 2`) seeded
+   with `seeds[0]` -> `grads_w`, evaluated in reversed root order (frees every chosen boundary,
+   `src/dpo/trainer/sequential.rs:59-75`);
+4. `vjp` on the rejected side (`side_scores(..., chosen = false)` under dropout slot `mb * 2 + 1`)
+   seeded with `seeds[1]` -> `grads_l`, summed per leaf in `rejected + chosen` order as
+   `l.try_binary(w, BinaryOp::Add)` (matching `grad.rs::backward`'s reverse consumer add order,
+   `src/dpo/trainer/sequential.rs:80-103`), evaluated in reversed root order, then
+   `widen_saved_grads`.
 
 **Opt-in forward-only shared-prefix policy scoring probe (`PrefixFlow`).** `#[doc(hidden)]`
 `DpoTrainer::step_batch_prefixflow_probe` (`crates/rustymetal/src/dpo/trainer/prefixflow.rs`,
@@ -556,17 +566,29 @@ side-first order even at `checkpoint_every = 0` to keep 0-ULP checkpoint parity 
 single-pass Inkling 2 and `nanbeige.loops <= 1`) use joint `value_and_grad` when
 `checkpoint_every = 0`.
 
-**0-ULP invariant.** Row-wise NLLs are bit-identical to the concatenated call because the head
-projection, `f32` cast, `log_softmax(-1)`, `take_along_last` and `neg` are row-independent and the
-`LOSS_CHUNK_ROWS = 128` chunk boundaries for a sequence shift only when the two sequences are
-concatenated (the frozen `lm_head` makes the head-weight fold `need_w = false`). Per-sequence
-segments were already summed separately (`sum_segments` on each sequence's own start offset), so
-the reduced `nll_w`/`nll_l` are bit-identical. The parameter gradient is the sum over the two
-sequences' contributions in the same consumer order (chosen rows then rejected rows), hence
-`DpoStepStats` (loss, rewards, wins) and every gradient are 0-ULP bit-identical to the joint
-row-concatenated call for **DPO, SimPO, and ORPO**. (Caveat: if a trainer trains `lm_head` itself
-and either sequence has `> 128` target rows, the chunked `dW` fold groups chosen rows separately
-from rejected rows instead of at the concatenation boundary; the test pins frozen `lm_head`.)
+**0-ULP invariant.** Both the joint trace (`crates/rustymetal/src/dpo/trainer/mod.rs:463-471`,
+calling `preference_loss_terms` -> two independent `side_scores` calls in
+`crates/rustymetal/src/dpo/loss.rs:328-337`) and `eval_sequential`
+(`crates/rustymetal/src/dpo/trainer/sequential.rs:31-103`) score chosen and rejected in **two
+independently chunked side head calls** (`LOSS_CHUNK_ROWS = 128` applied separately per side:
+`side_nll_sums` -> `target_nlls` -> `sum_segments` for DPO/SimPO/ORPO/APO-Down, and packed
+shifted-partition `target_log_probs(..., false)?.0` for `TokenWeighted`,
+`src/dpo/loss.rs:164-196`). Neither path concatenates chosen and rejected hidden rows into a single
+head projection. Because both schedules apply identical per-side head chunks, identical per-side
+dropout slots (`mb * 2`, `mb * 2 + 1`), and for untied decoder layers identical per-leaf
+accumulation order (`rejected + chosen` via `l.try_binary(w, BinaryOp::Add)` in
+`src/dpo/trainer/sequential.rs:93-97`, matching reverse-mode consumer order in `grad.rs::backward`),
+`DpoStepStats` (loss, rewards, wins) and every parameter gradient are **0-ULP bit-identical**
+between the joint trace and sequential backward on frozen-`lm_head` models across **DPO, SimPO,
+ORPO, APO-Down, and token-weighted**; for `APO-Down` and `token-weighted`, the `anchored_token.rs`
+fixtures (`StepBits`, `crates/rustymetal/tests/train_suite/dpo/anchored_token.rs:160-170,212-221,455-466,589-601`)
+directly compare loss bits, accumulated gradient bits, and post-step optimizer/adapter snapshots
+on `build_pref_model` across the joint vs. selective `[true, false]` mask schedules and
+`CPU == GPU`. This 0-ULP
+equivalence applies strictly to the two-side independent-chunk reduction order with a frozen
+`lm_head` and does **not** extend to a hypothetical row-concatenated trainable `lm_head` call:
+concatenating both sides into one head projection changes `dW`/`db` reduction grouping even when
+all rows fit within `LOSS_CHUNK_ROWS = 128` (`crates/rustymetal/src/lora/batch.rs:161-173`).
 
 ## 5. Gradient Accumulation `4x1` vs `1x4` (Addendum #6, locked)
 

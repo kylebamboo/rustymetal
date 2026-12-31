@@ -196,7 +196,7 @@ on both streams by construction. These definitions pin the graph.
   [FP_CONTRACT_QMATMUL_T.md](../FP_CONTRACT_QMATMUL_T.md); deterministic dense LoRA `merge_into`, merged safetensors
   export, and HF `bf16` MoE / PEFT per-expert interop: [FP_CONTRACT_LORA_MERGE.md](../FP_CONTRACT_LORA_MERGE.md);
   LoRA+, DoRA / QDoRA, IA³, and PEFT refusals: [FP_CONTRACT_DORA.md](../FP_CONTRACT_DORA.md); preference
-  optimisation (`DPO`, `SimPO`, `ORPO`): [FP_CONTRACT_DPO.md](../FP_CONTRACT_DPO.md).
+  optimisation (`DPO`, `SimPO`, `ORPO`, `APO-Down`, `token-weighted`): [FP_CONTRACT_DPO.md](../FP_CONTRACT_DPO.md).
 
 ## Architecture-specific adapter behavior
 

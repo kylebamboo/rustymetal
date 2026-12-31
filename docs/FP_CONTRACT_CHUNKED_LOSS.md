@@ -63,3 +63,8 @@ GPU and CPU**.
    - If `head` has an active bias `b`, `db_c = sum_axes(f32(g_raw_c), [0])` (`[V]` `f32`) folds
      sequentially in ascending chunk order via `add_f32` and rounds once: `db = R_{b.dtype()}(acc_b)`.
    - `GPU == CPU` holds to 0 ULP for all `n` and all dtypes.
+
+For the multi-output shifted-partition head scorer (`lora::target_log_probs`, `ScoreTail::Shifted`
+returning packed `logp` and optional row `lse`) that shares the same `LOSS_CHUNK_ROWS = 128`
+chunking and replay VJP (`src/lora/batch.rs`, `src/lora/batch/head_scores.rs`), see
+[FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md#shifted-head-scores-and-selective-objectives).

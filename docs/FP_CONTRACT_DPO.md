@@ -104,7 +104,7 @@ reference-cache key and legacy trainer-state identity stay intact.
 
 ## 1. Single-Model Zero-Extra-RAM Reference Pass (`DetachedRefGuard`)
 
-For **online DPO** and the default cached mode, the reference distribution $\pi_{\text{ref}}$ is the frozen
+For **online DPO / APO-Down** and the default cached mode, the reference distribution $\pi_{\text{ref}}$ is the frozen
 base model before adapter training:
 
 1. Only **one** `LlamaModel` resides in memory (dense safetensors, MLX 4/8-bit, or GGUF).
@@ -120,7 +120,7 @@ base model before adapter training:
 4. Before returning (and on `Drop` if an error occurs), `DetachedRefGuard` restores
    `checkpoint_every` and `checkpoint_mask`, swaps each `s.installed`
    weight back into `model`, and restores `model.adapter = Some(ad)`.
-5. **SimPO** and **ORPO** are reference-free and execute only the policy forward+backward pass.
+5. **SimPO**, **ORPO**, and **token-weighted** are reference-free and execute only the policy forward+backward pass.
 
 ---
 
@@ -241,7 +241,7 @@ Given a batch of $B \ge 1$ preference pairs $(x_b, y_{w,b}, y_{l,b})$ (`b = 0..B
      emit `DpoAccumulationEvent::MicroBatchStart` before evaluation,
      `DpoAccumulationEvent::MicroBatchEnd` (`DpoMicroBatchMetrics`) strictly after each successful
      micro-batch evaluation, and `OptimizerStart` / `OptimizerEnd` bracketing `apply`
-     (`dpo/trainer/mod.rs:617-643,657-682`), adding zero extra `eval` calls (`0-ULP` identical to
+     (`dpo/trainer/mod.rs:670-696,710-735`), adding zero extra `eval` calls (`0-ULP` identical to
      `step_accum` / `step_accum_indexed`, discarding partial accumulation on error).
 
 ---
@@ -306,9 +306,9 @@ init adapter and its saved modules. Both modes include any edits already applied
    in range) and `step_batch` / `step_pair` / `accumulate` / `step_accum` fail closed with
    `Error::InvalidArgument`. A restored APO-Down trainer on a cached route
    requires a cache before stepping. A restored base-live trainer refuses cache installation.
-6. **CLI & auto content-addressed cache.** On `--loss dpo`, reference NLL caching is enabled by default
+6. **CLI & auto content-addressed cache.** On `--loss dpo` and `--loss apo-down`, reference NLL caching is enabled by default
    unless `--no-ref-cache` is passed. When `--cache-ref-logprobs FILE` is omitted, auto-cache
-   selection priority (`examples/dpo_train_support/mod.rs`) is: (1) `<out>`'s canonical auto-cache
+   selection priority (`examples/dpo_train_support/refs.rs`) is: (1) `<out>`'s canonical auto-cache
    `auto_ref_cache_path(out_dir, &key)` (`<out>/ref_nlls_<data_sha16>_<ref_sha16>.safetensors`) if an
    entry already exists there (or whenever `--resume` is absent, `--out == --resume`, or
    `rewrite_ref_logprobs` is set); else (2) `auto_ref_cache_path(resume_dir, &key)` if present; else
@@ -318,35 +318,39 @@ init adapter and its saved modules. Both modes include any edits already applied
    and atomically saves on a miss, loads on a hit, and never overwrites a mismatch;
    `--rewrite-ref-logprobs` recomputes and atomically replaces an explicit `--cache-ref-logprobs FILE`.
    `--cache-ref-logprobs`, `--rewrite-ref-logprobs`, and `--no-ref-cache` are refused pre-load with
-   `--loss simpo|orpo`, and `--no-ref-cache` conflicts with `--cache-ref-logprobs` and
+   `--loss simpo|orpo|token-weighted` (`token-weighted` also refuses `--ref-from-init-adapter` and
+   `--allow-base-ref`), and `--no-ref-cache` conflicts with `--cache-ref-logprobs` and
    `--ref-from-init-adapter`. When a cache is installed the per-step reference forward is skipped and
    the loop steps with `step_batch_indexed` (`accum == 1`) or `step_accum_indexed`. Cache hit /
    computation reports a key short id (`RefCacheKey::short_id`, 16 hex) and `pi_ref`.
-7. **Attached init adapter & SFT->DPO anchor guard.** On `--loss dpo`, `--init-adapter DIR` fails closed
+7. **Attached init adapter & SFT->DPO anchor guard.** On `--loss dpo` and `--loss apo-down`, `--init-adapter DIR` fails closed
    pre-load (`exit 2`, `check_dpo_init_adapter_anchor`) unless either `--ref-from-init-adapter`
    (recommended for SFT->DPO) or explicit `--allow-base-ref` is supplied (mutually exclusive;
-   `--allow-base-ref` requires `--loss dpo` and `--init-adapter DIR`). `--ref-from-init-adapter`
-   requires DPO and `--init-adapter DIR` and uses either the default auto cache or an explicit
+   `--allow-base-ref` requires `--loss dpo` or `--loss apo-down` and `--init-adapter DIR`). `--ref-from-init-adapter`
+   requires `--loss dpo` or `--loss apo-down` and `--init-adapter DIR` and uses either the default auto cache or an explicit
    `--cache-ref-logprobs FILE` (refusing `--no-ref-cache`). Whenever both an init adapter and caching
    are active on a fresh run, the CLI loads the adapter from a private snapshot of its config and
    weights and uses the same snapshot's digest for the cache key. A digest mismatch during capture
    returns `Error::Io`.
 
-   Resumable DPO checkpoints (`DpoTrainer::{save_checkpoint, save_checkpoint_with_reason, from_checkpoint}`
+   Resumable preference checkpoints (`DpoTrainer::{save_checkpoint, save_checkpoint_with_reason, save_checkpoint_with_objective, from_checkpoint, from_checkpoint_with_objective}`
    in `crates/rustymetal/src/dpo/checkpoint.rs`, reusing the 4-file `lora::checkpoint` layout plus,
    when `DpoTrainer::{enable_ema, with_ema}` / `--ema-decay` is active, the optional 5th Tail-EMA
    sidecar `ema_state.safetensors` — staged whenever EMA is enabled — and the managed `<dir>/ema/`
    PEFT export — staged only once `updates > 0` and omitted when `updates == 0`; see
    [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md))
-   persist adapter and trainer state; when ref-caching is active, `dpo-train` also atomically
+   persist adapter and trainer state (including `trainer_state.json["preference_objective"]` for
+   `apo-down` and `token-weighted`); when ref-caching is active, `dpo-train` also atomically
    writes `dpo_ref_meta.json` (`{"pi_ref": ..., "init_adapter_sha256": ...}`) via
    `save_dpo_ref_meta_atomic` (`examples/dpo_train_support/ckpt.rs`) alongside root and periodic
    (`<out>/checkpoints/step-DDDDDD/`) checkpoints (alongside `train_plan` in `trainer_state.json`).
    On `--resume` with `--loss dpo`, `load_dpo_ref_meta` reads `dpo_ref_meta.json` under the
    `MAX_JSON_BYTES` (`16 MiB`) cap and fails closed (`exit 2`) on unreadable or malformed JSON,
    missing fields, empty/`none` digest for
-   `init_adapter`, or unknown `pi_ref` (returning `None` only on `NotFound`). When the checkpoint is
-   anchored to `pi_ref = "init_adapter"`, `--resume` refuses `--no-ref-cache`, refuses
+   `init_adapter`, or unknown `pi_ref` (returning `None` only on `NotFound`); on `--resume` with
+   `--loss apo-down`, the reference route and `init_adapter_sha256` are restored from
+   `trainer_state.json["preference_objective"]` and checked pre-mapping. When the checkpoint is
+   anchored to `pi_ref = "init_adapter"` (`init-cache` for APO-Down), `--resume` refuses `--no-ref-cache`, refuses
    `--rewrite-ref-logprobs`, selects the auto cache using item 6's priority (`<out>`, then
    `resume_dir`, then periodic snapshot parent `<root>`) when `--cache-ref-logprobs` is omitted, and
    fails closed (`exit 2`, never recomputing from mid-training step-`k` weights) on a cache miss.
@@ -361,12 +365,26 @@ init adapter and its saved modules. Both modes include any edits already applied
    valid; an existing entry at `<out>`'s auto-cache path is not overwritten when loading an explicit
    `--cache-ref-logprobs`.
 
-   With a positive step count and both dropout and label smoothing set to zero, the CLI
-   evaluates the policy loss before the first optimizer update (and outside `KernelTraceGuard` so
-   `--trace-kernels` is never polluted) on the first micro-batch with the corresponding
-   cached reference rows. The loss must be finite and satisfy
-   `abs(loss0 - f32::consts::LN_2) <= 5e-3`. A mismatch returns `Error::Internal` before
-   training or adapter export. The CPU fixture asserts `< 1e-4` for the attached reference
+   Step-zero anchor verification is gated on `start_step == 0`, `total_steps > 0`, and attached
+   reference mode (`RefPolicyMode::AttachedInitAdapter`,
+   `crates/rustymetal/examples/dpo_train_support/mod.rs:600-613`), so fresh default base-cache
+   (`RefPolicyMode::BaseDetached`, `crates/rustymetal/src/dpo/loss.rs:214-218`,
+   `examples/dpo_train_support/mod.rs:554-565`) runs and resumed (`start_step > 0`) runs are not
+   subject to the step-zero anchor check. Within that gate:
+
+   - On `--loss dpo`, the CLI additionally requires `--ref-from-init-adapter` with both dropout and
+     label smoothing set to zero (`mod.rs:610-612`), then evaluates the policy loss before the first
+     optimizer update (and outside `KernelTraceGuard` so `--trace-kernels` is never polluted) on the
+     first micro-batch with the corresponding cached reference rows. The loss must be finite and
+     satisfy `abs(loss0 - f32::consts::LN_2) <= 5e-3`; a mismatch returns `Error::Internal` before
+     training or adapter export.
+   - On `--loss apo-down`, `check_apo_down_step0` (`crates/rustymetal/src/dpo/objective.rs:192-224`)
+     evaluates each distinct dataset pair index in the first update as a singleton under
+     `RefPolicyMode::AttachedInitAdapter` and checks that both its chosen and rejected rewards are
+     finite and within an inclusive `5e-3` tolerance of zero (`|r| <= 5e-3`), returning
+     `Error::InvalidArgument` on violation.
+
+   The CPU fixture asserts `< 1e-4` for the attached reference
    and verifies the detached reference differs from `ln(2)` by `> 0.05`. T2 CPU/GPU parity
    for the same scoring schedule compares NLL bits (0 ULP).
 8. **Dynamic NTK schedule.** Before cache access in either reference mode, the CLI checks scheduled
@@ -379,15 +397,17 @@ init adapter and its saved modules. Both modes include any edits already applied
    `steps * accum` micro-batches and stops once the start offset repeats. The error is
    `Error::Unsupported` and suggests `--batch 1`.
 
-Tests (`crates/rustymetal/tests/train_suite/dpo.rs`, `crates/rustymetal/src/dpo/ref_cache/tests.rs`,
+Tests (`crates/rustymetal/tests/train_suite/dpo.rs`, `crates/rustymetal/tests/train_suite/dpo/anchored_token.rs`
+`+ anchored_token/{refusals,replay}.rs`, `crates/rustymetal/tests/train_suite/checkpoint_and_optim_boundaries/preference_objective.rs`,
+`crates/rustymetal/src/dpo/ref_cache/tests.rs`,
 `crates/rustymetal/src/dpo/trainer/prefixflow/tests.rs`,
 `crates/rustymetal/tests/train_suite/dpo_ref_cache_and_export_boundaries.rs`,
 `crates/rustymetal/tests/train_suite/dpo_telemetry_trace.rs`,
 `crates/rustymetal/tests/lora_resume/{yield_and_loop_guards,periodic,periodic_forks,train_plan,ema,ema_security,ema_toctou,ema_yield_cli}.rs`,
 `crates/rustymetal/tests/alloc_counters/{train_s3_selective_and_probe,dpo_prefixflow}.rs`, and
-`crates/rustymetal/tests/cli_suite/{refusals.rs,cli_matrix/{train_s2,train_s3,train_p2_4a_ema,train_p2_4a_ema_mem}.rs}`) cover the 0-ULP round trip and CPU/GPU load,
-training parity, opt-in forward-only shared-prefix policy scoring (`DpoTrainer::step_batch_prefixflow_probe`; see
-[sequential DPO backward](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward)), auto ref-cache, SFT->DPO anchor guards, atomic DPO resume/yield/Tail-EMA, telemetry/kernel-trace
+`crates/rustymetal/tests/cli_suite/{refusals.rs,cli_matrix/{train_s2,train_s3,train_p2,train_p2_4a_ema,train_p2_4a_ema_mem}.rs}`) cover the 0-ULP round trip and CPU/GPU load,
+training parity, Exact APO-Down and token-weighted objectives, shifted-partition head scores, opt-in forward-only shared-prefix policy scoring (`DpoTrainer::step_batch_prefixflow_probe`; see
+[sequential DPO backward](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward)), auto ref-cache, SFT->DPO anchor guards, atomic DPO resume/yield/Tail-EMA/`preference_objective` binding, telemetry/kernel-trace
 0-ULP invariance, cache validation, and CLI create/hit/rewrite/corrupt cases.
 
 ---

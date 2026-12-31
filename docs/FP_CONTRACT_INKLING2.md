@@ -263,11 +263,18 @@ Total logical cache slots: `N_slot = N_phys + (num_passes - 1) * (core_end - cor
    - Slice unpadded vocabulary: `logits = capped[:, 0..vocab_size_unpadded]`.
 6. **Training activation checkpointing & DPO parity.** A positive `checkpoint_every` uses phase- and
    pass-isolated sub-layer chunks and zero-leaf `msgs` chunks on passes `> 0`. The Phase B estimate
-   includes the extra logical slots and message activations from core replays. For DPO/SimPO/ORPO
-   training on looped models (`loop_cfg.num_passes > 1`), `DpoTrainer::eval_batch_grad` always
-   selects sequential chosen-then-rejected backward (`requires_sequential_backward`) even at
-   `checkpoint_every = 0`, preserving 0-ULP parity across `checkpoint_every in {0, 1, 2}` and
-   `GPU == CPU`. [Gradient checkpointing contract](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward)
+   includes the extra logical slots and message activations from core replays. The scheduling
+   predicate `requires_sequential_backward` (`crates/rustymetal/src/dpo/trainer/mod.rs:74-87,457-459`)
+   is objective-independent: on looped models (`loop_cfg.num_passes > 1`),
+   `DpoTrainer::eval_batch_grad` selects sequential chosen-then-rejected backward even at
+   `checkpoint_every = 0` across all five preference objectives (`DPO`, `SimPO`, `ORPO`, `APO-Down`,
+   `token-weighted`). The architecture-specific looped Inkling 2 bitwise matrix
+   (`checkpoint_every in {0, 1, 2}` and `GPU == CPU`, `dpo_inkling2_loop_checkpoint_parity_zero_ulp`
+   in `crates/rustymetal/src/dpo/tests.rs:366-418`) exercises `DpoConfig::dpo`; `APO-Down` and
+   `token-weighted` joint-vs-sequential and `GPU == CPU` 0-ULP parity are pinned on
+   `build_pref_model` with a selective `[true, false]` checkpoint mask
+   (`crates/rustymetal/tests/train_suite/dpo/anchored_token.rs:172-179,370-384,589-601`).
+   [Gradient checkpointing contract](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward)
 
 ## 7. Weight-space patching
 

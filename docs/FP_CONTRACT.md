@@ -537,7 +537,9 @@ The [checkpoint export preflight](FP_CONTRACT_LORA_MERGE.md#checkpoint-export-pr
 source aliases, truncated shard payloads, and destination validation before an adapter merge.
 The [merge preconditions](FP_CONTRACT_LORA_MERGE.md) cover quantised bases, target dtypes,
 and ownership of installed `modules_to_save` weights.
-The preference contract covers [tokenized input](FP_CONTRACT_DPO.md#3-token-log-probabilities-padding-separation--loss-equations)
+The preference contract covers [shifted head scores and selective objectives](FP_CONTRACT_DPO.md#shifted-head-scores-and-selective-objectives)
+(packed `target_log_probs` / `score_preference_side`, Exact APO-Down, token-weighted preferences,
+and `preference_objective` v1 checkpoint identity), [tokenized input](FP_CONTRACT_DPO.md#3-token-log-probabilities-padding-separation--loss-equations),
 and [reference NLL caching](FP_CONTRACT_DPO.md#4-reference-nll-cache---cache-ref-logprobs), including
 the init-adapter snapshot, Dynamic NTK batch checks, and sync-before-rename publication.
 [LoRA checkpoint saves](FP_CONTRACT_LORA_RESUME.md#3-streaming-writes-per-file-atomic-replacement--fail-closed-guards)
@@ -550,7 +552,7 @@ LoRA dropout: [FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md).
 MoE expert LoRA: [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md).
 Dense merge and export: [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md).
 [Serving load-time fusion](FP_CONTRACT_LORA_MERGE.md#serving-load-time-fusion) specifies the same-dtype merge path and the adapter content identity used for KV persistence.
-Preference optimisation (DPO, SimPO, ORPO): [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md).
+Preference optimisation (DPO, SimPO, ORPO, APO-Down, token-weighted): [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md).
 Full dense fine-tuning: [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md).
 Host `f64` learning-rate schedules (`constant` / `cosine` / `linear`): [FP_CONTRACT_LR_SCHEDULE.md](FP_CONTRACT_LR_SCHEDULE.md).
 The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md).

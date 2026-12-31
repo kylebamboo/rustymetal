@@ -149,6 +149,25 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
      byte-identical legacy v1 checkpoints. When `Some`, `checkpoint_id` appends domain-separated
      `update_len_prefixed(b"ema")`, `update_u32_le(decay_bits)`, `update_u64_le(start_step)`,
      `update_u64_le(updates)`, `update_len_prefixed(ema_payload_sha256.as_bytes())`.
+   - `preference_objective` (optional, in `OPT_TOP_KEYS`, sorts after `peft_type`;
+     `src/lora/checkpoint/preference_objective.rs`): persisted only by `dpo-train` /
+     `DpoTrainer::save_checkpoint_with_objective` for `--loss apo-down` and `--loss token-weighted`
+     (`None` for `lora-train` and `dpo` / `simpo` / `orpo`, appending `0` bytes to `checkpoint_id`
+     so legacy and EMA-only checkpoints stay byte-identical). Exact keys are enforced fail-closed
+     (`Error::Format("trainer_state.json: invalid preference_objective")`):
+     - `apo-down`: `{"beta_bits": u32, "kind": "apo-down", "ref": {"init_adapter_sha256": "<64-hex>|none", "kind": "base-live"|"base-cache"|"init-cache"}}`,
+       requiring normal positive `f32::from_bits(beta_bits)`, `"none"` for `base-live`, `"none"`
+       or 64-lowercase-hex for `base-cache`, and 64-lowercase-hex for `init-cache`.
+     - `token-weighted`: `{"beta_bits": u32, "gamma_bits": u32, "kind": "token-weighted", "weights_sha256": "<64-hex>"}`,
+       requiring normal positive `beta`, `gamma_bits == 0` (`+0.0`) or normal positive `gamma`,
+       and 64-lowercase-hex `weights_sha256`.
+     - `checkpoint_id` framing (`src/lora/checkpoint/schema.rs:196-201`, `identity.rs:12-101`,
+       `preference_objective.rs:199-229`): hashed **after** `train_plan` and optional `ema` via
+       `update_len_prefixed(b"preference_objective")`, `update_len_prefixed(kind)`,
+       `update_u32_le(beta_bits)`, followed by `update_len_prefixed(ref.kind)` +
+       `update_len_prefixed(init_adapter_sha256)` (`apo-down`) or `update_u32_le(gamma_bits)` +
+       `update_len_prefixed(weights_sha256)` (`token-weighted`). See
+       [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md#shifted-head-scores-and-selective-objectives).
    - `params`: 1:1 manifest (`name`, `shape`, `dtype`, `saved_storage_dtype`) matching `LoraAdapter`.
 4. **`ema_state.safetensors` (optional 5th streaming sidecar, present iff `trainer_state.json["ema"]` is present) and `<dir>/ema/` PEFT export:**
    - Tensors `e.<canon_name>` (`F32`) in exact canonical `LoraAdapter::params()` /
@@ -255,18 +274,54 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     If an apply can have written weights and fails outside a snapshot, the session loses edit
     lineage. With a snapshot, the session records the earliest failed frame depth to recover
     when a weight or op rollback crosses that depth.
-- **Pre-load creation flags, `train_plan` & resume preflight (`lora_train.rs`, `dpo_train.rs`, `checkpoint/mod.rs`, `checkpoint/fs.rs`):**
+- **Pre-load creation flags, `train_plan`, `preference_objective` & resume preflight (`lora_train.rs`, `dpo_train.rs`, `checkpoint/mod.rs`, `checkpoint/identity.rs`, `checkpoint/fs.rs`):**
   `CREATION_FLAGS` (20 flags, including `--experts` and `--expert-mask`) are refused pre-load
-  with `--resume` or `--init-adapter`. Full training resume calls `peek_trainer_state` /
-  `check_required_files` **before** `Gguf::open*` / `LlamaModel::load` (requiring all four files
-  and checking CLI-vs-saved `train_plan` / `batch` / `accum` consistency pre-mapping with zero
-  training-cache syscalls). Save validates that `meta.train_plan` (when `Some`) matches
+  with `--resume` or `--init-adapter`. Pre-mapping CLI `--resume` peeks via
+  `TrainPlanCliConfig::peek_resume_state` -> `peek_trainer_state_for_resume` (`checkpoint/mod.rs:225-235`,
+  checking all 4 required files for full resume or `trainer_state.json` only for
+  `--preflight-only --resume`) **before** `Gguf::open*` / `LlamaModel::load` (zero training-cache
+  syscalls), validating CLI-vs-saved `train_plan` / `batch` / `accum` consistency and running
+  `verify_cli_checkpoint_id` (`checkpoint/identity.rs:115-128`) with both `ema` and
+  `preference_objective` in view: on a `checkpoint_id` mismatch, an orphaned `ema_state.safetensors`
+  sidecar (when `state.ema.is_none()`) or an invalid/mismatched EMA sidecar (or any
+  `state.ema.is_some()` on non-`dpo-train` commands) is reported as
+  `<cmd>: --resume: invalid EMA state in <dir>` before surfacing a `preference_objective` mismatch.
+  `lora-train --resume` and `load_trainer_checkpoint` refuse any checkpoint containing
+  `preference_objective` (`ERR_LORA_PREFERENCE_RESUME`, `train_probe/cli.rs:196-198`,
+  `checkpoint/load.rs:136-138`). On `dpo-train --resume` (`DpoTrainer::from_checkpoint_with_objective`,
+  `src/dpo/checkpoint.rs:94-126` -> `load_with_objective`, `checkpoint/load.rs:45-138`), restore
+  follows a 4-stage precedence: (1) `check_objective(config, objective)`
+  (`src/dpo/checkpoint.rs:101,130-141`) returns `ERR_PREFERENCE_OBJECTIVE_MISMATCH` if the caller's
+  `DpoConfig` disagrees with the expected `PreferenceObjective`; (2) manifest read, schema, and
+  `preference_objective` binding validation (`checkpoint/load.rs:54-61` ->
+  `peek_trainer_state_with_presence` -> `read_trainer_state`, `checkpoint/mod.rs:265-273`) runs
+  **before** the pinned generation checks — EMA schema errors map to
+  `<cmd>: --resume: invalid EMA state in <dir>` (`load.rs:55-61`), whereas a replacement manifest
+  carrying a changed objective with a **stale** `checkpoint_id` fails manifest binding
+  (`trainer_state.json: preference_objective binding: ...`), and `dpo-train` remaps those early
+  `invalid preference_objective` / `preference_objective binding` `Error::Format` errors via
+  `objective_state_error` (`examples/dpo_train_support/mod.rs:369-371`, `objective_args.rs:53-63`)
+  to `ERR_PREFERENCE_OBJECTIVE_MISMATCH` even when EMA is pinned (the bare
+  `trainer_state.json: checkpoint_id mismatch` prefix also matched by `objective_state_error` is
+  emitted by the CLI preflight identity path at `checkpoint/mod.rs:269-272` and
+  `checkpoint/identity.rs:103-127`, while the restore peek wraps its identity failure as
+  `preference_objective binding`); (3) pinned pre-mapping generation checks
+  (`checkpoint/load.rs:63-93`, pinned by `dpo-train` via `expected_checkpoint_id` and
+  `expected_ema` at `examples/dpo_train_support/mod.rs:367-371`) run before completion
+  (`load.rs:94`), explicit EMA flag checks (`load.rs:96-130`), and manifest objective equality
+  (`load.rs:132-135`), so a valid replacement manifest with a changed objective and a **recomputed**
+  `checkpoint_id` hits stage (3) first — reporting `<cmd>: --resume: invalid EMA state in <dir>`
+  when EMA is involved or `Error::Format` `checkpoint_id changed between precheck and restore`
+  otherwise (outside `objective_state_error`); (4) manifest objective equality (`load.rs:132-135`)
+  when reached (e.g., direct unpinned callers or same-generation drift) fails closed with
+  `ERR_PREFERENCE_OBJECTIVE_MISMATCH`.
+  Save validates that `meta.train_plan` (when `Some`) matches
   `model.(checkpoint_every, checkpoint_mask)` and `L == num_layers` before touching `--out`.
   Resume validates `L == num_layers`, architecture eligibility, deterministic mask ordering for
   explicit `--checkpoint-layers N`, DPO frozen `lm_head`, and `routed::check_training_mode`
   before mutating `model`, then installs `(checkpoint_every, checkpoint_mask)` atomically
   alongside `adapter.install_into(model)`. For `--preflight-only --resume` in both trainers,
-  `peek_trainer_state_metadata` reads bounded `trainer_state.json` (allowing completed schedules)
+  `peek_trainer_state_for_resume(..., metadata_only = true)` reads bounded `trainer_state.json` (allowing completed schedules)
   without mapping weights, opening `dpo_ref_meta.json`, or requiring `optimizer_state.safetensors`
   and feeds the saved schedule plus bounded model headers (`MAX_TRAIN_HEADER_LAYERS = 4096`) into
   mask-aware Phase B memory accounting (failing closed with `Error::Unsupported` if activation
@@ -493,6 +548,12 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     preservation & collision refusal, pre-commit child/retirement pre-validation, two-generation
     resume pinning, PEFT-only output reuse cleanup, tamper/security refusal matrix, byte-identical
     EMA-off legacy round-trip, and atomic failed-step rollback.
+- `crates/rustymetal/tests/train_suite/checkpoint_and_optim_boundaries/preference_objective.rs` &
+  `crates/rustymetal/tests/cli_suite/cli_matrix/train_p2.rs`: `preference_objective` v1 schema,
+  `checkpoint_id` binding (including combined Tail-EMA + `preference_objective` single-record
+  removal and orphaned/invalid EMA sidecar precedence in every CLI preflight mode), `lora-train`
+  `ERR_LORA_PREFERENCE_RESUME` refusal, and `dpo-train` APO-Down / token-weighted CLI preflight &
+  resume matrix.
 - `crates/rustymetal/tests/cli_suite/` (`lora_resume.rs`, `cli_matrix/train_p2_4a_ema.rs`): pre-load
   CLI flag refusals (including all 7 pinned `exit 2` EMA diagnostics, bidirectional `--save-merged`
   overlap over retained periodic EMA layouts, Phase B `+4*n` + disjoint scratch billing, and T3
