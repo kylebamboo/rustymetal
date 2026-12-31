@@ -4,6 +4,7 @@
 use crate::cli::catalog::{self, CatalogEntry, format_size};
 use crate::cli::config::{self, CliOverrides};
 use crate::cli::doctor::{self, LocalModel};
+use crate::cli::flags;
 use kernels::metal::sys;
 use rustymetal::json::Json;
 use rustymetal::preflight;
@@ -342,7 +343,7 @@ pub fn run_cli(args: Vec<String>) {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--models-dir" => {
+            flags::MODELS_DIR => {
                 i += 1;
                 let Some(v) = args.get(i) else { usage() };
                 models_dir_ov = Some(v.clone());

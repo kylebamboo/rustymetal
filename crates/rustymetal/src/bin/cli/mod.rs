@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod eval_gates;
 pub mod extent;
 pub mod extent_compact;
+pub(crate) mod flags;
 pub mod hf_to_gguf;
 pub mod http_client;
 pub mod launch;

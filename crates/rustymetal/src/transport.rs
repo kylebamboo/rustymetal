@@ -297,7 +297,7 @@ pub fn resolve_tier(
     shard_is_ram_backed: bool,
 ) -> Result<TransportTier> {
     validate_world_topology(caps.local_world_size, false)?;
-    if !caps.os_page_size.is_power_of_two() || caps.os_page_size < 4096 {
+    if !caps.os_page_size.is_power_of_two() || caps.os_page_size < crate::filemap::MIN_OS_PAGE_BYTES {
         return Err(Error::Unsupported(format!(
             "weight_transport: unsupported OS page size {}",
             caps.os_page_size

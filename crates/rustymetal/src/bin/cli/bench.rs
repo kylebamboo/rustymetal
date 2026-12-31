@@ -13,6 +13,7 @@ use crate::cli::bench_share::{
 use crate::cli::config::{self, CliOverrides};
 use crate::cli::doctor;
 use crate::cli::eval_gates::{self, EVAL_SUITE_VERSION, EvalSummary};
+use crate::cli::flags;
 use crate::cli::models;
 use crate::cli::scorecard::{self, PublicScoreCard, ScoreCardInput};
 use kernels::metal::{host, sys};
@@ -196,7 +197,7 @@ fn parse_args(args: Vec<String>) -> BenchArgs {
                 cfg.kv.store_dtype = rustymetal::kvcache::parse_kv_dtype(&v).unwrap_or_else(|e| fail_code(&e.to_string(), 2));
                 cfg.kv_quant_explicit = true;
             }
-            "--models-dir" => cfg.models_dir = Some(next_val(inline)),
+            flags::MODELS_DIR => cfg.models_dir = Some(next_val(inline)),
             other if rustymetal::offload::cli::is_offload_flag(other) => {
                 let v = next_val(inline);
                 if let Err(what) = rustymetal::offload::cli::parse_offload_flag(other, &v, &mut cfg.offload) {

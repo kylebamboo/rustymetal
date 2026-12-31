@@ -4,6 +4,7 @@
 //! and `start_abstime` + `proc_name` PID-reuse verification.
 
 use crate::cli::config::{self, CliOverrides};
+use crate::cli::flags;
 use crate::cli::models;
 use kernels::metal::host::{self, HostError, PidRusage};
 use rustymetal::json::Json;
@@ -457,7 +458,7 @@ fn parse_start_opts(args: &[String], usage_str: &str) -> StartOpts {
             "-c" | "--ctx-size" => o.ctx_size = Some(next(&mut i).parse::<u64>().ok().filter(|&n| n >= 2).unwrap_or_else(|| usage(usage_str))),
             "-np" | "--slots" | "--parallel" => o.slots = Some(next(&mut i)),
             "--api-key" => o.api_key = Some(next(&mut i)),
-            "--models-dir" => o.models_dir = Some(next(&mut i)),
+            flags::MODELS_DIR => o.models_dir = Some(next(&mut i)),
             "--allow-unauthenticated-bind" if inline.is_none() => o.allow_unauthenticated_bind = true,
             "--dry-run" if inline.is_none() => o.dry_run = true,
             "--json" if inline.is_none() => o.as_json = true,

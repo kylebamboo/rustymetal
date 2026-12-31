@@ -32,6 +32,7 @@ mod tests;
 mod tests_unified;
 
 use crate::cli::config::{self, CliOverrides};
+use crate::cli::flags;
 use crate::cli::models;
 use calibration::calibrate_profile;
 use gates::format_rejection;
@@ -459,7 +460,7 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
             }
             "--out" => cfg.out_path = Some(PathBuf::from(next_val(inline)?)),
             "--ledger" => cfg.ledger_path = Some(PathBuf::from(next_val(inline)?)),
-            "--models-dir" => cfg.models_dir = Some(next_val(inline)?),
+            flags::MODELS_DIR => cfg.models_dir = Some(next_val(inline)?),
             _ => return Err(USAGE.into()),
         }
     }

@@ -107,3 +107,16 @@ fn dropping_future_tensor_early_drains_synchronously_before_storage_release() {
     assert!(weak.upgrade().is_none(), "Storage must be released once drain finishes");
     assert_eq!(tr.metrics().pinned_ring_inflight_bytes, 0, "ring slab lease must be released on drop");
 }
+
+#[test]
+fn resolve_tier_enforces_min_os_page_bytes_floor() {
+    assert_eq!(crate::filemap::MIN_OS_PAGE_BYTES, 4096);
+    assert!(resolve_tier(TransportPolicy::Auto, &discrete_caps(4096), false).is_ok());
+    assert!(resolve_tier(TransportPolicy::Auto, &discrete_caps(PAGE_SIZE), false).is_ok());
+    for bad in [0usize, 2048, 6144] {
+        assert_eq!(
+            resolve_tier(TransportPolicy::Auto, &discrete_caps(bad), false),
+            Err(Error::Unsupported(format!("weight_transport: unsupported OS page size {bad}")))
+        );
+    }
+}

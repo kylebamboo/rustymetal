@@ -378,3 +378,14 @@ fn coalesced_barriers_keep_occupied_pages_and_skip_padding() {
     }
     assert!(plan_windows_with_barriers_for(10 * p, usize::MAX, &[], &barriers, p).is_empty());
 }
+
+#[test]
+fn mapping_page_size_filter_enforces_min_os_page_bytes_floor() {
+    assert_eq!(MIN_OS_PAGE_BYTES, 4096);
+    assert_eq!(resolve_mapping_page_size(Some(4096)), 4096);
+    assert_eq!(resolve_mapping_page_size(Some(65_536)), 65_536);
+    assert_eq!(resolve_mapping_page_size(Some(2048)), PAGE_SIZE);
+    assert_eq!(resolve_mapping_page_size(Some(6144)), PAGE_SIZE);
+    assert_eq!(resolve_mapping_page_size(Some(0)), PAGE_SIZE);
+    assert_eq!(resolve_mapping_page_size(None), PAGE_SIZE);
+}

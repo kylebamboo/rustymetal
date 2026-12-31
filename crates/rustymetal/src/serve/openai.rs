@@ -16,6 +16,9 @@ use std::sync::{Arc, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 use super::{logprobs, parse_json_body, tools};
 
+/// OpenAI SSE stream termination sentinel payload.
+const SSE_DONE: &str = "[DONE]";
+
 fn unix_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -257,13 +260,13 @@ pub(super) fn handle_chat_completions(
                         );
                         let _ = write_sse_data(stream, &usage_chunk);
                     }
-                    let _ = write_sse_data(stream, "[DONE]");
+                    let _ = write_sse_data(stream, SSE_DONE);
                     return Ok(());
                 }
                 JobEvent::Error { message, .. } => {
                     let err_chunk = format!("{{\"error\":{{\"message\":{}}}}}", json_quote(&message));
                     let _ = write_sse_data(stream, &err_chunk);
-                    let _ = write_sse_data(stream, "[DONE]");
+                    let _ = write_sse_data(stream, SSE_DONE);
                     return Ok(());
                 }
             }
@@ -470,13 +473,13 @@ pub(super) fn handle_raw_completions(
                         json_quote(finish_reason)
                     );
                     let _ = write_sse_data(stream, &end);
-                    let _ = write_sse_data(stream, "[DONE]");
+                    let _ = write_sse_data(stream, SSE_DONE);
                     return Ok(());
                 }
                 JobEvent::Error { message, .. } => {
                     let err_chunk = format!("{{\"error\":{{\"message\":{}}}}}", json_quote(&message));
                     let _ = write_sse_data(stream, &err_chunk);
-                    let _ = write_sse_data(stream, "[DONE]");
+                    let _ = write_sse_data(stream, SSE_DONE);
                     return Ok(());
                 }
             }
@@ -592,5 +595,23 @@ mod tests {
         assert!(content.is_empty() && deltas.is_empty());
         assert!(parser.finish_on_length().is_empty());
         assert!(parser.completed_calls().is_empty());
+    }
+
+    #[test]
+    fn sse_done_sentinel_emits_exact_frame() -> std::io::Result<()> {
+        use std::io::Read;
+        use std::net::{Shutdown, TcpListener};
+
+        assert_eq!(SSE_DONE, "[DONE]");
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let mut client = TcpStream::connect(addr)?;
+        let (mut server, _) = listener.accept()?;
+        write_sse_data(&mut server, SSE_DONE)?;
+        server.shutdown(Shutdown::Write)?;
+        let mut buf = String::new();
+        client.read_to_string(&mut buf)?;
+        assert_eq!(buf, "data: [DONE]\n\n");
+        Ok(())
     }
 }

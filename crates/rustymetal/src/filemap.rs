@@ -14,9 +14,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod windows;
+pub(crate) use windows::MIN_OS_PAGE_BYTES;
 use windows::{merge_ranges, plan_windows_with_barriers};
 #[cfg(test)]
-use windows::{plan_windows, plan_windows_with_barriers_for, window_cap, window_cap_for};
+use windows::{plan_windows, plan_windows_with_barriers_for, resolve_mapping_page_size, window_cap, window_cap_for};
 
 thread_local! {
     static WEIGHT_FILE_MAPPINGS_CREATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };

@@ -2,6 +2,17 @@
 
 use super::PAGE_SIZE;
 
+/// Minimum supported OS page size in bytes (`4 KiB`), shared by M0 `filemap` and `transport`.
+pub(crate) const MIN_OS_PAGE_BYTES: usize = 4096;
+
+/// Validate a host VM allocation granularity against the M0 host page floor.
+#[cfg(any(not(target_os = "macos"), test))]
+pub(super) fn resolve_mapping_page_size(probed: Option<usize>) -> usize {
+    probed
+        .filter(|&p| p.is_power_of_two() && p >= MIN_OS_PAGE_BYTES)
+        .unwrap_or(PAGE_SIZE)
+}
+
 /// Active OS VM offset granularity for file-mapping windows (`PAGE_SIZE` on macOS Metal;
 /// `sys::vm_alloc_granularity()` on Linux and Windows).
 pub(super) fn mapping_page_size() -> usize {
@@ -11,9 +22,7 @@ pub(super) fn mapping_page_size() -> usize {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        kernels::metal::sys::vm_alloc_granularity()
-            .filter(|&p| p.is_power_of_two() && p >= 4096)
-            .unwrap_or(PAGE_SIZE)
+        resolve_mapping_page_size(kernels::metal::sys::vm_alloc_granularity())
     }
 }
 

@@ -3,6 +3,7 @@
 
 use crate::cli::catalog::{self, format_size};
 use crate::cli::config::{self, CliOverrides};
+use crate::cli::flags;
 use kernels::metal::host::{self, SwapUsage, TaskVmFootprint};
 use kernels::metal::sys;
 use rustymetal::gguf::Gguf;
@@ -679,7 +680,7 @@ pub fn run_cli(args: Vec<String>) {
     let mut models_dir_cli: Option<String> = None;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
-        if let Some(v) = arg.strip_prefix("--models-dir=") {
+        if let Some(v) = flags::strip_models_dir_eq(&arg) {
             if v.is_empty() {
                 usage();
             }
@@ -687,7 +688,7 @@ pub fn run_cli(args: Vec<String>) {
         } else {
             match arg.as_str() {
                 "--json" => as_json = true,
-                "--models-dir" => {
+                flags::MODELS_DIR => {
                     let Some(v) = it.next().filter(|s| !s.is_empty()) else {
                         usage();
                     };

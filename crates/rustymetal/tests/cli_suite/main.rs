@@ -17,6 +17,7 @@ mod cli {
     pub mod curl;
     pub mod doctor;
     pub mod eval_gates;
+    pub mod flags;
     pub mod models;
     pub mod tune;
 }

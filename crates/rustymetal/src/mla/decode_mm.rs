@@ -16,6 +16,10 @@ const KEYS_PER_SPLIT: usize = 256;
 const MIN_KEYS: usize = 4096;
 /// Threadgroup memory of every Apple GPU family (the kernel declares 31.4 KB at `dk = 576`).
 const TG_MEMORY_LIMIT: usize = 32 * 1024;
+/// Env switch that forces the scalar split-K MLA decode kernel.
+const ENV_SCALAR: &str = "RUSTYMETAL_MLA_SCALAR";
+/// Env test hook that overrides [`MIN_KEYS`].
+const ENV_MM_MIN_KEYS: &str = "RUSTYMETAL_MLA_MM_MIN_KEYS";
 
 /// Process-wide switches, read once: a switch that changed mid-process would change the numerics of later tokens.
 struct Knobs {
@@ -25,35 +29,48 @@ struct Knobs {
     min_keys: usize,
 }
 
-fn parse_switch(name: &str, v: Option<&str>) -> bool {
+fn parse_switch_checked(name: &str, v: Option<&str>) -> (bool, Option<String>) {
     match v.map(str::trim) {
-        None | Some("" | "0" | "false" | "off") => false,
-        Some("1" | "true" | "on") => true,
-        Some(other) => {
-            eprintln!("warning: {name}={other:?} is not 0 or 1; ignored");
-            false
-        }
+        None | Some("" | "0" | "false" | "off") => (false, None),
+        Some("1" | "true" | "on") => (true, None),
+        Some(other) => (false, Some(format!("warning: {name}={other:?} is not 0 or 1; ignored"))),
+    }
+}
+
+fn parse_switch(name: &str, v: Option<&str>) -> bool {
+    let (val, warn) = parse_switch_checked(name, v);
+    if let Some(msg) = warn {
+        eprintln!("{msg}");
+    }
+    val
+}
+
+fn parse_min_keys_checked(name: &str, v: Option<&str>) -> (usize, Option<String>) {
+    match v.map(str::trim) {
+        None => (MIN_KEYS, None),
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) => (n.max(1), None),
+            Err(_) => (
+                MIN_KEYS,
+                Some(format!("warning: {name}={s:?} is not a key count; using {MIN_KEYS}")),
+            ),
+        },
     }
 }
 
 fn parse_min_keys(name: &str, v: Option<&str>) -> usize {
-    match v.map(str::trim) {
-        None => MIN_KEYS,
-        Some(s) => match s.parse::<usize>() {
-            Ok(n) => n.max(1),
-            Err(_) => {
-                eprintln!("warning: {name}={s:?} is not a key count; using {MIN_KEYS}");
-                MIN_KEYS
-            }
-        },
+    let (val, warn) = parse_min_keys_checked(name, v);
+    if let Some(msg) = warn {
+        eprintln!("{msg}");
     }
+    val
 }
 
 fn knobs() -> &'static Knobs {
     static KNOBS: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
     KNOBS.get_or_init(|| Knobs {
-        scalar: parse_switch("RUSTYMETAL_MLA_SCALAR", std::env::var("RUSTYMETAL_MLA_SCALAR").ok().as_deref()),
-        min_keys: parse_min_keys("RUSTYMETAL_MLA_MM_MIN_KEYS", std::env::var("RUSTYMETAL_MLA_MM_MIN_KEYS").ok().as_deref()),
+        scalar: parse_switch(ENV_SCALAR, std::env::var(ENV_SCALAR).ok().as_deref()),
+        min_keys: parse_min_keys(ENV_MM_MIN_KEYS, std::env::var(ENV_MM_MIN_KEYS).ok().as_deref()),
     })
 }
 
@@ -224,6 +241,22 @@ mod tests {
         assert_eq!(parse_min_keys("X", Some("0")), 1);
         assert_eq!(parse_min_keys("X", Some("12")), 12);
         assert_eq!(parse_min_keys("X", Some("many")), MIN_KEYS);
+    }
+
+    #[test]
+    fn env_knob_names_and_parse_diagnostics_stay_pinned() {
+        assert_eq!(ENV_SCALAR, "RUSTYMETAL_MLA_SCALAR");
+        assert_eq!(ENV_MM_MIN_KEYS, "RUSTYMETAL_MLA_MM_MIN_KEYS");
+        assert_eq!(parse_switch_checked(ENV_SCALAR, Some("1")), (true, None));
+        assert_eq!(
+            parse_switch_checked(ENV_SCALAR, Some("bogus")),
+            (false, Some("warning: RUSTYMETAL_MLA_SCALAR=\"bogus\" is not 0 or 1; ignored".into()))
+        );
+        assert_eq!(parse_min_keys_checked(ENV_MM_MIN_KEYS, Some("12")), (12, None));
+        assert_eq!(
+            parse_min_keys_checked(ENV_MM_MIN_KEYS, Some("many")),
+            (MIN_KEYS, Some(format!("warning: RUSTYMETAL_MLA_MM_MIN_KEYS=\"many\" is not a key count; using {MIN_KEYS}")))
+        );
     }
 
     #[test]
