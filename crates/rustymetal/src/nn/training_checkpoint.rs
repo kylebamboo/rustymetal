@@ -15,6 +15,45 @@ pub const ERR_SELECTIVE_UNSUPPORTED_MODEL: &str =
 pub const ERR_SELECTIVE_FROZEN_LM_HEAD: &str =
     "selective activation checkpointing requires a frozen lm_head";
 
+/// Exact CLI suffix for models outside the admitted op-level SAC set (resident Exact dense
+/// Llama, Qwen2, or Qwen3).
+pub const ERR_SAC_UNSUPPORTED_MODEL: &str =
+    "--sac is only supported on dense Llama/Qwen2/Qwen3 models";
+
+/// Exact decoder family captured from HF `config.json` (`text_config.model_type` / `model_type`)
+/// or GGUF `general.architecture` at load time (never inferred from filename or `ArchId::Standard`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SacDecoderFamily {
+    Llama,
+    Qwen2,
+    Qwen3,
+    Other,
+}
+
+impl SacDecoderFamily {
+    pub(crate) fn from_tag(tag: &str) -> Self {
+        match tag.trim().to_ascii_lowercase().as_str() {
+            "llama" => Self::Llama,
+            "qwen2" => Self::Qwen2,
+            "qwen3" => Self::Qwen3,
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) fn from_hf_config(root: &crate::json::Json) -> Self {
+        let text_mt = root
+            .get("text_config")
+            .and_then(|t| t.get("model_type"))
+            .and_then(crate::json::Json::as_str);
+        let root_mt = root.get("model_type").and_then(crate::json::Json::as_str);
+        text_mt.or(root_mt).map_or(Self::Other, Self::from_tag)
+    }
+
+    pub(crate) fn is_admitted(self) -> bool {
+        matches!(self, Self::Llama | Self::Qwen2 | Self::Qwen3)
+    }
+}
+
 /// Per-physical-layer geometry used for deterministic selective checkpoint ordering and
 /// mask-aware Phase B memory accounting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,11 +69,12 @@ pub struct SelectiveLayerGeometry {
     pub moe_top_k: usize,
 }
 
-/// Active activation-checkpointing schedule (either legacy interval or selective per-layer mask).
+/// Active activation-checkpointing schedule (legacy interval, selective per-layer mask, or op-level SAC).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrainingCheckpointSchedule {
     Interval(usize),
     Mask(Vec<bool>),
+    Sac,
 }
 
 impl TrainingCheckpointSchedule {
@@ -43,29 +83,35 @@ impl TrainingCheckpointSchedule {
         match self {
             Self::Interval(n) => *n > 0,
             Self::Mask(mask) => mask.iter().any(|&b| b),
+            Self::Sac => true,
         }
     }
 
-    /// Number of selected checkpointed layers for `Mask`, or `None` for `Interval`.
+    /// True iff this schedule selects op-level SAC (`--sac`).
+    pub fn is_sac(&self) -> bool {
+        matches!(self, Self::Sac)
+    }
+
+    /// Number of selected checkpointed layers for `Mask`, or `None` for `Interval`/`Sac`.
     pub fn mask_selected_count(&self) -> Option<usize> {
         match self {
-            Self::Interval(_) => None,
+            Self::Interval(_) | Self::Sac => None,
             Self::Mask(mask) => Some(mask.iter().filter(|&&b| b).count()),
         }
     }
 
-    /// Legacy interval value (`0` when `Mask` is active).
+    /// Legacy interval value (`0` when `Mask` or `Sac` is active).
     pub fn checkpoint_every(&self) -> usize {
         match self {
             Self::Interval(n) => *n,
-            Self::Mask(_) => 0,
+            Self::Mask(_) | Self::Sac => 0,
         }
     }
 
-    /// Mask slice when `Mask`, `None` when `Interval`.
+    /// Mask slice when `Mask`, `None` when `Interval` or `Sac`.
     pub fn checkpoint_mask(&self) -> Option<&[bool]> {
         match self {
-            Self::Interval(_) => None,
+            Self::Interval(_) | Self::Sac => None,
             Self::Mask(mask) => Some(mask.as_slice()),
         }
     }
@@ -107,26 +153,85 @@ pub fn deterministic_mask_from_geometries(
 
 impl LlamaModel {
     /// Active per-layer selective activation checkpointing mask, if configured (`None` = legacy
-    /// `checkpoint_every` interval mode; mutate via [`LlamaModel::apply_checkpoint_schedule`]).
+    /// `checkpoint_every` interval mode or SAC; mutate via [`LlamaModel::apply_checkpoint_schedule`]).
     pub fn checkpoint_mask(&self) -> Option<&[bool]> {
         self.checkpoint_mask.as_deref()
     }
 
-    /// True iff either a legacy positive `checkpoint_every` interval or a `checkpoint_mask` with
-    /// at least one `true` bit is configured (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1.4).
+    /// Whether op-level Selective Activation Checkpointing (`--sac`) is active on this model.
+    pub fn sac_enabled(&self) -> bool {
+        self.sac_enabled
+    }
+
+    /// True iff op-level SAC, a positive `checkpoint_every` interval, or a `checkpoint_mask` with
+    /// at least one `true` bit is configured (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §§1.4, 1.6).
     pub fn checkpoint_schedule_active(&self) -> bool {
-        match &self.checkpoint_mask {
-            Some(mask) => mask.iter().any(|&b| b),
-            None => self.checkpoint_every > 0,
+        self.sac_enabled
+            || match &self.checkpoint_mask {
+                Some(mask) => mask.iter().any(|&b| b),
+                None => self.checkpoint_every > 0,
+            }
+    }
+
+    /// Snapshot the current `(checkpoint_every, checkpoint_mask, sac_enabled)` state as a schedule enum.
+    pub fn training_checkpoint_schedule(&self) -> TrainingCheckpointSchedule {
+        if self.sac_enabled {
+            TrainingCheckpointSchedule::Sac
+        } else if let Some(mask) = &self.checkpoint_mask {
+            TrainingCheckpointSchedule::Mask(mask.clone())
+        } else {
+            TrainingCheckpointSchedule::Interval(self.checkpoint_every)
         }
     }
 
-    /// Snapshot the current `(checkpoint_every, checkpoint_mask)` pair as a schedule enum.
-    pub fn training_checkpoint_schedule(&self) -> TrainingCheckpointSchedule {
-        match &self.checkpoint_mask {
-            Some(mask) => TrainingCheckpointSchedule::Mask(mask.clone()),
-            None => TrainingCheckpointSchedule::Interval(self.checkpoint_every),
+    /// True iff this loaded model satisfies all op-level SAC rules (`approved-spec.md` §1):
+    /// resident `ExecMode::Exact` HF/GGUF `llama`, `qwen2`, or `qwen3` with standard attention
+    /// (`!output_gate`), `FeedForward::Dense`, no MoE, no hybrid linear attention, no media,
+    /// and no host offload.
+    pub fn supports_sac(&self) -> bool {
+        if self.exec_mode != crate::ExecMode::Exact
+            || self.media.is_some()
+            || self.embed.is_host_offloaded()
+            || self.layers.is_empty()
+            || self.layers.len() != self.config.num_layers
+            || self.arch_id() != ArchId::Standard
+        {
+            return false;
         }
+        if let Some(fam) = self.sac_family
+            && !fam.is_admitted()
+        {
+            return false;
+        }
+        if self.config.moe.is_some()
+            || self.config.hybrid.is_some()
+            || self.nanbeige.is_some()
+            || self.config.attn_temp_scale.is_some()
+        {
+            return false;
+        }
+        if let Some(la) = self.config.layer_attn.as_ref()
+            && (la.len() != self.layers.len()
+                || la.iter().any(|l| l.has_attn_gate || !l.has_k_proj || !l.has_v_proj))
+        {
+            return false;
+        }
+        self.layers.iter().all(|l| {
+            matches!(&l.mixer, Mixer::Attention(a) if !a.output_gate)
+                && matches!(&l.mlp, FeedForward::Dense(_))
+        })
+    }
+
+    /// Return `Err(Error::Unsupported)` when `self` is outside the admitted op-level SAC set.
+    pub fn check_sac_supported(&self, cmd: Option<&str>) -> Result<()> {
+        if self.supports_sac() {
+            return Ok(());
+        }
+        let msg = match cmd {
+            Some(c) => format!("{c}: {ERR_SAC_UNSUPPORTED_MODEL}"),
+            None => ERR_SAC_UNSUPPORTED_MODEL.to_string(),
+        };
+        Err(Error::Unsupported(msg))
     }
 
     /// True iff this loaded model satisfies all Slice-1 selective activation checkpointing rules:
@@ -202,8 +307,17 @@ impl LlamaModel {
         Err(Error::Unsupported(msg))
     }
 
-    /// Validate `(checkpoint_every, checkpoint_mask)` consistency and architecture support.
+    /// Validate `(checkpoint_every, checkpoint_mask, sac_enabled)` consistency and architecture support.
     pub fn validate_checkpoint_schedule(&self) -> Result<()> {
+        if self.sac_enabled {
+            if self.checkpoint_every != 0 || self.checkpoint_mask.is_some() {
+                return Err(Error::InvalidArgument(
+                    "sac_enabled cannot be combined with checkpoint_every or checkpoint_mask".into(),
+                ));
+            }
+            self.check_sac_supported(None)?;
+            return Ok(());
+        }
         if let Some(mask) = self.checkpoint_mask.as_deref() {
             if self.checkpoint_every != 0 {
                 return Err(Error::InvalidArgument(format!(
@@ -223,13 +337,14 @@ impl LlamaModel {
         Ok(())
     }
 
-    /// Validate `schedule` against `self` and install `(checkpoint_every, checkpoint_mask)`
-    /// atomically (no fallible step between mutating the two fields).
+    /// Validate `schedule` against `self` and install `(checkpoint_every, checkpoint_mask, sac_enabled)`
+    /// atomically (no fallible step between mutating the schedule fields).
     pub fn apply_checkpoint_schedule(&mut self, schedule: TrainingCheckpointSchedule) -> Result<()> {
         match &schedule {
             TrainingCheckpointSchedule::Interval(_) => {
                 self.checkpoint_every = schedule.checkpoint_every();
                 self.checkpoint_mask = None;
+                self.sac_enabled = false;
                 Ok(())
             }
             TrainingCheckpointSchedule::Mask(mask) => {
@@ -246,6 +361,14 @@ impl LlamaModel {
                 self.check_selective_checkpoint_supported(None)?;
                 self.checkpoint_every = 0;
                 self.checkpoint_mask = Some(mask.clone());
+                self.sac_enabled = false;
+                Ok(())
+            }
+            TrainingCheckpointSchedule::Sac => {
+                self.check_sac_supported(None)?;
+                self.checkpoint_every = 0;
+                self.checkpoint_mask = None;
+                self.sac_enabled = true;
                 Ok(())
             }
         }

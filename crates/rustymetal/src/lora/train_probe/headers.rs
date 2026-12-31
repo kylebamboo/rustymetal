@@ -48,27 +48,18 @@ pub struct TrainHeaderTopology {
     pub max_intermediate_size: usize,
     pub hc_count: usize,
     pub selective_supported: bool,
+    pub sac_supported: bool,
     pub memory_spec: Option<TrainingMemorySpec>,
 }
 
 impl TrainHeaderTopology {
     fn unsupported(
-        model_arch: String,
-        num_layers: usize,
-        hidden_size: usize,
-        vocab_size: usize,
-        max_intermediate_size: usize,
-        hc_count: usize,
+        model_arch: String, num_layers: usize, hidden_size: usize, vocab_size: usize,
+        max_intermediate_size: usize, hc_count: usize,
     ) -> Self {
         Self {
-            model_arch,
-            num_layers,
-            hidden_size,
-            vocab_size,
-            max_intermediate_size,
-            hc_count,
-            selective_supported: false,
-            memory_spec: None,
+            model_arch, num_layers, hidden_size, vocab_size, max_intermediate_size, hc_count,
+            selective_supported: false, sac_supported: false, memory_spec: None,
         }
     }
 }
@@ -162,22 +153,16 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
     if matches!(mt.as_str(), "llama" | "qwen2" | "qwen3") {
         let has_moe = json_usize(text, "num_experts").is_some_and(|n| n > 0)
             || json_usize(text, "num_local_experts").is_some_and(|n| n > 0)
-            || json_usize(text, "n_routed_experts").is_some_and(|n| n > 0);
+            || json_usize(text, "n_routed_experts").is_some_and(|n| n > 0)
+            || json_usize(text, "num_experts_per_tok").is_some_and(|n| n > 0)
+            || text.get("enable_moe_block").and_then(Json::as_bool).unwrap_or(false);
         let has_hybrid = text.get("hybrid_override_pattern").is_some()
-            || text
-                .get("layer_types")
-                .and_then(Json::as_array)
-                .is_some_and(|arr| {
-                    arr.iter().any(|v| {
-                        v.as_str()
-                            .is_some_and(|s| s.contains("linear") || s.contains("mamba") || s.contains("conv"))
-                    })
-                });
-        let has_gate = text
-            .get("attn_output_gate")
-            .and_then(Json::as_bool)
-            .unwrap_or(false)
-            || text.get("attn_temp_scale").is_some();
+            || text.get("layer_types").and_then(Json::as_array).is_some_and(|arr| {
+                arr.iter().any(|v| v.as_str().is_some_and(|s| s.contains("linear") || s.contains("mamba") || s.contains("conv")))
+            });
+        let has_gate = text.get("attn_output_gate").and_then(Json::as_bool).unwrap_or(false)
+            || text.get("attn_temp_scale").is_some()
+            || json_usize(text, "hidden_size_per_layer_input").is_some_and(|n| n > 0);
         if has_moe || has_hybrid || has_gate {
             return Ok(TrainHeaderTopology::unsupported(mt, num_layers, hidden_size, vocab_size, max_intermediate_size, 1));
         }
@@ -188,31 +173,14 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
         let swa_w = json_usize(text, "sliding_window").unwrap_or(0);
         let layers = (0..num_layers)
             .map(|i| SelectiveLayerGeometry {
-                physical_idx: i,
-                is_swa: swa_w > 0,
-                head_dim,
-                num_heads,
-                num_kv_heads,
-                sliding_window: swa_w,
-                dense_intermediate: intermediate,
-                moe_intermediate: 0,
-                moe_top_k: 0,
+                physical_idx: i, is_swa: swa_w > 0, head_dim, num_heads, num_kv_heads,
+                sliding_window: swa_w, dense_intermediate: intermediate, moe_intermediate: 0, moe_top_k: 0,
             })
             .collect();
         return Ok(TrainHeaderTopology {
-            model_arch: mt,
-            num_layers,
-            hidden_size,
-            vocab_size,
-            max_intermediate_size: intermediate,
-            hc_count: 1,
-            selective_supported: true,
-            memory_spec: Some(TrainingMemorySpec {
-                hidden_size,
-                vocab_size,
-                activation_dtype_bytes: act_dt,
-                layers,
-            }),
+            model_arch: mt, num_layers, hidden_size, vocab_size, max_intermediate_size: intermediate,
+            hc_count: 1, selective_supported: true, sac_supported: true,
+            memory_spec: Some(TrainingMemorySpec { hidden_size, vocab_size, activation_dtype_bytes: act_dt, layers }),
         });
     }
 
@@ -312,19 +280,10 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
             });
         }
         return Ok(TrainHeaderTopology {
-            model_arch: mt,
-            num_layers,
-            hidden_size,
-            vocab_size,
-            max_intermediate_size: dense_inter.max(moe_inter),
-            hc_count: 1,
-            selective_supported: true,
-            memory_spec: Some(TrainingMemorySpec {
-                hidden_size,
-                vocab_size,
-                activation_dtype_bytes: act_dt,
-                layers,
-            }),
+            model_arch: mt, num_layers, hidden_size, vocab_size,
+            max_intermediate_size: dense_inter.max(moe_inter), hc_count: 1,
+            selective_supported: true, sac_supported: false,
+            memory_spec: Some(TrainingMemorySpec { hidden_size, vocab_size, activation_dtype_bytes: act_dt, layers }),
         });
     }
 
@@ -356,49 +315,39 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
     }
 
     if matches!(arch.as_str(), "llama" | "qwen2" | "qwen3") {
+        if gguf_val(md, "split.count").is_some() {
+            let _ = validate_gguf_split_meta(path, md, h.tensors.is_empty())?;
+        }
         let has_moe = gguf_usize(md, &format!("{arch}.expert_count")).is_some_and(|n| n > 0);
-        let has_gate = gguf_bool(md, &format!("{arch}.attention.output_gate")).unwrap_or(false);
+        let has_gate = gguf_bool(md, &format!("{arch}.attention.output_gate")).unwrap_or(false)
+            || gguf_val(md, &format!("{arch}.attention.temperature_scale")).is_some();
         let has_hybrid = gguf_usize(md, &format!("{arch}.ssm.conv_kernel")).is_some()
             || gguf_usize(md, &format!("{arch}.full_attention_interval")).is_some();
-        if has_moe || has_gate || has_hybrid {
+        let has_bad_tensor = h.tensors.iter().any(|t| {
+            let n = t.name.as_str();
+            n.contains("ffn_gate_inp") || n.contains("_exps.") || n.contains(".experts.")
+                || n.contains("ssm_") || n.contains("linear_attn")
+                || n.contains("attn_gate") || n.contains("attn_q_gate")
+                || n.contains("per_layer_")
+        });
+        if has_moe || has_gate || has_hybrid || has_bad_tensor {
             return Ok(TrainHeaderTopology::unsupported(arch, num_layers, hidden_size, vocab_size, max_intermediate_size, hc_count));
         }
         let num_heads = gguf_usize(md, &format!("{arch}.attention.head_count")).unwrap_or(1).max(1);
-        let num_kv_heads = gguf_usize(md, &format!("{arch}.attention.head_count_kv"))
-            .unwrap_or(num_heads)
-            .max(1);
-        let head_dim = gguf_usize(md, &format!("{arch}.attention.key_length"))
-            .unwrap_or_else(|| (hidden_size / num_heads).max(1));
-        let intermediate = gguf_usize(md, &format!("{arch}.feed_forward_length"))
-            .unwrap_or(hidden_size.saturating_mul(4));
+        let num_kv_heads = gguf_usize(md, &format!("{arch}.attention.head_count_kv")).unwrap_or(num_heads).max(1);
+        let head_dim = gguf_usize(md, &format!("{arch}.attention.key_length")).unwrap_or_else(|| (hidden_size / num_heads).max(1));
+        let intermediate = gguf_usize(md, &format!("{arch}.feed_forward_length")).unwrap_or(hidden_size.saturating_mul(4));
         let swa_w = gguf_usize(md, &format!("{arch}.attention.sliding_window")).unwrap_or(0);
         let layers = (0..num_layers)
             .map(|i| SelectiveLayerGeometry {
-                physical_idx: i,
-                is_swa: swa_w > 0,
-                head_dim,
-                num_heads,
-                num_kv_heads,
-                sliding_window: swa_w,
-                dense_intermediate: intermediate,
-                moe_intermediate: 0,
-                moe_top_k: 0,
+                physical_idx: i, is_swa: swa_w > 0, head_dim, num_heads, num_kv_heads,
+                sliding_window: swa_w, dense_intermediate: intermediate, moe_intermediate: 0, moe_top_k: 0,
             })
             .collect();
         return Ok(TrainHeaderTopology {
-            model_arch: arch,
-            num_layers,
-            hidden_size,
-            vocab_size,
-            max_intermediate_size: intermediate,
-            hc_count,
-            selective_supported: true,
-            memory_spec: Some(TrainingMemorySpec {
-                hidden_size,
-                vocab_size,
-                activation_dtype_bytes: act_dt,
-                layers,
-            }),
+            model_arch: arch, num_layers, hidden_size, vocab_size, max_intermediate_size: intermediate,
+            hc_count, selective_supported: true, sac_supported: true,
+            memory_spec: Some(TrainingMemorySpec { hidden_size, vocab_size, activation_dtype_bytes: act_dt, layers }),
         });
     }
 
@@ -575,19 +524,10 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
             });
         }
         return Ok(TrainHeaderTopology {
-            model_arch: arch,
-            num_layers,
-            hidden_size,
-            vocab_size,
-            max_intermediate_size: max_dense.max(moe_inter),
-            hc_count,
-            selective_supported: true,
-            memory_spec: Some(TrainingMemorySpec {
-                hidden_size,
-                vocab_size,
-                activation_dtype_bytes: act_dt,
-                layers,
-            }),
+            model_arch: arch, num_layers, hidden_size, vocab_size,
+            max_intermediate_size: max_dense.max(moe_inter), hc_count,
+            selective_supported: true, sac_supported: false,
+            memory_spec: Some(TrainingMemorySpec { hidden_size, vocab_size, activation_dtype_bytes: act_dt, layers }),
         });
     }
 

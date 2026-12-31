@@ -496,6 +496,8 @@ impl Gguf {
             f32_residual: opts.f32_residual,
             checkpoint_every: 0,
             checkpoint_mask: None,
+            sac_enabled: false,
+            sac_family: None,
         };
         let mut held = crate::lora::base_arrays(&model);
         if let Some(ik) = &model.inkling2 {

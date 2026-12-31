@@ -33,6 +33,8 @@ mod parity;
 mod periodic;
 mod periodic_boundaries;
 mod periodic_forks;
+mod sac;
+mod sac_profile;
 mod security_and_mutants;
 mod telemetry_trace;
 mod train_plan;

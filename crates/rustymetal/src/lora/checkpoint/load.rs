@@ -9,7 +9,10 @@ use super::ema_schema::is_ema_schema_error;
 use super::{ERR_LORA_PREFERENCE_RESUME, ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceObjective};
 use super::fs::{MAX_JSON_BYTES, hash_safe_regular_file, read_capped_regular_file};
 use super::schema::{compute_checkpoint_id, dtype_str, short16, verify_resume_wsp_patch_digest};
-use super::train_plan::{ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, SavedTrainPlan};
+use super::train_plan::{
+    ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, ERR_RESUME_SAC_NEEDS_SAVED_PLAN,
+    SavedTrainPlan,
+};
 use super::{
     LoadedTrainerCheckpoint, ResumeExpectations, drift_err, optim_io, param_err,
     peek_trainer_state_with_presence, torn_err,
@@ -141,6 +144,12 @@ pub(crate) fn load_with_objective(
     //    changes between pre-mapping peek and actual restore).
     match &state.train_plan {
         None => {
+            if expect.expected_sac {
+                return Err(Error::InvalidArgument(cli_msg(
+                    expect.cli_cmd,
+                    ERR_RESUME_SAC_NEEDS_SAVED_PLAN,
+                )));
+            }
             if expect.expected_checkpoint_layers.is_some() {
                 return Err(Error::InvalidArgument(cli_msg(
                     expect.cli_cmd,
@@ -166,6 +175,12 @@ pub(crate) fn load_with_objective(
                         ERR_RESUME_PLAN_MISMATCH,
                     )));
                 }
+            }
+            if expect.expected_sac && !matches!(saved_plan, SavedTrainPlan::Sac) {
+                return Err(Error::InvalidArgument(cli_msg(
+                    expect.cli_cmd,
+                    ERR_RESUME_PLAN_MISMATCH,
+                )));
             }
             if let Some(exp_every) = expect.expected_checkpoint_every
                 && !matches!(saved_plan, SavedTrainPlan::Interval { checkpoint_every } if *checkpoint_every == exp_every)
@@ -194,7 +209,7 @@ pub(crate) fn load_with_objective(
                             )));
                         }
                     }
-                    SavedTrainPlan::Interval { .. } => {
+                    SavedTrainPlan::Interval { .. } | SavedTrainPlan::Sac => {
                         return Err(Error::InvalidArgument(cli_msg(
                             expect.cli_cmd,
                             ERR_RESUME_PLAN_MISMATCH,
@@ -202,26 +217,32 @@ pub(crate) fn load_with_objective(
                     }
                 }
             }
-            if let SavedTrainPlan::Mask { ckpt_mask } = saved_plan {
-                if ckpt_mask.is_empty()
-                    || ckpt_mask.len() != model.config.num_layers
-                    || ckpt_mask.len() != model.layers.len()
-                {
-                    return Err(Error::InvalidArgument(format!(
-                        "lora resume: saved train_plan ckpt_mask length {} does not match model layer count {}",
-                        ckpt_mask.len(),
-                        model.config.num_layers
-                    )));
-                }
-                model.check_selective_checkpoint_supported(expect.cli_cmd)?;
-                if let Some(exp_layers) = expect.expected_checkpoint_layers {
-                    let expected_mask = model.deterministic_checkpoint_mask(exp_layers)?;
-                    if *ckpt_mask != expected_mask {
-                        return Err(Error::InvalidArgument(cli_msg(
-                            expect.cli_cmd,
-                            ERR_RESUME_PLAN_MISMATCH,
+            match saved_plan {
+                SavedTrainPlan::Interval { .. } => {}
+                SavedTrainPlan::Mask { ckpt_mask } => {
+                    if ckpt_mask.is_empty()
+                        || ckpt_mask.len() != model.config.num_layers
+                        || ckpt_mask.len() != model.layers.len()
+                    {
+                        return Err(Error::InvalidArgument(format!(
+                            "lora resume: saved train_plan ckpt_mask length {} does not match model layer count {}",
+                            ckpt_mask.len(),
+                            model.config.num_layers
                         )));
                     }
+                    model.check_selective_checkpoint_supported(expect.cli_cmd)?;
+                    if let Some(exp_layers) = expect.expected_checkpoint_layers {
+                        let expected_mask = model.deterministic_checkpoint_mask(exp_layers)?;
+                        if *ckpt_mask != expected_mask {
+                            return Err(Error::InvalidArgument(cli_msg(
+                                expect.cli_cmd,
+                                ERR_RESUME_PLAN_MISMATCH,
+                            )));
+                        }
+                    }
+                }
+                SavedTrainPlan::Sac => {
+                    model.check_sac_supported(expect.cli_cmd)?;
                 }
             }
         }

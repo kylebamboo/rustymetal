@@ -20,6 +20,7 @@
 //! do not evaluate inside `f`).
 
 mod cotangent_trace;
+pub(crate) mod matmul_input;
 
 pub(crate) use crate::grad_attention::{ATTN_BWD_CHUNK_ROWS, key_range};
 
@@ -607,21 +608,15 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
             if mixed && !(node.dtype() == Dtype::F32 && matches!(a.dtype(), Dtype::F16 | Dtype::BF16)) {
                 return Err(Error::Unsupported("gradient of unsupported mixed-output matmul".into()));
             }
-            let swap = |x: &Array| -> Result<Array> {
-                let n = x.ndim();
-                let mut p: Vec<usize> = (0..n).collect();
-                p.swap(n - 2, n - 1);
-                x.try_transpose(&p)
-            };
             let da = if active.contains(&a.ptr_id()) {
-                let bt = swap(&if mixed { b.try_astype(Dtype::F32)? } else { b.clone() })?;
+                let bt = matmul_input::swap_last_two(&if mixed { b.try_astype(Dtype::F32)? } else { b.clone() })?;
                 let raw = sum_to(g.try_matmul(&bt)?, a)?;
                 Some(if mixed { raw.try_astype(a.dtype())? } else { raw })
             } else {
                 None
             };
             let db = if active.contains(&b.ptr_id()) {
-                let at = swap(&if mixed { a.try_astype(Dtype::F32)? } else { a.clone() })?;
+                let at = matmul_input::swap_last_two(&if mixed { a.try_astype(Dtype::F32)? } else { a.clone() })?;
                 let raw = sum_to(at.try_matmul(g)?, b)?;
                 Some(if mixed { raw.try_astype(b.dtype())? } else { raw })
             } else {
@@ -632,8 +627,16 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         Prim::QMatmul { group, bits } => {
             // y = x @ W^T with W = dequantize(...): dx = g @ W read directly from packed weights
             // (docs/FP_CONTRACT_QMATMUL_T.md); the quantised weights are frozen
-            let dx = g.try_quantized_matmul_t(&inputs[1], &inputs[2], &inputs[3], group as usize, bits)?;
-            vec![Some(sum_to(dx, &inputs[0])?), None, None, None]
+            let dx = matmul_input::qmatmul_vjp_input(
+                inputs[0].shape(),
+                &inputs[1],
+                &inputs[2],
+                &inputs[3],
+                group as usize,
+                bits,
+                g,
+            )?;
+            vec![Some(dx), None, None, None]
         }
         Prim::QMatmulT { group, bits } => {
             let w = Array::try_dequantize(&inputs[1], &inputs[2], &inputs[3], group as usize, bits)?;

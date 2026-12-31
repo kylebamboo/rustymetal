@@ -13,7 +13,9 @@ use data::{PreferenceData, widths};
 use objective_args::objective_state_error;
 use probe_runner::run_dpo_autotune;
 use refs::{cache_paths, missing_init_cache, publish_attached_cache};
-use setup::{parse_layers, phase_b_need_with_ema, run_fresh_ema_preflight_dpo};
+use setup::{
+    check_loaded_sac_topology, parse_layers, phase_b_need_with_ema, run_fresh_ema_preflight_dpo,
+};
 pub(super) use setup::check_step0_ref_parity;
 use super::{resolve_checkpoint_every, yield_ctl};
 use rustymetal::lora::train_probe::{
@@ -197,11 +199,10 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         return Err(missing_init_cache(cache));
     }
     // Stage 3: bounded header-only topology & init-adapter frozen-head pre-check (zero mmap).
+    let sac_active = train_plan_cli.sac
+        || matches!(pre_resumed_state.as_ref().and_then(|s| s.train_plan.as_ref()), Some(SavedTrainPlan::Sac));
     let pre_topo = train_plan_cli.precheck_model_and_init_adapter(
-        "dpo-train",
-        true,
-        path,
-        false,
+        "dpo-train", true, path, false,
         init_adapter.as_deref().map(Path::new),
         pre_resumed_state.as_ref().and_then(|s| s.train_plan.as_ref()),
     )?;
@@ -243,9 +244,14 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             path, device, None, false, st, legacy_checkpoint_every, true, needs_online_ref, widths, &facts, skip_preflight,
         );
     }
-    if preflight_only && resolved_ema_cfg.is_some() {
+    if preflight_only && (resolved_ema_cfg.is_some() || train_plan_cli.sac) {
         let needs_online_ref = dpo_cfg.kind.uses_reference_nlls() && no_ref_cache;
-        let sched = resolve_detached_checkpoint_schedule(train_plan_cli.checkpoint_layers, legacy_checkpoint_every, pre_topo.as_ref())?;
+        let sched = resolve_detached_checkpoint_schedule(
+            train_plan_cli.sac,
+            train_plan_cli.checkpoint_layers,
+            legacy_checkpoint_every,
+            pre_topo.as_ref(),
+        )?;
         let prepared = match prepared {
             Some(data) => data,
             None => PreferenceData::read(path, None, dpo_cfg.kind, effective_raw)?,
@@ -254,7 +260,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             path, device, init_adapter.as_deref().map(Path::new), &cfg, layers_spec.as_deref(),
             targets_spec.as_deref(), train_norms, train_lm_head, &extra_saved, use_ia3,
             ia3_ffn_spec.as_deref(), peft_experts, widths(&prepared.pairs), &sched,
-            batch_opt.unwrap_or(1), needs_online_ref, &facts, skip_preflight,
+            batch_opt.unwrap_or(1), resolved_ema_cfg.is_some(), needs_online_ref, &facts, skip_preflight,
         );
     }
     let need_a = rustymetal::preflight::Need {
@@ -303,6 +309,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     };
     let model_load_ms = t0.elapsed().as_secs_f64() * 1e3;
     let metal_post_load_bytes = u64::try_from(rustymetal::alloc::live_bytes()).unwrap_or(0);
+    check_loaded_sac_topology("dpo-train", &model, pre_topo.as_ref(), sac_active)?;
     if save_merged.is_some() && (!path.is_dir() || !model.is_dense_float()) {
         return Err(Error::Unsupported(
             "--save-merged requires a non-quantised dense safetensors model directory".into(),
@@ -362,6 +369,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         expect.expected_checkpoint_every = explicit_checkpoint_every;
         expect.expected_grad_checkpoint = grad_checkpoint;
         expect.expected_checkpoint_layers = train_plan_cli.checkpoint_layers;
+        expect.expected_sac = train_plan_cli.sac;
         expect.ema_decay_bits = ema_cli.decay_bits;
         expect.ema_start_step = ema_cli.start_step;
         expect.expected_checkpoint_id = Some(peeked.checkpoint_id.clone());
@@ -475,7 +483,10 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         .as_ref()
         .is_some_and(LoraAdapter::has_trainable_lm_head);
     if resume.is_none() {
-        if let Some(n_layers) = train_plan_cli.checkpoint_layers {
+        if train_plan_cli.sac {
+            model.check_sac_supported(Some("dpo-train"))?;
+            model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Sac)?;
+        } else if let Some(n_layers) = train_plan_cli.checkpoint_layers {
             model.check_selective_checkpoint_supported(Some("dpo-train"))?;
             if n_layers > model.config.num_layers {
                 return Err(Error::InvalidArgument(

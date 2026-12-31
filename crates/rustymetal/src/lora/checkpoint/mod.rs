@@ -37,7 +37,10 @@ pub use schema::{
     ParamManifestEntry, SaveReason, TRAINER_STATE_FORMAT, TRAINER_STATE_VERSION, TrainerState,
     dataset_sha256, in_memory_model_sha256, model_arch_fingerprint,
 };
-pub use train_plan::{ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, SavedTrainPlan};
+pub use train_plan::{
+    ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, ERR_RESUME_SAC_NEEDS_SAVED_PLAN,
+    SavedTrainPlan,
+};
 
 use super::{
     CONFIG_FILE, EMA_STATE_FILE, EmaState, LoraTrainer, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE,
@@ -114,6 +117,8 @@ pub struct ResumeExpectations {
     pub expected_grad_checkpoint: bool,
     /// Explicit CLI `--checkpoint-layers N` assertion.
     pub expected_checkpoint_layers: Option<usize>,
+    /// Explicit CLI `--sac` assertion.
+    pub expected_sac: bool,
     /// Reject routed-experts adapters before mutating `model` (set by `DpoTrainer::from_checkpoint`).
     pub reject_routed_experts: bool,
     /// Refuse positive selective checkpoint masks when the adapter trains `lm_head` (DPO).
@@ -157,6 +162,7 @@ impl ResumeExpectations {
             expected_checkpoint_every: None,
             expected_grad_checkpoint: false,
             expected_checkpoint_layers: None,
+            expected_sac: false,
             reject_routed_experts: false,
             require_frozen_lm_head_for_selective: false,
             ema_decay_bits: None,

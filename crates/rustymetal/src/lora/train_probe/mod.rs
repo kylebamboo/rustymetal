@@ -21,9 +21,10 @@ pub use budget::{
     ProbeLiveTelemetry, compute_live_budget,
 };
 pub use cli::{
-    TrainPlanCliConfig, adapter_dir_trains_lm_head, detached_fresh_ema_need, detached_resume_need,
-    format_adapter_kernel_flags, resolve_detached_checkpoint_schedule,
-    run_detached_fresh_ema_preflight, run_detached_resume_preflight,
+    ERR_SAC_CONFLICT, ERR_SAC_NO_VALUE, TrainPlanCliConfig, adapter_dir_trains_lm_head,
+    detached_fresh_ema_need, detached_resume_need, format_adapter_kernel_flags,
+    resolve_detached_checkpoint_schedule, run_detached_fresh_ema_preflight,
+    run_detached_fresh_plan_preflight, run_detached_resume_preflight,
     run_detached_resume_preflight_with_base_weights,
 };
 pub use profile::{
@@ -55,6 +56,7 @@ pub struct ProbeGuard<'a> {
     model: &'a mut LlamaModel,
     saved_every: usize,
     saved_mask: Option<Vec<bool>>,
+    saved_sac: bool,
     restored: bool,
 }
 
@@ -62,10 +64,12 @@ impl<'a> ProbeGuard<'a> {
     pub fn enter(model: &'a mut LlamaModel) -> Self {
         let saved_every = model.checkpoint_every;
         let saved_mask = model.checkpoint_mask.clone();
+        let saved_sac = model.sac_enabled;
         Self {
             model,
             saved_every,
             saved_mask,
+            saved_sac,
             restored: false,
         }
     }
@@ -104,6 +108,7 @@ impl<'a> ProbeGuard<'a> {
         if !self.restored {
             self.model.checkpoint_every = self.saved_every;
             self.model.checkpoint_mask = self.saved_mask.take();
+            self.model.sac_enabled = self.saved_sac;
             if let Some(ad) = self.model.adapter.as_ref() {
                 ad.clear_neg_b_caches();
             }

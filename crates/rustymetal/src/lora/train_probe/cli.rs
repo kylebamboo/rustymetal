@@ -3,31 +3,44 @@
 
 use crate::json::{self, Json};
 use crate::lora::checkpoint::{
-    ERR_LORA_PREFERENCE_RESUME, ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, MAX_JSON_BYTES, SavedTrainPlan,
-    TrainerState, is_ema_schema_error, peek_trainer_state_for_resume, verify_ema_state_file,
+    ERR_LORA_PREFERENCE_RESUME, ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH,
+    ERR_RESUME_SAC_NEEDS_SAVED_PLAN, MAX_JSON_BYTES, SavedTrainPlan, TrainerState,
+    is_ema_schema_error, peek_trainer_state_for_resume, peek_trainer_state_metadata,
+    verify_ema_state_file,
 };
 use crate::lora::telemetry::TelemetryCliConfig;
 use crate::lora::{
     CONFIG_FILE, LoraConfig, err_resume_invalid_ema,
     modules_to_save_includes_lm_head,
 };
-use crate::nn::{ERR_SELECTIVE_FROZEN_LM_HEAD, ERR_SELECTIVE_UNSUPPORTED_MODEL};
+use crate::nn::{
+    ERR_SAC_UNSUPPORTED_MODEL, ERR_SELECTIVE_FROZEN_LM_HEAD, ERR_SELECTIVE_UNSUPPORTED_MODEL,
+};
 use super::headers::{TrainHeaderTopology, inspect_train_header};
 use crate::preflight::autotune::parse_byte_size;
 use crate::{Error, Result};
 pub use super::detached::{
     detached_fresh_ema_need, detached_resume_need, resolve_detached_checkpoint_schedule,
-    run_detached_fresh_ema_preflight, run_detached_resume_preflight,
-    run_detached_resume_preflight_with_base_weights,
+    run_detached_fresh_ema_preflight, run_detached_fresh_plan_preflight,
+    run_detached_resume_preflight, run_detached_resume_preflight_with_base_weights,
 };
 use kernels::metal::sys::fs::{open_nofollow, open_read_nonblock};
 use std::io::Read;
 use std::path::Path;
 
-/// Parsed Slice T3 training-plan & Mode-A autotune CLI flags.
+/// Exact CLI refusal suffix when `--sac` receives an attached or separated value.
+pub const ERR_SAC_NO_VALUE: &str = "--sac does not take a value";
+
+/// Exact CLI refusal suffix when `--sac` (explicit or inherited on `--resume`) is combined with
+/// conflicting checkpoint or autotune flags.
+pub const ERR_SAC_CONFLICT: &str =
+    "--sac cannot be combined with --checkpoint-every, --checkpoint-layers, --grad-checkpoint, --autotune, or --recalibrate";
+
+/// Parsed Slice T3 training-plan, Mode-A autotune, and op-level SAC CLI flags.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrainPlanCliConfig {
     pub checkpoint_layers: Option<usize>,
+    pub sac: bool,
     pub autotune: bool,
     pub mem_budget_bytes: Option<u64>,
     pub recalibrate: bool,
@@ -37,6 +50,23 @@ pub struct TrainPlanCliConfig {
 impl TrainPlanCliConfig {
     pub fn probe_enabled(&self) -> bool {
         self.autotune || self.recalibrate
+    }
+
+    /// Parse `--sac` as a bare boolean flag, rejecting attached (`--sac=...`) and separated
+    /// boolean (`--sac true` / `--sac false`) values while keeping a following model path positional.
+    pub fn parse_sac(
+        &mut self,
+        cmd: &str,
+        inline_val: Option<&str>,
+        next_peek: Option<&str>,
+    ) -> Result<()> {
+        if inline_val.is_some()
+            || next_peek.is_some_and(|s| s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false"))
+        {
+            return Err(Error::InvalidArgument(format!("{cmd}: {ERR_SAC_NO_VALUE}")));
+        }
+        self.sac = true;
+        Ok(())
     }
 
     /// Parse `--checkpoint-layers` value (non-negative integer fitting `usize`).
@@ -75,7 +105,7 @@ impl TrainPlanCliConfig {
         })
     }
 
-    /// Stage 1: pure CLI flag syntax & conflict validation (zero filesystem/model/cache I/O).
+    /// Stage 1: pure CLI flag syntax & conflict validation (zero model/cache I/O).
     #[allow(clippy::too_many_arguments)]
     pub fn validate_cli_flags(
         &self,
@@ -84,7 +114,7 @@ impl TrainPlanCliConfig {
         checkpoint_every: Option<usize>,
         grad_checkpoint: bool,
         cpu: bool,
-        resume: bool,
+        resume_dir: Option<&Path>,
         init_adapter: bool,
         preflight_only: bool,
         skip_preflight: bool,
@@ -92,6 +122,26 @@ impl TrainPlanCliConfig {
         train_lm_head: bool,
         extra_saved: &[String],
     ) -> Result<()> {
+        let resume = resume_dir.is_some();
+        if self.sac
+            && (checkpoint_every.is_some()
+                || self.checkpoint_layers.is_some()
+                || grad_checkpoint
+                || self.autotune
+                || self.recalibrate)
+        {
+            return Err(Error::InvalidArgument(format!("{cmd}: {ERR_SAC_CONFLICT}")));
+        }
+        // When `--sac` is omitted on `--resume` of a saved SAC checkpoint, resume plan assertions
+        // take precedence and an otherwise-valid inherited SAC plan refuses `--autotune` /
+        // `--recalibrate` with `ERR_SAC_CONFLICT` inside `precheck_resume_state`.
+        let inherited_sac_resume = !self.sac
+            && self.probe_enabled()
+            && resume_dir.is_some_and(|dir| {
+                peek_trainer_state_metadata(dir)
+                    .ok()
+                    .is_some_and(|st| st.train_plan == Some(SavedTrainPlan::Sac))
+            });
         if self.checkpoint_layers.is_some() {
             if checkpoint_every.is_some() || grad_checkpoint {
                 return Err(Error::InvalidArgument(format!(
@@ -119,7 +169,7 @@ impl TrainPlanCliConfig {
                 "{cmd}: --mem-budget requires --autotune or --recalibrate"
             )));
         }
-        if self.probe_enabled() {
+        if self.probe_enabled() && !inherited_sac_resume {
             if checkpoint_every.is_some() || self.checkpoint_layers.is_some() || grad_checkpoint {
                 return Err(Error::InvalidArgument(format!(
                     "{cmd}: training autotune cannot be combined with --checkpoint-every, --checkpoint-layers or --grad-checkpoint"
@@ -210,6 +260,11 @@ impl TrainPlanCliConfig {
         }
         match &state.train_plan {
             None => {
+                if self.sac {
+                    return Err(Error::InvalidArgument(format!(
+                        "{cmd}: {ERR_RESUME_SAC_NEEDS_SAVED_PLAN}"
+                    )));
+                }
                 if self.checkpoint_layers.is_some() {
                     return Err(Error::InvalidArgument(format!(
                         "{cmd}: {ERR_RESUME_NEEDS_SAVED_PLAN}"
@@ -227,6 +282,11 @@ impl TrainPlanCliConfig {
                 if let Some(a) = accum_opt
                     && a != state.accum
                 {
+                    return Err(Error::InvalidArgument(format!(
+                        "{cmd}: {ERR_RESUME_PLAN_MISMATCH}"
+                    )));
+                }
+                if self.sac && !matches!(saved_plan, SavedTrainPlan::Sac) {
                     return Err(Error::InvalidArgument(format!(
                         "{cmd}: {ERR_RESUME_PLAN_MISMATCH}"
                     )));
@@ -255,12 +315,15 @@ impl TrainPlanCliConfig {
                                 )));
                             }
                         }
-                        SavedTrainPlan::Interval { .. } => {
+                        SavedTrainPlan::Interval { .. } | SavedTrainPlan::Sac => {
                             return Err(Error::InvalidArgument(format!(
                                 "{cmd}: {ERR_RESUME_PLAN_MISMATCH}"
                             )));
                         }
                     }
+                }
+                if matches!(saved_plan, SavedTrainPlan::Sac) && self.probe_enabled() {
+                    return Err(Error::InvalidArgument(format!("{cmd}: {ERR_SAC_CONFLICT}")));
                 }
                 if is_dpo
                     && matches!(saved_plan, SavedTrainPlan::Mask { ckpt_mask } if ckpt_mask.iter().any(|&b| b))
@@ -285,6 +348,16 @@ impl TrainPlanCliConfig {
         init_adapter: Option<&Path>,
         resumed_plan: Option<&SavedTrainPlan>,
     ) -> Result<Option<TrainHeaderTopology>> {
+        let needs_sac = self.sac || matches!(resumed_plan, Some(SavedTrainPlan::Sac));
+        if needs_sac {
+            let topo = inspect_train_header(model_path, offload_active)?;
+            if !topo.sac_supported {
+                return Err(Error::Unsupported(format!(
+                    "{cmd}: {ERR_SAC_UNSUPPORTED_MODEL}"
+                )));
+            }
+            return Ok(Some(topo));
+        }
         if is_dpo
             && (self.checkpoint_layers.is_some_and(|n| n > 0) || self.probe_enabled())
             && let Some(idir) = init_adapter

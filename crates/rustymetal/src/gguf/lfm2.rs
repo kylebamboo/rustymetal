@@ -262,6 +262,8 @@ impl Gguf {
             wsp_edit_epoch: 0,
             checkpoint_every: 0,
             checkpoint_mask: None,
+            sac_enabled: false,
+            sac_family: None,
         })
     }
 }

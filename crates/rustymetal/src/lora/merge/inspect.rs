@@ -168,14 +168,20 @@ pub fn estimate_memory_for_schedule_with_ema(
     shape: ScheduleTrainShape,
     ema_footprint: Option<EmaMemoryFootprint>,
 ) -> Result<LoraMemoryEstimate> {
-    if let TrainingCheckpointSchedule::Mask(mask) = schedule {
-        model.check_selective_checkpoint_supported(None)?;
-        if mask.is_empty() || mask.len() != model.config.num_layers {
-            return Err(Error::InvalidArgument(format!(
-                "checkpoint_mask length {} does not match model layer count {}",
-                mask.len(),
-                model.config.num_layers
-            )));
+    match schedule {
+        TrainingCheckpointSchedule::Interval(_) => {}
+        TrainingCheckpointSchedule::Mask(mask) => {
+            model.check_selective_checkpoint_supported(None)?;
+            if mask.is_empty() || mask.len() != model.config.num_layers {
+                return Err(Error::InvalidArgument(format!(
+                    "checkpoint_mask length {} does not match model layer count {}",
+                    mask.len(),
+                    model.config.num_layers
+                )));
+            }
+        }
+        TrainingCheckpointSchedule::Sac => {
+            model.check_sac_supported(None)?;
         }
     }
     let checkpoint_every = schedule.checkpoint_every();

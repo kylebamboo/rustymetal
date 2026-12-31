@@ -528,7 +528,7 @@ pub(super) fn run_phase_b_and_profile_key() {
         // Fresh & warm-start selective-mask (`--checkpoint-layers 1`) detached EMA Phase B parity
         // vs loaded `estimate_memory_for_schedule_with_ema` across SFT and DPO (Sequential vs Joint).
         let sel_topo = inspect_train_header(&hf_dense, false).unwrap();
-        let sel_sched = resolve_detached_checkpoint_schedule(Some(1), 0, Some(&sel_topo)).unwrap();
+        let sel_sched = resolve_detached_checkpoint_schedule(false, Some(1), 0, Some(&sel_topo)).unwrap();
         let expected_mask = dense_model.deterministic_checkpoint_mask(1).unwrap();
         assert_eq!(sel_sched, TrainingCheckpointSchedule::Mask(expected_mask));
         let sel_ad_dir = work.join("sel_warm_ad");

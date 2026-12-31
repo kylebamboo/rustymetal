@@ -10,7 +10,7 @@ use crate::lora::{
     estimate_exact_activations_and_logits,
 };
 use crate::nn::{
-    ERR_SELECTIVE_UNSUPPORTED_MODEL, TrainingCheckpointSchedule,
+    ERR_SAC_UNSUPPORTED_MODEL, ERR_SELECTIVE_UNSUPPORTED_MODEL, TrainingCheckpointSchedule,
     deterministic_mask_from_geometries,
 };
 use crate::preflight::{
@@ -108,6 +108,9 @@ fn detached_phase_b_need(
             TrainingCheckpointSchedule::Interval(n) => n,
             TrainingCheckpointSchedule::Mask(_) => {
                 return Err(Error::Unsupported(ERR_SELECTIVE_UNSUPPORTED_MODEL.into()));
+            }
+            TrainingCheckpointSchedule::Sac => {
+                return Err(Error::Unsupported(ERR_SAC_UNSUPPORTED_MODEL.into()));
             }
         };
         if topo.model_arch == "qwen4exp" && ck == 0 {
@@ -288,12 +291,19 @@ pub fn run_detached_resume_preflight(
 }
 
 /// Build the exact [`TrainingCheckpointSchedule`] for detached pre-mapping preflight from
-/// `--checkpoint-layers` (via [`deterministic_mask_from_geometries`]) or the legacy interval.
+/// `--sac`, `--checkpoint-layers` (via [`deterministic_mask_from_geometries`]), or legacy interval.
 pub fn resolve_detached_checkpoint_schedule(
+    sac: bool,
     checkpoint_layers: Option<usize>,
     legacy_checkpoint_every: usize,
     pre_topo: Option<&TrainHeaderTopology>,
 ) -> Result<TrainingCheckpointSchedule> {
+    if sac {
+        if !pre_topo.is_some_and(|t| t.sac_supported) {
+            return Err(Error::Unsupported(ERR_SAC_UNSUPPORTED_MODEL.into()));
+        }
+        return Ok(TrainingCheckpointSchedule::Sac);
+    }
     if let Some(n) = checkpoint_layers {
         let spec = pre_topo
             .and_then(|t| t.memory_spec.as_ref())
@@ -303,6 +313,41 @@ pub fn resolve_detached_checkpoint_schedule(
     } else {
         Ok(TrainingCheckpointSchedule::Interval(legacy_checkpoint_every))
     }
+}
+
+/// Run detached pre-mapping Phase B preflight for fresh or `--init-adapter` EMA or SAC runs
+/// (`ema_fp: None` bills trainable/activation/SAC without EMA persistent or scratch bytes).
+#[allow(clippy::too_many_arguments)]
+pub fn run_detached_fresh_plan_preflight(
+    model_path: &Path,
+    device: Device,
+    base_weight_override: Option<u64>,
+    offload_active: bool,
+    total_trainable: u64,
+    ema_fp: Option<EmaMemoryFootprint>,
+    schedule: &TrainingCheckpointSchedule,
+    batch: usize,
+    is_dpo: bool,
+    needs_online_ref: bool,
+    widths: (usize, usize),
+    facts: &Facts,
+    skip_preflight: bool,
+) -> Result<()> {
+    let need = detached_phase_b_need(
+        model_path,
+        device,
+        base_weight_override,
+        offload_active,
+        total_trainable,
+        ema_fp,
+        schedule,
+        batch,
+        is_dpo,
+        needs_online_ref,
+        widths,
+        Some(facts),
+    )?;
+    run_with_facts(&need, facts, skip_preflight, true)
 }
 
 /// Detached pre-mapping Phase B [`Need`] for fresh or `--init-adapter` EMA `--preflight-only`

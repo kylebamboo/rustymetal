@@ -256,6 +256,10 @@ impl Gguf {
             .get("general.architecture")
             .and_then(super::Value::as_str)
             .and_then(super::SamplingArch::from_arch_tag);
+        model.sac_family = self
+            .get("general.architecture")
+            .and_then(super::Value::as_str)
+            .map(crate::nn::SacDecoderFamily::from_tag);
         model.max_position_embeddings = max_pos;
         model.pooling_type = pooling_type;
         if model.qwen4.is_some()

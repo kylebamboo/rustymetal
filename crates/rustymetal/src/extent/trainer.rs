@@ -447,6 +447,7 @@ pub fn run_extent_step(
 
     let prev_ck = model.checkpoint_every;
     let prev_mask = model.checkpoint_mask.take();
+    let prev_sac = std::mem::take(&mut model.sac_enabled);
     model.checkpoint_every = opts.grad_checkpoint;
     // Exclude mounted cold sealed extents from proactive prefill prefetch during training
     // (`approved-spec.md` §8.1); restored unconditionally below.
@@ -456,19 +457,7 @@ pub fn run_extent_step(
     let mut last_anchor = 0.0_f32;
 
     let step_res: Result<()> = {
-        struct ExtentTrainGuard<'a> {
-            model: &'a mut LlamaModel,
-            prev_ck: usize,
-            prev_mask: Option<Vec<bool>>,
-        }
-        impl Drop for ExtentTrainGuard<'_> {
-            fn drop(&mut self) {
-                self.model.set_moe_exclude_extent_prefetch(false);
-                self.model.checkpoint_every = self.prev_ck;
-                self.model.checkpoint_mask = self.prev_mask.take();
-            }
-        }
-        let guard = ExtentTrainGuard { model, prev_ck, prev_mask };
+        let guard = ExtentTrainGuard { model, prev_ck, prev_mask, prev_sac };
         let model = &mut *guard.model;
         (|| {
         // Opt-in `--fast-train` scopes T1 `simdgroup_matrix` quantized `dX` VJP strictly to
@@ -713,3 +702,34 @@ pub fn run_extent_step(
         rollback_stderr: None,
     })
 }
+
+struct ExtentTrainGuard<'a> {
+    model: &'a mut LlamaModel,
+    prev_ck: usize,
+    prev_mask: Option<Vec<bool>>,
+    prev_sac: bool,
+}
+
+impl<'a> ExtentTrainGuard<'a> {
+    #[cfg(test)]
+    fn enter(model: &'a mut LlamaModel, grad_checkpoint: usize) -> Self {
+        let prev_ck = model.checkpoint_every;
+        let prev_mask = model.checkpoint_mask.take();
+        let prev_sac = std::mem::take(&mut model.sac_enabled);
+        model.checkpoint_every = grad_checkpoint;
+        model.set_moe_exclude_extent_prefetch(true);
+        Self { model, prev_ck, prev_mask, prev_sac }
+    }
+}
+
+impl Drop for ExtentTrainGuard<'_> {
+    fn drop(&mut self) {
+        self.model.set_moe_exclude_extent_prefetch(false);
+        self.model.checkpoint_every = self.prev_ck;
+        self.model.checkpoint_mask = self.prev_mask.take();
+        self.model.sac_enabled = self.prev_sac;
+    }
+}
+
+#[cfg(test)]
+mod tests;

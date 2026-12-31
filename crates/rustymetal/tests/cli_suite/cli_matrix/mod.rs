@@ -751,6 +751,7 @@ fn audio_mmproj_image_tokens_paged_kv_and_daemon_matrix() {
 
 mod train_p2_4a_ema;
 mod train_p2_4a_ema_mem;
+mod train_p2_4c_sac;
 mod train_s2;
 mod train_s3;
 mod windows_launch;
@@ -763,6 +764,11 @@ fn train_p2_4a_ema_contract() {
 #[test]
 fn train_p2_4a_ema_phase_b_and_profile_key() {
     train_p2_4a_ema_mem::run_phase_b_and_profile_key();
+}
+
+#[test]
+fn train_p2_4c_sac_contract() {
+    train_p2_4c_sac::run_contract();
 }
 
 #[test]

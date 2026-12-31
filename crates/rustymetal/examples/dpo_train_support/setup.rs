@@ -3,13 +3,14 @@
 use rustymetal::dpo::{
     DpoConfig, PreferenceBatch, preference_batch_loss, requires_sequential_backward_for_active,
 };
-use rustymetal::lora::train_probe::run_detached_fresh_ema_preflight;
+use rustymetal::lora::train_probe::headers::TrainHeaderTopology;
+use rustymetal::lora::train_probe::run_detached_fresh_plan_preflight;
 use rustymetal::lora::{
     DpoMemoryMode, EmaMemoryFootprint, LoraConfig, ScheduleTrainShape,
     estimate_ema_footprint_from_headers_with_plan, estimate_memory_for_schedule_with_ema,
     parse_layers_spec,
 };
-use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
+use rustymetal::nn::{ERR_SAC_UNSUPPORTED_MODEL, LlamaModel, TrainingCheckpointSchedule};
 use rustymetal::preflight::Facts;
 use rustymetal::{Array, Device, Error, Result};
 use std::path::Path;
@@ -46,6 +47,25 @@ pub(super) fn phase_b_need_with_ema(
     Ok(mem_est.to_preflight_need())
 }
 
+pub(super) fn check_loaded_sac_topology(
+    cmd: &str,
+    model: &LlamaModel,
+    pre_topo: Option<&TrainHeaderTopology>,
+    sac_active: bool,
+) -> Result<()> {
+    if !sac_active {
+        return Ok(());
+    }
+    model.check_sac_supported(Some(cmd))?;
+    if let Some(topo) = pre_topo
+        && (topo.num_layers != model.config.num_layers
+            || topo.hidden_size != model.config.hidden_size)
+    {
+        return Err(Error::Unsupported(format!("{cmd}: {ERR_SAC_UNSUPPORTED_MODEL}")));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_fresh_ema_preflight_dpo(
     model_path: &Path,
@@ -63,6 +83,7 @@ pub(super) fn run_fresh_ema_preflight_dpo(
     widths: (usize, usize),
     schedule: &TrainingCheckpointSchedule,
     batch: usize,
+    ema_enabled: bool,
     needs_online_ref: bool,
     facts: &Facts,
     skip_preflight: bool,
@@ -112,12 +133,13 @@ pub(super) fn run_fresh_ema_preflight_dpo(
         }
         other => other,
     })?;
-    run_detached_fresh_ema_preflight(
+    run_detached_fresh_plan_preflight(
         model_path,
         device,
         None,
         false,
-        ema_fp,
+        ema_fp.total_elements,
+        ema_enabled.then_some(ema_fp),
         schedule,
         batch,
         true,

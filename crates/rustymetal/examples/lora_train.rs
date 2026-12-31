@@ -74,6 +74,7 @@ training, resume & optimiser options:
                                    1 = every layer, N = one chunk per N layers; overrides --grad-checkpoint/--low-mem)
   --checkpoint-layers N            Selectively checkpoint N decoder layers in deterministic topology order (0..=L;
                                    mutually exclusive with --checkpoint-every, --grad-checkpoint, --preflight-only)
+  --sac                            Op-level SAC on dense Llama/Qwen2/Qwen3 (retains base GEMM outputs, 0-ULP parity)
   --autotune                       Mode-A startup auto-probe selecting (batch, ckpt_mask) with atomic profile cache
                                    (Metal GPU only; mutually exclusive with --no-autotune/--no-tune-profile, --resume,
                                    --preflight-only, --skip-preflight, and explicit checkpoint flags)
@@ -226,7 +227,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let mut telemetry_cfg = rustymetal::lora::telemetry::TelemetryCliConfig::default();
     let mut loop_depth_cfg = support::loop_guard::LoopDepthConfig::default();
     let mut loop_aux_exit_weight = 0.0_f32;
-    let mut args = raw_args.into_iter();
+    let mut args = raw_args.into_iter().peekable();
     while let Some(a) = args.next() {
         if a.starts_with("--grad-checkpoint=") {
             return Err(Error::InvalidArgument(
@@ -285,6 +286,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
                     || args.next(),
                 )?);
             }
+            "--sac" => train_plan_cli.parse_sac("lora-train", inline_val.take(), args.peek().map(String::as_str))?,
             "--autotune" => train_plan_cli.autotune = true,
             "--recalibrate" => train_plan_cli.recalibrate = true,
             "--no-autotune" | "--no-tune-profile" => train_plan_cli.no_autotune = true,
@@ -469,7 +471,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         checkpoint_every,
         grad_checkpoint,
         cpu,
-        resume.is_some(),
+        resume.as_deref().map(std::path::Path::new),
         init_adapter.is_some(),
         preflight_only,
         skip_preflight,

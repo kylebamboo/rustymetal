@@ -654,6 +654,8 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
         install_in_progress: false,
         checkpoint_every: 0,
         checkpoint_mask: None,
+        sac_enabled: false,
+        sac_family: None,
         steer: None,
         decoder_prefix: p,
         lm_head_prefix,

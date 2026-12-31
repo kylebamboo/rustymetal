@@ -1,6 +1,9 @@
-//! Per-`N`-layer activation checkpointing (`LlamaModel::checkpoint_every`): shared custom-VJP
-//! registration, the replay model snapshot, and the generic decoder loop's chunk helper
+//! Per-`N`-layer activation checkpointing (`LlamaModel::checkpoint_every`), selective per-layer
+//! masking (`LlamaModel::checkpoint_mask`), and op-level SAC (`LlamaModel::sac_enabled`): shared
+//! custom-VJP registration, the replay model snapshot, and the generic decoder loop's chunk helper
 //! (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
+
+pub(crate) mod sac;
 
 use crate::lora::LoraAdapter;
 use crate::moe::Experts;
@@ -244,7 +247,7 @@ impl LlamaModel {
     /// Fail-closed upfront check that `self` supports activation-checkpoint replay (architecture
     /// capability, non-multimodal, and no `Experts::Offloaded` layers).
     pub(crate) fn check_replay_supported(&self) -> Result<()> {
-        if self.checkpoint_mask.is_some() {
+        if self.checkpoint_mask.is_some() || self.sac_enabled {
             self.validate_checkpoint_schedule()?;
         }
         if !self.arch_caps().surgery.supports_grad_checkpoint || self.media.is_some() {
@@ -337,9 +340,11 @@ impl LlamaModel {
             wsp_mutated: self.wsp_mutated,
             wsp_patch_digest: self.wsp_patch_digest,
             wsp_edit_epoch: self.wsp_edit_epoch,
-            // Replays are forward-only and never traced; keep both schedule fields off defensively.
+            // Replays are forward-only and never traced; keep all schedule fields off defensively.
             checkpoint_every: 0,
             checkpoint_mask: None,
+            sac_enabled: false,
+            sac_family: self.sac_family,
         })
     }
 }
@@ -674,6 +679,9 @@ pub(crate) fn hidden_nanbeige_with_aux(
 pub(crate) fn hidden_generic(model: &LlamaModel, mut x: Array, env: &GenericEnv, n: usize) -> Result<Array> {
     model.validate_checkpoint_schedule()?;
     model.check_replay_supported()?;
+    if model.sac_enabled {
+        return sac::hidden_generic_sac(model, x, env, n);
+    }
     if let Some(mask) = model.checkpoint_mask.as_deref() {
         for (i, &selected) in mask.iter().enumerate() {
             if selected {

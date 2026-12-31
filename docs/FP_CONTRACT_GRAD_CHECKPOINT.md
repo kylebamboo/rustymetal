@@ -302,6 +302,67 @@ the actual `ATTN_BWD_CHUNK_ROWS = 256` tile geometry from `grad_attention::key_r
   (`EmaMemoryFootprint::from_manifest`), and `TrainProfileKeyInputs::ema_footprint` separates
   Mode-A auto-probe cache keys for EMA runs.
 
+### 1.6 Op-Level Selective Activation Checkpointing (`--sac` / `LlamaModel::sac_enabled`)
+
+`LlamaModel::sac_enabled: bool` (installed atomically via `TrainingCheckpointSchedule::Sac`,
+mutually exclusive with `checkpoint_every > 0` and `checkpoint_mask.is_some()`) retains base-model
+linear projection outputs across the forward pass and recomputes only cheap ops (norms, RoPE,
+attention, SwiGLU, and LoRA/DoRA/IA³ branches) during backward replay so every admitted base
+projection runs **1×** base forward GEMM per traced forward+backward pass (vs **2×** under
+`--checkpoint-every 1`), with **0-ULP** gradient and loss parity:
+
+- **Admitted stacks (pre-mapping header gate + post-load topology recheck):** Resident
+  `ExecMode::Exact` HF/GGUF `llama`, `qwen2`, and `qwen3` models (exact decoder family tag from HF
+  `config.json` or GGUF `general.architecture`, never inferred from filename or generic
+  `ArchId::Standard`) with `Mixer::Attention` (`!output_gate`), `FeedForward::Dense`, no MoE, no
+  hybrid linear attention, no `attn_temp_scale`, no `media`, and no offload. Any other architecture
+  or configuration fails closed with `<command>: --sac is only supported on dense Llama/Qwen2/Qwen3 models`
+  (`exit 2`, library `Error::Unsupported`). Traced direct-dispatch entries revalidate
+  `validate_checkpoint_schedule()` when `sac_enabled` is set.
+- **Native root capture & `sac_linear_base` primal-override VJP:**
+  - In layer forward (`checkpoint/sac.rs`), compute each native base projection root ONCE
+    (`Projections::{Fused, Grouped, Separate}` for QKV and gate/up, plus standalone `o` and `down`
+    after any pre-projection IA³ `scale_input`) and capture `(x_in, qkv_roots, yo_b, gate_up_roots,
+    yd_b)` inside the layer's custom-VJP closure — **never** passing raw `y_b` in outer
+    `register_chunk` inputs (which would collide in `custom.by_out` or corrupt dependency sets) and
+    **never** wrapping `y_b` in `stop_grad(y_b)` (which would drop `dX = dY @ W_base`).
+  - Once `eval` transitions `y_b` from `Pending -> Ready`, `y_b` drops its forward inputs so only
+    its Metal backing stays resident while cheap forward intermediates free immediately.
+  - Inside backward replay (restoring `DropoutCtx::snapshot().restore()` before nested graph
+    construction), wrap each native root via `let y = y_b.try_copy()?;` and register a custom VJP
+    with `inputs = vec![h_replay]` whose backward dispatches the exact stock `Linear` input-gradient
+    (`grad/matmul_input.rs`, zero `grad -> nn` edge):
+    - `Linear::Dense`: exact `g @ W` with `try_sum_to_shape`, preserving the `F32 -> 16-bit -> F32`
+      mixed cast round-trip when `x` is `F32` and `W` is `F16`/`BF16`.
+    - `Linear::Quantized`: exact `g.try_quantized_matmul_t(wq, scales, biases, group, bits)` with
+      `try_sum_to_shape`.
+    - `Linear::Gguf`: exact `g.try_gguf_matmul_t(fmt, qs, meta)` with `try_sum_to_shape` (Exact T2).
+  - Views (`try_slice`) over `Fused`/`Grouped` roots are recreated over the single copied root so
+    cotangent fan-in combines before the transpose GEMM in the exact stock order. Biases, casts,
+    and LoRA/DoRA/IA³ (including pre-projection `scale_input`) run in identical stock order.
+- **Guard symmetry & DPO sequential backward:**
+  - `sac_enabled` is saved, cleared, and restored alongside `(checkpoint_every, checkpoint_mask)` in
+    `AttachedRefGuard` and `DetachedRefGuard` (`src/dpo/loss.rs`), `LlamaModel::replay_snapshot`
+    (`src/checkpoint.rs`), `ExtentTrainGuard` (`src/extent/trainer.rs`), and `ProbeGuard`
+    (`src/lora/train_probe/mod.rs`).
+  - `DpoTrainer::requires_sequential_backward` returns `true` whenever `sac_enabled` is set,
+    preserving chosen-then-rejected reverse roots, Philox `2*mb + side`, F32 objective cotangents,
+    and rejected-plus-chosen leaf accumulation. Untraced DPO policy scoring and live reference passes
+    run with `sac_enabled` cleared and are accounted separately from traced `1×` base forward GEMMs.
+- **Phase B memory billing:**
+  For each physical layer `l`, the locked floor saved residency is
+  `B * S * (2*D + 2*D_q + 2*D_kv + 2*I) * act_dt`. Distinct native roots (`x_in`, `QKV`, `O`,
+  `gate_up`, `down`, counting views over a packed root once) total `3*D + D_q + 2*D_kv + 2*I`
+  elements per token at uniform dtype, adding only positive excess `max(D - D_q, 0) * B * S * act_dt`
+  (or positive per-layer distinct-backing byte excess under mixed dtypes) to the locked floor, plus
+  `1 * max_l(layer_live_tape_bytes(l))` singleton replay workspace and `max_l(attn_vjp_scratch_bytes(l))`
+  (`ATTN_BWD_CHUNK_ROWS = 256`).
+- **0-ULP Exact parity & allocator release:** At fixed batch, width, padding, accumulation, refs,
+  and Philox seed/step with `dropout > 0`, SAC matches uncheckpointed `checkpoint_every = 0` at
+  **0-ULP** (`to_bits()`) on CPU and Metal GPU across dense BF16/F32, biased, MLX-quantized, GGUF,
+  LoRA, DoRA, and IA³ adapters, executes `1×` base forward GEMM per traced side, and releases all
+  step-local buffers (`alloc::live_bytes() == m_static`) after each step.
+
 ## 2. Query-Row Chunked `Prim::Attention` VJP
 
 `grad::rule` for `Prim::Attention { scale_bits, mask }` delegates to
@@ -540,6 +601,15 @@ count. `4x1` here is four `accumulate` calls of one sequence (or one micro-batch
 - `--checkpoint-layers N` (`0..=L`, `0` = all-false) sets `LlamaModel::checkpoint_mask` in
   deterministic topology order `(is_swa, Reverse(head_dim), physical_idx)` on admitted Slice-1
   stacks (mutually exclusive with `--checkpoint-every`, `--grad-checkpoint`, and `--preflight-only`).
+- `--sac` (bare boolean; rejects attached/separated values with `<command>: --sac does not take a value`,
+  `exit 2`) enables op-level selective activation checkpointing (`LlamaModel::sac_enabled`,
+  `SavedTrainPlan::Sac`) on resident `ExecMode::Exact` dense Llama/Qwen2/Qwen3 models. Mutually
+  exclusive with `--checkpoint-every` (even `0`), `--checkpoint-layers` (even `0`),
+  `--grad-checkpoint`, `--autotune`, and `--recalibrate` (`exit 2`, including restored `Sac` plans
+  with `--autotune`/`--recalibrate`); compatible with `--low-mem` (keeps the 256 MiB pool cap and
+  skips implicit interval `1`), `--no-autotune`/`--no-tune-profile`, `--preflight-only` (detached
+  Phase B billing with zero weight mapping), and `--skip-preflight` (preserves all eligibility,
+  conflict, and resume checks).
 - `--autotune`, `--recalibrate`, `--mem-budget BYTES` (`>= 1M`), and `--no-autotune` /
   `--no-tune-profile` run or bypass the read-only Mode-A startup probe (Phase B monotone floor
   calibration with pre-dispatch Phase B `!= Refuse` and `<= 94%` projected admission per anchor,

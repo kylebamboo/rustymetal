@@ -11,7 +11,8 @@ pub(super) mod yield_ctl;
 use probe_runner::{estimate_detached_width_lora, run_lora_autotune};
 pub(super) use setup::{ExpertSelection, check_creation_flags, parse_expert_selection};
 use setup::{
-    encode_dataset, pad_token_id, parse_layers, phase_b_need_with_ema, run_fresh_ema_preflight_lora,
+    check_loaded_sac_topology, encode_dataset, pad_token_id, parse_layers, phase_b_need_with_ema,
+    run_fresh_ema_preflight_lora, sac_offload_requested,
 };
 use super::{resolve_checkpoint_every, usage};
 use rustymetal::lora::train_probe::{
@@ -190,12 +191,11 @@ pub(super) fn run(args: Args) -> Result<()> {
         validate_save_merged_ema_overlap("lora-train", Path::new(&out), Path::new(merged_dir))?;
     }
     // Stage 3: bounded header-only topology pre-check (zero mmap).
-    let offload_active = !offload.is_default();
+    let sac_active = train_plan_cli.sac
+        || matches!(pre_resumed_state.as_ref().and_then(|s| s.train_plan.as_ref()), Some(SavedTrainPlan::Sac));
+    let offload_active = if sac_active { sac_offload_requested(&offload) } else { !offload.is_default() };
     let pre_topo = train_plan_cli.precheck_model_and_init_adapter(
-        "lora-train",
-        false,
-        path,
-        offload_active,
+        "lora-train", false, path, offload_active,
         init_adapter.as_deref().map(Path::new),
         pre_resumed_state.as_ref().and_then(|s| s.train_plan.as_ref()),
     )?;
@@ -234,31 +234,24 @@ pub(super) fn run(args: Args) -> Result<()> {
             path, device, base_override, offload_active, st, legacy_checkpoint_every, false, false, (w, w), &facts, skip_preflight,
         );
     }
-    if preflight_only && resolved_ema_cfg.is_some() {
-        let sched = resolve_detached_checkpoint_schedule(train_plan_cli.checkpoint_layers, legacy_checkpoint_every, pre_topo.as_ref())?;
+    if preflight_only && (resolved_ema_cfg.is_some() || train_plan_cli.sac) {
+        let sched = resolve_detached_checkpoint_schedule(train_plan_cli.sac, train_plan_cli.checkpoint_layers, legacy_checkpoint_every, pre_topo.as_ref())?;
         return run_fresh_ema_preflight_lora(
             path, pre_gguf_plan.as_ref(), device, &offload, init_adapter.as_deref().map(Path::new), &cfg,
             layers_spec.as_deref(), targets_spec.as_deref(), mlp, linear_attn, train_norms,
             train_lm_head, &extra_saved, use_ia3, ia3_ffn_spec.as_deref(), peft_experts,
-            data.as_deref(), raw_mode, no_append_eos, &sched, batch_opt.unwrap_or(1), &facts, skip_preflight,
+            data.as_deref(), raw_mode, no_append_eos, &sched, batch_opt.unwrap_or(1),
+            resolved_ema_cfg.is_some(), &facts, skip_preflight,
         );
     }
     let need_a = rustymetal::preflight::Need {
         base_weight_bytes: rustymetal::preflight::estimate_weight_bytes(path)?
             .saturating_mul(rustymetal::preflight::weight_multiplier()),
-        trainable_state_bytes: 0,
-        activation_bytes: 0,
-        pool_bytes: rustymetal::alloc::max_cached_bytes() as u64,
+        trainable_state_bytes: 0, activation_bytes: 0, pool_bytes: rustymetal::alloc::max_cached_bytes() as u64,
     };
     let qwen4_preflight = if preflight_only && gguf {
-        pre_gguf_plan
-            .as_ref()
-            .map(rustymetal::gguf::GgufHeaderPlan::is_qwen4)
-            .transpose()?
-            .unwrap_or(false)
-    } else {
-        false
-    };
+        pre_gguf_plan.as_ref().map(rustymetal::gguf::GgufHeaderPlan::is_qwen4).transpose()?.unwrap_or(false)
+    } else { false };
     rustymetal::preflight::run_with_facts(&need_a, &facts, skip_preflight, preflight_only && !qwen4_preflight)?;
     if preflight_only && !qwen4_preflight {
         return Ok(());
@@ -275,6 +268,7 @@ pub(super) fn run(args: Args) -> Result<()> {
     let model_load_ms = t0.elapsed().as_secs_f64() * 1e3;
     let metal_post_load_bytes = u64::try_from(rustymetal::alloc::live_bytes()).unwrap_or(0);
     memory.phase("setup");
+    check_loaded_sac_topology("lora-train", &model, pre_topo.as_ref(), sac_active)?;
     if cfg.routed_experts.is_some() {
         let count = model.config.moe.as_ref().map_or(0, |m| m.num_experts);
         if count == 0 || model.gemma4.is_some() {
@@ -390,6 +384,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         expect.expected_checkpoint_every = explicit_checkpoint_every;
         expect.expected_grad_checkpoint = grad_checkpoint;
         expect.expected_checkpoint_layers = train_plan_cli.checkpoint_layers;
+        expect.expected_sac = train_plan_cli.sac;
         expect.ema_decay_bits = ema_cli.decay_bits;
         expect.ema_start_step = ema_cli.start_step;
         expect.expected_checkpoint_id = Some(peeked.checkpoint_id.clone());
@@ -548,7 +543,10 @@ pub(super) fn run(args: Args) -> Result<()> {
     let max_seq = examples.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
     let mut auto_probe_event = None;
     if resume.is_none() {
-        if let Some(n_layers) = train_plan_cli.checkpoint_layers {
+        if train_plan_cli.sac {
+            model.check_sac_supported(Some("lora-train"))?;
+            model.apply_checkpoint_schedule(TrainingCheckpointSchedule::Sac)?;
+        } else if let Some(n_layers) = train_plan_cli.checkpoint_layers {
             model.check_selective_checkpoint_supported(Some("lora-train"))?;
             if n_layers > model.config.num_layers {
                 return Err(Error::InvalidArgument(

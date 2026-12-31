@@ -119,14 +119,22 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
      - `Interval`: `{"checkpoint_every": N, "ckpt_mask": null, "ckpt_mode": "interval"}` (`N >= 0`).
      - `Mask`: `{"checkpoint_every": null, "ckpt_mask": [bool; L], "ckpt_mode": "mask"}`
        (`L == num_layers >= 1`).
+     - `Sac`: `{"checkpoint_every": null, "ckpt_mask": null, "ckpt_mode": "sac"}` (op-level SAC on
+       dense Llama/Qwen2/Qwen3; no separate persisted `sac_enabled` scalar field).
      `batch` and `accum` remain top-level only (never duplicated inside `train_plan`).
      Absent in legacy `version: 1` manifests (`None`, omitted on library `save -> load -> save`
      with `0` bytes appended to `checkpoint_id`). Always emitted (`Some(active_plan)`) by T3+ CLI
      saves (including T1 periodic, depth-guard, yield `exit 75`, and final saves). When `Some`,
      `checkpoint_id` appends domain-separated `update_len_prefixed(b"train_plan")` followed by
-     `0u8, u64_le(N)` (Interval) or `1u8, u64_le(L), [u8; L]` (Mask in physical layer order), so
+     `0u8, u64_le(N)` (Interval), `1u8, u64_le(L), [u8; L]` (Mask in physical layer order), or
+     `2u8` (Sac, 0 payload bytes), so
      stripping, injecting, or bit-flipping `train_plan` fails `checkpoint_id` verification before
-     `optimizer_state.safetensors` is opened.
+     `optimizer_state.safetensors` is opened. On `--resume`, omitted `--sac` inherits saved `Sac`
+     (and refuses `--autotune` / `--recalibrate` with the SAC conflict diagnostic), explicit
+     `--checkpoint-every` / `--checkpoint-layers` / `--grad-checkpoint` (even `0`) against saved
+     `Sac` fails with `CLI training settings do not match the saved training plan`, and explicit
+     `--sac` against a legacy checkpoint without `train_plan` fails with
+     `<command>: --sac requires a saved SAC training plan on --resume` (`exit 2`).
    - `adamw`: `b1_bits`, `b2_bits`, `eps_bits`, `weight_decay_bits`, `loraplus_lr_ratio_bits`,
      `lr_mults_bits`, `wd_mults_bits` (re-derived from `param_lr_mults_for_model` / `param_wd_mults`
      and bit-asserted on resume).
@@ -468,6 +476,12 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     `checkpoint_id mismatch` before opening `optimizer_state.safetensors`), byte-identical legacy
     `None` `save -> load -> save`, `0-ULP` `--autotune` vs static plan parity, and T1 periodic /
     yield `exit 75` fork-resume with persisted selective masks across both trainers.
+  - T12 (`sac.rs`, `sac_profile.rs`, `cli_matrix::train_p2_4c_sac_contract`): `0-ULP` Exact parity
+    with `dropout > 0` across dense BF16/F32, biased, MLX-quantized, GGUF, LoRA/DoRA/IA³, `1×` base
+    forward GEMM per traced side via `alloc::kernel_profile()` + trace reconciliation, post-step
+    `live_bytes == m_static`, `SavedTrainPlan::Sac` fork-resume & tamper refusal before optimizer
+    load, DPO sequential & `AttachedRefGuard`/`DetachedRefGuard` ref isolation, and pre-mapping
+    `exit 2` CLI contract.
   - T11 (`ema.rs`, `ema_security.rs`, `ema_yield_cli.rs`): In-RAM FP32 Tail-EMA `0-ULP` live
     invariance (EMA-ON vs EMA-OFF), production `EmaState::prepare_update` bit-exact edge oracle on
     CPU + GPU (FMA-distinguishing values, `-0.0` and finite subnormal seed/DAZ/FTZ preservation +

@@ -53,6 +53,7 @@ struct DetachedRefGuard<'a> {
     state: Option<SuspendedRef>,
     checkpoint_every: usize,
     checkpoint_mask: Option<Vec<bool>>,
+    sac_enabled: bool,
 }
 
 impl<'a> DetachedRefGuard<'a> {
@@ -60,7 +61,8 @@ impl<'a> DetachedRefGuard<'a> {
         let state = LoraAdapter::suspend_for_ref(model)?;
         let checkpoint_every = std::mem::take(&mut model.checkpoint_every);
         let checkpoint_mask = model.checkpoint_mask.take();
-        Ok(DetachedRefGuard { model, state, checkpoint_every, checkpoint_mask })
+        let sac_enabled = std::mem::take(&mut model.sac_enabled);
+        Ok(DetachedRefGuard { model, state, checkpoint_every, checkpoint_mask, sac_enabled })
     }
 }
 
@@ -68,6 +70,7 @@ impl Drop for DetachedRefGuard<'_> {
     fn drop(&mut self) {
         self.model.checkpoint_every = self.checkpoint_every;
         self.model.checkpoint_mask = self.checkpoint_mask.take();
+        self.model.sac_enabled = self.sac_enabled;
         let st = self.state.take();
         LoraAdapter::resume_from_ref(self.model, st);
     }
@@ -222,6 +225,7 @@ struct AttachedRefGuard<'a> {
     model: &'a mut LlamaModel,
     checkpoint_every: usize,
     checkpoint_mask: Option<Vec<bool>>,
+    sac_enabled: bool,
 }
 
 impl<'a> AttachedRefGuard<'a> {
@@ -231,7 +235,8 @@ impl<'a> AttachedRefGuard<'a> {
         }
         let checkpoint_every = std::mem::take(&mut model.checkpoint_every);
         let checkpoint_mask = model.checkpoint_mask.take();
-        Ok(Self { model, checkpoint_every, checkpoint_mask })
+        let sac_enabled = std::mem::take(&mut model.sac_enabled);
+        Ok(Self { model, checkpoint_every, checkpoint_mask, sac_enabled })
     }
 }
 
@@ -239,6 +244,7 @@ impl Drop for AttachedRefGuard<'_> {
     fn drop(&mut self) {
         self.model.checkpoint_every = self.checkpoint_every;
         self.model.checkpoint_mask = self.checkpoint_mask.take();
+        self.model.sac_enabled = self.sac_enabled;
     }
 }
 

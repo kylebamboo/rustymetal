@@ -13,6 +13,7 @@ pub use training_memory::{
     DpoMemoryMode, EMA_SAVE_WRITER_SCRATCH_BYTES, EmaMemoryFootprint, HeaderArchHints,
     ScheduleTrainShape, TrainingMemorySpec, attn_vjp_scratch_bytes, checkpoint_boundary_bytes,
     chunked_logit_bytes, estimate_exact_activations_and_logits, layer_live_tape_bytes,
+    sac_layer_floor_saved_bytes, sac_layer_saved_bytes, sac_layer_saved_bytes_mixed,
     single_side_exact_activation_bytes,
 };
 

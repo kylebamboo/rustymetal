@@ -63,12 +63,10 @@ pub struct LlamaModel {
     pub nanbeige: Option<crate::nanbeige::NanbeigeLoop>,
     /// Opt-in `--f32-residual` GGUF inference mode (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
     pub(crate) f32_residual: bool,
-    /// Per-`N`-layer activation checkpointing interval (`0` = off; `docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
     pub checkpoint_every: usize,
-    /// Optional per-layer selective activation checkpointing mask (`Some` requires
-    /// `checkpoint_every == 0` and `len == config.num_layers`; `docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1.4).
-    /// Read via [`LlamaModel::checkpoint_mask`] and mutated through [`LlamaModel::apply_checkpoint_schedule`].
     pub(crate) checkpoint_mask: Option<Vec<bool>>,
+    pub(crate) sac_enabled: bool,
+    pub(crate) sac_family: Option<super::SacDecoderFamily>,
     /// Images this model can take as media token ids (`crate::vision::media`; set with a
     /// vision projector, `--mmproj`).
     pub media: Option<std::sync::Arc<crate::vision::media::MediaStore>>,
@@ -188,6 +186,7 @@ impl LlamaModel {
             }
         };
         m.sampling_arch = sampling_arch;
+        m.sac_family = Some(super::SacDecoderFamily::from_hf_config(&root));
         m.source_dir = Some(dir.to_path_buf());
         m.max_position_embeddings = max_pos;
         let is_ink_hf =
@@ -361,6 +360,8 @@ impl LlamaModel {
             f32_residual: false,
             checkpoint_every: 0,
             checkpoint_mask: None,
+            sac_enabled: false,
+            sac_family: None,
         })
     }
 
@@ -524,7 +525,7 @@ impl LlamaModel {
             cache.check_dyadic_forward(self.exec_mode == crate::ExecMode::Fast)?;
         }
         self.check_active_adapter()?;
-        if cache.is_none() && crate::checkpoint::is_tracing() && self.checkpoint_mask.is_some() {
+        if cache.is_none() && crate::checkpoint::is_tracing() && (self.checkpoint_mask.is_some() || self.sac_enabled) {
             self.validate_checkpoint_schedule()?;
         }
         if let Some(out) = self.dispatch_arch_hidden(tokens, b, &mut cache, rope_len, pad_mask)? {

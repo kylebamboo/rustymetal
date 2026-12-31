@@ -11,6 +11,11 @@ use crate::{Error, Result};
 pub const ERR_RESUME_NEEDS_SAVED_PLAN: &str =
     "--checkpoint-layers requires a saved training plan on --resume";
 
+/// Exact CLI refusal suffix when `--sac` is passed on a legacy `--resume` checkpoint
+/// whose `trainer_state.json` omits `train_plan`.
+pub const ERR_RESUME_SAC_NEEDS_SAVED_PLAN: &str =
+    "--sac requires a saved SAC training plan on --resume";
+
 /// Exact CLI refusal suffix when explicit CLI training settings conflict with `trainer_state.json`'s
 /// saved `train_plan` / `batch` / `accum`.
 pub const ERR_RESUME_PLAN_MISMATCH: &str =
@@ -22,6 +27,7 @@ pub const ERR_RESUME_PLAN_MISMATCH: &str =
 pub enum SavedTrainPlan {
     Interval { checkpoint_every: usize },
     Mask { ckpt_mask: Vec<bool> },
+    Sac,
 }
 
 impl SavedTrainPlan {
@@ -29,6 +35,7 @@ impl SavedTrainPlan {
         match schedule {
             TrainingCheckpointSchedule::Interval(checkpoint_every) => Self::Interval { checkpoint_every },
             TrainingCheckpointSchedule::Mask(ckpt_mask) => Self::Mask { ckpt_mask },
+            TrainingCheckpointSchedule::Sac => Self::Sac,
         }
     }
 
@@ -36,6 +43,7 @@ impl SavedTrainPlan {
         match self {
             Self::Interval { checkpoint_every } => TrainingCheckpointSchedule::Interval(*checkpoint_every),
             Self::Mask { ckpt_mask } => TrainingCheckpointSchedule::Mask(ckpt_mask.clone()),
+            Self::Sac => TrainingCheckpointSchedule::Sac,
         }
     }
 
@@ -43,12 +51,13 @@ impl SavedTrainPlan {
         match self {
             Self::Interval { checkpoint_every } => *checkpoint_every > 0,
             Self::Mask { ckpt_mask } => ckpt_mask.iter().any(|&b| b),
+            Self::Sac => true,
         }
     }
 
     pub fn mask_selected_count(&self) -> Option<usize> {
         match self {
-            Self::Interval { .. } => None,
+            Self::Interval { .. } | Self::Sac => None,
             Self::Mask { ckpt_mask } => Some(ckpt_mask.iter().filter(|&&b| b).count()),
         }
     }
@@ -56,13 +65,13 @@ impl SavedTrainPlan {
     pub fn checkpoint_every(&self) -> usize {
         match self {
             Self::Interval { checkpoint_every } => *checkpoint_every,
-            Self::Mask { .. } => 0,
+            Self::Mask { .. } | Self::Sac => 0,
         }
     }
 
     pub fn ckpt_mask(&self) -> Option<&[bool]> {
         match self {
-            Self::Interval { .. } => None,
+            Self::Interval { .. } | Self::Sac => None,
             Self::Mask { ckpt_mask } => Some(ckpt_mask.as_slice()),
         }
     }
@@ -82,6 +91,11 @@ impl SavedTrainPlan {
                     Json::Array(ckpt_mask.iter().map(|&b| Json::Bool(b)).collect()),
                 ),
                 ("ckpt_mode".into(), Json::String("mask".into())),
+            ]),
+            Self::Sac => Json::Object(vec![
+                ("checkpoint_every".into(), Json::Null),
+                ("ckpt_mask".into(), Json::Null),
+                ("ckpt_mode".into(), Json::String("sac".into())),
             ]),
         }
     }
@@ -160,8 +174,21 @@ impl SavedTrainPlan {
                 }
                 Ok(Self::Mask { ckpt_mask: mask })
             }
+            "sac" => {
+                if !ck_every.is_null() {
+                    return Err(Error::Format(
+                        "trainer_state.json: train_plan.checkpoint_every must be null when ckpt_mode is \"sac\"".into(),
+                    ));
+                }
+                if !ck_mask.is_null() {
+                    return Err(Error::Format(
+                        "trainer_state.json: train_plan.ckpt_mask must be null when ckpt_mode is \"sac\"".into(),
+                    ));
+                }
+                Ok(Self::Sac)
+            }
             other => Err(Error::Format(format!(
-                "trainer_state.json: invalid train_plan.ckpt_mode {other:?} (expected \"interval\" or \"mask\")"
+                "trainer_state.json: invalid train_plan.ckpt_mode {other:?} (expected \"interval\", \"mask\", or \"sac\")"
             ))),
         }
     }
@@ -184,11 +211,14 @@ impl SavedTrainPlan {
                     h.update(&[u8::from(b)]);
                 }
             }
+            Self::Sac => {
+                h.update(&[2u8]);
+            }
         }
     }
 
-    /// Verify that `self` matches `model.(checkpoint_every, checkpoint_mask)` and `L == num_layers`
-    /// before touching `--out` during checkpoint save.
+    /// Verify that `self` matches `model.(checkpoint_every, checkpoint_mask, sac_enabled)` and
+    /// `L == num_layers` before touching `--out` during checkpoint save.
     pub fn validate_matches_model(&self, model: &LlamaModel) -> Result<()> {
         model.validate_checkpoint_schedule()?;
         let live = Self::from_schedule(model.training_checkpoint_schedule());
@@ -197,18 +227,24 @@ impl SavedTrainPlan {
                 "lora checkpoint: meta.train_plan ({self:?}) does not match live model schedule ({live:?})"
             )));
         }
-        if let Self::Mask { ckpt_mask } = self {
-            if ckpt_mask.is_empty()
-                || ckpt_mask.len() != model.config.num_layers
-                || ckpt_mask.len() != model.layers.len()
-            {
-                return Err(Error::InvalidArgument(format!(
-                    "lora checkpoint: train_plan ckpt_mask length {} does not match model layer count {}",
-                    ckpt_mask.len(),
-                    model.config.num_layers
-                )));
+        match self {
+            Self::Interval { .. } => {}
+            Self::Mask { ckpt_mask } => {
+                if ckpt_mask.is_empty()
+                    || ckpt_mask.len() != model.config.num_layers
+                    || ckpt_mask.len() != model.layers.len()
+                {
+                    return Err(Error::InvalidArgument(format!(
+                        "lora checkpoint: train_plan ckpt_mask length {} does not match model layer count {}",
+                        ckpt_mask.len(),
+                        model.config.num_layers
+                    )));
+                }
+                model.check_selective_checkpoint_supported(None)?;
             }
-            model.check_selective_checkpoint_supported(None)?;
+            Self::Sac => {
+                model.check_sac_supported(None)?;
+            }
         }
         Ok(())
     }
@@ -219,10 +255,17 @@ impl SavedTrainPlan {
             Self::Interval { checkpoint_every } => {
                 model.checkpoint_every = *checkpoint_every;
                 model.checkpoint_mask = None;
+                model.sac_enabled = false;
             }
             Self::Mask { ckpt_mask } => {
                 model.checkpoint_every = 0;
                 model.checkpoint_mask = Some(ckpt_mask.clone());
+                model.sac_enabled = false;
+            }
+            Self::Sac => {
+                model.checkpoint_every = 0;
+                model.checkpoint_mask = None;
+                model.sac_enabled = true;
             }
         }
     }

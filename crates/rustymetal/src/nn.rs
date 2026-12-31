@@ -54,9 +54,10 @@ pub use loop_spans::{
     looped_layer_spans_from_path, precheck_loop_passes_path,
 };
 pub use model::LlamaModel;
+pub(crate) use training_checkpoint::SacDecoderFamily;
 pub use training_checkpoint::{
-    ERR_SELECTIVE_FROZEN_LM_HEAD, ERR_SELECTIVE_UNSUPPORTED_MODEL, SelectiveLayerGeometry,
-    TrainingCheckpointSchedule, deterministic_mask_from_geometries,
+    ERR_SAC_UNSUPPORTED_MODEL, ERR_SELECTIVE_FROZEN_LM_HEAD, ERR_SELECTIVE_UNSUPPORTED_MODEL,
+    SelectiveLayerGeometry, TrainingCheckpointSchedule, deterministic_mask_from_geometries,
 };
 
 /// True when a Hugging Face `config.json` matches any `pat` in either `root.model_type` or

@@ -182,6 +182,8 @@ pub(crate) fn tiny_glm54_model_with_kpool(dev: Device, share_for_mtp: bool, kpoo
         f32_residual: false,
         checkpoint_every: 0,
         checkpoint_mask: None,
+        sac_enabled: false,
+        sac_family: None,
     }
 }
 
