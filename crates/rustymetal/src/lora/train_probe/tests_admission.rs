@@ -2,270 +2,27 @@
 
 use super::budget::{ProbeBudget, ProbeLiveTelemetry};
 use super::cli::detached_resume_need;
-use super::headers::{hash_model_header_and_samples_sha256, inspect_train_header};
+use super::headers::{
+    MAX_TRAIN_HEADER_LAYERS, hash_model_header_and_samples_sha256, inspect_train_header,
+};
 use super::profile::{TrainProfileV1, read_train_profile, write_train_profile_atomic};
-use super::profile_key::TrainProfileKeyInputs;
-use super::selection::{
-    PhaseCFinalist, TrialStepObservation, run_phase_c_trials,
+use super::selection::{PhaseCFinalist, TrialStepObservation, run_phase_c_trials};
+use super::tests_fixtures::{
+    base_key_inputs, facts_with_wired, fresh_tmp_dir, gib, mib, tiny_qwen3_model,
+    write_gemma4_gguf_array_meta, write_header_only_gguf, write_tiny_f32_qwen3_gguf,
+    write_tiny_hf_gemma4_dir,
 };
 use super::{TrainAutotuneRequest, resolve_or_calibrate_train_plan_with_refresh};
 use crate::dpo::{DpoConfig, DpoTrainer, PreferenceBatch, PreferencePair};
-use crate::gguf::{ArrayValue, GgmlType, Value};
-use crate::gguf_write::{GgufWriter, TensorSpec};
 use crate::lora::checkpoint::{SavedTrainPlan, TrainerState};
 use crate::lora::{
-    DpoMemoryMode, LoraAdapter, LoraConfig, ScheduleTrainShape, TrainingMemorySpec,
-    estimate_memory_for_schedule,
+    DpoMemoryMode, LoraConfig, ScheduleTrainShape, TrainingMemorySpec, estimate_memory_for_schedule,
 };
-use crate::nn::{Config, LlamaModel, TrainingCheckpointSchedule, Weights};
-use crate::preflight::{Facts, Level, Need};
-use crate::{Array, Device, Dtype, Error, json, safetensors};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn fresh_tmp_dir(tag: &str) -> PathBuf {
-    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "rmx-train-probe-adm-{tag}-{}-{n}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn mib(n: u64) -> u64 {
-    n << 20
-}
-
-fn gib(n: u64) -> u64 {
-    n << 30
-}
-
-fn facts_with_wired(wired_bytes: u64) -> Facts {
-    Facts {
-        gpu: "Apple M3 Ultra".into(),
-        recommended_working_set: wired_bytes,
-        physical_memory: Some(wired_bytes.saturating_mul(2)),
-        wired_limit_mb: Some(wired_bytes >> 20),
-        wired_limit_bytes: Some(wired_bytes),
-        reclaimable_bytes: Some(wired_bytes.saturating_mul(2)),
-        gpu_processes: Vec::new(),
-        peer_scan_restricted: false,
-        cpu: false,
-    }
-}
-
-fn tiny_qwen3_model(layers: usize, with_lm_head: bool) -> LlamaModel {
-    let dev = Device::Cpu;
-    let (v, d, inter) = (32usize, 16usize, 32usize);
-    let cfg_json = format!(
-        r#"{{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":{layers},"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,"intermediate_size":{inter},"vocab_size":{v},"rms_norm_eps":1e-6,"tie_word_embeddings":false,"rope_theta":10000.0}}"#
-    );
-    let cfg = Config::from_json(&json::parse(&cfg_json).unwrap()).unwrap();
-    let mut arrays = HashMap::new();
-    let mut put = |name: String, shape: &[usize], val: f32| {
-        let n: usize = shape.iter().product();
-        arrays.insert(
-            name,
-            Array::from_slice(&vec![val; n], shape, dev)
-                .unwrap()
-                .try_astype(Dtype::BF16)
-                .unwrap(),
-        );
-    };
-    put("model.embed_tokens.weight".into(), &[v, d], 0.1);
-    for i in 0..layers {
-        let p = format!("model.layers.{i}");
-        for n in ["q_proj", "k_proj", "v_proj", "o_proj"] {
-            put(format!("{p}.self_attn.{n}.weight"), &[d, d], 0.1);
-        }
-        put(format!("{p}.self_attn.q_norm.weight"), &[8], 1.0);
-        put(format!("{p}.self_attn.k_norm.weight"), &[8], 1.0);
-        put(format!("{p}.input_layernorm.weight"), &[d], 1.0);
-        put(format!("{p}.post_attention_layernorm.weight"), &[d], 1.0);
-        put(format!("{p}.mlp.gate_proj.weight"), &[inter, d], 0.1);
-        put(format!("{p}.mlp.up_proj.weight"), &[inter, d], 0.1);
-        put(format!("{p}.mlp.down_proj.weight"), &[d, inter], 0.1);
-    }
-    put("model.norm.weight".into(), &[d], 1.0);
-    put("lm_head.weight".into(), &[v, d], 0.1);
-    let mut m = LlamaModel::from_weights(cfg, &Weights::from_arrays(arrays), dev).unwrap();
-    let mut lcfg = LoraConfig { r: 2, alpha: 4.0, ..LoraConfig::all_linear() };
-    if with_lm_head {
-        lcfg = lcfg.with_lm_head();
-    }
-    LoraAdapter::new(&m, lcfg).unwrap().install_into(&mut m).unwrap();
-    m
-}
-
-fn base_key_inputs(dpo_seq_widths: Option<(usize, usize)>, max_seq_len: usize) -> TrainProfileKeyInputs {
-    TrainProfileKeyInputs {
-        rustymetal_git_sha: "abc1234".into(),
-        trainer: "dpo-train".into(),
-        loss_and_ref_policy: "Dpo:ref_cache=1".into(),
-        gpu_device_signature: "M3U;80;84;24A".into(),
-        model_arch_fingerprint: "v1:fam=qwen3:L=2".into(),
-        model_header_sample_sha256: "a".repeat(64),
-        wsp_patch_digest: None,
-        offload_mode: "none".into(),
-        map_weight_files: true,
-        adapter_and_kernel_flags: "r=2".into(),
-        max_seq_len,
-        dpo_seq_widths,
-        dynamic_ntk_cap: None,
-        budget_bytes: gib(8),
-        pinned_batch: None,
-        accum: 1,
-    }
-}
-
-fn write_tiny_f32_qwen3_gguf(path: &Path) {
-    let (n_layers, d, im, h, hd, vocab) = (2usize, 16usize, 32usize, 2usize, 8usize, 32usize);
-    let tok_strs: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
-    let md = vec![
-        ("general.architecture".into(), Value::String("qwen3".into())),
-        ("qwen3.block_count".into(), Value::U32(n_layers as u32)),
-        ("qwen3.context_length".into(), Value::U32(128)),
-        ("qwen3.embedding_length".into(), Value::U32(d as u32)),
-        ("qwen3.feed_forward_length".into(), Value::U32(im as u32)),
-        ("qwen3.attention.head_count".into(), Value::U32(h as u32)),
-        ("qwen3.attention.head_count_kv".into(), Value::U32(h as u32)),
-        ("qwen3.attention.key_length".into(), Value::U32(hd as u32)),
-        ("qwen3.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6)),
-        ("qwen3.rope.freq_base".into(), Value::F32(10_000.0)),
-        ("qwen3.vocab_size".into(), Value::U32(vocab as u32)),
-        ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
-        ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
-        ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tok_strs))),
-        ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
-    ];
-    let mut entries: Vec<(TensorSpec, Vec<u8>)> = Vec::new();
-    let mut add = |name: String, dims: Vec<usize>, val: f32| {
-        let n: usize = dims.iter().product();
-        let mut bytes = Vec::with_capacity(n * 4);
-        for _ in 0..n {
-            bytes.extend_from_slice(&val.to_le_bytes());
-        }
-        entries.push((TensorSpec { name, ty: GgmlType::F32, dims }, bytes));
-    };
-    add("token_embd.weight".into(), vec![d, vocab], 0.1);
-    add("output_norm.weight".into(), vec![d], 1.0);
-    add("output.weight".into(), vec![d, vocab], 0.1);
-    for i in 0..n_layers {
-        let p = |s: &str| format!("blk.{i}.{s}");
-        add(p("attn_norm.weight"), vec![d], 1.0);
-        add(p("attn_q.weight"), vec![d, d], 0.1);
-        add(p("attn_k.weight"), vec![d, d], 0.1);
-        add(p("attn_v.weight"), vec![d, d], 0.1);
-        add(p("attn_output.weight"), vec![d, d], 0.1);
-        add(p("attn_q_norm.weight"), vec![hd], 1.0);
-        add(p("attn_k_norm.weight"), vec![hd], 1.0);
-        add(p("ffn_norm.weight"), vec![d], 1.0);
-        add(p("ffn_gate.weight"), vec![d, im], 0.1);
-        add(p("ffn_up.weight"), vec![d, im], 0.1);
-        add(p("ffn_down.weight"), vec![im, d], 0.1);
-    }
-    let specs: Vec<TensorSpec> = entries.iter().map(|(s, _)| s.clone()).collect();
-    let f = std::fs::File::create(path).unwrap();
-    let mut w = GgufWriter::new(f, &md, specs).unwrap();
-    for (_, b) in &entries {
-        w.write_tensor(b).unwrap();
-    }
-    w.finish().unwrap();
-}
-
-fn write_gemma4_gguf_array_meta(path: &Path) {
-    // 4 layers, scalar SWA period 3 -> swa_pattern_from_period(4, 3) = [true, true, false, true]
-    // Array-encoded feed_forward_length, uniform array expert_feed_forward_length, U64 head_count_kv.
-    let (n_layers, d, im, eff, h, hd_glo, hd_swa, swa_w, vocab) =
-        (4usize, 16usize, 24usize, 12usize, 2usize, 16usize, 8usize, 4usize, 32usize);
-    let is_swa = reference::muse::swa_pattern_from_period(n_layers, 3);
-    assert_eq!(is_swa, vec![true, true, false, true]);
-    let hkv_per_layer: Vec<u64> = vec![2, 2, 1, 2];
-    let ffn_per_layer: Vec<u64> = vec![im as u64; n_layers];
-    let eff_per_layer: Vec<u64> = vec![eff as u64; n_layers];
-    let tok_strs: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
-    let tok_types: Vec<i32> = vec![1; vocab];
-    let md = vec![
-        ("general.architecture".into(), Value::String("gemma4".into())),
-        ("gemma4.block_count".into(), Value::U32(n_layers as u32)),
-        ("gemma4.context_length".into(), Value::U32(128)),
-        ("gemma4.embedding_length".into(), Value::U32(d as u32)),
-        ("gemma4.feed_forward_length".into(), Value::Array(ArrayValue::U64(ffn_per_layer))),
-        ("gemma4.attention.head_count".into(), Value::U32(h as u32)),
-        ("gemma4.attention.head_count_kv".into(), Value::Array(ArrayValue::U64(hkv_per_layer.clone()))),
-        ("gemma4.attention.key_length".into(), Value::U32(hd_glo as u32)),
-        ("gemma4.attention.value_length".into(), Value::U32(hd_glo as u32)),
-        ("gemma4.attention.key_length_swa".into(), Value::U32(hd_swa as u32)),
-        ("gemma4.attention.value_length_swa".into(), Value::U32(hd_swa as u32)),
-        ("gemma4.rope.dimension_count".into(), Value::U32(hd_glo as u32)),
-        ("gemma4.rope.dimension_count_swa".into(), Value::U32(hd_swa as u32)),
-        ("gemma4.rope.freq_base".into(), Value::F32(1_000_000.0)),
-        ("gemma4.rope.freq_base_swa".into(), Value::F32(10_000.0)),
-        ("gemma4.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6)),
-        ("gemma4.attention.sliding_window".into(), Value::U32(swa_w as u32)),
-        ("gemma4.attention.sliding_window_pattern".into(), Value::U32(3)),
-        ("gemma4.expert_count".into(), Value::U32(4)),
-        ("gemma4.expert_used_count".into(), Value::U32(2)),
-        ("gemma4.expert_feed_forward_length".into(), Value::Array(ArrayValue::U64(eff_per_layer))),
-        ("gemma4.vocab_size".into(), Value::U32(vocab as u32)),
-        ("tokenizer.ggml.model".into(), Value::String("gemma4".into())),
-        ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tok_strs))),
-        ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(tok_types))),
-        ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
-    ];
-    let mut entries: Vec<(TensorSpec, Vec<u8>)> = Vec::new();
-    let mut add = |name: String, ty: GgmlType, dims: Vec<usize>, val: f32| {
-        let n: usize = dims.iter().product();
-        let bytes = match ty {
-            GgmlType::F32 => val.to_le_bytes().repeat(n),
-            GgmlType::BF16 => reference::fp::f32_to_bf16(val).to_le_bytes().repeat(n),
-            _ => unreachable!(),
-        };
-        entries.push((TensorSpec { name, ty, dims }, bytes));
-    };
-    add("token_embd.weight".into(), GgmlType::BF16, vec![d, vocab], 0.1);
-    add("output_norm.weight".into(), GgmlType::F32, vec![d], 1.0);
-    add("rope_freqs.weight".into(), GgmlType::F32, vec![hd_glo / 2], 1.0);
-    for (i, &swa) in is_swa.iter().enumerate() {
-        let p = |s: &str| format!("blk.{i}.{s}");
-        let hd = if swa { hd_swa } else { hd_glo };
-        let hkv = hkv_per_layer[i] as usize;
-        add(p("attn_norm.weight"), GgmlType::F32, vec![d], 1.0);
-        add(p("attn_q.weight"), GgmlType::BF16, vec![d, h * hd], 0.1);
-        add(p("attn_k.weight"), GgmlType::BF16, vec![d, hkv * hd], 0.1);
-        if swa {
-            add(p("attn_v.weight"), GgmlType::BF16, vec![d, hkv * hd], 0.1);
-        }
-        add(p("attn_output.weight"), GgmlType::BF16, vec![h * hd, d], 0.1);
-        add(p("attn_q_norm.weight"), GgmlType::F32, vec![hd], 1.0);
-        add(p("attn_k_norm.weight"), GgmlType::F32, vec![hd], 1.0);
-        add(p("post_attention_norm.weight"), GgmlType::F32, vec![d], 1.0);
-        add(p("ffn_norm.weight"), GgmlType::F32, vec![d], 1.0);
-        add(p("ffn_gate.weight"), GgmlType::BF16, vec![d, im], 0.1);
-        add(p("ffn_up.weight"), GgmlType::BF16, vec![d, im], 0.1);
-        add(p("ffn_down.weight"), GgmlType::BF16, vec![im, d], 0.1);
-        add(p("post_ffw_norm.weight"), GgmlType::F32, vec![d], 1.0);
-        add(p("ffn_gate_inp.weight"), GgmlType::F32, vec![d, 4], 0.1);
-        add(p("ffn_gate_inp.scale"), GgmlType::F32, vec![d], 1.0);
-        add(p("ffn_gate_up_exps.weight"), GgmlType::BF16, vec![d, 2 * eff, 4], 0.1);
-        add(p("ffn_down_exps.weight"), GgmlType::BF16, vec![eff, d, 4], 0.1);
-        add(p("pre_ffw_norm_2.weight"), GgmlType::F32, vec![d], 1.0);
-        add(p("post_ffw_norm_1.weight"), GgmlType::F32, vec![d], 1.0);
-        add(p("post_ffw_norm_2.weight"), GgmlType::F32, vec![d], 1.0);
-    }
-    let specs: Vec<TensorSpec> = entries.iter().map(|(s, _)| s.clone()).collect();
-    let f = std::fs::File::create(path).unwrap();
-    let mut w = GgufWriter::new(f, &md, specs).unwrap();
-    for (_, b) in &entries {
-        w.write_tensor(b).unwrap();
-    }
-    w.finish().unwrap();
-}
+use crate::nn::{LlamaModel, TrainingCheckpointSchedule};
+use crate::preflight::{Level, Need};
+use crate::{Array, Device, Error, safetensors};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
 fn headers_symlink_and_gemma4_topology_parity() {
@@ -352,6 +109,19 @@ fn headers_symlink_and_gemma4_topology_parity() {
     let spec_forced = topo_forced.memory_spec.unwrap();
     assert!(spec_forced.layers[0].is_swa && spec_forced.layers[0].sliding_window == 512);
     assert!(!spec_forced.layers[1].is_swa && spec_forced.layers[1].head_dim == 64);
+
+    // 3b. Loaded HF Gemma 4 SafeTensors directory (layer 0 SWA, layer 1 forced-Global k_eq_v + MoE)
+    //     matches detached `inspect_train_header` full `TrainingMemorySpec` bit-for-bit!
+    let hf_loaded_dir = root.join("hf_g4_loaded");
+    write_tiny_hf_gemma4_dir(&hf_loaded_dir);
+    let topo_hf_loaded = inspect_train_header(&hf_loaded_dir, false).unwrap();
+    assert!(topo_hf_loaded.selective_supported);
+    let loaded_hf_g4 = LlamaModel::load(&hf_loaded_dir, Device::Cpu).unwrap();
+    assert_eq!(
+        topo_hf_loaded.memory_spec.unwrap(),
+        TrainingMemorySpec::from_model(&loaded_hf_g4).unwrap(),
+        "HF Gemma 4 detached TrainingMemorySpec must match loaded model"
+    );
 
     // 4. Symlinked GGUF & HF Hub SafeTensors blob shards hash identically to their target files!
     #[cfg(unix)]
@@ -604,6 +374,134 @@ fn phase_b_anchor_admission_and_phase_c_shrink() {
     .unwrap_err();
     assert!(matches!(err_drop, Error::InvalidArgument(ref s) if s.contains("found no plan within the memory budget")), "got: {err_drop}");
     assert_eq!(b2_calls2.load(Ordering::Relaxed), 0);
+
+    // (c) 3-finalist Phase C shrink: A and faster B both complete; headroom then shrinks before C
+    //     so B becomes unsafe and C is skipped (0 calls), while earlier finalist A still fits and
+    //     MUST be returned instead of failing with "found no plan within the memory budget"!
+    let cands_3 = vec![
+        PhaseCFinalist { batch: 1, ckpt_layers: 2, predicted_peak_bytes: mib(400) },
+        PhaseCFinalist { batch: 2, ckpt_layers: 1, predicted_peak_bytes: mib(700) },
+        PhaseCFinalist { batch: 4, ckpt_layers: 0, predicted_peak_bytes: mib(900) },
+    ];
+    let mut b_fallback = ProbeBudget::initialize("lora-train", &facts_big, idle_200, Some(mib(1000))).unwrap();
+    let refresh_idx3 = AtomicUsize::new(0);
+    let c3_calls = AtomicUsize::new(0);
+    let mut warns3 = Vec::new();
+    let fallback_out = run_phase_c_trials(
+        "lora-train",
+        2,
+        &cands_3,
+        &mut b_fallback,
+        Some(mib(1000)),
+        || {
+            let i = refresh_idx3.fetch_add(1, Ordering::Relaxed);
+            // Refresh 0 (A) & 1 (B): full 1000 MiB; Refresh 2 (before C): shrinks to ~600 MiB
+            // (94% = 564 MiB, 95% = 570 MiB -> A safe, faster B unsafe, C skipped).
+            let f = if i < 2 { facts_big.clone() } else { facts_with_wired(mib(667)) };
+            (f, idle_200)
+        },
+        |b, _, _| {
+            match b {
+                1 => Ok(TrialStepObservation {
+                    elapsed_ms: 2.0,
+                    forward_rows: 64,
+                    telemetry: ProbeLiveTelemetry { alloc_step_peak_bytes: mib(420), ..idle_200 },
+                }),
+                2 => Ok(TrialStepObservation {
+                    elapsed_ms: 1.0,
+                    forward_rows: 128,
+                    telemetry: ProbeLiveTelemetry { alloc_step_peak_bytes: mib(720), ..idle_200 },
+                }),
+                _ => {
+                    c3_calls.fetch_add(1, Ordering::Relaxed);
+                    unreachable!("skipped 3rd finalist C must never be invoked");
+                }
+            }
+        },
+        |msg| warns3.push(msg.to_string()),
+    )
+    .unwrap();
+    assert_eq!(fallback_out.winner.batch, 1, "must fall back to still-safe completed finalist A");
+    assert_eq!(fallback_out.winner.ckpt_layers, 2);
+    assert_eq!(fallback_out.candidates_tried, 2, "only A and B should have run");
+    assert_eq!(c3_calls.load(Ordering::Relaxed), 0, "finalist C must get 0 calls");
+    assert!(fallback_out.stopped_climb_reason.is_some());
+    assert_eq!(warns3.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn headers_layer_count_upper_bound_and_boundary() {
+    let root = fresh_tmp_dir("hdr_layer_cap");
+    let max_l = MAX_TRAIN_HEADER_LAYERS;
+
+    // 1. HF oversized layer-count refusals (4097 and u32::MAX) for both Gemma 4 and dense Llama/Qwen.
+    for (tag, model_type, layers) in [
+        ("hf_g4_over1", "gemma4_text", (max_l + 1) as u64),
+        ("hf_g4_umax", "gemma4_text", u32::MAX as u64),
+        ("hf_dense_over1", "llama", (max_l + 1) as u64),
+        ("hf_dense_umax", "qwen3", u32::MAX as u64),
+    ] {
+        let dir = root.join(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            format!(
+                r#"{{"model_type":"{model_type}","hidden_size":32,"num_hidden_layers":{layers},"num_attention_heads":2,"vocab_size":64}}"#
+            ),
+        )
+        .unwrap();
+        let err = inspect_train_header(&dir, false).unwrap_err();
+        assert!(
+            matches!(err, Error::Format(ref s) if s.contains("num_hidden_layers") && s.contains("exceeds")),
+            "{tag}: expected Error::Format refusal, got {err:?}"
+        );
+    }
+
+    // 2. GGUF oversized layer-count refusals (4097 and u32::MAX) without feed_forward_length.
+    for (tag, arch, layers, sw) in [
+        ("gguf_g4_over1.gguf", "gemma4", (max_l + 1) as u32, Some(512)),
+        ("gguf_g4_umax.gguf", "gemma4", u32::MAX, Some(512)),
+        ("gguf_dense_over1.gguf", "llama", (max_l + 1) as u32, None),
+        ("gguf_dense_umax.gguf", "qwen3", u32::MAX, None),
+    ] {
+        let p = root.join(tag);
+        write_header_only_gguf(&p, arch, layers, sw);
+        let err = inspect_train_header(&p, false).unwrap_err();
+        assert!(
+            matches!(err, Error::Format(ref s) if s.contains("block_count") && s.contains("exceeds")),
+            "{tag}: expected Error::Format refusal, got {err:?}"
+        );
+    }
+
+    // 3. Valid boundary case (exact MAX_TRAIN_HEADER_LAYERS = 4096) succeeds for HF and GGUF.
+    for (tag, model_type) in [("hf_g4_boundary", "gemma4_text"), ("hf_dense_boundary", "llama")] {
+        let dir = root.join(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            format!(
+                r#"{{"model_type":"{model_type}","hidden_size":32,"num_hidden_layers":{max_l},"num_attention_heads":2,"num_key_value_heads":2,"head_dim":16,"intermediate_size":64,"vocab_size":64}}"#
+            ),
+        )
+        .unwrap();
+        let topo = inspect_train_header(&dir, false).unwrap();
+        assert_eq!(topo.num_layers, max_l);
+        assert!(topo.selective_supported);
+        assert_eq!(topo.memory_spec.as_ref().unwrap().layers.len(), max_l);
+    }
+    for (tag, arch, sw) in [
+        ("gguf_g4_boundary.gguf", "gemma4", Some(512)),
+        ("gguf_dense_boundary.gguf", "llama", None),
+    ] {
+        let p = root.join(tag);
+        write_header_only_gguf(&p, arch, max_l as u32, sw);
+        let topo = inspect_train_header(&p, false).unwrap();
+        assert_eq!(topo.num_layers, max_l);
+        assert!(topo.selective_supported);
+        assert_eq!(topo.memory_spec.as_ref().unwrap().layers.len(), max_l);
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }

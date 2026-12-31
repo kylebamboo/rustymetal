@@ -21,6 +21,17 @@ use std::path::Path;
 
 const MAX_META_JSON_BYTES: usize = 16 << 20;
 const SAMPLE_BYTES: usize = 4096;
+/// Hard cap on layer counts accepted from untrusted HF/GGUF headers before per-layer allocation
+/// (matches `gguf/nemotron_h.rs` & `serve/paged/estimate.rs`).
+pub const MAX_TRAIN_HEADER_LAYERS: usize = 4096;
+
+fn parse_bounded_layer_count(source: &str, raw: Option<u64>) -> Result<usize> {
+    match raw {
+        None => Ok(0),
+        Some(n) if n <= MAX_TRAIN_HEADER_LAYERS as u64 => Ok(n as usize),
+        Some(n) => Err(Error::Format(format!("{source} {n} exceeds maximum supported {MAX_TRAIN_HEADER_LAYERS}"))),
+    }
+}
 
 /// Pre-mapping training topology facts extracted from bounded model headers only (zero `mmap`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,9 +69,7 @@ impl TrainHeaderTopology {
 }
 
 fn json_usize(obj: &Json, key: &str) -> Option<usize> {
-    obj.get(key)
-        .and_then(Json::as_u64)
-        .and_then(|v| usize::try_from(v).ok())
+    obj.get(key).and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok())
 }
 
 fn gguf_val<'a>(md: &'a [(String, GgufValue)], key: &str) -> Option<&'a GgufValue> {
@@ -72,9 +81,7 @@ fn gguf_str<'a>(md: &'a [(String, GgufValue)], key: &str) -> Option<&'a str> {
 }
 
 fn gguf_usize(md: &[(String, GgufValue)], key: &str) -> Option<usize> {
-    gguf_val(md, key)
-        .and_then(|v| v.as_u64())
-        .and_then(|v| usize::try_from(v).ok())
+    gguf_val(md, key).and_then(|v| v.as_u64()).and_then(|v| usize::try_from(v).ok())
 }
 
 fn gguf_max_usize(md: &[(String, GgufValue)], key: &str) -> usize {
@@ -125,24 +132,15 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
         .get("text_config")
         .filter(|v| v.as_object().is_some())
         .unwrap_or(cfg_root);
-    let root_mt = cfg_root
-        .get("model_type")
-        .and_then(Json::as_str)
-        .unwrap_or("");
-    let mt = text
-        .get("model_type")
-        .and_then(Json::as_str)
-        .unwrap_or(root_mt)
-        .to_ascii_lowercase();
-    let num_layers = json_usize(text, "num_hidden_layers")
-        .or_else(|| json_usize(cfg_root, "num_hidden_layers"))
-        .unwrap_or(0);
-    let hidden_size = json_usize(text, "hidden_size")
-        .or_else(|| json_usize(cfg_root, "hidden_size"))
-        .unwrap_or(0);
-    let vocab_size = json_usize(text, "vocab_size")
-        .or_else(|| json_usize(cfg_root, "vocab_size"))
-        .unwrap_or(0);
+    let root_mt = cfg_root.get("model_type").and_then(Json::as_str).unwrap_or("");
+    let mt = text.get("model_type").and_then(Json::as_str).unwrap_or(root_mt).to_ascii_lowercase();
+    let raw_layers = text
+        .get("num_hidden_layers")
+        .and_then(Json::as_u64)
+        .or_else(|| cfg_root.get("num_hidden_layers").and_then(Json::as_u64));
+    let num_layers = parse_bounded_layer_count("config.json: num_hidden_layers", raw_layers)?;
+    let hidden_size = json_usize(text, "hidden_size").or_else(|| json_usize(cfg_root, "hidden_size")).unwrap_or(0);
+    let vocab_size = json_usize(text, "vocab_size").or_else(|| json_usize(cfg_root, "vocab_size")).unwrap_or(0);
     let max_intermediate_size = json_usize(text, "intermediate_size")
         .or_else(|| json_usize(cfg_root, "intermediate_size"))
         .unwrap_or(0)
@@ -342,7 +340,10 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
     let arch = gguf_str(md, "general.architecture")
         .unwrap_or("")
         .to_ascii_lowercase();
-    let num_layers = gguf_usize(md, &format!("{arch}.block_count")).unwrap_or(0);
+    let num_layers = parse_bounded_layer_count(
+        &format!("GGUF metadata: {arch}.block_count"),
+        gguf_val(md, &format!("{arch}.block_count")).and_then(|v| v.as_u64()),
+    )?;
     let hidden_size = gguf_usize(md, &format!("{arch}.embedding_length")).unwrap_or(0);
     let vocab_size = gguf_vocab_len(md, &arch);
     let max_intermediate_size = gguf_max_usize(md, &format!("{arch}.feed_forward_length"))

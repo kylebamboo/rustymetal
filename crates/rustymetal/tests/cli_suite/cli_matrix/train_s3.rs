@@ -160,6 +160,13 @@ pub(super) fn run_contract() {
             (vec![cmd, "--autotune", "--batch=-1", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
             (vec![cmd, "--recalibrate", "--batch", "-1", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
             (vec![cmd, "--recalibrate", "--batch=-1", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
+            // Repeated --batch: earlier negative/out-of-range Mode-A occurrence is never masked by a later valid --batch.
+            (vec![cmd, "--autotune", "--batch", "-1", "--batch", "1", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
+            (vec![cmd, "--autotune", "--batch=-1", "--batch=1", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
+            (vec![cmd, "--autotune", "--batch=-1", "--batch", "1", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
+            (vec![cmd, "--recalibrate", "--batch", "-1", "--batch=2", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
+            (vec![cmd, "--autotune", "--batch", "5", "--batch", "1", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
+            (vec![cmd, "--autotune", "--batch=0", "--batch=1", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
             // Deferred flags -> exact unknown flag exit 2
             (vec![cmd, "--seq-width", "512", "--out", out_s, MISSING], "unknown flag --seq-width"),
             (vec![cmd, "--max-seq-width=512", "--out", out_s, MISSING], "unknown flag --max-seq-width"),
@@ -176,6 +183,28 @@ pub(super) fn run_contract() {
                 format!("{cmd}: {suffix}\n"),
                 "{args:?}: exact stderr mismatch"
             );
+        }
+        // Repeated --batch with an earlier malformed or zero value must still fail even when a valid --batch follows.
+        for bad_batch_args in [
+            vec![cmd, "--batch", "oops", "--batch", "1", "--out", out_s, MISSING],
+            vec![cmd, "--batch=oops", "--batch=1", "--out", out_s, MISSING],
+            vec![cmd, "--batch=oops", "--batch", "1", "--out", out_s, MISSING],
+            vec![cmd, "--autotune", "--batch", "oops", "--batch", "1", "--out", out_s, MISSING],
+            vec![cmd, "--autotune", "--batch=oops", "--batch=1", "--out", out_s, MISSING],
+        ] {
+            let (code, _, err) = run_code(&bad_batch_args);
+            assert_eq!(code, Some(2), "{bad_batch_args:?}: expected exit 2, got {code:?}: {err}");
+            assert!(
+                err.contains("expected a non-negative integer, got \"oops\""),
+                "{bad_batch_args:?}: missing numeric diagnostic: {err}"
+            );
+        }
+        for zero_batch_args in [
+            vec![cmd, "--batch", "0", "--batch", "1", "--out", out_s, MISSING],
+            vec![cmd, "--batch=0", "--batch=1", "--out", out_s, MISSING],
+        ] {
+            let (code, _, err) = run_code(&zero_batch_args);
+            assert_eq!(code, Some(2), "{zero_batch_args:?}: zero --batch before valid --batch must fail: {err}");
         }
     }
 
@@ -365,6 +394,19 @@ pub(super) fn run_contract() {
             &[cmd, "--cpu", "--preflight-only", "--resume", modern_int1_s, "--checkpoint-every=1", "--grad-checkpoint", "--data", data_s, tiny_model_s],
         );
         assert_eq!(code4, Some(0), "{cmd} matching Interval(1) --checkpoint-every=1 --grad-checkpoint failed: {err4}");
+
+        // Valid repeated --batch preserves the last occurrence (saved batch=2: 1 then 2 succeeds, 2 then 1 mismatches).
+        let (code_b_ok, _, err_b_ok) = run_with_cache_env(
+            &poison_cache,
+            &[cmd, "--cpu", "--preflight-only", "--resume", modern_mask_1l_s, "--batch", "1", "--batch=2", "--data", data_s, tiny_model_s],
+        );
+        assert_eq!(code_b_ok, Some(0), "{cmd} valid repeated --batch preserving last value failed: {err_b_ok}");
+        let (code_b_mis, _, err_b_mis) = run_with_cache_env(
+            &poison_cache,
+            &[cmd, "--cpu", "--preflight-only", "--resume", modern_mask_1l_s, "--batch=2", "--batch", "1", "--data", data_s, tiny_model_s],
+        );
+        assert_eq!(code_b_mis, Some(2), "{cmd} valid repeated --batch last=1 must mismatch saved batch=2: {err_b_mis}");
+        assert_eq!(err_b_mis, format!("{cmd}: CLI training settings do not match the saved training plan\n"));
     }
 
     // 7. Detached --preflight-only --resume edge cases:
@@ -432,6 +474,22 @@ pub(super) fn run_contract() {
     );
     assert_eq!(code_g_short, Some(0), "legacy GGUF LoRA detached resume failed: {err_g_short}");
     assert!(err_g_short.contains("preflight: estimated peak"), "missing preflight output: {err_g_short}");
+
+    // Detached legacy LoRA GGUF resume with --save-merged must refuse with the pinned exit-2 diagnostic!
+    let merged_dir = work.join("merged_refused");
+    let (code_g_merged, _, err_g_merged) = run_with_cache_env(
+        &poison_cache,
+        &[
+            "lora-train", "--cpu", "--preflight-only", "--resume", legacy_s,
+            "--save-merged", merged_dir.to_str().unwrap(),
+            "--data", short_lora_data.to_str().unwrap(), gguf_s,
+        ],
+    );
+    assert_eq!(code_g_merged, Some(2), "legacy GGUF --preflight-only --resume --save-merged must exit 2: {err_g_merged}");
+    assert_eq!(
+        err_g_merged,
+        "--save-merged requires a dense safetensors model directory (not a .gguf file)\n"
+    );
 
     let (code_g_long, _, err_g_long) = run_with_cache_env(
         &poison_cache,

@@ -286,9 +286,20 @@ fn winner_is_safe(w: &PhaseCTrialResult, budget: &ProbeBudget) -> bool {
         )
 }
 
+fn best_safe_completed(completed: &[PhaseCTrialResult], budget: &ProbeBudget) -> Option<PhaseCTrialResult> {
+    let mut best: Option<PhaseCTrialResult> = None;
+    for &t in completed {
+        if winner_is_safe(&t, budget) && best.as_ref().is_none_or(|b| trial_is_better(&t, b)) {
+            best = Some(t);
+        }
+    }
+    best
+}
+
 /// Execute Phase C trials over `finalists` (`1` warmup + `2` timed synthetic steps per finalist),
 /// refreshing live headroom before each trial, rechecking `<= 94%` projected admission before
-/// warmup, retaining only a still-safe completed winner, and aborting on live limit violation.
+/// warmup, retaining all completed trials and choosing the highest-ranked still-safe winner
+/// against the refreshed budget, and aborting on live limit violation.
 #[allow(clippy::too_many_arguments)]
 pub fn run_phase_c_trials(
     cmd: &str,
@@ -305,18 +316,16 @@ pub fn run_phase_c_trials(
             "{cmd}: training autotune found no plan within the memory budget"
         )));
     }
-    let mut best: Option<PhaseCTrialResult> = None;
+    let mut completed: Vec<PhaseCTrialResult> = Vec::with_capacity(finalists.len());
     let mut candidates_tried = 0usize;
     let mut stopped_climb_reason: Option<String> = None;
 
     for cand in finalists {
         let (fresh_facts, fresh_snap) = refresh_facts();
         budget.refresh_live_headroom(cmd, &fresh_facts, fresh_snap, explicit_mem_budget)?;
-        if best.as_ref().is_some_and(|w| !winner_is_safe(w, budget)) {
-            best = None;
-        }
+        let safe_best_exists = best_safe_completed(&completed, budget).is_some();
         if let Err(reason) = budget.check_live_limits(fresh_snap) {
-            if best.is_none() {
+            if !safe_best_exists {
                 return Err(live_limit_error(cmd, &reason));
             }
             let msg = format_climb_stop(cmd, cand.batch, cand.ckpt_layers, num_layers, &reason);
@@ -325,7 +334,7 @@ pub fn run_phase_c_trials(
             break;
         }
         if !budget.projection_admissible(cand.predicted_peak_bytes) {
-            if best.is_some() && stopped_climb_reason.is_none() {
+            if safe_best_exists && stopped_climb_reason.is_none() {
                 let reason = format!(
                     "projected peak {:.2} GiB exceeded 94% of refreshed {:.2} GiB budget",
                     cand.predicted_peak_bytes as f64 / (1u64 << 30) as f64,
@@ -369,7 +378,7 @@ pub fn run_phase_c_trials(
             }
         }
         if let Some(reason) = aborted {
-            if best.is_none() {
+            if best_safe_completed(&completed, budget).is_none() {
                 return Err(live_limit_error(cmd, &reason));
             }
             let msg = format_climb_stop(cmd, cand.batch, cand.ckpt_layers, num_layers, &reason);
@@ -389,12 +398,10 @@ pub fn run_phase_c_trials(
             measured_step_peak_bytes: max_step_peak,
             forward_rows_per_ms: throughput,
         };
-        if best.as_ref().is_none_or(|b| trial_is_better(&trial, b)) {
-            best = Some(trial);
-        }
+        completed.push(trial);
     }
 
-    let winner = best.ok_or_else(|| {
+    let winner = best_safe_completed(&completed, budget).ok_or_else(|| {
         Error::InvalidArgument(format!(
             "{cmd}: training autotune found no plan within the memory budget"
         ))

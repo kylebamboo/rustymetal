@@ -12,6 +12,8 @@ pub mod selection;
 mod tests;
 #[cfg(test)]
 mod tests_admission;
+#[cfg(test)]
+mod tests_fixtures;
 
 pub use budget::{
     LIVE_STOP_CAP_NUM, MAX_PROBE_SWAP_DELTA_BYTES, PCT_DEN, PROJECTION_CAP_NUM, ProbeBudget,

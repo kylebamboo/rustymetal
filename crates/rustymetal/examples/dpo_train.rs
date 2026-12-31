@@ -210,7 +210,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut cache_ref_logprobs, mut rewrite_ref_logprobs, mut no_ref_cache) = (None::<String>, false, false);
     let (mut ref_from_init_adapter, mut allow_base_ref) = (false, false);
     let (mut batch_opt, mut accum_opt) = (None::<usize>, None::<usize>);
-    let mut batch_raw: Option<String> = None;
+    let mut batch_raws: Vec<String> = Vec::new();
     let (mut cpu, mut low_mem, mut data, mut out, mut model_path) = (false, false, None::<String>, None::<String>, None::<String>);
     let (mut targets_spec, mut layers_spec) = (None::<String>, None::<String>);
     let (mut train_norms, mut train_lm_head, mut extra_saved) = (false, false, Vec::<String>::new());
@@ -370,7 +370,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
                 cfg.seed = int(val("an integer"));
                 seed_set = true;
             }
-            "--batch" => batch_raw = Some(val("a count")),
+            "--batch" => batch_raws.push(val("a count")),
             "--accum" => accum_opt = Some(usize::try_from(int(val("a count"))).ok().filter(|&n| n > 0).unwrap_or_else(|| usage())),
             "--data" => data = Some(val("a file")),
             "--out" => out = Some(val("a directory")),
@@ -418,16 +418,21 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         None if preflight_only => String::new(),
         None => usage(),
     };
-    if let Some(raw) = batch_raw {
+    let (mut batch_oob, mut batch_zero) = (false, false);
+    for raw in &batch_raws {
         if let Ok(v) = raw.parse::<usize>() {
+            batch_oob |= train_plan_cli.probe_enabled() && !(1..=4).contains(&v);
+            batch_zero |= v == 0;
             batch_opt = Some(v);
         } else if train_plan_cli.probe_enabled() && raw.parse::<i128>().is_ok() {
+            batch_oob = true;
             batch_opt = Some(0);
         } else {
             eprintln!("expected a non-negative integer, got {raw:?}");
             usage();
         }
     }
+    let batch_for_check = if batch_oob { Some(0) } else { batch_opt };
     train_plan_cli.validate_cli_flags(
         "dpo-train",
         true,
@@ -438,11 +443,11 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         init_adapter.is_some(),
         preflight_only,
         skip_preflight,
-        batch_opt,
+        batch_for_check,
         train_lm_head,
         &extra_saved,
     )?;
-    if batch_opt == Some(0) {
+    if batch_zero || batch_opt == Some(0) {
         usage();
     }
     telemetry_cfg.validate_flags("dpo-train", preflight_only, cpu)?;

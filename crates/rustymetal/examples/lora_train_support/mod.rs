@@ -187,6 +187,9 @@ pub(super) fn run(args: Args) -> Result<()> {
             std::process::exit(2);
         }
     }
+    if save_merged.is_some() && !path.is_dir() {
+        return Err(Error::Unsupported("--save-merged requires a dense safetensors model directory (not a .gguf file)".into()));
+    }
     let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
     if preflight_only && let Some(ref st) = pre_resumed_state {
         let w = estimate_detached_width_lora(
@@ -214,9 +217,6 @@ pub(super) fn run(args: Args) -> Result<()> {
         activation_bytes: 0,
         pool_bytes: rustymetal::alloc::max_cached_bytes() as u64,
     };
-    if save_merged.is_some() && !path.is_dir() {
-        return Err(Error::Unsupported("--save-merged requires a dense safetensors model directory (not a .gguf file)".into()));
-    }
     let qwen4_preflight = preflight_only && gguf
         && rustymetal::gguf::Gguf::open_header_with_offload(path, device, &offload)?.model_config()?.qwen4.is_some();
     rustymetal::preflight::run_with_facts(&need_a, &facts, skip_preflight, preflight_only && !qwen4_preflight)?;

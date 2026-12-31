@@ -217,6 +217,19 @@ fn eval_bits(arrs: &[Array]) -> Vec<Vec<u32>> {
 
 type StepBitSnapshot = (u32, u32, u32, Vec<Vec<u32>>, Vec<Vec<u32>>);
 
+struct DpoStepBitSnapshot {
+    raw_loss: u32,
+    step_loss: u32,
+    grad_norm: u32,
+    chosen_reward: u32,
+    rejected_reward: u32,
+    margin: u32,
+    reward_acc: u32,
+    pairs: usize,
+    raw_grads: Vec<Vec<u32>>,
+    state: Vec<Vec<u32>>,
+}
+
 fn verify_dpo_schedule_matrix(
     tag: &str,
     dev: Device,
@@ -224,7 +237,7 @@ fn verify_dpo_schedule_matrix(
     schedules: &[(&str, TrainingCheckpointSchedule, bool, u64)],
     kinds: &[(PreferenceLossKind, bool)],
     pair: &PreferencePair,
-    cpu_baselines: &mut HashMap<(String, bool), StepBitSnapshot>,
+    cpu_baselines: &mut HashMap<(String, bool), DpoStepBitSnapshot>,
 ) {
     let batch = PreferenceBatch::single(pair.clone()).unwrap();
     let pairs_slice = std::slice::from_ref(pair);
@@ -262,23 +275,33 @@ fn verify_dpo_schedule_matrix(
             let raw_grad_bits = eval_bits(&raw_grads);
             let st = tr.apply(&mut m).unwrap();
             let state_bits = snapshot_bits(&m, &tr.opt.state());
-            let entry = (
-                raw_loss_bits,
-                st.loss.to_bits(),
-                st.grad_norm.to_bits(),
-                raw_grad_bits,
-                state_bits,
-            );
+            let entry = DpoStepBitSnapshot {
+                raw_loss: raw_loss_bits,
+                step_loss: st.loss.to_bits(),
+                grad_norm: st.grad_norm.to_bits(),
+                chosen_reward: st.chosen_reward.to_bits(),
+                rejected_reward: st.rejected_reward.to_bits(),
+                margin: st.margin.to_bits(),
+                reward_acc: st.reward_acc.to_bits(),
+                pairs: st.pairs,
+                raw_grads: raw_grad_bits,
+                state: state_bits,
+            };
             match cpu_baselines.get(&key) {
                 None => {
                     cpu_baselines.insert(key.clone(), entry);
                 }
                 Some(base) => {
-                    assert_eq!(entry.0, base.0, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP raw loss");
-                    assert_eq!(entry.1, base.1, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP step loss");
-                    assert_eq!(entry.2, base.2, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP grad_norm");
-                    assert_eq!(entry.3, base.3, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP raw grads");
-                    assert_eq!(entry.4, base.4, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP weights/AdamW");
+                    assert_eq!(entry.raw_loss, base.raw_loss, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP raw loss");
+                    assert_eq!(entry.step_loss, base.step_loss, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP step loss");
+                    assert_eq!(entry.grad_norm, base.grad_norm, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP grad_norm");
+                    assert_eq!(entry.chosen_reward, base.chosen_reward, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP chosen_reward");
+                    assert_eq!(entry.rejected_reward, base.rejected_reward, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP rejected_reward");
+                    assert_eq!(entry.margin, base.margin, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP margin");
+                    assert_eq!(entry.reward_acc, base.reward_acc, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP reward_acc");
+                    assert_eq!(entry.pairs, base.pairs, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: pairs");
+                    assert_eq!(entry.raw_grads, base.raw_grads, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP raw grads");
+                    assert_eq!(entry.state, base.state, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP weights/AdamW");
                 }
             }
         }
