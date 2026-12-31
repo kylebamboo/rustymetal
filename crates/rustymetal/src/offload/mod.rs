@@ -8,6 +8,7 @@ pub mod plan;
 pub mod report;
 pub mod slot_dir;
 
+pub(crate) use plan::INSUFFICIENT_BUDGET_PREFIX;
 pub use plan::{
     APPLE_VM_PAGE_BYTES, MAX_ENGRAM_ROW_CACHE_BYTES, ModelMemoryFootprint, OffloadPlan,
     OffloadPlanError, PreflightMemoryLimits, effective_mtp_draft_k, plan_auto_offload,

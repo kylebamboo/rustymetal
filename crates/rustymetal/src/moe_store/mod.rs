@@ -60,6 +60,7 @@ pub use prefill_ring::{
 pub use repack::repack_expert_bytes;
 
 use crate::Error;
+use crate::offload::INSUFFICIENT_BUDGET_PREFIX;
 
 /// Typed errors emitted by `moe_store` with verbatim contract messages
 /// (`docs/FP_CONTRACT_SSD_OFFLOAD.md` §6.4).
@@ -134,11 +135,11 @@ impl core::fmt::Display for MoeStoreError {
             Self::ArithmeticOverflow => write!(f, "offload: moe_store byte arithmetic overflow"),
             Self::PinnedLayersExceedBudget { pinned_bytes, budget_bytes } => write!(
                 f,
-                "offload: insufficient memory budget for HybridMoePool (pinned_bytes={pinned_bytes}, budget_bytes={budget_bytes})"
+                "{INSUFFICIENT_BUDGET_PREFIX} for HybridMoePool (pinned_bytes={pinned_bytes}, budget_bytes={budget_bytes})"
             ),
             Self::InsufficientPoolBudget { required_min_bytes, budget_bytes } => write!(
                 f,
-                "offload: insufficient memory budget for HybridMoePool (required_min_bytes={required_min_bytes}, budget_bytes={budget_bytes})"
+                "{INSUFFICIENT_BUDGET_PREFIX} for HybridMoePool (required_min_bytes={required_min_bytes}, budget_bytes={budget_bytes})"
             ),
             Self::PoolCapExceeded { need } => {
                 write!(f, "moe_arena: required active slots ({need}) exceed MAX_EXPERTS (4096)")

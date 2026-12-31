@@ -127,6 +127,14 @@ fn q6_k_known_blocks() {
     want.extend([0x00, 0x0c]);
     assert_eq!(b, want);
     assert!(dequant(GgufFormat::Q6K, &b, 256).iter().all(|&w| w == 1.0));
+    // A zero block followed by the pinned non-zero block uses two full format strides.
+    let fmt = GgufFormat::Q6K;
+    let mut row = vec![0.0; fmt.block_elems()];
+    row.extend([1.0; 256]);
+    let mut expected = vec![0; fmt.block_bytes()];
+    expected.extend(want);
+    assert_eq!(expected.len(), 2 * fmt.block_bytes());
+    assert_eq!(q(fmt, &row), expected);
     // a single spike at element 0: sub-block 0 scale -128 with L = 0 at the spike and 32
     // (q - 32 = 0) elsewhere; the other sub-blocks have scale 0 and keep make_qx's L = 0
     let mut x = [0.0f32; 256];

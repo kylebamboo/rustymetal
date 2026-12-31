@@ -5,6 +5,7 @@ use super::engine::SharedScheduler;
 use super::slots::usable_memory;
 use super::watcher::DisconnectWatcher;
 use crate::nn::LlamaModel;
+use crate::offload::INSUFFICIENT_BUDGET_PREFIX;
 use crate::tokenizer::Tokenizer;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,8 +20,19 @@ const ATTACH_POLL: Duration = Duration::from_millis(100);
 mod entry;
 mod handle;
 mod http_api;
+#[cfg(test)]
+mod tests;
 pub use entry::ModelEntryConfig;
 pub use handle::ModelHandle;
+
+fn map_admission_error(alias: &str, error: crate::Error) -> (u16, &'static str, String) {
+    let msg = error.to_string();
+    if msg.contains(INSUFFICIENT_BUDGET_PREFIX) {
+        (507, "insufficient_memory", format!("model {alias:?}: {msg}"))
+    } else {
+        (400, "invalid_request_error", format!("estimate model {alias:?}: {msg}"))
+    }
+}
 
 /// Why a model entered [`ModelState::Draining`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -490,14 +502,7 @@ impl Router {
         //    re-planning against the exact post-eviction headroom so admission and allocation
         //    share the same per-model cap.
         let profile_path = crate::preflight::autotune::default_tune_profile_path();
-        let map_est_err = |e: crate::Error| -> (u16, &'static str, String) {
-            let msg = e.to_string();
-            if msg.contains("offload: insufficient memory budget") {
-                (507u16, "insufficient_memory", format!("model {alias:?}: {msg}"))
-            } else {
-                (400u16, "invalid_request_error", format!("estimate model {alias:?}: {msg}"))
-            }
-        };
+        let map_est_err = |e| map_admission_error(alias, e);
         let mut used = self.memory_used_bytes();
         let avail = self.memory_budget_bytes.saturating_sub(used);
         let host_override = self.host_limit_override();

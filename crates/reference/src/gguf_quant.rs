@@ -461,13 +461,16 @@ fn make_qx(x: &[f32], nmax: i32, qw: Option<&[f32]>, l_out: &mut [u8]) -> f32 {
 /// Q6_K super-blocks of `row`: 210 bytes per 256 values. `quantize_row_q6_K_ref` without
 /// weights, `quantize_row_q6_K_impl` with them (see [`quantize`]).
 pub fn quantize_q6_k(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, String> {
+    const Q6K_BLOCK_ELEMS: usize = GgufFormat::Q6K.block_elems();
+    const Q6K_BLOCK_BYTES: usize = GgufFormat::Q6K.block_bytes();
+
     let fmt = GgufFormat::Q6K;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 256 * 210);
-    for (b, x) in x.as_chunks::<256>().0.iter().enumerate() {
-        let qw = qw.as_ref().map(|q| &q[256 * b..256 * b + 256]);
-        let mut big_l = [0u8; 256];
+    let mut out = Vec::with_capacity(x.len() / Q6K_BLOCK_ELEMS * Q6K_BLOCK_BYTES);
+    for (b, x) in x.as_chunks::<Q6K_BLOCK_ELEMS>().0.iter().enumerate() {
+        let qw = qw.as_ref().map(|q| &q[Q6K_BLOCK_ELEMS * b..Q6K_BLOCK_ELEMS * (b + 1)]);
+        let mut big_l = [0u8; Q6K_BLOCK_ELEMS];
         let mut scales = [0.0f32; 16];
         let (mut max_scale, mut max_abs) = (0.0f32, 0.0f32);
         for ib in 0..16 {
@@ -482,7 +485,7 @@ pub fn quantize_q6_k(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
             }
         }
         if max_abs < GROUP_MAX_EPS {
-            out.extend([0u8; 210]); // memset 0, d = f16(0) = 0
+            out.extend([0u8; Q6K_BLOCK_BYTES]); // memset 0, d = f16(0) = 0
             continue;
         }
         let iscale = div(-128.0, max_scale);

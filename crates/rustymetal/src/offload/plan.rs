@@ -12,6 +12,7 @@ use crate::{Error, Result};
 pub const APPLE_VM_PAGE_BYTES: u64 = 16_384;
 /// Maximum bounded host hot-row cache for streamed PLE / Engram lookup tables (128 MiB).
 pub const MAX_ENGRAM_ROW_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const INSUFFICIENT_BUDGET_PREFIX: &str = "offload: insufficient memory budget";
 
 /// Hardware and CLI memory limits sourced from [`crate::preflight::offload_memory`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,7 +161,7 @@ impl core::fmt::Display for OffloadPlanError {
             }
             Self::BudgetTooSmallForDoubleBuffer { required, budget } => write!(
                 f,
-                "offload: insufficient memory budget for SequentialLayerDoubleBuffer (required={required}, budget={budget})"
+                "{INSUFFICIENT_BUDGET_PREFIX} for SequentialLayerDoubleBuffer (required={required}, budget={budget})"
             ),
         }
     }
