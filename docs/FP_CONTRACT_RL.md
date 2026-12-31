@@ -1,6 +1,7 @@
 # Floating-Point Contract for cDPO, VfDPO and GS-CISPO
 
-The offline objectives and the VfDPO learner use Tier T2 arithmetic. Exact CPU
+The offline objectives, the VfDPO learner, and the GS-CISPO learner use Tier T2
+arithmetic. Exact CPU
 and GPU results agree at 0 ULP. Operations use RNE, signed DAZ/FTZ and canonical
 NaN, with FMA contraction and reassociation disabled. See
 [preference optimization](FP_CONTRACT_DPO.md),
@@ -141,8 +142,10 @@ selects Exact on GPU. CPU uses Exact. See the
 
 An accepted group owns all `U` learner updates in a cohort. Keep sampled IDs,
 behavior log probabilities, rewards and detached reference log probabilities
-fixed across those updates. Fresh CPU uses `exact-cacheless-prefix-v1`. Fresh
-GPU uses the qualified VfDPO Fast policy when available. Exact behavior,
+fixed across those updates. Fresh CPU and `--exact-rollouts` use `exact-cacheless-prefix-v1`. Fresh
+GPU uses the qualified VfDPO Fast policy when available (`FastRolloutGuard` with
+`T1ThresholdsGuard` and `M5TensorOverrideGuard::disable()`, restoring Exact
+before learner scoring, reference scoring, and replay). Exact behavior,
 learner and reference use the same unpadded, cacheless batch-of-one prefixes.
 Divide post-HeadPost F32 logits by the same positive normal F32 temperature
 before forming the shifted partition for sampling and scoring. Sample from the entire distribution.
@@ -154,9 +157,10 @@ Key::new(rollout_seed).fold_in(0x47534349).fold_in(cohort_start_step)
 ```
 
 Indices are checked zero-based u32 values. A transport retry reuses the sampled
-group. Retain emitted EOS and any sampled pad-valued IDs. A thought-cycle halt
-retains the triggering action and reports `loop_guard` without injecting tokens
-or changing sampling. Pack score rows in group, slot and position order, dropping
+group. Retain emitted EOS and any sampled pad-valued IDs. A thought-cycle halt (`ThoughtCycleObserver` over XML `<think>` tokens, disabled
+when `rollout_max_tokens < 32`) retains the triggering action and reports
+`loop_guard` without injecting tokens or changing sampling, taking precedence
+over `stop_ids` when both trigger on the same emission. Pack score rows in group, slot and position order, dropping
 masked and structural rows before gather while keeping causal input. Each
 sequence must have at least one packed action, and total `N` must be below
 `16_777_216`.
@@ -213,7 +217,8 @@ or underflow from a finite mean clips at the corresponding bound. Detach
 `A`, `w`, behavior and reference. With zero KL coefficient use `term = p`
 directly and bypass detached reference and KL. With positive KL coefficient,
 materialize finite same-temperature detached-base log probabilities once per
-cohort under the guarded Exact reference and use
+cohort under `DetachedRefGuard::enter_online` (requiring an installed adapter
+and enforcing `ExecMode::Exact`) and use
 `term = add(p, mul(beta_kl, k3))`.
 
 ```text
@@ -227,9 +232,14 @@ separate multiply and add. Mask inactive polynomial and exponential inputs to
 +0 before evaluating both branches in a tensor graph. Reject active overflow
 and non-finite intermediates. The unified head cotangent is
 `g_nll = neg(dL/dlp_theta)`, with `dL/dlp_theta = neg(mul(inv_N, a_it))` when
-KL is off. Differentiate the selected scalar graph and pass the cotangent once
-through the stock chunked head VJP with temperature division inside that VJP.
-Keep the original casts, chunking and leaf fold order.
+KL is off. Differentiate the selected scalar graph and pass the cotangent
+one-prefix-at-a-time through the stock chunked head VJP (`tempered_target_nlls`
+/ `ScoreTail::TemperedNll`) with temperature division inside that VJP, folding
+evaluated leaf gradients in slot-then-position emission order. Keep the original
+casts, chunking and leaf fold order. Run all `U` updates in a cohort against a
+cloned candidate adapter and optimizer, verifying finite candidate parameters,
+AdamW moments, and gradient norm before atomically committing the adapter,
+optimizer, and `next_example_idx`.
 
 ## GS-CISPO drift and replay
 
@@ -242,11 +252,23 @@ metrics even with telemetry disabled. GS-CISPO, k3, GDPO and GSSPO use 0 ULP
 CPU-to-GPU tolerance. Publish the drift values, `N`, temperature, schedule
 and attempt/discard counts once after a successful cohort commit.
 
-Checkpoints store only whole cohorts. The optional v1 RL objective binds the
+Checkpoints store only whole cohorts. The optional v1 `rl_objective` binds the
 parameters, schedule, stop IDs, RNG version, reward weights and canonical reward
-argv digest. The dataset digest binds ordered effective judge-visible prompt IDs
-and encoded tokens. The committed cursor counts attempted groups including
-discards. Resume requires `completed_steps % U == 0` and a cursor from
+argv digest into `checkpoint_id` after `preference_objective` and before
+`nb_lora_basis_sha256` (`src/lora/checkpoint/identity.rs:111-113`), and is
+exclusive with `preference_objective`, `ema`, `nb_lora`, `train_plan`,
+`riemannion`, and `peft_experts` (requiring `peft_type == "LORA"`, `adamw`,
+`batch == 1`, `accum == 1`, `completed_steps == dropout_step`, and
+`epoch == next_example_idx / dataset_len`). The dataset digest binds ordered
+effective judge-visible prompt IDs and encoded tokens; without tensor mappings,
+GGUF checkpoints bind all split shards in the model digest
+(`rustymetal.rl-trainer.model.gguf.v1`) and only the primary (first) shard in
+the tokenizer digest (`rustymetal.rl-trainer.tokenizer.gguf.v1`,
+`src/lora/train_probe/rollout_header.rs:224-250`). The committed cursor counts
+attempted groups including discards. Resume requires `completed_steps % U == 0`,
+`total_steps % U == 0`, `total_steps <= u32::MAX`, and a cursor from
 `completed_cohorts` through `completed_cohorts * max_group_attempts`. Resume
-also requires the same reward function. Legacy states omit the RL objective
-with zero manifest and hash bytes contributed by that field.
+also requires the same reward function. `lora-train` and `dpo-train` refuse
+checkpoints with `rl_objective`, and `rl-train` refuses checkpoints without it.
+Legacy states omit the RL objective with zero manifest and hash bytes
+contributed by that field.

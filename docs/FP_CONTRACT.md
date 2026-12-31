@@ -63,17 +63,18 @@ route identically to **`ExecMode::Exact`** (the bit-exact T2 contract below). `b
 gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
 
 - **Default boundary:** Library APIs (`Array`, `LlamaModel::load`, `Gguf::load_model`,
-  `BertModel::load`), all training/calibration entry points (`lora-train`, `dpo-train`,
+  `BertModel::load`), all training/calibration entry points (`lora-train`, `dpo-train`, `rl-train`,
   `draft-train`, `full-train`, `imatrix`), the `steer`, `abliterate`, `wsp`, `prune`, and `extent` CLIs, autodiff (`grad::value_and_grad`),
   and the entire T2 test suite stay strictly on **`ExecMode::Exact` (T2)** by default; `--cpu`
-  always runs exact. Autodiff and training refuse `ExecMode::Fast`, with two explicit GPU-only T1
+  always runs exact. Autodiff and training refuse `ExecMode::Fast`, with explicit GPU-only T1
   training boundaries: opt-in `extent step --fast-train` (accelerating `Q4_K`/`Q4_0`/`MXFP4` `dX`
   VJPs via `Prim::FastGgufMatmulT` / `Prim::FastGatherGgufMatmulT` while keeping prefix caching,
   anchor baselines, exam, and T0 drift guards strictly `Exact`/`T0`; see
-  [FP_CONTRACT_EXTENT.md](FP_CONTRACT_EXTENT.md#1-determinism-tiers--scope)) and `dpo-train --loss vfdpo`
+  [FP_CONTRACT_EXTENT.md](FP_CONTRACT_EXTENT.md#1-determinism-tiers--scope)) and online rollouts in
+  `dpo-train --loss vfdpo` and `rl-train` (GS-CISPO)
   on macOS GPU (where fresh GPU runs default to `fast-native-kv-v1`, entering `FastRolloutGuard`
   with tracing disabled and M5 tensor ops off solely during online rollout emission and restoring
-  Exact before learner scoring, reference scoring, and Bellman VJP replay; `--exact-rollouts` or
+  Exact before learner scoring, reference scoring, and VJP replay; `--exact-rollouts` or
   `--cpu` selects a compatible `exact-cacheless-prefix-v1` schedule, while resuming an existing
   Fast checkpoint with `--exact-rollouts` or `--cpu` fails closed as a saved schedule mismatch; see
   [FP_CONTRACT_RL.md](FP_CONTRACT_RL.md)). `prune` `reap-collect`, `width-ridge` and `fold-gates`
@@ -567,7 +568,7 @@ Full dense fine-tuning: [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE
 Host `f64` learning-rate schedules (`constant` / `cosine` / `linear`): [FP_CONTRACT_LR_SCHEDULE.md](FP_CONTRACT_LR_SCHEDULE.md).
 The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md).
 Per-`N`-layer (`--checkpoint-every`), selective per-layer (`--checkpoint-layers`), and op-level SAC (`--sac`) activation checkpointing, sequential DPO pair backward, and the gradient-accumulation `4x1` vs `1x4` contract: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md).
-Exact 0-ULP split-vs-contiguous `--resume` with WSP patch provenance checks, `train_plan` / Tail-EMA (`--ema-decay`) / `preference_objective` / NB-LoRA (`--null-basis`, `nb_lora_state.safetensors`) v1 checkpoint bindings, PEFT warm-start via `--init-adapter`, save-time schedule and optimizer checks, streaming checkpoint writes with per-file atomic replacement, cooperative step-boundary yielding (`--yield-on-file`, `exit 75`), crash-safe in-process periodic checkpoints (`--save-every`, `--keep-last-checkpoints`, `<out>/checkpoints/step-DDDDDD/`, `latest.json`, `optimizer_kind`/`save_reason`, snapshot-local `loop_depth_ref.json`, and multi-hop DPO fork persistence), and zero-extra-`eval` JSONL telemetry / scoped streaming Metal kernel tracing (`--telemetry-jsonl`, `--trace-kernels`, `--trace-kernels-steps`): [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md).
+Exact 0-ULP split-vs-contiguous `--resume` with WSP patch provenance checks, `train_plan` / Tail-EMA (`--ema-decay`) / `preference_objective` / `rl_objective` / NB-LoRA (`--null-basis`, `nb_lora_state.safetensors`) / Riemannion v1 checkpoint bindings, PEFT warm-start via `--init-adapter`, save-time schedule and optimizer checks, streaming checkpoint writes with per-file atomic replacement, cooperative step-boundary yielding (`--yield-on-file`, `exit 75`), crash-safe in-process periodic checkpoints (`--save-every`, `--keep-last-checkpoints`, `<out>/checkpoints/step-DDDDDD/`, `latest.json`, `optimizer_kind`/`save_reason`, snapshot-local `loop_depth_ref.json`, and multi-hop DPO fork persistence), and zero-extra-`eval` JSONL telemetry / scoped streaming Metal kernel tracing (`--telemetry-jsonl`, `--trace-kernels`, `--trace-kernels-steps`): [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md).
 
 ## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustymetal::random`)
 

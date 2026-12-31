@@ -7,6 +7,68 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Context-free, zero-`mmap` `rustymetal check` diagnostics, pure-value CUDA SM capability matrix,
+  WDDM/Linux/Metal VRAM budgeting, Sushi multi-shard pack verification, inline MTP squeeze
+  advisor, and fail-open load-refusal / MLA-bypass diagnostic hooks
+  (`cuda-check-s1`; `crates/metal/src/{checkpoint_dir*,win32_dir_abi,iokit_probe,diag_hook,device,host*,linux_stub,cuda/{caps,device,ffi,mod}}.rs`,
+  `crates/rustymetal/src/{bin/cli/check,preflight/{mod,drafter_budget,check,check/{device,headers,hook,inventory,kv,kv_topology,mtp_aux,render,sushi}},gguf/{scale,split},kvcache/tq4/load,offload/cli/kv_load,serve/{loader/admission,router}}.rs`,
+  `crates/rustymetal/examples/{generate/main,serve/{args,main,paged_startup}}.rs`):
+  - Adds `rustymetal check` (`-m`/`--model` or positional `<path>`, `--device auto|metal|sm_90|sm_100|sm_120`,
+    `-c`/`--ctx-size`/`--ctx N` defaulting to `32768`, `--kv-quant`, `--json` RFC 8259 schema v1,
+    exit codes `0`/`1`/`2`) with `0` `mmap`s, `0` `MTLDevice`/`CUcontext` initializations, and zero
+    Layers 2–6 config/env/profile reads.
+  - Adds `metal::host::probe::{CudaArchCaps, CudaMmaFamily, CudaRouteKind, CudaFloorStatus, ModeRoutePolicy, DeviceProbeProps}`
+    and context-free `Device::probe_props` (IOKit on macOS, `cuDevice*` metadata queries on CUDA):
+    models `sm_80..=89`, `sm_90`/`sm_90a` (`wgmma`), `sm_100`/`sm_100a` (`tcgen05`, `256 KiB`
+    TMEM/CTA), and `sm_120`/`sm_120a` (`mma.sync` — never a superset of `sm_90`/`sm_100`),
+    enforces `ModeRoutePolicy::ExactFirewall` for T2, and checks driver/PTX floors
+    (`E_CUDA_PTX_FLOOR`).
+  - Adds pinned-directory `CheckpointDir` inspection (`O_NOFOLLOW` on Unix; Win32 `ReOpenFile` with
+    `FILE_FLAG_BACKUP_SEMANTICS` on Windows), strict split-GGUF & NVFP4 companion `.scale` header
+    checks (`check_nvfp4_scale_header`, `E_MISSING_SCALE_TENSOR`), Sushi pack `.sushi-pull.json` /
+    `.pull-incomplete` / `loop/` validation (excluding host-only `ngram-*`/`engram*` shards from
+    GPU `weight_bytes`), integer VRAM reserves (WDDM `14%` clamped `1536..=4096 MiB`, Linux CUDA
+    `5%` clamped `512..=2048 MiB`, `512 MiB` scratch), checked inline MTP auxiliary residency
+    (including MLA doubling and GLM-5 DSA indexer projections) + `check_vram_squeeze`
+    (`E_DRAFTER_VRAM_SQUEEZE`), and a shared re-entry-guarded fail-open single-line stderr hook
+    (`metal::host::diag_hook`, `preflight::check::hook`) wired into `generate`, standalone/routed
+    `serve`, and `resolve_kv_config_with_notice` (`W_KV_MLA_BYPASS`).
+    [CLI reference](docs/CLI_REFERENCE.md#90-rustymetal-check) ·
+    [TQ4 / MLA bypass contract](docs/FP_CONTRACT_TQ4.md#7-slice-3-cli--serve-wiring-load-time-policy-mla-auto-bypass--draftmtp-isolation)
+- Cohort GS-CISPO RL training (`rustymetal rl-train` / `rl_train` / `rl`, `dpo::rl`), local JSONL
+  reward daemon with cross-OS process-tree teardown (`metal::sys_process::ProcessGroupChild`), v1
+  `rl_objective` checkpoint binding, and concrete input + symlink-hop output-alias protection
+  (`crates/metal/src/sys_process/`, `crates/rustymetal/src/dpo/rl/`,
+  `crates/rustymetal/src/lora/{batch/head_scores,checkpoint/{rl_objective,identity,load,mod,riemannion_schema,schema/codec},telemetry/jsonl,train_probe/rollout_header}.rs`,
+  `crates/rustymetal/src/serve/loop_guard/cycle.rs`,
+  `crates/rustymetal/examples/{rl_train,rl_train_support/{args,mod,observer,paths,preflight,run}}.rs`):
+  - Adds `RlTrainer` and `rustymetal rl-train` for resident plain LoRA on fixed-RoPE dense HF and
+    GGUF Llama, Qwen2, and Qwen3 models with a frozen head: detached sequence-ratio GS-CISPO
+    (`--gspo-eps-low 0.005`, `--gspo-eps-high 0.01`, `--cispo-eps-high` refused), optional
+    same-temperature detached-base `k3` KL (`--kl-coef`, `--allow-base-ref`,
+    `DetachedRefGuard::enter_online` enforcing `ExecMode::Exact`, Horner polynomial `|x| <= 1/8`
+    and masked exponential branches), DAPO zero-variance group filtering (`--group-size`,
+    `--updates-per-cohort`, `--max-group-attempts`), GDPO multi-component standardization
+    (`--component-weight KEY=W`, up to 64 unique keys in ascending UTF-8 order), overlong linear
+    ramp (`--overlong-buffer`, `--overlong-penalty`), GSSPO ordered token-span deltas (up to 1,024
+    per rollout), `ThoughtCycleObserver` XML `<think>` cycle halts (`finish="loop_guard"`), and
+    one-prefix-at-a-time Exact VJP replay through `tempered_target_nlls` (`ScoreTail::TemperedNll`)
+    with transactional cohort commits and `0-ULP` CPU/GPU parity (`exact-cacheless-prefix-v1` or
+    macOS GPU `fast-native-kv-v1`).
+  - Adds strict bounded JSONL local reward transport (`--reward-cmd`, `--reward-arg`,
+    `--reward-timeout-ms 100..=600000`, `4 MiB` request/response caps, 2 transport retries at
+    `250 ms` / `1000 ms` backoff, immediate failure on `NotFound`/`PermissionDenied`, direct argv
+    rejecting shell metacharacters) backed by zero-dep Unix/Windows `ProcessGroupChild` deadline
+    I/O and cancellable bounded stderr draining.
+  - Persists optional v1 `trainer_state.json["rl_objective"]` bound into `checkpoint_id` after
+    `preference_objective` and before `nb_lora_basis_sha256` (with cross-trainer refusal across
+    `lora-train`/`dpo-train`/`rl-train`, whole-cohort cursor checks, effective prompt-ID +
+    split-GGUF zero-mapping digests, cohort `opt_step` JSONL telemetry, and pre-mapping concrete
+    input + traversed symlink-hop output-alias guards up to 40 hops).
+    [GS-CISPO contract](docs/FP_CONTRACT_RL.md#gs-cispo-rollout-cohorts) ·
+    [LoRA resume contract](docs/FP_CONTRACT_LORA_RESUME.md) ·
+    [CLI reference](docs/CLI_REFERENCE.md#gs-cispo-with-a-local-reward-daemon)
+
 - CUDA stream graph capture & replay, `DecodeArena`, `LoopGuard` capture drain, registered-slab
   `io_uring`, 2-deep async H2D ring pipelining, and optional `cuFile` GPUDirect Storage
   (CUDA Slice S5b; `crates/metal/src/cuda/{buffer/host,capture_state,command,command/encoder,gds,graph,slot}.rs`,

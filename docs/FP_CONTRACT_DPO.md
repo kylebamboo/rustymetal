@@ -2,7 +2,7 @@
 
 The optional Riemannion update follows the [Riemannion contract](FP_CONTRACT_RIEMANNION.md).
 
-See the [cDPO and VfDPO contract](FP_CONTRACT_RL.md) for their objective,
+See the [cDPO, VfDPO and GS-CISPO contract](FP_CONTRACT_RL.md) for their objective,
 head scoring and resume rules.
 
 Companion contract to [`FP_CONTRACT.md`](FP_CONTRACT.md) ("LoRA" and "Autodiff"),
