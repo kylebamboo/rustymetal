@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -31,35 +32,39 @@ class WheelAuditTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
-    def wheel(self, platform=LINUX, directory=None, metadata_version=VERSION, tag=None,
+    def wheel(self, platform=LINUX, directory=None, version=VERSION, metadata_version=None, tag=None,
               extra=None, unrecorded=False, duplicate=False, change_row=None):
         directory = self.root if directory is None else directory
         directory.mkdir(parents=True, exist_ok=True)
-        filename = directory / f"{STEM}-py3-none-{platform}.whl"
-        binary = f"{STEM}.data/scripts/rustymetal" + (".exe" if platform == WINDOWS else "")
+        stem = f"rustymetal-{version}"
+        info = stem + ".dist-info/"
+        record = info + "RECORD"
+        metadata_version = version if metadata_version is None else metadata_version
+        filename = directory / f"{stem}-py3-none-{platform}.whl"
+        binary = f"{stem}.data/scripts/rustymetal" + (".exe" if platform == WINDOWS else "")
         files = {
             binary: b"executable",
-            INFO + "METADATA": f"Name: rustymetal\nVersion: {metadata_version}\n".encode(),
-            INFO + "WHEEL": f"Wheel-Version: 1.0\nTag: {tag or 'py3-none-' + platform}\n".encode(),
-            INFO + "licenses/LICENSE": b"license",
+            info + "METADATA": f"Name: rustymetal\nVersion: {metadata_version}\n".encode(),
+            info + "WHEEL": f"Wheel-Version: 1.0\nTag: {tag or 'py3-none-' + platform}\n".encode(),
+            info + "licenses/LICENSE": b"license",
         }
         if extra:
             files[extra] = b"extra"
         records = []
         for name, contents in files.items():
-            if unrecorded and name == INFO + "licenses/LICENSE":
+            if unrecorded and name == info + "licenses/LICENSE":
                 continue
             digest = base64.urlsafe_b64encode(hashlib.sha256(contents).digest()).decode().rstrip("=")
             records.append([name, f"sha256={digest}", str(len(contents))])
         if change_row:
             change_row(records)
-        records.append([RECORD, "", ""])
+        records.append([record, "", ""])
         text = io.StringIO(newline="")
         csv.writer(text).writerows(records)
         with zipfile.ZipFile(filename, "w") as wheel:
             for name, contents in files.items():
                 wheel.writestr(name, contents)
-            wheel.writestr(RECORD, text.getvalue())
+            wheel.writestr(record, text.getvalue())
             if duplicate:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", UserWarning)
@@ -218,23 +223,198 @@ class WheelAuditTests(unittest.TestCase):
             with self.assertRaisesRegex(audit.AuditError, "unexpected CUDA fatbin in manifest: t2_"):
                 audit.check_fatbins(b"an exact and fast executable", self.root / "target")
 
-    def test_prepare_publish_matches_tag_and_stages_three_sorted_hashes(self):
+    def test_expected_platforms_for_tag(self):
+        macos_only = {MACOS: "wheels-macos-arm64"}
+        for tag in ("v0.5.0", "v0.5.4", "v0.5.5", "v0.5.5-rc1"):
+            with self.subTest(tag=tag):
+                self.assertEqual(audit.expected_platforms_for_tag(tag), macos_only)
+        for tag in ("v0.6.0", "v0.6.0-rc1", "v0.50.0", "v1.0.0"):
+            with self.subTest(tag=tag):
+                self.assertEqual(audit.expected_platforms_for_tag(tag), audit.PLATFORMS)
+
+    def test_prepare_publish_v055_stages_only_macos_wheel_and_checksums(self):
         artifacts = self.root / "artifacts"
-        wheels = [self.wheel(platform, artifacts / name)[0] for platform, name in audit.PLATFORMS.items()]
+        output = self.root / "dist"
+        with self.assertRaisesRegex(audit.AuditError, "expects 1 wheel\\(s\\) \\(macosx_14_0_arm64\\).*macosx_14_0_arm64"):
+            audit.prepare_publish(artifacts, output, "v0.5.5", "0.5.5")
+        self.assertFalse(output.exists())
+        macos_wheel, _ = self.wheel(MACOS, artifacts / "wheels-macos-arm64", version="0.5.5")
+        with self.assertRaisesRegex(audit.AuditError, "does not match workspace version"):
+            audit.prepare_publish(artifacts, output, "v0.0.0", "0.5.5")
+        self.assertFalse(output.exists())
+        audit.prepare_publish(artifacts, output, "v0.5.5", "0.5.5")
+        self.assertEqual(sorted(p.name for p in output.iterdir()), ["SHA256SUMS.txt", macos_wheel.name])
+        expected_sum = f"{hashlib.sha256(macos_wheel.read_bytes()).hexdigest()}  {macos_wheel.name}\n"
+        self.assertEqual((output / "SHA256SUMS.txt").read_text(encoding="utf-8"), expected_sum)
+
+    def test_prepare_publish_v055_refuses_stray_cuda_wheels(self):
+        for platform, artifact_dir in (
+            (LINUX, "wheels-linux-cuda"),
+            (WINDOWS, "wheels-windows-cuda"),
+            (LINUX, "unexpected-wheel"),
+        ):
+            with self.subTest(platform=platform, artifact_dir=artifact_dir):
+                artifacts = self.root / f"artifacts-{artifact_dir}"
+                output = self.root / f"dist-{artifact_dir}"
+                self.wheel(MACOS, artifacts / "wheels-macos-arm64", version="0.5.5")
+                stray, _ = self.wheel(platform, artifacts / artifact_dir, version="0.5.5")
+                stray_rel = f"{artifact_dir}/{stray.name}"
+                with self.assertRaisesRegex(
+                    audit.AuditError,
+                    rf"expects exactly 1 wheel\(s\) \(macosx_14_0_arm64\), found 2 \(unexpected: {re.escape(stray_rel)}\)",
+                ):
+                    audit.prepare_publish(artifacts, output, "v0.5.5", "0.5.5")
+                self.assertFalse(output.exists())
+
+                argv = ["wheel-audit", "prepare-publish", str(artifacts), str(output), "v0.5.5"]
+                stderr = io.StringIO()
+                with patch.object(sys, "argv", argv), patch.object(audit, "workspace_version", return_value="0.5.5"), redirect_stderr(stderr):
+                    self.assertEqual(audit.main(), 1)
+                self.assertTrue(stderr.getvalue().startswith("wheel-audit: "))
+                self.assertIn(stray_rel, stderr.getvalue())
+                self.assertFalse(output.exists())
+
+    def test_prepare_publish_v060_requires_all_three_wheels_and_rejects_missing_or_extra(self):
+        artifacts = self.root / "artifacts"
+        wheels = {
+            platform: self.wheel(platform, artifacts / name, version="0.6.0")[0]
+            for platform, name in audit.PLATFORMS.items()
+        }
         output = self.root / "dist"
         with self.assertRaisesRegex(audit.AuditError, "does not match workspace version"):
-            audit.prepare_publish(artifacts, output, "v0.0.0", VERSION)
+            audit.prepare_publish(artifacts, output, "v0.0.0", "0.6.0")
         self.assertFalse(output.exists())
-        extra, _ = self.wheel(LINUX, artifacts / "unexpected-wheel")
-        with self.assertRaisesRegex(audit.AuditError, "exactly three wheels"):
-            audit.prepare_publish(artifacts, output, f"v{VERSION}", VERSION)
+
+        for missing_platform, missing_wheel in wheels.items():
+            with self.subTest(missing=missing_platform):
+                backup = missing_wheel.read_bytes()
+                missing_wheel.unlink()
+                try:
+                    with self.assertRaisesRegex(
+                        audit.AuditError,
+                        rf"expects 3 wheel\(s\).*{re.escape(missing_platform)}",
+                    ):
+                        audit.prepare_publish(artifacts, output, "v0.6.0", "0.6.0")
+                    self.assertFalse(output.exists())
+                finally:
+                    missing_wheel.write_bytes(backup)
+
+        extra, _ = self.wheel(LINUX, artifacts / "unexpected-wheel", version="0.6.0")
+        with self.assertRaisesRegex(audit.AuditError, r"expects exactly 3 wheel\(s\).*found 4"):
+            audit.prepare_publish(artifacts, output, "v0.6.0", "0.6.0")
+        self.assertFalse(output.exists())
         extra.unlink()
-        audit.prepare_publish(artifacts, output, f"v{VERSION}", VERSION)
-        self.assertEqual({p.name for p in output.glob("*.whl")}, {p.name for p in wheels})
-        self.assertEqual((output / "SHA256SUMS.txt").read_text().splitlines(), [
-            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}"
-            for p in sorted(wheels, key=lambda path: path.name)
-        ])
+
+        audit.prepare_publish(artifacts, output, "v0.6.0", "0.6.0")
+        self.assertEqual({p.name for p in output.glob("*.whl")}, {p.name for p in wheels.values()})
+        expected_sums = "".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
+            for p in sorted(wheels.values(), key=lambda path: path.name)
+        )
+        self.assertEqual((output / "SHA256SUMS.txt").read_text(encoding="utf-8"), expected_sums)
+
+    def test_pypi_workflow_gates_cuda_jobs_and_publish_on_v05_tags(self):
+        workflow_lines = (audit.ROOT / ".github/workflows/pypi.yml").read_text(encoding="utf-8").splitlines()
+        jobs = {}
+        current = None
+        i = 0
+        while i < len(workflow_lines):
+            line = workflow_lines[i]
+            job_match = re.match(r"^  ([a-z0-9_-]+):\s*$", line)
+            if job_match:
+                current = job_match[1]
+                jobs[current] = {}
+                i += 1
+                continue
+            if current is not None:
+                field_match = re.match(r"^    (if|needs):\s*(.*)$", line)
+                if field_match:
+                    key, value = field_match[1], field_match[2].strip()
+                    if value in (">-", ">"):
+                        folded = []
+                        i += 1
+                        while i < len(workflow_lines) and (
+                            workflow_lines[i].startswith("      ") or workflow_lines[i] == ""
+                        ):
+                            if workflow_lines[i].strip():
+                                folded.append(workflow_lines[i].strip())
+                            i += 1
+                        jobs[current][key] = " ".join(folded)
+                        continue
+                    jobs[current][key] = value
+            i += 1
+
+        expected_cuda_if = "github.event_name == 'workflow_dispatch' || !startsWith(github.ref, 'refs/tags/v0.5.')"
+        self.assertEqual(jobs["linux-cuda"].get("if"), expected_cuda_if)
+        self.assertEqual(jobs["windows-cuda"].get("if"), expected_cuda_if)
+        self.assertEqual(jobs["publish"].get("needs"), "[macos-metal, linux-cuda, windows-cuda]")
+        publish_if = jobs["publish"].get("if", "")
+        self.assertIn("always()", publish_if)
+        self.assertIn("!cancelled()", publish_if)
+
+        def eval_gha(expr, *, event_name, ref, macos="success", linux="success", windows="success", is_cancelled=False):
+            translated = re.sub(
+                r"!(?!=)",
+                " not ",
+                expr.replace("&&", " and ").replace("||", " or "),
+            )
+            translated = (
+                translated
+                .replace("github.event_name", "event_name")
+                .replace("github.ref", "ref")
+                .replace("needs.macos-metal.result", "macos")
+                .replace("needs.linux-cuda.result", "linux")
+                .replace("needs.windows-cuda.result", "windows")
+            )
+            env = {
+                "__builtins__": {},
+                "always": lambda: True,
+                "cancelled": lambda: is_cancelled,
+                "startsWith": lambda value, prefix: value.startswith(prefix),
+                "event_name": event_name,
+                "ref": ref,
+                "macos": macos,
+                "linux": linux,
+                "windows": windows,
+            }
+            return bool(eval(translated, env, {}))
+
+        for job in ("linux-cuda", "windows-cuda"):
+            expr = jobs[job]["if"]
+            self.assertFalse(eval_gha(expr, event_name="push", ref="refs/tags/v0.5.5"))
+            self.assertFalse(eval_gha(expr, event_name="push", ref="refs/tags/v0.5.5-rc1"))
+            self.assertTrue(eval_gha(expr, event_name="push", ref="refs/tags/v0.6.0"))
+            self.assertTrue(eval_gha(expr, event_name="push", ref="refs/tags/v0.50.0"))
+            self.assertTrue(eval_gha(expr, event_name="workflow_dispatch", ref="refs/heads/main"))
+            self.assertTrue(eval_gha(expr, event_name="workflow_dispatch", ref="refs/tags/v0.5.5"))
+
+        publish_cases = [
+            # v0.5.* Apple Silicon-only release policy
+            (True, dict(event_name="push", ref="refs/tags/v0.5.5", macos="success", linux="skipped", windows="skipped")),
+            (False, dict(event_name="push", ref="refs/tags/v0.5.5", macos="failure", linux="skipped", windows="skipped")),
+            (False, dict(event_name="push", ref="refs/tags/v0.5.5", macos="cancelled", linux="skipped", windows="skipped")),
+            (False, dict(event_name="push", ref="refs/tags/v0.5.5", macos="success", linux="failure", windows="skipped")),
+            (False, dict(event_name="push", ref="refs/tags/v0.5.5", macos="success", linux="skipped", windows="cancelled")),
+            (False, dict(event_name="push", ref="refs/tags/v0.5.5", macos="success", linux="success", windows="skipped")),
+            (False, dict(event_name="push", ref="refs/tags/v0.5.5", macos="success", linux="skipped", windows="skipped", is_cancelled=True)),
+            # v0.6+ / non-v0.5.* requires all 3 jobs to succeed
+            (True, dict(event_name="push", ref="refs/tags/v0.6.0", macos="success", linux="success", windows="success")),
+            (True, dict(event_name="push", ref="refs/tags/v0.50.0", macos="success", linux="success", windows="success")),
+            (False, dict(event_name="push", ref="refs/tags/v0.50.0", macos="success", linux="skipped", windows="skipped")),
+            (False, dict(event_name="push", ref="refs/tags/v0.6.0", macos="success", linux="skipped", windows="success")),
+            (False, dict(event_name="push", ref="refs/tags/v0.6.0", macos="success", linux="success", windows="skipped")),
+            (False, dict(event_name="push", ref="refs/tags/v0.6.0", macos="success", linux="failure", windows="success")),
+            (False, dict(event_name="push", ref="refs/tags/v0.6.0", macos="success", linux="success", windows="cancelled")),
+            (False, dict(event_name="push", ref="refs/tags/v0.6.0", macos="failure", linux="success", windows="success")),
+            (False, dict(event_name="push", ref="refs/tags/v0.6.0", macos="success", linux="success", windows="success", is_cancelled=True)),
+            # Non-tag / dispatch runs must never publish
+            (False, dict(event_name="workflow_dispatch", ref="refs/tags/v0.5.5", macos="success", linux="skipped", windows="skipped")),
+            (False, dict(event_name="workflow_dispatch", ref="refs/tags/v0.6.0", macos="success", linux="success", windows="success")),
+            (False, dict(event_name="push", ref="refs/heads/main", macos="success", linux="success", windows="success")),
+        ]
+        for expected, kwargs in publish_cases:
+            with self.subTest(**kwargs):
+                self.assertEqual(eval_gha(publish_if, **kwargs), expected)
 
 
 if __name__ == "__main__":

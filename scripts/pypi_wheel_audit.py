@@ -227,16 +227,40 @@ def check_toolkit(nvcc):
         raise AuditError("nvcc is missing required SM targets or the compute_80 PTX floor")
 
 
+def expected_platforms_for_tag(tag):
+    if tag.startswith("v0.5."):
+        return {"macosx_14_0_arm64": PLATFORMS["macosx_14_0_arm64"]}
+    return dict(PLATFORMS)
+
+
 def prepare_publish(artifacts, output, tag, version):
     if tag != f"v{version}":
         raise AuditError(f"release tag {tag} does not match workspace version {version}")
+    expected = expected_platforms_for_tag(tag)
+    expected_list = ", ".join(expected)
     wheels = []
-    for platform, artifact in PLATFORMS.items():
-        wheel = only_wheel(artifacts / artifact)
+    for platform, artifact in expected.items():
+        try:
+            wheel = only_wheel(artifacts / artifact)
+        except AuditError as error:
+            raise AuditError(
+                f"release tag {tag} expects {len(expected)} wheel(s) ({expected_list}); "
+                f"{platform} ({artifact}): {error}"
+            ) from error
         check_wheel(wheel, platform, version)
         wheels.append(wheel)
-    if set(artifacts.rglob("*.whl")) != set(wheels):
-        raise AuditError("expected exactly three wheels in the named release artifacts")
+    discovered = set(artifacts.rglob("*.whl"))
+    expected_wheels = set(wheels)
+    if discovered != expected_wheels:
+        unexpected = sorted(
+            path.relative_to(artifacts).as_posix()
+            for path in (discovered - expected_wheels)
+        )
+        extra = f" (unexpected: {', '.join(unexpected)})" if unexpected else ""
+        raise AuditError(
+            f"release tag {tag} expects exactly {len(expected)} wheel(s) ({expected_list}), "
+            f"found {len(discovered)}{extra}"
+        )
     output.mkdir()
     checksums = []
     for wheel in sorted(wheels, key=lambda path: path.name):

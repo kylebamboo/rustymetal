@@ -41,6 +41,7 @@ jobs:
     name: Build Linux x86_64 CUDA wheel
     runs-on: ubuntu-latest
     needs: [macos-metal]
+    if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref, 'refs/tags/v0.5.')
     container:
       image: nvidia/cuda:12.8.0-devel-rockylinux8
     defaults:
@@ -95,6 +96,7 @@ jobs:
   windows-cuda:
     name: Build Windows x86_64 CUDA wheel
     runs-on: windows-latest
+    if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref, 'refs/tags/v0.5.')
     env:
       CARGO_TARGET_DIR: target/pypi-wheel
       CARGO_PROFILE_RELEASE_DEBUG: "0"
@@ -166,7 +168,17 @@ jobs:
   publish:
     name: Publish wheels to PyPI
     needs: [macos-metal, linux-cuda, windows-cuda]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always() && !cancelled() &&
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.macos-metal.result == 'success' &&
+      ((startsWith(github.ref, 'refs/tags/v0.5.') &&
+      needs.linux-cuda.result == 'skipped' &&
+      needs.windows-cuda.result == 'skipped') ||
+      (!startsWith(github.ref, 'refs/tags/v0.5.') &&
+      needs.linux-cuda.result == 'success' &&
+      needs.windows-cuda.result == 'success'))
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
