@@ -228,6 +228,7 @@ fn paged_kv_caps_and_model_refusals_and_budget() {
 #[cfg(target_os = "macos")]
 #[test]
 fn cli_serve_single_model_paged_sparse_accepts_d80() {
+    use super::serve_listening_details;
     use std::{fs, process::{Command, Stdio}, time::{Duration, Instant}};
     let root = crate::TmpPath::dir("paged-sparse-d80", "model");
     super::tiny_model::write_tiny_model_with_head_dim(&root, 80);
@@ -239,7 +240,7 @@ fn cli_serve_single_model_paged_sparse_accepts_d80() {
         .stdout(Stdio::null()).stderr(fs::File::create(&log).unwrap()).spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
-        if fs::read_to_string(&log).unwrap().contains("rustymetal serve listening on") {
+        if serve_listening_details(&fs::read_to_string(&log).unwrap()).is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -247,7 +248,7 @@ fn cli_serve_single_model_paged_sparse_accepts_d80() {
     let _ = child.kill();
     child.wait().unwrap();
     let stderr = fs::read_to_string(log).unwrap();
-    assert!(stderr.contains("rustymetal serve listening on"), "{stderr}");
+    assert!(serve_listening_details(&stderr).is_some(), "{stderr}");
     assert!(stderr.contains("paged_kv=true (blocks=16, block_size=64)"), "{stderr}");
 }
 

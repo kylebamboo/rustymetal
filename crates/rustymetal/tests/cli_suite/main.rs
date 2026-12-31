@@ -52,3 +52,19 @@ mod tiny_model;
 
 pub(crate) use tiny_model::write_tiny_model;
 pub(crate) use refusals::{MISSING, TmpPath, assert_refused, run, run_code, run_full};
+
+fn serve_listening_details(stderr: &str) -> Option<&str> {
+    // The child can be between writes to stderr. Ignore the unterminated tail.
+    let (complete_lines, _) = stderr.rsplit_once('\n')?;
+    complete_lines.lines().find_map(|line| {
+        line.split_once("listening on http://").map(|(_, details)| details)
+    })
+}
+
+#[test]
+fn serve_readiness_requires_a_newline() {
+    let details = "127.0.0.1:54321 (alias=\"model\", slots=1)";
+    let banner = format!("profile: hit\nrustymetal serve listening on http://{details}");
+    assert_eq!(serve_listening_details(&banner), None);
+    assert_eq!(serve_listening_details(&format!("{banner}\npartial stderr")), Some(details));
+}

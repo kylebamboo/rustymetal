@@ -1,6 +1,6 @@
 //! CLI and models.json boundaries for the one-time KV quantisation policy.
 
-use crate::{MISSING, TmpPath, run_code};
+use crate::{MISSING, TmpPath, run_code, serve_listening_details};
 use rustymetal::gguf::Gguf;
 use rustymetal::kvcache::{ERR_TQ4_PROTECT_REQUIRES_TQ4, KvCacheConfig, KvQuant, PagedKvPool};
 use rustymetal::offload::cli::{resolve_kv_at_load, resolve_kv_at_load_for_paged};
@@ -576,7 +576,7 @@ fn serve_slots_auto_with_kv_quant_auto_logs_once_and_clamps_to_max_auto_slots() 
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
-        if std::fs::read_to_string(&log).unwrap().contains("listening on http://") {
+        if serve_listening_details(&std::fs::read_to_string(&log).unwrap()).is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -704,12 +704,11 @@ fn serve_attn_auto_clears_override_and_allows_multi_model_fallback_while_explici
         let mut addr = None;
         while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
             let txt = std::fs::read_to_string(&log).unwrap();
-            if let Some(pos) = txt.find("listening on http://") {
-                let rest = &txt[pos + "listening on http://".len()..];
-                if let Some(end) = rest.find(|c: char| c.is_whitespace()) {
-                    addr = Some(rest[..end].to_string());
-                    break;
-                }
+            if let Some(bound_addr) = serve_listening_details(&txt)
+                .and_then(|details| details.split_whitespace().next())
+            {
+                addr = Some(bound_addr.to_string());
+                break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }

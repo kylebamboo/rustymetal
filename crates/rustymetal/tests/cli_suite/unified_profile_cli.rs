@@ -5,7 +5,7 @@
 //!   (with a POSIX FIFO sentinel at `XDG_CACHE_HOME/rustymetal/profiles`),
 //! - `--recalibrate` forced atomic overwrite and cache-hit summary output across `generate`, `serve`, `bench`.
 
-use crate::{TmpPath, assert_refused, write_tiny_model};
+use crate::{TmpPath, assert_refused, serve_listening_details, write_tiny_model};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -139,7 +139,7 @@ fn cli_escape_hatches_bypass_profiles_with_zero_disk_io_on_fifo_sentinel() {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut listening = false;
     while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
-        if fs::read_to_string(&serve_log).unwrap().contains("listening on http://") {
+        if serve_listening_details(&fs::read_to_string(&serve_log).unwrap()).is_some() {
             listening = true;
             break;
         }
@@ -237,7 +237,7 @@ fn cli_unified_profile_calibrate_hit_recalibrate_and_override_across_generate_se
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
-        if fs::read_to_string(&log).unwrap().contains("listening on http://") {
+        if serve_listening_details(&fs::read_to_string(&log).unwrap()).is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -246,7 +246,10 @@ fn cli_unified_profile_calibrate_hit_recalibrate_and_override_across_generate_se
     let _ = child.wait();
     let err_s = fs::read_to_string(&log).unwrap();
     assert!(err_s.lines().any(|l| l.starts_with("profile: hit ")), "expected serve hit line: {err_s}");
-    assert!(err_s.contains("slots=1"), "explicit --slots 1 must win: {err_s}");
+    assert!(
+        serve_listening_details(&err_s).is_some_and(|details| details.contains("slots=1,")),
+        "expected a complete listening line with explicit --slots 1: {err_s}"
+    );
 }
 
 use crate::cli::tune::runner::tests::qwen4_fixture as qwen4_mtp_fixture;
