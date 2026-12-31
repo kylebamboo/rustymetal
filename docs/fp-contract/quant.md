@@ -697,3 +697,135 @@ T1-supported GGUF formats and `{F32, F16, BF16}`:
   formats, `156` `t1_gguf_mm64[_act]_*` and `78` `t1_gguf_mm64x32_*` pipelines). It also checks
   7,680 B and zero register spills for the F16 `mm32` pipelines for Q4_K, Q6_K and Q8_0.
   [Pipeline tests](../../crates/kernels/tests/t1_mm64_6kib.rs)
+
+---
+
+## Quantisation transcode codecs and fidelity proofs (`reference::transcode`)
+
+Pure-Rust `C0` (`crates/reference/src/transcode/`, `#![deny(unsafe_code)]`, zero external
+dependencies) provides 3-way quantised weight bit-layout codecs, bounded-scratch CUDA
+un-shufflers, microscaling transcoders, and machine-checked fidelity certificates. All `f32`
+arithmetic routes through `reference::ops` (no raw float math methods even on `f64`).
+
+### Named decode schedules
+
+- **`T2AppleGpuF32`:** IEEE-754 binary32 RNE with Apple-GPU signed DAZ/FTZ
+  (`reference::ops`, `reference::gguf::dequant_f32`, `reference::quant::dequant_f32`, and
+  two-step DAZ-safe `e < 2` scaling `mul(mul(x, 2^-64), 2^(e - 64))` / `mul(mul(x, 2^-64), 2^(e - 63))`
+  for GGUF `MXFP4` and T2 `MXFP8`).
+- **`IeeeF64ToRn32`:** exact `f64` product narrowed once to binary32 (OCP `MXFP8`
+  `reference::mxfp8::decode_mxfp8_block32`). Diverges from `T2AppleGpuF32` on subnormal binary32
+  results: witness `q = 0x01` (`2^-9`) and `e = 0x00` (`2^-127`) decodes to IEEE binary32
+  subnormal `2^-136` (`0x0000_2000`) under `IeeeF64ToRn32` vs `+0.0` (`0x0000_0000`) under
+  `T2AppleGpuF32` FTZ.
+
+### Fidelity classes and certificate bounds
+
+- **`LosslessRepack` (`0-ULP`, `max_abs_err == 0.0` in `f64`, `UlpDomain::F32`):**
+  - Requires independent finite bit-exact widen-back on every stored metadata parameter
+    (`dst_dt.load(dst_dt.store(x)).to_bits() == x.to_bits()`) and float-only dtype validation
+    (`dt.is_float()`, rejecting `Dtype::U32` with `UnsupportedLayout`).
+  - Requires exact finite decoded `f32` bit equality (`w_src.to_bits() == w_dst.to_bits()`,
+    signed-zero aware) and exact finite `store_dt.store(w)` equality on every used code in the
+    group.
+  - Signed-zero witness: centered `Q4_0`/`Q8_0` with `d = -1.0, q = z` produces `-0.0`
+    (`mul(0.0, -1.0)`), whereas MLX affine `fma(-1.0, z, z)` produces `+0.0`; `LosslessRepack`
+    refuses this mismatch (`FidelityMismatch`).
+  - Independent metadata widen-back witness: `Q4_1 -> MLX BF16` with `d = half(0x3c01)`,
+    `m = +0.0`, and all `q = 0` decodes `+0.0` in both graphs, yet `BF16` rounds `d` to `1.0`;
+    metadata widen-back rejects this before code auditing (`RequiresRequant`), while `d = half(0x3c00)`
+    passes `LosslessRepack`.
+  - Dense `F32`/`F16`/`BF16` casts require finite source and exact `dst_dt.load(dst_dt.store(x)).to_bits() == x.to_bits()`.
+- **`ExactNibblesFp16Offset` (per-used-code RN16 `<= 2` monotonic F16 steps, `UlpDomain::F16`):**
+  - Admitted **only** when integer codes and scale are bit-exact unchanged and the sole
+    approximation is a rounded finite `F16` affine offset (`dst_bias_dt == Dtype::F16`).
+  - A blanket `<= 2 FP16 ULP` claim on centered-to-affine F16 offset rounding is false near
+    cancellation: `s = half(0x3c01) = 1 + 2^-10` with `q = z = 3` yields `+0.0` under centered
+    decode vs `half(0x9400) = -2^-10` under rounded affine bias (`5,120` monotonic F16 steps).
+  - Certificate checks every used code (`[u64; 4]` bitmask, max 16/256): RN16 of both actual
+    decode graphs must be finite, within `<= 2` monotonic F16 steps (folding `-0.0` and `+0.0`
+    to integer `0` for step distance while requiring identical sign bits whenever both decode
+    to zero). Failed certificates return `RequiresRequant`; requesting `LosslessRepack` when
+    only `ExactNibblesFp16Offset` holds returns `FidelityMismatch`.
+  - F16 offset ceilings for centered power-of-two shifts: `|d| <= 8188.0` (`0x6fff`) for `Q4_0`
+    (`z = 8`; next F16 `8192.0 = 0x7000` overflows `-65536 -> -Inf`) and `|d| <= 511.75`
+    (`0x5fff`) for `Q8_0` (`z = 128`; next F16 `512.0 = 0x6000` overflows `-Inf`).
+- **`RequiresRequant`:** failed metadata/code certificates, asymmetric affine-8 -> `Q8_0`,
+  MLX group coalescing when `K % G_dst != 0` or sub-group `(s, b)` headers are not bit-identical,
+  non-identity `g_idx` (`g_idx[k] != (k / G) as i32`, regardless of `desc_act`), Marlin
+  `has_g_idx_sort`, `FP8 -> low-bit`, and `K/IQ/TQ -> other low-bit` families.
+
+### Bit-layout swizzles, `Q8_0`, and bounded-scratch CUDA un-shufflers
+
+- **Adjacent-pair (`PackedCarrier::{U8, U32, I32}`):** LE `b[k/2] = q[2*(k/2)] | (q[2*(k/2)+1] << 4)`,
+  word `k/8` puts `q[k]` at bit `4 * (k % 8)`; requires `N * K / 2` bytes (`K % 8 == 0` for `U32`/`I32`).
+- **Non-involutive split-half riffles:**
+  - Split-half-32 (`Q4_0` 18 B, `Q4_1` 20 B, `MXFP4` 17 B): `qs[j] = (q[j] & 0xf) | ((q[j+16] & 0xf) << 4)`
+    for `j < 16`. Distinct `swizzle_pair_to_split32` and `swizzle_split32_to_pair` (`f(f(x)) != x`).
+  - Split-half-16 (`NVFP4` 36 B / 64 weights `[u8 d[4], qs[32]]`, `s < 4`):
+    `qs[8*s + j] = (q[16*s + j] & 0xf) | ((q[16*s + j + 8] & 0xf) << 4)` for `j < 8`. Distinct
+    `swizzle_pair_to_split16` and `swizzle_split16_to_pair`. Targeting GGUF `NVFP4` requires
+    `K > 0 && K % 64 == 0` (else `UnsupportedLayout`).
+- **`Q8_0 <-> MLX 8b <-> compressed-tensors`:** `u8 = (q_i8 as u8) ^ 0x80` (`-128 <-> 0`,
+  `0 <-> 128`, `127 <-> 255`; never clamps `-128`). Require `CtFormat::{IntQuantized, PackQuantized}`
+  and refuse non-zero `weight_zero_point` trailing pad bits (`UnsupportedLayout`).
+- **Strip-streamed CUDA un-shufflers (`<= 1 MiB` un-shuffler scratch incl. tile scratch,
+  `<= 4 MiB` total transcode scratch):**
+  - Every strip sizer and strip entry point validates overflow-free checked shape products,
+    fail-closed offset ranges (`start.checked_add(tile).is_some_and(|end| end <= dim)`), exact
+    slice lengths, and `strip_bytes + *_TILE_SCRATCH_BYTES <= 1 MiB` before writing any output byte.
+  - **AutoAWQ `gemm`** (`b = 4`, `G in {32, 64, 128}`, `K % G == 0`, `N % 8 == 0`):
+    `AWQ_ORDER = [0, 2, 4, 6, 1, 3, 5, 7]`, `AWQ_SHIFT = [0, 16, 4, 20, 8, 24, 12, 28]`;
+    `8 × 8` tile un-interleave + transpose; refuses `version != "gemm"` (`UnsupportedLayout`).
+  - **GPTQ `V1`/`V2`** (`b in {4, 8}`, `pack = 32 / b`, `G in {32, 64, 128}`): explicit
+    `GptqVersion::{V1, V2}` and `GptqZeros::{Symmetric, Asymmetric(&[i32])}` (only explicit
+    `sym = true, qzeros = None` permits implicit midpoint `1 << (b - 1)`; missing or truncated
+    asymmetric `qzeros` -> `UnsupportedLayout`). `V1` unpacks per-field `z = stored + 1`
+    (never `+ 0x1111_1111`) and refuses `z > (1 << b) - 1` (`InvalidScale`). `g_idx` out-of-range
+    -> `UnsupportedLayout`; `g_idx[k] != (k / G) as i32` -> `RequiresRequant`.
+  - **Marlin `16 × 64`** (`b in {4, 8}`, `K % 16 == 0`, `N % 64 == 0`, `G in {32, 64, 128}` or
+    `G = K`): explicit `MarlinVariant { bits, group_size, sym, has_g_idx_sort }` (refuses
+    `has_g_idx_sort` under non-requant); exact `perm[1024]` bijection (`i4 = [0,2,4,6,1,3,5,7]`,
+    `i8 = [0,2,1,3]`), grouped `scale_perm` (64-block) vs channelwise `scale_perm_single` (32-block),
+    `qzeros` strictly `scale_perm` (64-block). Accounts `MARLIN_TILE_SCRATCH_BYTES = 3,072 B`
+    (Marlin 8b fits full-`K` at `64 × 16,336 + 3,072 = 1,048,576 B` with `G = K`, refuses full-`K`
+    at `K >= 16,384`, and streams bounded `k_tile` slabs via `choose_strip_tile` / `unshuffle_marlin_k_strip`).
+
+### Microscaling (`NVFP4`, `MXFP4`), Inkling-2, and `FP8`/`MXFP8`
+
+- **`NVFP4` outer-scale conventions:** GGUF `s2` and ModelOpt `weight_scale_2` multiply
+  `ue4m3_to_f32(d)` before `nvfp4_value(ops::mul(ue4m3_to_f32(d), s2).to_bits(), kv)`;
+  CT `weight_global_scale` uses `ops::div(1.0, x)` (exporting reciprocal only if re-decode bits
+  match on every active block); Inkling-2 uses `ops::div(amax, denom)`. Reject non-positive,
+  subnormal, or non-finite outer operands/results, UE4M3 `0x7f` or `>= 0x80`, and E8M0 `0xff`
+  (`InvalidScale`, even on all-zero blocks). Permit UE4M3 block `+0.0` (`0x00`). Audit E2M1
+  code `8` (`-0.0` vs `+0.0`) under explicit `E2m1ZeroPolicy`.
+- **MLX `nvfp4` folding:** folds `UE4M3(d) * s2` into single-level MLX `UE4M3FN` only when the
+  exact `f64` product lands on the `UE4M3FN` grid (`2^-9..=448.0`) and post-fold decoded `f32`
+  bits match on every used nibble.
+- **`MXFP4 <-> NVFP4`:** rejects `E8M0 0xff` in both directions. For live `p_min..=p_max`
+  (`p = e - 127`), selects the highest admissible `k` in `[p_max - 8, p_min + 9]` intersected
+  with `[-126, 127]` (or `[-126, 126]` when reciprocal must be normal), sets `k' = p - k`,
+  repeats each MX32 scale across both NV16 halves, and requires post-placement decoded-bit
+  equality (catching `e = 0` / `2^-128` NVFP4 intermediate half-scale flush and upper-edge
+  overflow). `NV16 -> MX32` requires both live halves to share one exact power scale `e in 0..=254`
+  and match decoded bits.
+- **Inkling-2 `NVFP4` & `MXFP8`:** `is_w13` maps `src_r = if dst_r < n/2 { 2*dst_r } else { 2*(dst_r - n/2) + 1 }`
+  on both weights and scales; `MXFP8` 2-D `[E, N/32, K/32]` scales expand across `is_w13` via
+  `scale_1d[e, dst_r, kb] = scale_2d[e, src_r / 32, kb]` (never copied raw).
+- **`FP8 E4M3`:** `weight_scale_inv` is multiplicative (`decode_e4m3fn(q) * scale`, never
+  `1 / scale`); rejects `scale <= 0` or non-finite (`InvalidScale`) and `q in {0x7f, 0xff}` or
+  non-finite product (`NonFiniteValue`).
+
+### Pinned `TranscodeError` strings
+
+`TranscodeError`'s `Display` implementation emits ONLY the verbatim base string (with optional
+diagnostic context exposed separately via `detail(&self) -> &str`):
+
+| Variant | Verbatim `Display` string |
+|---------|---------------------------|
+| `UnsupportedLayout` | `unsupported quantized layout` |
+| `InvalidScale` | `invalid quantization scale` |
+| `NonFiniteValue` | `non-finite decoded value` |
+| `RequiresRequant` | `conversion requires requantization` |
+| `FidelityMismatch` | `requested fidelity cannot preserve decoded weights` |

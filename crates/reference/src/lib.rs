@@ -47,4 +47,5 @@ pub mod sampler;
 mod sampler_sparse;
 pub mod sort;
 pub mod tq4;
+pub mod transcode;
 pub mod unicode_nfkc_tables;
