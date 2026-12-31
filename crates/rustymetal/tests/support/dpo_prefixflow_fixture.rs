@@ -11,11 +11,30 @@ pub const LAYERS: usize = 3;
 pub const VOCAB: usize = 64;
 
 pub fn model(dev: Device, dropout: f64, saved: &[&str]) -> Result<(LlamaModel, String)> {
+    model_with_family(dev, "qwen3", dropout, saved)
+}
+
+pub fn model_with_family(
+    dev: Device,
+    model_type: &str,
+    dropout: f64,
+    saved: &[&str],
+) -> Result<(LlamaModel, String)> {
+    let (architecture, tied, qk_norm) = match model_type {
+        "llama" => ("LlamaForCausalLM", true, false),
+        "qwen2" => ("Qwen2ForCausalLM", false, false),
+        "qwen3" => ("Qwen3ForCausalLM", false, true),
+        _ => {
+            return Err(Error::Internal(format!(
+                "fixture: unknown model type {model_type}"
+            )));
+        }
+    };
     let (d, hd, f) = (32, 8, 48);
     let config = json::parse(&format!(
-        r#"{{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":{d},
+        r#"{{"architectures":["{architecture}"],"model_type":"{model_type}","hidden_size":{d},
         "num_hidden_layers":{LAYERS},"num_attention_heads":4,"num_key_value_heads":2,"head_dim":{hd},
-        "intermediate_size":{f},"vocab_size":{VOCAB},"rms_norm_eps":1e-6,"tie_word_embeddings":false,
+        "intermediate_size":{f},"vocab_size":{VOCAB},"rms_norm_eps":1e-6,"tie_word_embeddings":{tied},
         "rope_theta":10000.0}}"#
     ))?;
     let family = config
@@ -36,11 +55,11 @@ pub fn model(dev: Device, dropout: f64, saved: &[&str]) -> Result<(LlamaModel, S
     put("model.embed_tokens.weight".into(), &[VOCAB, d], 0.7, 0.0)?;
     for i in 0..LAYERS {
         let layer = format!("model.layers.{i}");
-        for (proj, n) in [
-            ("q_proj", d),
-            ("k_proj", 2 * hd),
-            ("v_proj", 2 * hd),
-            ("o_proj", d),
+        for (proj, n, bias) in [
+            ("q_proj", d, Some(0.18)),
+            ("k_proj", 2 * hd, Some(-0.20)),
+            ("v_proj", 2 * hd, Some(0.13)),
+            ("o_proj", d, None),
         ] {
             put(
                 format!("{layer}.self_attn.{proj}.weight"),
@@ -48,9 +67,16 @@ pub fn model(dev: Device, dropout: f64, saved: &[&str]) -> Result<(LlamaModel, S
                 0.22,
                 0.0,
             )?;
+            if family == "qwen2"
+                && let Some(center) = bias
+            {
+                put(format!("{layer}.self_attn.{proj}.bias"), &[n], 0.04, center)?;
+            }
         }
-        for norm in ["q_norm", "k_norm"] {
-            put(format!("{layer}.self_attn.{norm}.weight"), &[hd], 0.65, 1.0)?;
+        if qk_norm {
+            for norm in ["q_norm", "k_norm"] {
+                put(format!("{layer}.self_attn.{norm}.weight"), &[hd], 0.65, 1.0)?;
+            }
         }
         for norm in ["input_layernorm", "post_attention_layernorm"] {
             put(format!("{layer}.{norm}.weight"), &[d], 0.25, 1.0)?;
@@ -61,7 +87,9 @@ pub fn model(dev: Device, dropout: f64, saved: &[&str]) -> Result<(LlamaModel, S
         put(format!("{layer}.mlp.down_proj.weight"), &[d, f], 0.22, 0.0)?;
     }
     put("model.norm.weight".into(), &[d], 0.3, 1.0)?;
-    put("lm_head.weight".into(), &[VOCAB, d], 0.35, 0.0)?;
+    if !tied {
+        put("lm_head.weight".into(), &[VOCAB, d], 0.35, 0.0)?;
+    }
     let mut model = LlamaModel::from_weights(
         Config::from_json(&config)?,
         &Weights::from_arrays(weights),

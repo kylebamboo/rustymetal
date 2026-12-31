@@ -7,6 +7,8 @@
 //! - `DetachedRefGuard` 0-ULP reference invariance across in-place `modules_to_save` updates;
 //! - non-equivalent length-normalization and completion-mask checks.
 
+mod prefixflow;
+
 #[allow(unused_imports)]
 pub(crate) use crate::tmp_path;
 
@@ -21,7 +23,7 @@ use rustymetal::dpo::{
 };
 use rustymetal::grad::value_and_grad;
 use rustymetal::lora::{LOSS_CHUNK_ROWS_FORCE, LoraAdapter, LoraConfig};
-use rustymetal::nn::{Config, LlamaModel, Weights};
+use rustymetal::nn::{Config, LlamaModel, TrainingCheckpointSchedule, Weights};
 use rustymetal::{Array, Device, Dtype, Error, alloc, json, live_nodes, quantize};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -31,6 +33,28 @@ static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const V: usize = 64;
 const D: usize = 32;
+
+#[test]
+fn dpo_prefixflow_llama_tied_single_token_completions() {
+    prefixflow::check_prefixflow_parity(
+        "llama",
+        1,
+        1,
+        TrainingCheckpointSchedule::Interval(1),
+        [0, 0],
+    );
+}
+
+#[test]
+fn dpo_prefixflow_qwen2_biased_asymmetric_completions() {
+    prefixflow::check_prefixflow_parity(
+        "qwen2",
+        256,
+        5,
+        TrainingCheckpointSchedule::Mask(vec![true, false, true]),
+        [0, prefixflow::LAYERS],
+    );
+}
 
 fn build_pref_model(mlx4: bool, dev: Device) -> LlamaModel {
     let q = if mlx4 { r#","quantization":{"group_size":32,"bits":4,"mode":"affine"}"# } else { "" };
