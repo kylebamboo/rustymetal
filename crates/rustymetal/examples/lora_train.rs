@@ -215,7 +215,6 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let mut train_plan_cli = TrainPlanCliConfig::default();
     let mut ema_cli = EmaCliConfig::default();
     let mut nb = support::nb_args::NbArgs::default();
-    let mut riemannion = false;
     let (mut raw_mode, mut no_append_eos) = (false, false);
     let mut seen_flags = Vec::<String>::new();
     let (mut max_lora_frob, mut frob_mode) = (None, None);
@@ -269,13 +268,8 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             })
         };
         match flag_name {
-            "--null-basis" | "--null-basis-id" | "--null-basis-mode" => nb.parse(flag_name, inline_val.take(), || args.next())?,
-            "--optimizer" => {
-                let value = inline_val.take().map(str::to_owned).or_else(|| args.next());
-                if value.as_deref() != Some("riemannion") {
-                    return Err(support::nb_args::cli("unknown flag --optimizer"));
-                }
-                riemannion = true;
+            "--null-basis" | "--null-basis-id" | "--null-basis-mode" | "--optimizer" => {
+                nb.parse(flag_name, inline_val.take(), || args.next())?;
             }
             "--cpu" => cpu = true,
             "--low-mem" => low_mem = true,
@@ -455,7 +449,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             usage();
         }
     }
-    nb.validate(&seen_flags, targets_spec.as_deref(), resume.is_some(), riemannion)?;
+    nb.validate(&seen_flags, targets_spec.as_deref(), resume.is_some())?;
     let Some(model_path) = model_path else { usage() };
     let out = match out {
         Some(o) => o,

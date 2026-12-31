@@ -351,6 +351,9 @@ it verifies the saved binding and sidecar. Training resume also verifies the
 effective basis against the saved digest before weight mapping. `--skip-preflight`
 overrides RAM admission only.
 
+On SAC-supported models, `--sac` works with NB-LoRA and is inherited from the
+checkpoint on resume.
+
 Each checkpoint saves conventional folded PEFT weights and exact masters in
 `nb_lora_state.safetensors`. Supply the matching bank and selector to resume
 the constrained trainer. The folded PEFT files also work with `--init-adapter`

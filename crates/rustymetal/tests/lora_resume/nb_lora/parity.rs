@@ -79,6 +79,7 @@ fn cpu_gpu_replay_resume_and_folded_export() {
         let modes = [
             TrainingCheckpointSchedule::Interval(1),
             TrainingCheckpointSchedule::Mask(vec![true, false]),
+            TrainingCheckpointSchedule::Sac,
         ];
         for schedule in modes {
             let (mut model, mut trainer) = case.setup(Device::Cpu, schedule.clone());

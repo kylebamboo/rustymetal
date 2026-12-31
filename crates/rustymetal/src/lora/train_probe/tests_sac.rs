@@ -66,6 +66,7 @@ fn dummy_sac_state(batch: usize) -> TrainerState {
         train_plan: Some(SavedTrainPlan::Sac),
         ema: None,
         preference_objective: None,
+        nb_lora: None,
         params: vec![],
     }
 }
@@ -304,6 +305,8 @@ fn sac_detached_gguf_bills_resident_untied_embed() {
             None,
             false,
             1024,
+            0,
+            0,
             None,
             &TrainingCheckpointSchedule::Sac,
             1,

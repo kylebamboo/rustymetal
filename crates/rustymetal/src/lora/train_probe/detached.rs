@@ -365,6 +365,8 @@ pub fn run_detached_fresh_plan_preflight(
         base_weight_override,
         offload_active,
         total_trainable,
+        0,
+        0,
         ema_fp,
         schedule,
         batch,

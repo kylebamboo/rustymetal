@@ -577,6 +577,11 @@ same fold, so live and folded PEFT agree at 0 ULP. CPU/GPU, checkpoint
 interval 0/1, uninterrupted/split resume, and direct/PEFT merged weights
 also agree bit for bit in Exact mode.
 
+On SAC-supported models, op-level SAC replays the same fold and VJP at
+0 ULP. Admission bills the largest per-layer fold tape, as for interval 1,
+plus the largest single fold cotangent. Resume inherits `SavedTrainPlan::Sac`
+from the same v1 training plan field.
+
 Complement mode derives `D-p` columns from an orthonormal protected input
 `U[D,p]` with `1 <= p < D`. Pin-6 F64 Householder QR factors U with
 separate operations and the reference `sqrt_f64`. Reject nonfinite values and

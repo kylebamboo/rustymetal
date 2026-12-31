@@ -7,7 +7,7 @@ mod projection_headers;
 use crate::{TmpPath, run_code};
 use fixture::{D, TARGETS, columns, w0, write_bank, write_model};
 use rustymetal::Dtype;
-use rustymetal::lora::checkpoint::peek_trainer_state_metadata;
+use rustymetal::lora::checkpoint::{SavedTrainPlan, peek_trainer_state_metadata};
 use rustymetal::lora::{NB_LORA_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
 use std::fs;
 use std::path::Path;
@@ -613,4 +613,50 @@ pub(super) fn resume_contract() {
         "lora-train",
         "--null-basis cannot be enabled when resuming a checkpoint saved without NB-LoRA",
     );
+}
+
+#[test]
+fn nb_lora_sac_preflight_and_resume() {
+    let root = TmpPath::dir("cli_nb_sac", "fixture");
+    let model = root.join("model");
+    let bank = root.join("basis.safetensors");
+    let out = root.join("checkpoint");
+    let resumed = root.join("resumed");
+    let data = root.join("data.jsonl");
+    fs::write(&data, "{\"prompt\":\"a\",\"response\":\"bcdef\"}\n").unwrap();
+    write_model(&model, false);
+    make_bank(&bank, &model, &[(0, &[0, 1])], 4, false);
+    let common = [
+        "lora-train",
+        "--cpu",
+        "--raw",
+        "--data",
+        s(&data),
+        "--null-basis",
+        s(&bank),
+        s(&model),
+    ];
+    let mut fresh = common.to_vec();
+    fresh.extend(["--sac", "--targets", TARGETS, "--out", s(&out), "--preflight-only"]);
+    success(&fresh);
+    assert!(!out.exists());
+
+    write_model(&model, true);
+    make_bank(&bank, &model, &[(0, &[0, 1])], 4, false);
+    fresh.pop();
+    fresh.extend(["--steps=2", "--max-steps-this-run=1"]);
+    success(&fresh);
+    let saved = peek_trainer_state_metadata(&out).unwrap();
+    assert_eq!(saved.train_plan, Some(SavedTrainPlan::Sac));
+
+    let mut resume = common.to_vec();
+    resume.extend(["--resume", s(&out), "--out", s(&resumed), "--preflight-only"]);
+    success(&resume);
+    assert!(!resumed.exists());
+    resume.pop();
+    success(&resume);
+    let saved = peek_trainer_state_metadata(&resumed).unwrap();
+    assert_eq!(saved.train_plan, Some(SavedTrainPlan::Sac));
+    assert_eq!(saved.completed_steps, 2);
+    assert!(resumed.join(NB_LORA_STATE_FILE).is_file());
 }

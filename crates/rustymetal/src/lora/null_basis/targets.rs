@@ -251,6 +251,7 @@ pub(in crate::lora) fn fold_tape_bytes(
     match schedule {
         TrainingCheckpointSchedule::Interval(0) => sum(layers),
         TrainingCheckpointSchedule::Interval(n) => layers.chunks(*n).map(sum).max().unwrap_or(0),
+        TrainingCheckpointSchedule::Sac => layers.iter().copied().max().unwrap_or(0),
         TrainingCheckpointSchedule::Mask(mask) => {
             let (mut live, mut replay) = (0u64, 0u64);
             for (i, &bytes) in layers.iter().enumerate() {

@@ -1,12 +1,14 @@
 //! Read-only NB-LoRA admission before the normal model-loading path.
 
 use super::nb_outputs::BankOutputs;
-use super::{Args, nb_args::cli, setup::parse_layers};
+use super::Args;
+use super::nb_args::cli;
+use super::setup::{parse_layers, planned_detached_gguf_weight_bytes, sac_offload_requested};
 use rustymetal::finetune::export::check_patched_export_dirs;
 use rustymetal::gguf::GgufHeaderPlan;
 use rustymetal::lora::LoraConfig;
 use rustymetal::lora::checkpoint::{
-    NB_RESUME_BANK_REQUIRED, NB_RESUME_LEGACY, TrainerState, peek_trainer_state_metadata,
+    NB_RESUME_BANK_REQUIRED, NB_RESUME_LEGACY, SavedTrainPlan, TrainerState, peek_trainer_state_metadata,
     read_nb_peft_headers, verify_nb_checkpoint,
 };
 use rustymetal::lora::null_basis::{NullBasisHeaders, NullBasisPlan, NullBasisSpec};
@@ -205,7 +207,9 @@ fn admit(
                 "lora-train",
                 false,
                 Path::new(dir),
+                args.cpu,
                 args.preflight_only,
+                args.skip_preflight,
                 args.data.is_some(),
                 args.batch_opt,
                 args.accum_opt,
@@ -214,21 +218,29 @@ fn admit(
             )
             .map_err(checkpoint_error)?;
     }
+    let saved_plan = state.and_then(|st| st.train_plan.as_ref());
+    let sac_active = args.train_plan_cli.sac || matches!(saved_plan, Some(SavedTrainPlan::Sac));
+    let offload_active = if sac_active {
+        sac_offload_requested(&args.offload)
+    } else {
+        !args.offload.is_default()
+    };
     let topo = args.train_plan_cli.precheck_model_and_init_adapter(
         "lora-train",
         false,
         path,
-        !args.offload.is_default(),
+        offload_active,
         None,
-        state.and_then(|st| st.train_plan.as_ref()),
+        saved_plan,
     )?;
     let topo = match topo {
         Some(topo) => topo,
-        None => inspect_train_header(path, !args.offload.is_default())?,
+        None => inspect_train_header(path, offload_active)?,
     };
-    let schedule = match state.and_then(|st| st.train_plan.as_ref()) {
+    let schedule = match saved_plan {
         Some(saved) => saved.to_schedule(),
         None => resolve_detached_checkpoint_schedule(
+            args.train_plan_cli.sac,
             args.train_plan_cli.checkpoint_layers,
             interval,
             Some(&topo),
@@ -244,24 +256,16 @@ fn admit(
     } else {
         preflight::probe()
     };
-    let base_bytes = gguf
-        .map(|plan| {
-            if args.offload.is_default() {
-                return preflight::estimate_weight_bytes(path)
-                    .map(|n| n.saturating_mul(preflight::weight_multiplier()));
-            }
-            let placement =
-                plan.placement(device, Default::default(), &args.offload, None, None)?;
-            Ok(preflight::planned_gguf_training_weight_bytes(
-                plan, &placement,
-            ))
-        })
-        .transpose()?;
+    let base_bytes = if !sac_active && args.offload.is_default() && gguf.is_some() {
+        Some(preflight::estimate_weight_bytes(path)?.saturating_mul(preflight::weight_multiplier()))
+    } else {
+        planned_detached_gguf_weight_bytes(gguf, device, &args.offload, sac_active)?
+    };
     let need = detached_null_basis_need(
         path,
         device,
         base_bytes,
-        !args.offload.is_default(),
+        offload_active,
         plan,
         &schedule,
         batch,

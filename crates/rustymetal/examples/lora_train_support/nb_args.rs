@@ -23,6 +23,13 @@ impl NbArgs {
         inline: Option<&str>,
         next: impl FnOnce() -> Option<String>,
     ) -> Result<()> {
+        if flag == "--optimizer" {
+            let value = inline.map(str::to_owned).or_else(next);
+            if value.as_deref() != Some("riemannion") {
+                return Err(cli("unknown flag --optimizer"));
+            }
+            return Ok(());
+        }
         let seen = match flag {
             "--null-basis" => self.path.is_some(),
             "--null-basis-id" => self.id.is_some(),
@@ -70,13 +77,8 @@ impl NbArgs {
         Ok(())
     }
 
-    pub fn validate(
-        &self,
-        flags: &[String],
-        targets: Option<&str>,
-        resume: bool,
-        riemannion: bool,
-    ) -> Result<()> {
+    pub fn validate(&self, flags: &[String], targets: Option<&str>, resume: bool) -> Result<()> {
+        let riemannion = flags.iter().any(|flag| flag == "--optimizer");
         if self.path.is_none() {
             if self.id.is_some() || self.mode.is_some() {
                 return Err(cli(
