@@ -1,11 +1,9 @@
 //! Bounded header-only (zero `mmap`) per-layer SAC saved-primal root width resolution for
 //! Hugging Face SafeTensors and GGUF checkpoints (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1.6).
 //!
-//! When bounded shard headers resolve every projection tensor's dtype, returns exact per-layer
-//! [`SacLayerRootWidths`] matching [`crate::lora::TrainingMemorySpec::from_model`] byte-for-byte.
-//! Whenever shard headers are absent, unparseable, or missing a layer's projection descriptor,
-//! falls back conservatively to `act_dt.max(4)` (F32 width) so detached Phase B never undercounts
-//! mixed-dtype saved roots.
+//! HF preserves per-projection dtypes and falls back conservatively to F32 root widths when
+//! headers cannot resolve a projection. Trainable dense GGUF models use the embedding activation
+//! dtype for every root.
 
 use crate::lora::SacLayerRootWidths;
 use crate::preflight::autotune::headers::discover_safetensors_shards;
@@ -111,66 +109,12 @@ pub(super) fn resolve_hf_sac_root_widths(
     (act_dt, out)
 }
 
-/// Resolve per-layer SAC saved-root widths for an admitted dense GGUF checkpoint from bounded
-/// GGUF shard headers (zero `mmap`), falling back conservatively to `act_dt.max(4)` for any
-/// unresolved projection tensor.
+/// Default loading uses the embedding activation dtype and casts dense projections to it
+/// (`gguf/model.rs:297,432`). Quantized projections also use the activation width for SAC.
+/// LoRA training rejects the opt-in F32-residual mode (`lora/train.rs:92`).
 pub(super) fn resolve_gguf_sac_root_widths(
-    path: &Path,
-    primary: &crate::gguf::Header,
-    split_count: usize,
     num_layers: usize,
     act_dt: usize,
 ) -> Vec<SacLayerRootWidths> {
-    let act_dt = act_dt.max(1);
-    let cons = act_dt.max(4);
-    let split_header = if split_count > 1 {
-        crate::gguf::read_split_tensor_header(path).ok()
-    } else {
-        None
-    };
-    let tensors = split_header
-        .as_ref()
-        .map_or(primary.tensors.as_slice(), |h| h.tensors.as_slice());
-    let mut dtypes: HashMap<&str, usize> = HashMap::with_capacity(tensors.len());
-    for t in tensors {
-        let dt = t
-            .ty
-            .dtype()
-            .map_or(act_dt, |d| act_dt.max(d.size().max(1)));
-        dtypes.insert(t.name.as_str(), dt);
-    }
-    let get = |name: &str| dtypes.get(name).copied();
-    let mut out = Vec::with_capacity(num_layers);
-    for i in 0..num_layers {
-        let (q_dt, k_dt, v_dt) = if let Some(d) = get(&format!("blk.{i}.attn_qkv.weight")) {
-            (d, d, d)
-        } else {
-            (
-                get(&format!("blk.{i}.attn_q.weight")).unwrap_or(cons),
-                get(&format!("blk.{i}.attn_k.weight")).unwrap_or(cons),
-                get(&format!("blk.{i}.attn_v.weight")).unwrap_or(cons),
-            )
-        };
-        let o_dt = get(&format!("blk.{i}.attn_output.weight")).unwrap_or(cons);
-        let (gate_dt, up_dt) = if let Some(d) = get(&format!("blk.{i}.ffn_gate_up.weight")) {
-            (d, d)
-        } else {
-            (
-                get(&format!("blk.{i}.ffn_gate.weight")).unwrap_or(cons),
-                get(&format!("blk.{i}.ffn_up.weight")).unwrap_or(cons),
-            )
-        };
-        let down_dt = get(&format!("blk.{i}.ffn_down.weight")).unwrap_or(cons);
-        out.push(SacLayerRootWidths {
-            x_in_dt: act_dt,
-            q_dt,
-            k_dt,
-            v_dt,
-            o_dt,
-            gate_dt,
-            up_dt,
-            down_dt,
-        });
-    }
-    out
+    vec![SacLayerRootWidths::uniform(act_dt.max(1)); num_layers]
 }

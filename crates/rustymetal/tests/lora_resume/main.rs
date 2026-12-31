@@ -37,6 +37,7 @@ mod periodic_forks;
 mod riemannion;
 mod sac;
 mod sac_profile;
+mod sac_split_gguf;
 mod security_and_mutants;
 mod telemetry_trace;
 mod train_plan;

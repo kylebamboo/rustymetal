@@ -159,10 +159,12 @@ fn write_mixed_gguf_qwen3(path: &Path, vocab: usize, untied: bool, qkv_f32: bool
 
 #[test]
 fn sac_detached_mixed_dtype_and_gemma4_refusal() {
+    use crate::gguf::Gguf;
+    use crate::lora::{DpoMemoryMode, ScheduleTrainShape, estimate_exact_activations_and_logits};
+
     let root = fresh_tmp_dir("sac_det_mixed");
 
-    // 1. Detached HF & GGUF mixed-dtype headers match loaded TrainingMemorySpec byte-for-byte
-    //    and bill 61,440 B/layer (refusing at an intermediate budget vs uniform 49,152 B/layer).
+    // 1. HF preserves mixed roots and bills 61,440 B/layer. Default GGUF loading casts to BF16.
     let hf_dir = root.join("hf_mixed");
     write_mixed_hf_qwen3(&hf_dir);
     let gguf_path = root.join("gguf_mixed.gguf");
@@ -179,7 +181,7 @@ fn sac_detached_mixed_dtype_and_gemma4_refusal() {
         x_in_dt: 2, q_dt: 4, k_dt: 4, v_dt: 4, o_dt: 2, gate_dt: 2, up_dt: 2, down_dt: 2,
     };
     assert_eq!(spec_hf.sac_root_widths, vec![want_widths; 2]);
-    assert_eq!(spec_gg.sac_root_widths, vec![want_widths; 2]);
+    assert_eq!(spec_gg.sac_root_widths, vec![SacLayerRootWidths::uniform(2); 2]);
 
     let want_act_plus_logits = 2 * 61_440u64
         + layer_live_tape_bytes(&spec_hf.layers[0], 64, 1, 32, 2)
@@ -187,22 +189,36 @@ fn sac_detached_mixed_dtype_and_gemma4_refusal() {
         + chunked_logit_bytes(1024);
 
     let st = dummy_sac_state(1);
-    for (tag, path) in [("hf_mixed", hf_dir.as_path()), ("gguf_mixed", gguf_path.as_path())] {
-        let maps0 = crate::weight_file_mappings_created();
-        let mut need = detached_resume_need(path, false, &st, 0, false, false, (32, 32)).unwrap();
-        assert_eq!(crate::weight_file_mappings_created(), maps0, "{tag}: detached resume must not mmap");
-        assert_eq!(need.activation_bytes, want_act_plus_logits, "{tag}: mixed SAC detached subtotal mismatch");
+    let mut need_hf = detached_resume_need(&hf_dir, false, &st, 0, false, false, (32, 32)).unwrap();
+    assert_eq!(crate::weight_file_mappings_created(), maps_before, "hf_mixed: detached resume must not mmap");
+    assert_eq!(need_hf.activation_bytes, want_act_plus_logits, "hf_mixed: mixed SAC detached subtotal mismatch");
+    need_hf.pool_bytes = 0;
+    let mid_budget = need_hf.total() - 12_288;
+    let tight = facts_with_wired(mid_budget);
+    let err = run_with_facts(&need_hf, &tight, false, false).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "hf_mixed: intermediate budget must refuse, got {err:?}");
 
-        need.pool_bytes = 0;
-        let mid_budget = need.total() - 12_288;
-        let tight = facts_with_wired(mid_budget);
-        let err = run_with_facts(&need, &tight, false, false).unwrap_err();
-        assert!(matches!(err, Error::Unsupported(_)), "{tag}: intermediate budget must refuse, got {err:?}");
-    }
+    let mut need_gg = detached_resume_need(&gguf_path, false, &st, 0, false, false, (32, 32)).unwrap();
+    assert_eq!(crate::weight_file_mappings_created(), maps_before, "gguf_mixed: detached resume must not mmap");
 
     // Verify loaded model TrainingMemorySpec matches detached header spec identically.
     let loaded_hf = LlamaModel::load(&hf_dir, Device::Cpu).unwrap();
     assert_eq!(*spec_hf, TrainingMemorySpec::from_model(&loaded_hf).unwrap());
+    let loaded_gg = Gguf::open(&gguf_path, Device::Cpu).unwrap().load_model().unwrap();
+    let loaded_spec_gg = TrainingMemorySpec::from_model(&loaded_gg).unwrap();
+    assert_eq!(*spec_gg, loaded_spec_gg);
+    let shape = ScheduleTrainShape { batch: 1, seq_len: 32, dpo: DpoMemoryMode::None };
+    let (act, logits) = estimate_exact_activations_and_logits(&loaded_spec_gg, &TrainingCheckpointSchedule::Sac, shape);
+    assert_eq!(need_gg.activation_bytes, act + logits);
+
+    need_gg.pool_bytes = 0;
+    let uniform_total = need_gg.total();
+    let mid_budget = uniform_total + (want_act_plus_logits - need_gg.activation_bytes) / 2;
+    let maps_before_admission = crate::weight_file_mappings_created();
+    run_with_facts(&need_gg, &facts_with_wired(mid_budget), false, false).unwrap();
+    let err = run_with_facts(&need_gg, &facts_with_wired(uniform_total - 1), false, false).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(ref s) if s.contains("exceeds the effective Metal wired limit")), "gguf_mixed: below-budget refusal, got {err:?}");
+    assert_eq!(crate::weight_file_mappings_created(), maps_before_admission, "gguf_mixed: budget checks must not mmap");
 
     // Unresolvable safetensors header (config-only dir with stub weights) falls back conservatively
     // to 4 bytes/elem per root so it never undercounts mixed F32 roots.

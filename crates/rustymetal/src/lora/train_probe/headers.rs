@@ -100,8 +100,8 @@ fn gguf_bool(md: &[(String, GgufValue)], key: &str) -> Option<bool> {
     })
 }
 
-fn gguf_activation_dtype_bytes(h: &crate::gguf::Header) -> usize {
-    h.tensors
+fn gguf_activation_dtype_bytes(tensors: &[crate::gguf::TensorInfo]) -> usize {
+    tensors
         .iter()
         .find(|t| t.name == EMBED_NAME)
         .and_then(|t| t.ty.dtype())
@@ -315,23 +315,26 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
     } else {
         1
     };
-    let act_dt = gguf_activation_dtype_bytes(&h);
     if num_layers == 0 || hidden_size == 0 || offload_active {
         return Ok(TrainHeaderTopology::unsupported(arch, num_layers, hidden_size, vocab_size, max_intermediate_size, hc_count));
     }
 
     if matches!(arch.as_str(), "llama" | "qwen2" | "qwen3") {
-        let split_count = if gguf_val(md, "split.count").is_some() {
-            validate_gguf_split_meta(path, md, h.tensors.is_empty())?
+        let split_count = validate_gguf_split_meta(path, md, h.tensors.is_empty())?;
+        let split_header = if split_count > 1 {
+            crate::gguf::read_split_tensor_header(path).ok()
         } else {
-            1
+            None
         };
+        let tensors = split_header
+            .as_ref()
+            .map_or(h.tensors.as_slice(), |header| header.tensors.as_slice());
         let has_moe = gguf_usize(md, &format!("{arch}.expert_count")).is_some_and(|n| n > 0);
         let has_gate = gguf_bool(md, &format!("{arch}.attention.output_gate")).unwrap_or(false)
             || gguf_val(md, &format!("{arch}.attention.temperature_scale")).is_some();
         let has_hybrid = gguf_usize(md, &format!("{arch}.ssm.conv_kernel")).is_some()
             || gguf_usize(md, &format!("{arch}.full_attention_interval")).is_some();
-        let has_bad_tensor = h.tensors.iter().any(|t| {
+        let has_bad_tensor = tensors.iter().any(|t| {
             let n = t.name.as_str();
             n.contains("ffn_gate_inp") || n.contains("_exps.") || n.contains(".experts.")
                 || n.contains("ssm_") || n.contains("linear_attn")
@@ -341,6 +344,7 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
         if has_moe || has_gate || has_hybrid || has_bad_tensor {
             return Ok(TrainHeaderTopology::unsupported(arch, num_layers, hidden_size, vocab_size, max_intermediate_size, hc_count));
         }
+        let act_dt = gguf_activation_dtype_bytes(tensors);
         let num_heads = gguf_usize(md, &format!("{arch}.attention.head_count")).unwrap_or(1).max(1);
         let num_kv_heads = gguf_usize(md, &format!("{arch}.attention.head_count_kv")).unwrap_or(num_heads).max(1);
         let head_dim = gguf_usize(md, &format!("{arch}.attention.key_length")).unwrap_or_else(|| (hidden_size / num_heads).max(1));
@@ -353,7 +357,7 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
             })
             .collect();
         let sac_root_widths =
-            super::sac_roots::resolve_gguf_sac_root_widths(path, &h, split_count, num_layers, act_dt);
+            super::sac_roots::resolve_gguf_sac_root_widths(num_layers, act_dt);
         return Ok(TrainHeaderTopology {
             model_arch: arch, num_layers, hidden_size, vocab_size, max_intermediate_size: intermediate,
             hc_count, selective_supported: true, sac_supported: true,
@@ -364,6 +368,7 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
     }
 
     if arch == "gemma4" {
+        let act_dt = gguf_activation_dtype_bytes(&h.tensors);
         let d_ple = gguf_usize(md, "gemma4.embedding_length_per_layer_input").unwrap_or(0);
         let shared_kv = gguf_usize(md, "gemma4.attention.shared_kv_layers").unwrap_or(0);
         if d_ple > 0 || shared_kv > 0 {
