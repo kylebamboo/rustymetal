@@ -29,7 +29,7 @@ pub use ref_cache::{
 };
 pub use trainer::{
     DpoAccumulationEvent, DpoMicroBatchMetrics, DpoProbeStepMetrics, DpoTrainer,
-    build_synthetic_dpo_batch, requires_sequential_backward,
+    DpoPrefixFlowEvent, DpoPrefixFlowMode, build_synthetic_dpo_batch, requires_sequential_backward,
     requires_sequential_backward_for_active,
 };
 
@@ -173,6 +173,7 @@ pub struct PreferenceBatch {
     pub(crate) rejected: Batch,
     pub(crate) chosen_counts: Vec<usize>,
     pub(crate) rejected_counts: Vec<usize>,
+    singleton_prompt_len: Option<usize>,
 }
 
 impl PreferenceBatch {
@@ -184,6 +185,7 @@ impl PreferenceBatch {
         let mut r_seqs = Vec::with_capacity(pairs.len());
         let mut c_cnts = Vec::with_capacity(pairs.len());
         let mut r_cnts = Vec::with_capacity(pairs.len());
+        let singleton_prompt_len = (pairs.len() == 1).then(|| pairs[0].prompt_len);
         for p in pairs {
             let cm = completion_mask(p.prompt_len, p.chosen_tokens.len());
             let rm = completion_mask(p.prompt_len, p.rejected_tokens.len());
@@ -197,6 +199,7 @@ impl PreferenceBatch {
             rejected: Batch::new(r_seqs, pad_id)?,
             chosen_counts: c_cnts,
             rejected_counts: r_cnts,
+            singleton_prompt_len,
         })
     }
 

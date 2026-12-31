@@ -6,7 +6,7 @@ use crate::json;
 use crate::linear::Call;
 use crate::nanbeige::NanbeigeLoop;
 use crate::steer;
-use crate::{Array, AttnMask, Device, Error, Result};
+use crate::{Array, Device, Error, Result};
 use std::path::Path;
 
 /// Llama-family decoder: Llama, Qwen2 (q/k/v biases), Qwen3 (q/k norms); tied or separate
@@ -574,11 +574,8 @@ impl LlamaModel {
         let offset = cache.as_deref().map_or(0, KvCache::len);
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
-        let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);
         let end = rope_len.unwrap_or((offset + t) as u64);
-        let (cos, sin) = crate::rope::scaled_tables(off32, t, rotary, c.rope_theta, &c.rope_scaling, end, dev)?;
-        let scale = 1.0 / (c.head_dim as f32).sqrt();
-        let mask = AttnMask::Causal { offset: off32, window: self.swa_window()? };
+        let (cos, sin, scale, mask) = self.generic_attention_geometry(off32, t, end)?;
         let q_temp = super::attn_temp_scale_array(c.attn_temp_scale, offset, t, x.dtype(), dev)?;
         steer::check(&self.steer, n, b)?;
         let fast_add_norm_ok = self.exec_mode == crate::ExecMode::Fast

@@ -398,6 +398,11 @@ impl Batch {
         Some(out)
     }
 
+    pub(crate) fn singleton_sequence(&self) -> Option<(&[u32], &[bool])> {
+        let [(tokens, mask)] = self.seqs.as_slice() else { return None };
+        Some((tokens, mask))
+    }
+
     /// The targets in loss order (sequence, then position): (flattened input row, label).
     pub fn target_rows(&self) -> Vec<(usize, u32)> {
         let w = self.width();

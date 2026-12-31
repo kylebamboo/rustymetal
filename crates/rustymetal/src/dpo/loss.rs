@@ -77,20 +77,29 @@ pub(super) fn gather_batch_hidden(model: &LlamaModel, batch: &Batch) -> Result<(
     if w == 0 {
         return Err(Error::InvalidArgument("preference batch has no token to predict from".into()));
     }
+    let (rows, ids) = batch_targets(model, batch, 0)?;
+    let b = batch.len();
+    let pad = batch.pad_mask().map(|m| Array::from_indices(&m, &[b, w], model.device)).transpose()?;
+    let x = model.hidden_states_batch_padded(&batch.input_ids(), b, pad.as_ref())?.try_reshape(&[b * w, model.config.hidden_size])?;
+    Ok((gather_target_rows(&x, &rows)?, ids))
+}
+
+pub(super) fn batch_targets(model: &LlamaModel, batch: &Batch, origin: usize) -> Result<(Vec<u32>, Vec<u32>)> {
     let tr = batch.target_rows();
-    let n = tr.len();
     let v = model.head_post().vocab_slice.unwrap_or(model.config.vocab_size);
     if let Some(&(_, bad)) = tr.iter().find(|&&(_, id)| id as usize >= v) {
         return Err(Error::InvalidArgument(format!("target token id {bad} >= vocabulary size {v}")));
     }
     let to_u32 = |val: usize| u32::try_from(val).map_err(|_| Error::Unsupported("batch beyond 2^32 rows".into()));
-    let rows: Vec<u32> = tr.iter().map(|&(r, _)| to_u32(r)).collect::<Result<_>>()?;
+    let rows: Vec<u32> = tr.iter().map(|&(r, _)| r.checked_sub(origin)
+        .ok_or_else(|| Error::Internal("preference target precedes hidden row origin".into()))
+        .and_then(to_u32)).collect::<Result<_>>()?;
     let ids: Vec<u32> = tr.iter().map(|&(_, id)| id).collect();
-    let b = batch.len();
-    let pad = batch.pad_mask().map(|m| Array::from_indices(&m, &[b, w], model.device)).transpose()?;
-    let x = model.hidden_states_batch_padded(&batch.input_ids(), b, pad.as_ref())?.try_reshape(&[b * w, model.config.hidden_size])?;
-    let x_tgt = x.try_take_rows(&Array::from_indices(&rows, &[n], model.device)?)?;
-    Ok((x_tgt, ids))
+    Ok((rows, ids))
+}
+
+pub(super) fn gather_target_rows(x: &Array, rows: &[u32]) -> Result<Array> {
+    x.try_take_rows(&Array::from_indices(rows, &[rows.len()], x.device())?)
 }
 
 pub(super) fn sum_segments(nlls: &Array, start: usize, counts: &[usize]) -> Result<Array> {

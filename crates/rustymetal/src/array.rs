@@ -20,6 +20,7 @@ mod layers;
 pub(crate) use layers::{FAST_GEMMA4_NORM_MAX_ROWS, FAST_NORM_PAIR_MAX_ROWS};
 mod prim;
 pub(crate) use prim::{Prim, ReduceOp};
+pub(crate) use crate::layout::{row_of, validate_shape};
 mod quant;
 mod reduce;
 mod views;

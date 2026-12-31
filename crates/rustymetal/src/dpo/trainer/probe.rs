@@ -115,7 +115,9 @@ impl DpoTrainer {
             (PreferenceLossKind::Simpo | PreferenceLossKind::Orpo, _) => None,
         };
         let (loss_sum, grads, rw, rl) =
-            self.eval_batch_grad_with_refs(model, &batch, &t, 0, refs, on_eval_boundary)?;
+            self.eval_batch_grad_with_refs(model, &batch, &t, 0, refs, super::EvalHooks {
+                boundary: on_eval_boundary, prefixflow: None,
+            })?;
         let mut roots: Vec<&Array> = grads.iter().rev().collect();
         roots.extend([&loss_sum, &rw, &rl]);
         crate::eval(&roots)?;

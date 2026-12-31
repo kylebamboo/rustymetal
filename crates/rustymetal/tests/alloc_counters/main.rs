@@ -10,6 +10,8 @@ pub(crate) use gguf_writer::tmp_path;
 pub(crate) static TELEMETRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 mod bounded_memory;
+#[cfg(target_os = "macos")]
+mod dpo_prefixflow;
 mod flush_pipeline;
 mod gemma4_zero_copy_memory;
 mod grad_checkpoint_memory;

@@ -359,11 +359,28 @@ pub(crate) struct GenericEnv {
     pub fast_add_norm_ok: bool,
 }
 
+pub(crate) enum GenericKv<'a> {
+    Stock,
+    Capture(&'a mut Vec<(Array, Array)>),
+    Append(&'a (Array, Array)),
+}
+
 /// One generic attention decoder layer (no KV cache: the uncached / checkpointed training path),
 /// matching the cached loop in `nn/model.rs`. When `allow_fast` is `true`, preserves eligible
 /// `ExecMode::Fast` QKV norm/RoPE, residual add/RMSNorm, and residual epilogue dispatches while
 /// keeping exact attention; checkpoint replay passes `allow_fast = false` to stay Exact.
 pub(crate) fn generic_layer(model: &LlamaModel, env: &GenericEnv, x: &Array, i: usize, allow_fast: bool) -> Result<Array> {
+    generic_layer_with_kv(model, env, x, i, allow_fast, GenericKv::Stock)
+}
+
+pub(crate) fn generic_layer_with_kv(
+    model: &LlamaModel,
+    env: &GenericEnv,
+    x: &Array,
+    i: usize,
+    allow_fast: bool,
+    kv: GenericKv<'_>,
+) -> Result<Array> {
     let c = &model.config;
     let dev = model.device;
     let phys_i = i % model.layers.len();
@@ -446,6 +463,18 @@ pub(crate) fn generic_layer(model: &LlamaModel, env: &GenericEnv, x: &Array, i: 
         let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&env.cos, &env.sin, false)?;
         let v = heads(yv, c.num_kv_heads, &None)?;
         (q, k, v)
+    };
+    let (k, v) = match kv {
+        GenericKv::Stock => (k, v),
+        GenericKv::Capture(layers) => {
+            // Exact RoPE allocates its own contiguous K. V may still be a projection view.
+            layers.push((k.clone(), v.try_copy()?));
+            (k, v)
+        }
+        GenericKv::Append((prefix_k, prefix_v)) => (
+            Array::try_concatenate(&[prefix_k, &k], 2)?,
+            Array::try_concatenate(&[prefix_v, &v], 2)?,
+        ),
     };
     let o = AttnImpl::Exact.attend(&q, &k, &v, env.scale, env.mask)?;
     let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[env.b, env.t, c.num_heads * c.head_dim])?;

@@ -1,20 +1,29 @@
 //! `DpoTrainer`: deterministic AdamW (with optional LoRA+) over LoRA / QLoRA / DoRA / QDoRA / IA³
 //! adapters for DPO, SimPO, and ORPO preference optimization (`docs/FP_CONTRACT_DPO.md`).
 
+mod prefixflow;
 mod probe;
+mod sequential;
 #[cfg(test)]
 mod tests;
 
+pub use prefixflow::{DpoPrefixFlowEvent, DpoPrefixFlowMode};
 pub use probe::{DpoProbeStepMetrics, build_synthetic_dpo_batch};
 
-use super::loss::{pair_nll_sums, preference_loss_terms, ref_pair_nll_sums, side_nll_sums, terms_from_nlls};
+use super::loss::{preference_loss_terms, ref_pair_nll_sums};
 use super::{DpoConfig, DpoStepStats, PreferenceBatch, PreferenceLossKind, PreferencePair};
-use crate::grad::{value_and_grad, vjp};
+use crate::grad::value_and_grad;
 use crate::lora::{DeltaNormClamp, DeltaNormSummary, Trainable, leaf_ids, scalar_value, trainable, widen_saved_grads};
 use crate::nn::LlamaModel;
 use crate::optim::AdamW;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
+use prefixflow::PrefixFlowProbe;
 use std::cell::RefCell;
+
+struct EvalHooks<'a, 'p> {
+    boundary: &'a mut dyn FnMut() -> Result<()>,
+    prefixflow: Option<&'a mut PrefixFlowProbe<'p>>,
+}
 
 /// Per-micro-batch host-evaluated preference reward summary delivered by
 /// [`DpoTrainer::step_accum_with_observer`] and [`DpoTrainer::step_accum_indexed_with_observer`].
@@ -341,6 +350,7 @@ impl DpoTrainer {
         t: &Trainable,
         mb_idx: u32,
         pair_indices: Option<&[usize]>,
+        prefixflow: Option<&mut PrefixFlowProbe<'_>>,
     ) -> Result<(Array, Vec<Array>, Array, Array)> {
         self.config.validate()?;
         let refs = if let Some((ref_w, ref_l)) = &self.ref_cache {
@@ -369,17 +379,19 @@ impl DpoTrainer {
                 None
             }
         };
-        self.eval_batch_grad_with_refs(model, batch, t, mb_idx, refs, &mut || Ok(()))
+        self.eval_batch_grad_with_refs(model, batch, t, mb_idx, refs, EvalHooks {
+            boundary: &mut || Ok(()), prefixflow,
+        })
     }
 
-    pub(super) fn eval_batch_grad_with_refs(
+    fn eval_batch_grad_with_refs(
         &self,
         model: &mut LlamaModel,
         batch: &PreferenceBatch,
         t: &Trainable,
         mb_idx: u32,
         refs: Option<(Array, Array)>,
-        on_eval_boundary: &mut impl FnMut() -> Result<()>,
+        hooks: EvalHooks<'_, '_>,
     ) -> Result<(Array, Vec<Array>, Array, Array)> {
         if model.checkpoint_mask().is_some_and(|m| m.iter().any(|&b| b))
             && model
@@ -391,55 +403,12 @@ impl DpoTrainer {
                 crate::nn::ERR_SELECTIVE_FROZEN_LM_HEAD.into(),
             ));
         }
+        if requires_sequential_backward(model) {
+            return self.eval_sequential(model, batch, t, mb_idx, refs, hooks);
+        }
         let rewards_slot: RefCell<Option<(Array, Array)>> = RefCell::new(None);
         let cfg = self.config;
         let step = self.dropout_step;
-        if requires_sequential_backward(model) {
-            let (nll_w, nll_l) = pair_nll_sums(model, batch, Some((step, mb_idx)))?;
-            crate::eval(&[&nll_w, &nll_l])?;
-            on_eval_boundary()?;
-            let (loss_sum, d_nlls) = value_and_grad(
-                |p| {
-                    let ref_pair = refs.as_ref().map(|(w, l)| (w, l));
-                    let (lsum, rw, rl) = terms_from_nlls(model, batch, &cfg, ref_pair, &p[0], &p[1])?;
-                    *rewards_slot.borrow_mut() = Some((rw, rl));
-                    Ok(lsum)
-                },
-                &[nll_w.clone(), nll_l.clone()],
-            )?;
-            let (rw, rl) = rewards_slot
-                .into_inner()
-                .ok_or_else(|| Error::Internal("preference_loss_terms did not record rewards".into()))?;
-            crate::eval(&[&loss_sum, &d_nlls[0], &d_nlls[1], &rw, &rl])?;
-            on_eval_boundary()?;
-            let (_, grads_w) = vjp(
-                |_| Ok(vec![side_nll_sums(model, batch, true, Some((step, mb_idx)))?]),
-                &t.leaves,
-                std::slice::from_ref(&d_nlls[0]),
-            )?;
-            {
-                let roots: Vec<&Array> = grads_w.iter().rev().collect();
-                crate::eval(&roots)?;
-            }
-            on_eval_boundary()?;
-            let (_, grads_l) = vjp(
-                |_| Ok(vec![side_nll_sums(model, batch, false, Some((step, mb_idx)))?]),
-                &t.leaves,
-                std::slice::from_ref(&d_nlls[1]),
-            )?;
-            let grads = grads_l
-                .iter()
-                .zip(&grads_w)
-                .map(|(l, w)| l.try_binary(w, BinaryOp::Add))
-                .collect::<Result<Vec<_>>>()?;
-            {
-                let roots: Vec<&Array> = grads.iter().rev().collect();
-                crate::eval(&roots)?;
-            }
-            on_eval_boundary()?;
-            let grads = widen_saved_grads(grads, t.n_lora)?;
-            return Ok((loss_sum, grads, rw, rl));
-        }
         let (loss_sum, grads) = value_and_grad(
             |_| {
                 let ref_pair = refs.as_ref().map(|(w, l)| (w, l));
@@ -461,10 +430,16 @@ impl DpoTrainer {
         model: &mut LlamaModel,
         batch: &PreferenceBatch,
         pair_indices: Option<&[usize]>,
+        mut prefixflow: Option<&mut PrefixFlowProbe<'_>>,
     ) -> Result<DpoStepStats> {
         self.no_pending()?;
         let t = trainable(model)?;
-        let (loss_sum, grads, rw, rl) = self.eval_batch_grad(model, batch, &t, 0, pair_indices)?;
+        let (loss_sum, grads, rw, rl) =
+            self.eval_batch_grad(model, batch, &t, 0, pair_indices, prefixflow.as_deref_mut())?;
+        #[cfg(test)]
+        if let Some(probe) = prefixflow.as_deref_mut() {
+            probe.grads = grads.iter().map(Array::to_bits).collect::<Result<_>>()?;
+        }
         crate::eval(&[&rw, &rl])?;
         let (rw_v, rl_v) = (rw.to_vec()?, rl.to_vec()?);
         let b = batch.len();
@@ -475,7 +450,11 @@ impl DpoTrainer {
         let rl_mean = (rl_v.iter().map(|&x| f64::from(x)).sum::<f64>() / b as f64) as f32;
         let wins = rw_v.iter().zip(&rl_v).filter(|(w, l)| **w > **l).count();
         let rs = RewardStats { rw_mean, rl_mean, reward_acc: wins as f32 / b as f32, pairs: b };
-        self.update(model, &t, &loss, &scaled_grads, rs)
+        let stats = self.update(model, &t, &loss, &scaled_grads, rs)?;
+        if let Some(probe) = prefixflow {
+            (probe.observe)(DpoPrefixFlowEvent::UpdateDone);
+        }
+        Ok(stats)
     }
 
     /// One optimizer update on a single [`PreferencePair`].
@@ -487,7 +466,7 @@ impl DpoTrainer {
     /// One optimizer update on `batch`.
     pub fn step_batch(&mut self, model: &mut LlamaModel, batch: &PreferenceBatch) -> Result<DpoStepStats> {
         self.require_unindexed()?;
-        self.step_batch_inner(model, batch, None)
+        self.step_batch_inner(model, batch, None, None)
     }
 
     /// One optimizer update on `batch`, indexing precomputed reference NLLs by `pair_indices`.
@@ -497,7 +476,7 @@ impl DpoTrainer {
         batch: &PreferenceBatch,
         pair_indices: &[usize],
     ) -> Result<DpoStepStats> {
-        self.step_batch_inner(model, batch, Some(pair_indices))
+        self.step_batch_inner(model, batch, Some(pair_indices), None)
     }
 
     fn accumulate_inner(
@@ -523,7 +502,7 @@ impl DpoTrainer {
             .ok_or_else(|| Error::Unsupported("more than 2^24 preference pairs".into()))?;
         let mb_idx = self.accum.as_ref().map_or(0, |a| a.micro_batches);
         let mb_u32 = u32::try_from(mb_idx).map_err(|_| Error::Unsupported("more than 2^32 micro-batches".into()))?;
-        let (loss_sum, grads, rw, rl) = self.eval_batch_grad(model, batch, &t, mb_u32, pair_indices)?;
+        let (loss_sum, grads, rw, rl) = self.eval_batch_grad(model, batch, &t, mb_u32, pair_indices, None)?;
         let next = match &self.accum {
             None => DpoAccum {
                 grads,
