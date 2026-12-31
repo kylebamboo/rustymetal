@@ -520,3 +520,62 @@ fn try_acquire_n_partial_failure_returns_remaining_slots_without_deadlock() {
     drop((x, y));
     assert!(matches!(tr.ring.acquire().err(), Some(Error::ResourceExhausted(_))));
 }
+
+#[test]
+fn verbatim_chunking_uses_full_slab_above_4mib_and_drains_multi_chunk_cleanly() {
+    use kernels::metal::sys::scatter::MAX_REGISTERED_SQE_BYTES;
+    use std::sync::Mutex;
+
+    struct RecordingMockShard {
+        path: PathBuf,
+        data: Vec<u8>,
+        read_lens: Arc<Mutex<Vec<usize>>>,
+    }
+    impl WeightShard for RecordingMockShard {
+        fn path(&self) -> &Path { &self.path }
+        fn byte_len(&self) -> u64 { self.data.len() as u64 }
+        fn is_ram_backed(&self) -> bool { false }
+        fn read_exact_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<()> {
+            self.read_lens.lock().unwrap().push(dst.len());
+            let lo = file_offset as usize;
+            let hi = lo + dst.len();
+            dst.copy_from_slice(&self.data[lo..hi]);
+            Ok(())
+        }
+        fn read_only_map(&self) -> Option<&Arc<ReadOnlyMap>> { None }
+        fn file(&self) -> Option<&File> { None }
+    }
+
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let slab_bytes = 8 << 20; // 8 MiB slab (> 4 MiB MAX_REGISTERED_SQE_BYTES)
+    let total_bytes = 20 << 20; // 20 MiB -> 8 MiB + 8 MiB + 4 MiB (3 full-slab chunks)
+    let payload: Vec<u8> = (0..total_bytes).map(|i| ((i * 23 + 9) & 0xff) as u8).collect();
+    let read_lens = Arc::new(Mutex::new(Vec::new()));
+    let shard = RecordingMockShard {
+        path: PathBuf::from("full_slab_20mib.bin"),
+        data: payload.clone(),
+        read_lens: Arc::clone(&read_lens),
+    };
+
+    let tr = StagedPinnedRingTransport::new_for_test_small_ring(discrete_caps(), slab_bytes).unwrap();
+    let mut dst = Storage::alloc(total_bytes).unwrap();
+    tr.stream_into_storage_async(&mut dst, 0, &shard, 0, total_bytes, StagingTransform::Verbatim)
+        .unwrap()
+        .wait()
+        .unwrap();
+
+    let lens = read_lens.lock().unwrap().clone();
+    assert!(
+        lens.iter().any(|&n| n > MAX_REGISTERED_SQE_BYTES),
+        "verbatim chunking must submit full-slab (> 4 MiB) windows, got {lens:?}"
+    );
+    assert_eq!(lens, [8 << 20, 8 << 20, 4 << 20]);
+    assert_eq!(dst.read_bytes(0, total_bytes).unwrap(), payload);
+    assert_eq!(tr.metrics().pinned_ring_inflight_bytes, 0);
+
+    // Verify each 8 MiB slab window splits cleanly into two 4 MiB SQEs in `plan_registered_slab_wave`.
+    let (offs, sqes) = super::ring::plan_registered_slab_wave(0, 0, slab_bytes).unwrap();
+    assert_eq!(offs, [0, 4 << 20]);
+    assert_eq!(sqes.len(), 2);
+    assert!(sqes.iter().all(|r| r.flags_reserved == 0 && r.aligned_len == MAX_REGISTERED_SQE_BYTES as u32));
+}

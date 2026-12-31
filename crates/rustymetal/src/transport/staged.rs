@@ -16,7 +16,6 @@ use super::{
 use crate::alloc::Storage;
 use crate::{Error, Result};
 use kernels::metal::cuda::gds::GdsController;
-use kernels::metal::sys::scatter::MAX_REGISTERED_SQE_BYTES;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -124,86 +123,153 @@ impl StagedPinnedRingTransport {
         }
         let _ = self.allow_gds;
 
-        let slab_cap = self.ring.slab_bytes.min(MAX_REGISTERED_SQE_BYTES);
-        let mut done = 0usize;
-        while done < byte_len {
-            let cur_off = file_offset + done as u64;
-            let head_pad = (cur_off & (DIRECT_IO_BLOCK_ALIGN as u64 - 1)) as usize;
-            let max_aligned_window = slab_cap & !(DIRECT_IO_BLOCK_ALIGN - 1);
-            let max_payload = max_aligned_window
-                .saturating_sub(head_pad)
-                .saturating_sub(DIRECT_IO_BLOCK_ALIGN)
-                .max(DIRECT_IO_BLOCK_ALIGN.min(max_aligned_window.saturating_sub(head_pad)))
-                .min(max_aligned_window.saturating_sub(head_pad));
-            if max_payload == 0 {
-                return Err(Error::InvalidArgument(
-                    "weight_transport: slab too small for outward 4 KiB alignment".into(),
-                ));
+        let slab_cap = self.ring.slab_bytes;
+        let max_aligned_window = slab_cap & !(DIRECT_IO_BLOCK_ALIGN - 1);
+        #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+        let mut in_flight: std::collections::VecDeque<(
+            kernels::metal::cuda::RegisteredSlabTransfer,
+            RingSlotLease,
+        )> = std::collections::VecDeque::with_capacity(RING_SLOTS.saturating_sub(1));
+
+        let loop_res: Result<()> = (|| {
+            let mut done = 0usize;
+            while done < byte_len {
+                let cur_off = file_offset + done as u64;
+                let head_pad = (cur_off & (DIRECT_IO_BLOCK_ALIGN as u64 - 1)) as usize;
+                let max_payload = max_aligned_window.saturating_sub(head_pad);
+                if max_payload == 0 {
+                    return Err(Error::InvalidArgument(
+                        "weight_transport: slab too small for outward 4 KiB alignment".into(),
+                    ));
+                }
+                let chunk = (byte_len - done).min(max_payload);
+                let win = outward_align_direct_window(cur_off, chunk, file_len, DIRECT_IO_BLOCK_ALIGN)?;
+                if win.direct_read_len > self.ring.slab_bytes {
+                    return Err(Error::ResourceExhausted(format!(
+                        "weight_transport: aligned direct read {} exceeds slab capacity {}",
+                        win.direct_read_len, self.ring.slab_bytes
+                    )));
+                }
+                // Pipeline up to `RING_SLOTS - 1` (2) async H2D transfers so NVMe read on slot k
+                // overlaps with async H2D DMA on slot k - 1 without exhausting the 3-slot ring.
+                #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+                if in_flight.len() >= RING_SLOTS.saturating_sub(1)
+                    && let Some((transfer, lease)) = in_flight.pop_front()
+                {
+                    Self::drain_one_cuda_transfer(dst, transfer, lease)?;
+                }
+
+                let mut lease = self.ring.acquire()?;
+                lease.read_exact_window_into_slab(
+                    shard,
+                    win.aligned_offset,
+                    win.direct_read_len,
+                    win.valid_bytes,
+                )?;
+                self.counters.nvme_bytes_read.fetch_add(win.valid_bytes as u64, Ordering::Relaxed);
+
+                #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+                if let Some(transfer) =
+                    self.try_enqueue_cuda_slab_copy(dst, dst_off + done, &mut lease, win.head_pad, chunk)?
+                {
+                    self.counters.h2d_bytes_copied.fetch_add(chunk as u64, Ordering::Relaxed);
+                    in_flight.push_back((transfer, lease));
+                    done += chunk;
+                    continue;
+                }
+
+                lease.with_bytes(win.head_pad..win.head_pad + chunk, |bytes| {
+                    dst.write(dst_off + done, bytes)
+                })??;
+                self.counters.h2d_bytes_copied.fetch_add(chunk as u64, Ordering::Relaxed);
+                drop(lease);
+                done += chunk;
             }
-            let chunk = (byte_len - done).min(max_payload);
-            let win = outward_align_direct_window(cur_off, chunk, file_len, DIRECT_IO_BLOCK_ALIGN)?;
-            if win.direct_read_len > self.ring.slab_bytes {
-                return Err(Error::ResourceExhausted(format!(
-                    "weight_transport: aligned direct read {} exceeds slab capacity {}",
-                    win.direct_read_len, self.ring.slab_bytes
-                )));
-            }
-            let mut lease = self.ring.acquire()?;
-            lease.read_exact_window_into_slab(
-                shard,
-                win.aligned_offset,
-                win.direct_read_len,
-                win.valid_bytes,
-            )?;
-            self.copy_slab_chunk_to_storage(dst, dst_off + done, &mut lease, win.head_pad, chunk)?;
-            self.counters.nvme_bytes_read.fetch_add(win.valid_bytes as u64, Ordering::Relaxed);
-            self.counters.h2d_bytes_copied.fetch_add(chunk as u64, Ordering::Relaxed);
-            drop(lease);
-            done += chunk;
-        }
-        Ok(())
+            Ok(())
+        })();
+
+        // Safety invariant: drain EVERY remaining in-flight async H2D transfer at loop exit AND on
+        // any early error path so no async DMA remains live against `dst` or leaks a ring slab.
+        #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+        let drain_res = Self::drain_all_cuda_transfers(dst, &mut in_flight);
+        #[cfg(not(all(not(target_os = "macos"), feature = "cuda")))]
+        let drain_res: Result<()> = Ok(());
+
+        loop_res?;
+        drain_res
     }
 
-    fn copy_slab_chunk_to_storage(
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    fn drain_one_cuda_transfer(
+        dst: &mut Storage,
+        transfer: kernels::metal::cuda::RegisteredSlabTransfer,
+        mut lease: RingSlotLease,
+    ) -> Result<()> {
+        match transfer.wait() {
+            Ok(()) => lease.restore_after_dma_drain(),
+            Err(e) => {
+                if lease.is_handle_quarantined() {
+                    dst.mark_poisoned();
+                    lease.quarantine();
+                } else {
+                    let _ = lease.restore_after_dma_drain();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    fn drain_all_cuda_transfers(
+        dst: &mut Storage,
+        in_flight: &mut std::collections::VecDeque<(
+            kernels::metal::cuda::RegisteredSlabTransfer,
+            RingSlotLease,
+        )>,
+    ) -> Result<()> {
+        let mut first_err: Option<Error> = None;
+        while let Some((transfer, lease)) = in_flight.pop_front() {
+            if let Err(e) = Self::drain_one_cuda_transfer(dst, transfer, lease)
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    fn try_enqueue_cuda_slab_copy(
         &self,
         dst: &mut Storage,
         dst_off: usize,
         lease: &mut RingSlotLease,
         src_off: usize,
         chunk: usize,
-    ) -> Result<()> {
-        #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-        if let Ok(ctx) = crate::context() {
-            // Validate mutable destination BEFORE taking `SlabDmaLease` so read-only / invalid
-            // destinations never leak or quarantine a pinned slab prior to DMA submission.
-            let buf = dst.buffer_mut()?;
-            let consumer = lease.take_consumer_lease()?;
-            let dma = consumer.into_dma_lease();
-            match buf.copy_from_registered_slab_async(dst_off, dma, src_off, chunk, &ctx.queue) {
-                Ok(transfer) => match transfer.wait() {
-                    Ok(()) => return lease.restore_after_dma_drain(),
-                    Err(e) => {
-                        if lease.is_handle_quarantined() {
-                            dst.mark_poisoned();
-                            lease.quarantine();
-                        } else {
-                            let _ = lease.restore_after_dma_drain();
-                        }
-                        return Err(e);
-                    }
-                },
-                Err(e) => {
-                    if lease.is_handle_quarantined() {
-                        dst.mark_poisoned();
-                        lease.quarantine();
-                    } else {
-                        let _ = lease.restore_after_dma_drain();
-                    }
-                    return Err(e);
+    ) -> Result<Option<kernels::metal::cuda::RegisteredSlabTransfer>> {
+        let Ok(ctx) = crate::context() else {
+            return Ok(None);
+        };
+        // Validate mutable destination BEFORE taking `SlabDmaLease` so read-only / invalid
+        // destinations never leak or quarantine a pinned slab prior to DMA submission.
+        let buf = dst.buffer_mut()?;
+        let consumer = lease.take_consumer_lease()?;
+        let dma = consumer.into_dma_lease();
+        match buf.copy_from_registered_slab_async(dst_off, dma, src_off, chunk, &ctx.queue) {
+            Ok(transfer) => Ok(Some(transfer)),
+            Err(e) => {
+                if lease.is_handle_quarantined() {
+                    dst.mark_poisoned();
+                    lease.quarantine();
+                } else {
+                    let _ = lease.restore_after_dma_drain();
                 }
+                Err(e)
             }
         }
-        lease.with_bytes(src_off..src_off + chunk, |bytes| dst.write(dst_off, bytes))?
     }
 
     /// Execute an LBA-sorted scatter batch directly into leased registered slabs and return a
