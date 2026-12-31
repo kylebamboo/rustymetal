@@ -117,4 +117,12 @@ fn deepseek41_checkpoint_pcg64_l1_l14_and_prime_geometry() {
     assert!(checked_prefix_offsets(&[1], 0).is_err());
     assert!(checked_prefix_offsets(&[2], MAX_PRIME_ROW_BOUND).is_err());
     assert!(consecutive_primes_after(1_073_741_824, 3).is_err());
+
+    // Impossible huge counts must fail closed before reserving memory (no capacity panic / OOM).
+    assert!(consecutive_primes_after(DEEPSEEK41_NGRAM_VOCAB_BASE, 1usize << 60).is_err());
+    assert!(consecutive_primes_after(DEEPSEEK41_NGRAM_VOCAB_BASE, usize::MAX).is_err());
+    assert!(consecutive_primes_after(2, (MAX_PRIME_ROW_BOUND / 2) as usize + 1).is_err());
+    assert!(consecutive_primes_after(0, (MAX_PRIME_ROW_BOUND / 2) as usize + 1).is_err());
+    assert!(qwen4_layer_multipliers(QWEN4_NGRAM_SEED, 0, usize::MAX / 8, QWEN4_CANONICAL_VOCAB_SIZE).is_err());
+    assert!(deepseek41_layer_multipliers(1, usize::MAX / 8, DEEPSEEK41_CANONICAL_COMPRESSED_VOCAB).is_err());
 }

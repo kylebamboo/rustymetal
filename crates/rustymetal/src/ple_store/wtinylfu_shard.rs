@@ -28,6 +28,12 @@ const FLAG_LEN_SHIFT: u16 = 3;
 const FLAG_LEN_MASK: u16 = 0x01ff;
 const FLAG_RECENCY_SHIFT: u16 = 12;
 const FLAG_RECENCY_MASK: u16 = 0x000f;
+const FREE_LIST_END: u32 = u32::MAX;
+
+enum WideSlot {
+    Occupied(RowWords),
+    Free { next: u32 },
+}
 
 /// Compact 16-byte way descriptor (const-asserted size).
 #[derive(Copy, Clone, Debug, Default)]
@@ -122,7 +128,10 @@ pub(super) struct FrequencySketch {
 
 impl FrequencySketch {
     pub(super) fn new(width: usize, reset_at: usize) -> Self {
-        let w = width.clamp(MIN_SKETCH_WIDTH, MAX_SKETCH_WIDTH).next_power_of_two();
+        let w = width
+            .min(MAX_SKETCH_WIDTH)
+            .next_power_of_two()
+            .max(MIN_SKETCH_WIDTH);
         Self {
             width: w,
             mask: w - 1,
@@ -189,9 +198,9 @@ pub(super) struct Shard {
     pub(super) sets: Vec<Set>,
     pub(super) sketch: FrequencySketch,
     narrow_slab: Vec<u8>,
-    free_narrow: Vec<u32>,
-    wide_pool: Vec<Option<RowWords>>,
-    free_wide: Vec<u32>,
+    free_narrow_head: u32,
+    wide_pool: Vec<WideSlot>,
+    free_wide_head: u32,
     fixed_meta_bytes: usize,
     payload_budget: usize,
     active_narrow_cells: usize,
@@ -220,9 +229,9 @@ impl Shard {
             sets,
             sketch: FrequencySketch::new(sketch_w, reset_at),
             narrow_slab: Vec::new(),
-            free_narrow: Vec::new(),
+            free_narrow_head: FREE_LIST_END,
             wide_pool: Vec::new(),
-            free_wide: Vec::new(),
+            free_wide_head: FREE_LIST_END,
             fixed_meta_bytes: fixed_meta,
             payload_budget,
             active_narrow_cells: 0,
@@ -247,7 +256,7 @@ impl Shard {
             .saturating_add(
                 self.wide_pool
                     .capacity()
-                    .saturating_mul(core::mem::size_of::<Option<RowWords>>()),
+                    .saturating_mul(core::mem::size_of::<WideSlot>()),
             )
     }
 
@@ -265,7 +274,10 @@ impl Shard {
             return None;
         }
         if way.is_wide() {
-            return self.wide_pool.get(way.slot_idx as usize)?.clone();
+            return match self.wide_pool.get(way.slot_idx as usize)? {
+                WideSlot::Occupied(rw) => Some(rw.clone()),
+                WideSlot::Free { .. } => None,
+            };
         }
         let byte_len = way.narrow_len();
         let base = (way.slot_idx as usize).checked_mul(NARROW_SLAB_CELL_BYTES)?;
@@ -278,7 +290,7 @@ impl Shard {
             return false;
         }
         if way.is_wide() {
-            let Some(Some(rw)) = self.wide_pool.get(way.slot_idx as usize) else {
+            let Some(WideSlot::Occupied(rw)) = self.wide_pool.get(way.slot_idx as usize) else {
                 return false;
             };
             return write_row_words_into_bytes(rw, dst);
@@ -297,6 +309,26 @@ impl Shard {
         true
     }
 
+    fn push_free_narrow(&mut self, cell: u32) {
+        let base = (cell as usize) * NARROW_SLAB_CELL_BYTES;
+        if let Some(dst) = self.narrow_slab.get_mut(base..base + 4) {
+            dst.copy_from_slice(&self.free_narrow_head.to_le_bytes());
+            self.free_narrow_head = cell;
+        }
+    }
+
+    fn pop_free_narrow(&mut self) -> Option<u32> {
+        if self.free_narrow_head == FREE_LIST_END {
+            return None;
+        }
+        let cell = self.free_narrow_head;
+        let base = (cell as usize) * NARROW_SLAB_CELL_BYTES;
+        let raw = self.narrow_slab.get(base..base + 4)?;
+        let next = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        self.free_narrow_head = next;
+        Some(cell)
+    }
+
     pub(super) fn free_way_storage(&mut self, way: WayMeta) {
         if way.is_empty() {
             return;
@@ -304,21 +336,28 @@ impl Shard {
         self.live_entries = self.live_entries.saturating_sub(1);
         if way.is_wide() {
             if let Some(slot) = self.wide_pool.get_mut(way.slot_idx as usize)
-                && let Some(rw) = slot.take()
+                && matches!(slot, WideSlot::Occupied(_))
             {
-                self.wide_bytes_used = self.wide_bytes_used.saturating_sub(rw.byte_len());
-                self.free_wide.push(way.slot_idx);
+                let prev = core::mem::replace(slot, WideSlot::Free { next: self.free_wide_head });
+                if let WideSlot::Occupied(rw) = prev {
+                    self.wide_bytes_used = self.wide_bytes_used.saturating_sub(rw.byte_len());
+                }
+                self.free_wide_head = way.slot_idx;
             }
         } else {
             self.active_narrow_cells = self.active_narrow_cells.saturating_sub(1);
-            self.free_narrow.push(way.slot_idx);
+            self.push_free_narrow(way.slot_idx);
         }
     }
 
-    fn reclaim_unused_narrow_slab_if_empty(&mut self) {
+    fn reclaim_unused_backing_if_empty(&mut self) {
         if self.active_narrow_cells == 0 && !self.narrow_slab.is_empty() {
             self.narrow_slab = Vec::new();
-            self.free_narrow.clear();
+            self.free_narrow_head = FREE_LIST_END;
+        }
+        if self.wide_bytes_used == 0 && !self.wide_pool.is_empty() {
+            self.wide_pool = Vec::new();
+            self.free_wide_head = FREE_LIST_END;
         }
     }
 
@@ -335,7 +374,7 @@ impl Shard {
                 let old = core::mem::take(&mut self.sets[s_idx].ways[w_idx]);
                 self.free_way_storage(old);
                 self.evict_cursor = (s_idx + 1) % n_sets;
-                self.reclaim_unused_narrow_slab_if_empty();
+                self.reclaim_unused_backing_if_empty();
                 return true;
             }
         }
@@ -353,30 +392,33 @@ impl Shard {
             return None;
         }
         if blen <= NARROW_SLAB_CELL_BYTES {
-            if let Some(cell) = self.free_narrow.pop() {
+            if let Some(cell) = self.pop_free_narrow() {
                 let base = (cell as usize) * NARROW_SLAB_CELL_BYTES;
                 if write_row_words_into_bytes(&row, &mut self.narrow_slab[base..base + blen]) {
                     self.active_narrow_cells += 1;
                     return Some((false, blen, cell));
                 }
-                self.free_narrow.push(cell);
+                self.push_free_narrow(cell);
                 return None;
             }
+            if self.charged_backing_bytes().saturating_add(NARROW_SLAB_CELL_BYTES) > self.payload_budget {
+                self.reclaim_unused_backing_if_empty();
+            }
             while self.charged_backing_bytes().saturating_add(NARROW_SLAB_CELL_BYTES) > self.payload_budget {
-                if !self.free_narrow.is_empty() {
+                if self.free_narrow_head != FREE_LIST_END {
                     break;
                 }
                 if !self.evict_one_for_budget(target_set, protect_way) {
                     return None;
                 }
             }
-            if let Some(cell) = self.free_narrow.pop() {
+            if let Some(cell) = self.pop_free_narrow() {
                 let base = (cell as usize) * NARROW_SLAB_CELL_BYTES;
                 if write_row_words_into_bytes(&row, &mut self.narrow_slab[base..base + blen]) {
                     self.active_narrow_cells += 1;
                     return Some((false, blen, cell));
                 }
-                self.free_narrow.push(cell);
+                self.push_free_narrow(cell);
                 return None;
             }
             let new_cell_idx = self.narrow_slab.len() / NARROW_SLAB_CELL_BYTES;
@@ -398,22 +440,34 @@ impl Shard {
             self.active_narrow_cells += 1;
             Some((false, blen, new_cell_idx as u32))
         } else {
-            let slot_meta = if self.free_wide.is_empty() {
-                core::mem::size_of::<Option<RowWords>>()
-            } else {
-                0
+            let need_now = |s: &Self| {
+                let slot_meta = if s.free_wide_head == FREE_LIST_END {
+                    core::mem::size_of::<WideSlot>()
+                } else {
+                    0
+                };
+                blen.saturating_add(slot_meta)
             };
-            let need = blen.saturating_add(slot_meta);
-            if need > self.payload_budget {
+            if blen > self.payload_budget {
                 return None;
             }
-            while self.charged_backing_bytes().saturating_add(need) > self.payload_budget {
+            if self.charged_backing_bytes().saturating_add(need_now(self)) > self.payload_budget {
+                self.reclaim_unused_backing_if_empty();
+            }
+            if need_now(self) > self.payload_budget {
+                return None;
+            }
+            while self.charged_backing_bytes().saturating_add(need_now(self)) > self.payload_budget {
                 if !self.evict_one_for_budget(target_set, protect_way) {
                     return None;
                 }
             }
-            if let Some(idx) = self.free_wide.pop() {
-                self.wide_pool[idx as usize] = Some(row);
+            if self.free_wide_head != FREE_LIST_END {
+                let idx = self.free_wide_head;
+                if let WideSlot::Free { next } = self.wide_pool[idx as usize] {
+                    self.free_wide_head = next;
+                }
+                self.wide_pool[idx as usize] = WideSlot::Occupied(row);
                 self.wide_bytes_used = self.wide_bytes_used.saturating_add(blen);
                 Some((true, 0, idx))
             } else {
@@ -421,7 +475,7 @@ impl Shard {
                     self.wide_pool.reserve_exact(1);
                 }
                 let idx = self.wide_pool.len() as u32;
-                self.wide_pool.push(Some(row));
+                self.wide_pool.push(WideSlot::Occupied(row));
                 self.wide_bytes_used = self.wide_bytes_used.saturating_add(blen);
                 Some((true, 0, idx))
             }
@@ -442,8 +496,9 @@ pub(super) fn hash_row_key(key: RowKey) -> (u64, u64) {
 pub(super) fn sketch_width_for_sets(sets_per_shard: usize) -> usize {
     sets_per_shard
         .saturating_mul(WTINYLFU_WAYS_PER_SET)
+        .min(MAX_SKETCH_WIDTH)
         .next_power_of_two()
-        .clamp(MIN_SKETCH_WIDTH, MAX_SKETCH_WIDTH)
+        .max(MIN_SKETCH_WIDTH)
 }
 
 #[inline]

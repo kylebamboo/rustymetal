@@ -101,8 +101,18 @@ pub fn consecutive_primes_after(lower_bound: u64, count: usize) -> Result<Vec<u6
             "ngram prime lower_bound {lower_bound} exceeds MAX_PRIME_ROW_BOUND ({MAX_PRIME_ROW_BOUND})"
         ));
     }
-    let mut primes = Vec::with_capacity(count);
-    let mut cand = lower_bound.max(2);
+    let start = lower_bound.max(2);
+    let max_possible = MAX_PRIME_ROW_BOUND / start;
+    if u64::try_from(count).is_err_and(|_| true) || (count as u64) > max_possible {
+        return Err(format!(
+            "ngram prime count {count} exceeds maximum possible ({max_possible}) for lower_bound {lower_bound} within MAX_PRIME_ROW_BOUND ({MAX_PRIME_ROW_BOUND})"
+        ));
+    }
+    let mut primes = Vec::new();
+    primes
+        .try_reserve_exact(count)
+        .map_err(|e| format!("ngram prime allocation of {count} entries failed: {e}"))?;
+    let mut cand = start;
     let mut sum = 0_u64;
     while primes.len() < count {
         if cand > MAX_PRIME_ROW_BOUND {
@@ -143,7 +153,10 @@ pub fn checked_prefix_offsets(
             "ngram base_offset {base_offset} exceeds MAX_PRIME_ROW_BOUND ({MAX_PRIME_ROW_BOUND})"
         ));
     }
-    let mut offsets = Vec::with_capacity(head_vocab_sizes.len());
+    let mut offsets = Vec::new();
+    offsets
+        .try_reserve_exact(head_vocab_sizes.len())
+        .map_err(|e| format!("ngram prefix offsets allocation failed: {e}"))?;
     let mut cursor = base_offset;
     for (idx, &vs) in head_vocab_sizes.iter().enumerate() {
         if vs < 2 {
@@ -208,7 +221,9 @@ pub fn qwen4_layer_multipliers(
     let base_seed = seed
         .checked_add(layer_delta)
         .ok_or_else(|| format!("qwen4 base seed {seed} + {layer_delta} overflow"))?;
-    let mut out = Vec::with_capacity(ngram_size);
+    let mut out = Vec::new();
+    out.try_reserve_exact(ngram_size)
+        .map_err(|e| format!("qwen4 multiplier allocation of {ngram_size} entries failed: {e}"))?;
     for idx in 0..ngram_size {
         let step = u64::try_from(idx + 1)
             .map_err(|_| "qwen4 ngram index overflowed u64".to_string())?;
@@ -348,7 +363,9 @@ pub fn deepseek41_layer_multipliers(
         .checked_mul(layer_id)
         .ok_or_else(|| format!("deepseek41 layer_id {layer_id} seed multiplication overflow"))?;
     let mut rng = NumpyPcg64::from_seed(seed);
-    let mut out = Vec::with_capacity(ngram_size);
+    let mut out = Vec::new();
+    out.try_reserve_exact(ngram_size)
+        .map_err(|e| format!("deepseek41 multiplier allocation of {ngram_size} entries failed: {e}"))?;
     for _ in 0..ngram_size {
         out.push(rng.next_bounded_u64(bound) * 2 + 1);
     }

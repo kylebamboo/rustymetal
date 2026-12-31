@@ -35,8 +35,9 @@ pub use overlay::{
 #[cfg(all(test, target_os = "macos"))]
 use pread_file::{map_darwin_scatter_open_result, select_darwin_cache_policy};
 pub use prefetch::{
-    PLE_PREFETCH_WORKERS, PlePrefetchPool, PreadFile, ScatterPanicHook, ScatterPrefetchPool,
-    TableBinding, should_enable_ple_f_nocache, try_enable_nocache,
+    PLE_PREFETCH_WORKERS, PlePrefetchPool, PreadFile, ScatterHookPoint, ScatterPanicHook,
+    ScatterPrefetchPool, ScatterScheduleHook, StagedCacheCommit, TableBinding,
+    should_enable_ple_f_nocache, try_enable_nocache,
 };
 pub(crate) use shard_resolver::{read_ple_override_names, validate_absent_ple_split_names};
 pub use shard_resolver::{
@@ -192,6 +193,15 @@ pub(crate) fn array_from_packed_bytes(
     }
 }
 
+/// Staged packed output and deferred W-TinyLFU cache commit for [`StreamedPleStore`].
+pub(crate) struct StagedPackedStep {
+    pub dt: Dtype,
+    pub shape: [usize; 3],
+    pub bytes: Vec<u8>,
+    pub cache_commit: Option<StagedCacheCommit>,
+    pub overlay_version: u64,
+}
+
 /// High-level streamed PLE/Engram store combining `TableLayout`, `ScatterPrefetchPool`, and
 /// 64-shard W-TinyLFU `ShardedRowCache`.
 pub struct StreamedPleStore {
@@ -309,6 +319,16 @@ impl StreamedPleStore {
         self.pool.set_panic_hook(hook);
     }
 
+    #[doc(hidden)]
+    pub fn set_schedule_hook(&self, hook: Option<ScatterScheduleHook>) {
+        self.pool.set_schedule_hook(hook);
+    }
+
+    #[doc(hidden)]
+    pub fn ring_in_flight_flags(&self) -> [bool; crate::ple_ring::RING_SLOTS] {
+        self.pool.ring_in_flight_flags()
+    }
+
     pub fn apply_overlay(
         &mut self,
         table_id: u16,
@@ -391,24 +411,35 @@ impl StreamedPleStore {
     }
 
     pub fn finish_step(&mut self, dev: Device) -> Result<Array> {
-        let (dt, shape, bytes) = self.finish_step_packed_bytes()?;
-        array_from_packed_bytes(&bytes, dt, &shape, dev)
+        let staged = self.finish_step_staged()?;
+        let arr = array_from_packed_bytes(&staged.bytes, staged.dt, &staged.shape, dev)?;
+        self.commit_staged_cache(staged.cache_commit, staged.overlay_version);
+        Ok(arr)
     }
 
-    pub(crate) fn finish_step_packed_bytes(&mut self) -> Result<(Dtype, [usize; 3], Vec<u8>)> {
+    pub(crate) fn finish_step_staged(&mut self) -> Result<StagedPackedStep> {
         let shape = self.pending_shape.take().ok_or_else(|| {
             Error::InvalidArgument("offload: finish_step without pending_shape".into())
         })?;
         let saved_hits = core::mem::take(&mut self.pending_saved_hits);
-        let allow_cache_insert = self.pending_overlay_version == self.overlay_version;
-        let (dt, bytes) = self.pool.finish_step_packed_bytes(
-            &mut self.cache,
-            &self.overlay,
-            &saved_hits,
-            allow_cache_insert,
-            &shape,
-        )?;
-        Ok((dt, shape, bytes))
+        let overlay_version = self.pending_overlay_version;
+        let allow_cache_commit = overlay_version == self.overlay_version;
+        let (dt, bytes, cache_commit) =
+            self.pool
+                .finish_step_staged(&self.cache, &saved_hits, allow_cache_commit, &shape)?;
+        Ok(StagedPackedStep { dt, shape, bytes, cache_commit, overlay_version })
+    }
+
+    pub(crate) fn commit_staged_cache(
+        &mut self,
+        staged: Option<StagedCacheCommit>,
+        submitted_ver: u64,
+    ) {
+        if submitted_ver == self.overlay_version
+            && let Some(commit) = staged
+        {
+            commit.commit(&mut self.cache, &self.overlay);
+        }
     }
 
     pub fn cancel_and_drain(&mut self) {
@@ -429,3 +460,7 @@ pub(crate) fn resident_ple_error(bytes: u64) -> crate::Error {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests_rework.rs"]
+mod tests_rework;

@@ -4,7 +4,6 @@ use super::*;
 use crate::gguf::{ArrayValue, GgmlType, Gguf, Value};
 use crate::json::Json;
 use crate::ple::PleTable;
-use crate::ple_ring::{HostVecRingChannel, TableRingChannel, write_canonical_zero_span};
 use crate::qwen4::PleConfig;
 use crate::tmp_path::TmpPath;
 use crate::{Device, Dtype};
@@ -575,71 +574,6 @@ fn deepseek41_explicit_history_ngram_9_and_10_survives_chunk_split() {
         let (split_a, split_bits_a) = run_split(&seq_a, ngram_size - 1);
         assert_eq!(split_a, unsplit_a, "chunk split mismatch for ngram_size={ngram_size}");
         assert_eq!(split_bits_a, bits_a);
-    }
-}
-
-#[test]
-fn inactive_batch_pad_zeroes_dirty_reused_slots_in_active_dtype() {
-    let mut ring = HostVecRingChannel::new(128);
-    let cols = 4usize;
-    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
-        let elem_bytes = dt.size();
-        let active_elems = 2 * cols; // 2 lanes: lane 0 live, lane 1 InactiveBatchPad
-
-        // Step t-2: poison slot 0 with nonzero + negative-zero bit patterns!
-        let b0 = {
-            let mut g0 = ring.acquire_write_slot(0, dt, active_elems).unwrap();
-            let buf = g0.as_mut_bytes().unwrap();
-            match dt {
-                Dtype::F32 => {
-                    for (i, c) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        *c = if i % 2 == 0 { (-0.0_f32).to_bits() } else { 0x3f80_0000 }.to_le_bytes();
-                    }
-                }
-                Dtype::F16 | Dtype::BF16 => {
-                    for (i, c) in buf.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                        *c = if i % 2 == 0 { 0x8000_u16 } else { 0x3c00_u16 }.to_le_bytes();
-                    }
-                }
-                Dtype::U32 => unreachable!(),
-            }
-            g0.publish().unwrap()
-        };
-        // Rotate to slot 1 so slot 0 can be released and reused.
-        let b1 = {
-            let mut g1 = ring.acquire_write_slot(1, dt, active_elems).unwrap();
-            g1.as_mut_bytes().unwrap().fill(0xff);
-            g1.publish().unwrap()
-        };
-        ring.release_read_slot(0, b0.generation).unwrap();
-        ring.release_read_slot(1, b1.generation).unwrap();
-
-        // Reuse slot 0: write live lane 0, explicitly overwrite skipped lane 1 with canonical +0.0!
-        let b0_reused = {
-            let mut g0 = ring.acquire_write_slot(0, dt, active_elems).unwrap();
-            assert_eq!(g0.slot(), 0);
-            let buf = g0.as_mut_bytes().unwrap();
-            let split = cols * elem_bytes;
-            match dt {
-                Dtype::F32 => {
-                    let words: Vec<u32> = [1.5_f32, -2.25, 3.0, 4.5].iter().map(|v| v.to_bits()).collect();
-                    crate::ple_ring::write_u32_words_le(&mut buf[..split], &words).unwrap();
-                }
-                Dtype::F16 | Dtype::BF16 => {
-                    let rdt = if dt == Dtype::F16 { reference::dtype::Dtype::F16 } else { reference::dtype::Dtype::BF16 };
-                    let words: Vec<u16> = [1.5_f32, -2.25, 3.0, 4.5].iter().map(|&v| rdt.store(v) as u16).collect();
-                    crate::ple_ring::write_u16_words_le(&mut buf[..split], &words).unwrap();
-                }
-                Dtype::U32 => unreachable!(),
-            }
-            write_canonical_zero_span(&mut buf[split..], dt).unwrap();
-            g0.publish().unwrap()
-        };
-        let (_, slice) = ring.acquire_read_slot(0, b0_reused.generation).unwrap();
-        let split = cols * elem_bytes;
-        assert!(slice[split..].iter().all(|&b| b == 0), "reused dirty slot must be literal +0.0 for {dt:?}");
-        assert!(slice[..split].iter().any(|&b| b != 0), "live neighbor must preserve exact bits for {dt:?}");
-        ring.release_read_slot(0, b0_reused.generation).unwrap();
     }
 }
 

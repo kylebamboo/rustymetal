@@ -44,7 +44,14 @@ impl PleStepTicket<'_> {
     where
         F: FnOnce(&Array) -> Result<(Vec<Array>, T)>,
     {
-        self.finish_with_metal_consumer_impl(dev, ring, build_consumer, false, EvalTicket::wait)
+        self.finish_with_metal_consumer_impl(
+            dev,
+            ring,
+            build_consumer,
+            false,
+            EvalTicket::wait,
+            |cap| UnpooledArrayStorage::alloc_unpooled(cap).map_err(|e| e.to_string()),
+        )
     }
 
     /// Crate-private test hook exercising the exact production adapter with deterministic wait
@@ -62,27 +69,60 @@ impl PleStepTicket<'_> {
         F: FnOnce(&Array) -> Result<(Vec<Array>, T)>,
         W: FnOnce(EvalTicket) -> Result<()>,
     {
-        self.finish_with_metal_consumer_impl(dev, ring, build_consumer, abandon_before_retire, wait_ticket)
+        self.finish_with_metal_consumer_impl(
+            dev,
+            ring,
+            build_consumer,
+            abandon_before_retire,
+            wait_ticket,
+            |cap| UnpooledArrayStorage::alloc_unpooled(cap).map_err(|e| e.to_string()),
+        )
     }
 
-    fn finish_with_metal_consumer_impl<T, F, W>(
+    /// Crate-private test hook injecting a UMA ring allocation/publication failure to prove
+    /// W-TinyLFU recency/sketch/admission remains uncommitted on publication fault.
+    #[cfg(test)]
+    pub(crate) fn finish_with_metal_consumer_alloc_for_test<T, F, A>(
+        self,
+        dev: Device,
+        ring: &Mutex<MetalUmaTableChannel<UnpooledArrayStorage>>,
+        build_consumer: F,
+        alloc_storage: A,
+    ) -> Result<MetalConsumerOutcome<T>>
+    where
+        F: FnOnce(&Array) -> Result<(Vec<Array>, T)>,
+        A: FnMut(usize) -> core::result::Result<UnpooledArrayStorage, String>,
+    {
+        self.finish_with_metal_consumer_impl(
+            dev,
+            ring,
+            build_consumer,
+            false,
+            EvalTicket::wait,
+            alloc_storage,
+        )
+    }
+
+    fn finish_with_metal_consumer_impl<T, F, W, A>(
         mut self,
         dev: Device,
         ring: &Mutex<MetalUmaTableChannel<UnpooledArrayStorage>>,
         build_consumer: F,
         abandon_before_retire: bool,
         wait_ticket: W,
+        alloc_storage: A,
     ) -> Result<MetalConsumerOutcome<T>>
     where
         F: FnOnce(&Array) -> Result<(Vec<Array>, T)>,
         W: FnOnce(EvalTicket) -> Result<()>,
+        A: FnMut(usize) -> core::result::Result<UnpooledArrayStorage, String>,
     {
         let mut g = self
             .0
             .take()
             .ok_or_else(|| Error::Internal("PleStepTicket already consumed".into()))?;
-        let (dt, shape, bytes) = g.finish_step_packed_bytes()?;
-        drop(g);
+        let staged = g.finish_step_staged()?;
+        let (dt, shape, bytes) = (staged.dt, staged.shape, staged.bytes);
 
         let active_elems = shape
             .iter()
@@ -92,21 +132,30 @@ impl PleStepTicket<'_> {
         let (rows_arr, ring_binding) = if dev == Device::Gpu {
             let published = {
                 let mut ch = ring.lock().unwrap_or_else(PoisonError::into_inner);
-                ch.try_publish_bytes(dt, active_elems, &bytes, |cap| {
-                    UnpooledArrayStorage::alloc_unpooled(cap).map_err(|e| e.to_string())
-                })
-                .map_err(|e| Error::Internal(e.to_string()))?
+                ch.try_publish_bytes(dt, active_elems, &bytes, alloc_storage)
+                    .map_err(|e| Error::Internal(e.to_string()))?
             };
             match published {
                 Some(pub_slot) => {
-                    let arr = Array::from_unpooled_ring_storage(pub_slot.storage, dt, &shape, dev)?;
-                    (arr, Some(pub_slot.binding))
+                    match Array::from_unpooled_ring_storage(pub_slot.storage, dt, &shape, dev) {
+                        Ok(arr) => (arr, Some(pub_slot.binding)),
+                        Err(err) => {
+                            let mut ch = ring.lock().unwrap_or_else(PoisonError::into_inner);
+                            let _ = ch.poison_generation(
+                                pub_slot.binding.slot,
+                                pub_slot.binding.generation,
+                            );
+                            return Err(err);
+                        }
+                    }
                 }
                 None => (array_from_packed_bytes(&bytes, dt, &shape, dev)?, None),
             }
         } else {
             (array_from_packed_bytes(&bytes, dt, &shape, dev)?, None)
         };
+        g.commit_staged_cache(staged.cache_commit, staged.overlay_version);
+        drop(g);
 
         let rows_storage_id = rows_arr.ready_storage_id();
         let (roots, output) = build_consumer(&rows_arr)?;
@@ -161,6 +210,22 @@ impl PleStepTicket<'_> {
 }
 
 impl PleTable {
+    #[cfg(test)]
+    pub(crate) fn from_streamed_store_for_test(
+        store: crate::ple_store::StreamedPleStore,
+        rows: usize,
+        cols: usize,
+    ) -> Self {
+        Self {
+            backing: PleBacking::Streamed(std::sync::Arc::new(Mutex::new(store))),
+            rows,
+            cols,
+            overlay_id: super::next_overlay_id(),
+            overlay: std::sync::Arc::new(Mutex::new((0, std::collections::BTreeMap::new()))),
+            shard_header_sha256: None,
+        }
+    }
+
     pub fn shard_header_sha256(&self) -> Option<&str> {
         self.shard_header_sha256.as_deref()
     }

@@ -37,7 +37,11 @@ fn exact_wtinylfu_budget_zero_hot_and_evicting_overlay_parity() {
     let mut all_vals = Vec::with_capacity(rows * cols);
     for r in 0..rows {
         for c in 0..cols {
-            all_vals.push((((r * 13 + c * 5) as i32) - 500) as f32 * 0.0625_f32);
+            // Include rounding-sensitive fractional values (not exact in F16/BF16) so
+            // `reference::ops::mul(v, damp)` followed by a single cast to F16/BF16 is tested.
+            let base = (((r * 13 + c * 5) as i32) - 500) as f32 * 0.0625_f32;
+            let tweak = if c == 0 { 1.0_f32 / 3.0_f32 } else if c == 1 { 1.0_f32 + 1.0_f32 / 2048.0_f32 + 1.0_f32 / 16384.0_f32 } else { 0.0 };
+            all_vals.push(base + tweak);
         }
     }
     fs::write(&path, make_f32_bytes(&all_vals)).unwrap();
@@ -59,12 +63,14 @@ fn exact_wtinylfu_budget_zero_hot_and_evicting_overlay_parity() {
         }
     }
     // If 512 rows weren't enough for 20 collisions in 64 shards, widen the synthetic file dynamically.
-    let (rows, same_set_rows) = if same_set_rows.len() < 18 {
+    let (rows, all_vals, same_set_rows) = if same_set_rows.len() < 18 {
         let big_rows = 2048usize;
         let mut big_vals = Vec::with_capacity(big_rows * cols);
         for r in 0..big_rows {
             for c in 0..cols {
-                big_vals.push((((r * 13 + c * 5) as i32) - 500) as f32 * 0.0625_f32);
+                let base = (((r * 13 + c * 5) as i32) - 500) as f32 * 0.0625_f32;
+                let tweak = if c == 0 { 1.0_f32 / 3.0_f32 } else if c == 1 { 1.0_f32 + 1.0_f32 / 2048.0_f32 + 1.0_f32 / 16384.0_f32 } else { 0.0 };
+                big_vals.push(base + tweak);
             }
         }
         fs::write(&path, make_f32_bytes(&big_vals)).unwrap();
@@ -77,9 +83,9 @@ fn exact_wtinylfu_budget_zero_hot_and_evicting_overlay_parity() {
                 }
             }
         }
-        (big_rows, v)
+        (big_rows, big_vals, v)
     } else {
-        (rows, same_set_rows)
+        (rows, all_vals, same_set_rows)
     };
     assert!(same_set_rows.len() >= 18, "need >= 18 keys in one 16-way set to force eviction");
 
@@ -119,10 +125,16 @@ fn exact_wtinylfu_budget_zero_hot_and_evicting_overlay_parity() {
     };
 
     for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        let rdt = match dt {
+            Dtype::F32 => reference::dtype::Dtype::F32,
+            Dtype::F16 => reference::dtype::Dtype::F16,
+            Dtype::BF16 => reference::dtype::Dtype::BF16,
+            Dtype::U32 => unreachable!(),
+        };
         let mut s0 = StreamedPleStore::open(mk_descs(), 0, dt, u64::MAX).unwrap();
         let mut sw = StreamedPleStore::open(mk_descs(), min_budget, dt, u64::MAX).unwrap();
 
-        // Warm 18 keys in the same 16-way set -> forces admission & eviction!
+        // Warm 18+ keys in the same 16-way set -> forces admission & proven eviction!
         let wave: Vec<(u16, Option<u64>)> = same_set_rows.iter().map(|&r| (0u16, Some(r))).collect();
         s0.submit_step(&wave, 1, wave.len(), cols, dt).unwrap();
         sw.submit_step(&wave, 1, wave.len(), cols, dt).unwrap();
@@ -131,8 +143,24 @@ fn exact_wtinylfu_budget_zero_hot_and_evicting_overlay_parity() {
         assert_eq!(b0_cpu, bw_gpu, "cold wave parity failed for {dt:?}");
         assert!(sw.cache_total_footprint_bytes() <= min_budget);
 
-        // Re-fetch hot key + same row index in table 1 + None skip!
-        let hot = same_set_rows[same_set_rows.len() - 1];
+        let resident_count = same_set_rows
+            .iter()
+            .filter(|&&r| sw.cache_contains(&RowKey { table_id: 0, row_idx: r }))
+            .count();
+        let evicted_row = same_set_rows
+            .iter()
+            .copied()
+            .find(|&r| !sw.cache_contains(&RowKey { table_id: 0, row_idx: r }))
+            .expect("18+ keys in a 16-way set must force at least 2 evictions");
+        assert!(resident_count <= 16, "16-way set cannot hold > 16 entries, got {resident_count}");
+
+        // Re-fetch a guaranteed resident hot key + table 1 + None skip!
+        let hot = same_set_rows
+            .iter()
+            .copied()
+            .rev()
+            .find(|&r| sw.cache_contains(&RowKey { table_id: 0, row_idx: r }))
+            .expect("expected resident key in 16-way set");
         let step2 = [(0u16, Some(hot)), (1u16, Some(hot.min((rows - 2) as u64))), (0u16, None)];
         let hits_before = sw.cache_hits();
         s0.submit_step(&step2, 1, 3, cols, dt).unwrap();
@@ -142,31 +170,44 @@ fn exact_wtinylfu_budget_zero_hot_and_evicting_overlay_parity() {
         assert_eq!(out0, outw, "hot + multi-table + None parity failed for {dt:?}");
         assert!(sw.cache_hits() > hits_before, "expected verified warm hit in W-TinyLFU for {dt:?}");
 
-        // WSP fractional damp + mid-step apply-and-restore (overlay_version bump with unchanged final damp!).
-        let target_row = same_set_rows[0];
-        let step3 = [(0u16, Some(hot)), (0u16, Some(target_row))];
+        // Mid-step apply-and-restore (overlay_version bump with unchanged final damp) on a
+        // guaranteed cold (evicted) key: frozen output matches, cold key MUST NOT admit, and
+        // cache hits/misses MUST NOT mutate!
+        let cold_key = RowKey { table_id: 0, row_idx: evicted_row };
+        assert!(!sw.cache_contains(&cold_key), "cold_key must start absent");
+        let step3 = [(0u16, Some(hot)), (0u16, Some(evicted_row))];
         s0.submit_step(&step3, 1, 2, cols, dt).unwrap();
         sw.submit_step(&step3, 1, 2, cols, dt).unwrap();
         let undo_a = sw.apply_overlay(0, &[hot], 0.375_f32).unwrap();
         sw.restore_overlay(&undo_a);
-        // Apply+restore bumped overlay_version: pending output MUST still match frozen submission bits,
-        // and stale fresh rows must NOT be inserted into W-TinyLFU!
+        let hits_pre_bump = sw.cache_hits();
+        let misses_pre_bump = sw.cache_misses();
         let out0_3 = s0.finish_step(Device::Cpu).unwrap().to_bits().unwrap();
         let outw_3 = sw.finish_step(Device::Gpu).unwrap().to_bits().unwrap();
         assert_eq!(out0_3, outw_3, "mid-step apply+restore parity failed for {dt:?}");
+        assert!(!sw.cache_contains(&cold_key), "cold_key must remain absent after overlay epoch bump for {dt:?}");
+        assert_eq!(sw.cache_hits(), hits_pre_bump, "hits must not mutate on bumped overlay epoch");
+        assert_eq!(sw.cache_misses(), misses_pre_bump, "misses must not mutate on bumped overlay epoch");
 
-        // Apply fractional damp (0.375) and +0.0 cut to BOTH stores, compare 0-ULP on CPU & GPU.
-        let _ = s0.apply_overlay(0, &[hot], 0.375_f32).unwrap();
-        let _ = sw.apply_overlay(0, &[hot], 0.375_f32).unwrap();
-        let _ = s0.apply_overlay(0, &[target_row], 0.0_f32).unwrap();
-        let _ = sw.apply_overlay(0, &[target_row], 0.0_f32).unwrap();
+        // Independent oracle for rounding-sensitive damped row: `reference::ops::mul` then single
+        // `reference::dtype::Dtype::store` (zero shared decode/scale/pack code with `ple_store`).
+        let damp = 0.375_f32;
+        let oracle_damped_hot: Vec<u32> = all_vals[(hot as usize) * cols..(hot as usize + 1) * cols]
+            .iter()
+            .map(|&v| rdt.store(reference::ops::mul(v, damp)))
+            .collect();
+        let _ = s0.apply_overlay(0, &[hot], damp).unwrap();
+        let _ = sw.apply_overlay(0, &[hot], damp).unwrap();
+        let _ = s0.apply_overlay(0, &[evicted_row], 0.0_f32).unwrap();
+        let _ = sw.apply_overlay(0, &[evicted_row], 0.0_f32).unwrap();
         s0.submit_step(&step3, 2, 1, cols, dt).unwrap();
         sw.submit_step(&step3, 2, 1, cols, dt).unwrap();
         let d0 = s0.finish_step(Device::Cpu).unwrap().to_bits().unwrap();
         let dw = sw.finish_step(Device::Gpu).unwrap().to_bits().unwrap();
         assert_eq!(d0, dw, "damped + zero-cut parity failed for {dt:?}");
-        // Verify zero-cut segment is literal +0.0!
-        assert!(dw[cols..].iter().all(|&b| b == 0));
+        assert_eq!(&d0[..cols], oracle_damped_hot.as_slice(), "damped budget=0 must match independent reference oracle for {dt:?}");
+        assert_eq!(&dw[..cols], oracle_damped_hot.as_slice(), "damped W-TinyLFU must match independent reference oracle for {dt:?}");
+        assert!(dw[cols..].iter().all(|&b| b == 0), "zero-cut segment must be literal +0.0");
     }
 }
 

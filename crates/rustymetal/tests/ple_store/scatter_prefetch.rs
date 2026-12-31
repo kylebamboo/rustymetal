@@ -307,6 +307,36 @@ fn dedupe_arena_fanout_allocates_zero_after_reserve() {
     assert_eq!(counts.5, 2);
     assert_eq!(counts.6, 1);
 
+    // Exact boundary: reserve(32, 16) -> insert 16 distinct keys, THEN 16 duplicates -> 0 B alloc!
+    let ((u_len, o_len, fanout_ok), dup_alloc) = metal::test_alloc::requested_bytes(|| {
+        arena.reset();
+        let mut uids = [0usize; 16];
+        for (i, slot) in uids.iter_mut().enumerate() {
+            *slot = arena.record_live(RowKey { table_id: 0, row_idx: i as u64 }, i * 4, 4);
+        }
+        let mut ok = true;
+        for (i, &expected_uid) in uids.iter().enumerate() {
+            let dup = arena.record_live(RowKey { table_id: 0, row_idx: i as u64 }, (16 + i) * 4, 4);
+            ok &= dup == expected_uid;
+        }
+        for (i, &u) in uids.iter().enumerate() {
+            let mut got = [usize::MAX; 2];
+            let mut cnt = 0usize;
+            arena.for_each_destination(u, |off, seg| {
+                if cnt < 2 && seg == 4 {
+                    got[cnt] = off;
+                }
+                cnt += 1;
+            });
+            ok &= cnt == 2 && got == [(16 + i) * 4, i * 4];
+        }
+        (arena.unique_len(), arena.occurrence_len(), ok)
+    });
+    assert_eq!(dup_alloc, 0, "16 distinct + 16 duplicates under reserve(32, 16) must allocate 0 B");
+    assert_eq!(u_len, 16);
+    assert_eq!(o_len, 32);
+    assert!(fanout_ok, "all 16 unique keys must fan out to both occurrences");
+
     // End-to-end with zero-budget store: duplicate row triggers ONLY 1 physical read!
     let mut shard = vec![0_u8; 4096];
     for c in 0..4usize {

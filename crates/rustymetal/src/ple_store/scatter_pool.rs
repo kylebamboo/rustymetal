@@ -31,6 +31,50 @@ pub enum ScatterPanicHook {
     PanicInDecode,
 }
 
+/// Optional deterministic schedule-interleaving hook points for concurrency regression tests.
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ScatterHookPoint {
+    IoAfterProbeBusy,
+    DecodeBeforeAcquire,
+    DecodeAfterReleaseNotify,
+}
+
+#[doc(hidden)]
+pub type ScatterScheduleHook = Arc<dyn Fn(ScatterHookPoint) + Send + Sync>;
+
+/// Staged W-TinyLFU recency/sketch/admission commit deferred until output publication succeeds and
+/// the store's overlay version still matches the submitted step.
+pub struct StagedCacheCommit {
+    dt: Dtype,
+    hits: Vec<RowKey>,
+    miss_count: u64,
+    misses: Vec<(RowKey, RowWords)>,
+    submitted_damps: BTreeMap<RowKey, Option<f32>>,
+}
+
+impl StagedCacheCommit {
+    pub fn commit(self, cache: &mut ShardedRowCache, overlay: &BTreeMap<RowKey, f32>) {
+        if cache.dtype() != self.dt {
+            return;
+        }
+        for rk in self.hits {
+            let _ = cache.record_hit(rk);
+        }
+        cache.record_misses_count(self.miss_count);
+        let valid_misses = self.misses.into_iter().filter(|(rk, _)| {
+            overlay.get(rk).copied().map(f32::to_bits)
+                == self
+                    .submitted_damps
+                    .get(rk)
+                    .copied()
+                    .flatten()
+                    .map(f32::to_bits)
+        });
+        cache.insert_sorted_misses(valid_misses);
+    }
+}
+
 struct ScatterInflightStep {
     batch_id: u64,
     plan_elems: usize,
@@ -73,7 +117,9 @@ impl ScatterPrefetchPool {
                 pending_decode: VecDeque::new(),
                 wave_results: Vec::new(),
                 first_error: None,
+                ring_release_seq: 0,
                 panic_hook: ScatterPanicHook::None,
+                schedule_hook: None,
             }),
             Condvar::new(),
             Condvar::new(),
@@ -132,6 +178,15 @@ impl ScatterPrefetchPool {
     #[doc(hidden)]
     pub fn set_panic_hook(&self, hook: ScatterPanicHook) {
         self.shared.0.lock().unwrap_or_else(PoisonError::into_inner).panic_hook = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_schedule_hook(&self, hook: Option<ScatterScheduleHook>) {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .schedule_hook = hook;
     }
 
     #[doc(hidden)]
@@ -265,6 +320,8 @@ impl ScatterPrefetchPool {
         if had
             || !st.pending_io.is_empty()
             || !st.pending_decode.is_empty()
+            || !st.wave_results.is_empty()
+            || st.first_error.is_some()
             || st.io_in_progress > 0
             || st.decode_in_progress > 0
         {
@@ -272,7 +329,11 @@ impl ScatterPrefetchPool {
             st.pending_io.clear();
             let unclaimed: Vec<ReadyWave> = st.pending_decode.drain(..).collect();
             drop(st);
-            cancel_unclaimed_slots(&self.ring, unclaimed);
+            let freed_unclaimed = cancel_unclaimed_slots(&self.ring, unclaimed);
+            if freed_unclaimed {
+                let mut st = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+                st.ring_release_seq = st.ring_release_seq.wrapping_add(1);
+            }
             self.shared.1.notify_all();
             self.shared.2.notify_all();
             let mut st = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -283,7 +344,11 @@ impl ScatterPrefetchPool {
             st.wave_results.clear();
             st.first_error = None;
             drop(st);
-            cancel_unclaimed_slots(&self.ring, leftover);
+            if cancel_unclaimed_slots(&self.ring, leftover) {
+                let mut st = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+                st.ring_release_seq = st.ring_release_seq.wrapping_add(1);
+                self.shared.1.notify_all();
+            }
         }
     }
 
@@ -296,19 +361,34 @@ impl ScatterPrefetchPool {
         allow_cache_insert: bool,
         shape: &[usize],
     ) -> core::result::Result<(Dtype, Vec<u8>), PleStoreError> {
+        let (dt, out_bytes, staged) =
+            self.finish_step_staged(cache, saved_hits, allow_cache_insert, shape)?;
+        if let Some(commit) = staged {
+            commit.commit(cache, overlay);
+        }
+        Ok((dt, out_bytes))
+    }
+
+    /// Join the active scatter step and assemble packed output bytes using read-only cache peeks,
+    /// returning a [`StagedCacheCommit`] to be committed ONLY after output publication succeeds.
+    pub fn finish_step_staged(
+        &mut self,
+        cache: &ShardedRowCache,
+        saved_hits: &BTreeMap<RowKey, RowWords>,
+        allow_cache_commit: bool,
+        shape: &[usize],
+    ) -> core::result::Result<(Dtype, Vec<u8>, Option<StagedCacheCommit>), PleStoreError> {
         let step = self.inflight.take().ok_or_else(|| {
             PleStoreError::Backend(Error::InvalidArgument(
                 "offload: finish_step without active batch".into(),
             ))
         })?;
-        let total_elems = shape
-            .iter()
-            .try_fold(1usize, |a, &d| a.checked_mul(d))
-            .ok_or_else(|| {
-                PleStoreError::Backend(Error::InvalidArgument(
-                    "offload: ple_store output shape overflow".into(),
-                ))
-            })?;
+        let Some(total_elems) = shape.iter().try_fold(1usize, |a, &d| a.checked_mul(d)) else {
+            self.cancel_and_drain();
+            return Err(PleStoreError::Backend(Error::InvalidArgument(
+                "offload: ple_store output shape overflow".into(),
+            )));
+        };
         if total_elems != step.plan_elems {
             self.cancel_and_drain();
             return Err(PleStoreError::Backend(Error::InvalidArgument(format!(
@@ -316,6 +396,12 @@ impl ScatterPrefetchPool {
                 step.plan_elems
             ))));
         }
+        let Some(total_bytes) = total_elems.checked_mul(step.dt.size()) else {
+            self.cancel_and_drain();
+            return Err(PleStoreError::Backend(Error::InvalidArgument(
+                "offload: ple_store output byte size overflow".into(),
+            )));
+        };
 
         let results = {
             let mut st = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -333,7 +419,11 @@ impl ScatterPrefetchPool {
                 st.pending_io.clear();
                 st.wave_results.clear();
                 drop(st);
-                cancel_unclaimed_slots(&self.ring, leftover);
+                if cancel_unclaimed_slots(&self.ring, leftover) {
+                    let mut st = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.ring_release_seq = st.ring_release_seq.wrapping_add(1);
+                    self.shared.1.notify_all();
+                }
                 return Err(PleStoreError::WorkerPanicked);
             }
             if let Some(err) = st.first_error.take() {
@@ -341,7 +431,11 @@ impl ScatterPrefetchPool {
                 st.pending_io.clear();
                 st.wave_results.clear();
                 drop(st);
-                cancel_unclaimed_slots(&self.ring, leftover);
+                if cancel_unclaimed_slots(&self.ring, leftover) {
+                    let mut st = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.ring_release_seq = st.ring_release_seq.wrapping_add(1);
+                    self.shared.1.notify_all();
+                }
                 return Err(PleStoreError::Backend(err));
             }
             core::mem::take(&mut st.wave_results)
@@ -360,38 +454,33 @@ impl ScatterPrefetchPool {
             }
         }
 
-        let total_bytes = total_elems.checked_mul(step.dt.size()).ok_or_else(|| {
-            PleStoreError::Backend(Error::InvalidArgument(
-                "offload: ple_store output byte size overflow".into(),
-            ))
-        })?;
         let mut out_bytes = vec![0_u8; total_bytes];
-        self.assemble_into_packed_bytes(cache, &fresh, saved_hits, step.dt, &mut out_bytes)
+        let (hits, miss_count) = self
+            .assemble_into_packed_bytes(cache, &fresh, saved_hits, step.dt, &mut out_bytes)
             .map_err(PleStoreError::Backend)?;
 
-        if allow_cache_insert && cache.dtype() == step.dt {
-            let valid_misses = fresh.into_iter().filter(|(rk, _)| {
-                overlay.get(rk).copied().map(f32::to_bits)
-                    == step
-                        .submitted_damps
-                        .get(rk)
-                        .copied()
-                        .flatten()
-                        .map(f32::to_bits)
-            });
-            cache.insert_sorted_misses(valid_misses);
-        }
-        Ok((step.dt, out_bytes))
+        let staged = if allow_cache_commit && cache.dtype() == step.dt {
+            Some(StagedCacheCommit {
+                dt: step.dt,
+                hits,
+                miss_count,
+                misses: fresh.into_iter().collect(),
+                submitted_damps: step.submitted_damps,
+            })
+        } else {
+            None
+        };
+        Ok((step.dt, out_bytes, staged))
     }
 
     fn assemble_into_packed_bytes(
         &self,
-        cache: &mut ShardedRowCache,
+        cache: &ShardedRowCache,
         fresh: &BTreeMap<RowKey, RowWords>,
         saved_hits: &BTreeMap<RowKey, RowWords>,
         dt: Dtype,
         out_bytes: &mut [u8],
-    ) -> Result<()> {
+    ) -> Result<(Vec<RowKey>, u64)> {
         let elem_bytes = dt.size();
         for &(dst_elem, seg_cols) in self.dedupe.zero_spans() {
             let b0 = dst_elem * elem_bytes;
@@ -402,15 +491,18 @@ impl ScatterPrefetchPool {
             write_canonical_zero_span(dst, dt).map_err(|e| Error::Internal(e.to_string()))?;
         }
         let mut row_scratch = Vec::<u8>::new();
+        let mut staged_hits = Vec::<RowKey>::new();
+        let mut miss_count = 0_u64;
         for (uidx, &rk) in self.dedupe.unique_keys().iter().enumerate() {
             let seg_cols = self.dedupe.unique_cols()[uidx];
             let seg_bytes = seg_cols * elem_bytes;
             row_scratch.resize(seg_bytes, 0);
             if let Some(hit) = saved_hits.get(&rk) {
                 write_row_words_checked(hit, dt, seg_cols, &mut row_scratch)?;
-            } else if cache.get_into_bytes(rk, &mut row_scratch) {
-                // Direct zero-alloc copy from W-TinyLFU shard.
+            } else if cache.peek_into_bytes(rk, &mut row_scratch) {
+                staged_hits.push(rk);
             } else if let Some(fw) = fresh.get(&rk) {
+                miss_count = miss_count.saturating_add(1);
                 write_row_words_checked(fw, dt, seg_cols, &mut row_scratch)?;
             } else {
                 return Err(Error::Internal(format!(
@@ -442,7 +534,7 @@ impl ScatterPrefetchPool {
                 return Err(err);
             }
         }
-        Ok(())
+        Ok((staged_hits, miss_count))
     }
 }
 
@@ -464,14 +556,15 @@ impl Drop for ScatterPrefetchPool {
     }
 }
 
-fn cancel_unclaimed_slots(ring: &Arc<Mutex<HostVecRingChannel>>, waves: Vec<ReadyWave>) {
+fn cancel_unclaimed_slots(ring: &Arc<Mutex<HostVecRingChannel>>, waves: Vec<ReadyWave>) -> bool {
     if waves.is_empty() {
-        return;
+        return false;
     }
     let mut rg = ring.lock().unwrap_or_else(PoisonError::into_inner);
     for rw in waves {
         let _ = rg.cancel_published_slot(rw.slot, rw.generation);
     }
+    true
 }
 
 fn write_row_words_checked(rw: &RowWords, dt: Dtype, seg_cols: usize, dst: &mut [u8]) -> Result<()> {

@@ -11,4 +11,5 @@ mod core;
 mod ple_boundaries;
 mod rework;
 mod scatter_prefetch;
+mod scatter_rework;
 mod table_ring;

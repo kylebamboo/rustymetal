@@ -164,28 +164,27 @@ impl DedupeArena {
 
     /// Record a live row occurrence and return its deduplicated `unique_idx` (`0..unique_len()`).
     pub fn record_live(&mut self, key: RowKey, dst_elem_offset: usize, seg_cols: usize) -> usize {
-        self.ensure_load_factor();
-        let mask = self.table.len() - 1;
         let target = RowKeySlot::from(key);
-        let mut pos = (hash_key(key) as usize) & mask;
-        let uidx = loop {
-            let slot = self.table[pos];
-            if slot.epoch != self.epoch {
-                let fresh = self.unique_keys.len();
-                self.table[pos] = HashSlot {
-                    epoch: self.epoch,
-                    key: target,
-                    unique_idx: fresh as u32,
-                };
-                self.unique_keys.push(key);
-                self.unique_cols.push(seg_cols);
-                self.unique_head.push(EMPTY_NEXT);
-                break fresh;
+        let h = hash_key(key) as usize;
+        let uidx = if let Some(existing) = self.find_existing_slot(target, h) {
+            existing
+        } else {
+            self.ensure_load_factor();
+            let mask = self.table.len() - 1;
+            let mut pos = h & mask;
+            while self.table[pos].epoch == self.epoch {
+                pos = (pos + 1) & mask;
             }
-            if slot.key == target {
-                break slot.unique_idx as usize;
-            }
-            pos = (pos + 1) & mask;
+            let fresh = self.unique_keys.len();
+            self.table[pos] = HashSlot {
+                epoch: self.epoch,
+                key: target,
+                unique_idx: fresh as u32,
+            };
+            self.unique_keys.push(key);
+            self.unique_cols.push(seg_cols);
+            self.unique_head.push(EMPTY_NEXT);
+            fresh
         };
         let occ_idx = self.occurrences.len() as u32;
         let prev_head = self.unique_head[uidx];
@@ -196,6 +195,25 @@ impl DedupeArena {
         });
         self.unique_head[uidx] = occ_idx;
         uidx
+    }
+
+    #[inline]
+    fn find_existing_slot(&self, target: RowKeySlot, hash: usize) -> Option<usize> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.table.len() - 1;
+        let mut pos = hash & mask;
+        loop {
+            let slot = self.table[pos];
+            if slot.epoch != self.epoch {
+                return None;
+            }
+            if slot.key == target {
+                return Some(slot.unique_idx as usize);
+            }
+            pos = (pos + 1) & mask;
+        }
     }
 
     pub fn unique_keys(&self) -> &[RowKey] {

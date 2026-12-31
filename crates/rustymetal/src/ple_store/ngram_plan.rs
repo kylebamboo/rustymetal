@@ -210,11 +210,36 @@ impl NgramIndexPlan {
         table_row_limits: &BTreeMap<u16, usize>,
     ) -> core::result::Result<StagedStepPlan, AddressingError> {
         self.validate(table_row_limits)?;
+        self.plan_step_prevalidated(cursors, long_histories, batch, seq_len, table_row_limits)
+    }
+
+    /// Crate-private fast path for callers (such as `DeepSeek41` `Engram`) that already validated
+    /// this immutable plan against `table_row_limits` at model load time. Retains every per-step
+    /// lane, batch-layout, vocabulary, history-length, and table-row-limit check.
+    pub(crate) fn plan_step_prevalidated(
+        &self,
+        cursors: &[EngramContextCursor],
+        long_histories: Option<&[Vec<u32>]>,
+        batch: &[BatchTokenPos],
+        seq_len: usize,
+        table_row_limits: &BTreeMap<u16, usize>,
+    ) -> core::result::Result<StagedStepPlan, AddressingError> {
         let batch_size = cursors.len();
-        if batch_size == 0 || seq_len == 0 || batch.len() != batch_size.saturating_mul(seq_len) {
+        if batch_size == 0
+            || seq_len == 0
+            || batch_size.checked_mul(seq_len) != Some(batch.len())
+        {
             return Err(AddressingError::InvalidConfig(
                 "plan_step requires positive batch_size, seq_len, and batch.len() == batch_size * seq_len".into(),
             ));
+        }
+        if let Some(lh) = long_histories
+            && lh.len() != batch_size
+        {
+            return Err(AddressingError::InvalidConfig(format!(
+                "plan_step long_histories lane count {} != batch_size {batch_size}",
+                lh.len()
+            )));
         }
         for b in 0..batch_size {
             for p in 0..seq_len {
@@ -244,15 +269,27 @@ impl NgramIndexPlan {
         if cursors.len() != staged.next_cursors.len() {
             return Err(AddressingError::InvalidConfig("commit_step cursor lane count mismatch".into()));
         }
-        if let Some(lh) = long_histories {
-            let Some(next_lh) = staged.next_long_histories.as_ref() else {
-                return Err(AddressingError::InvalidConfig("commit_step missing staged long_histories".into()));
-            };
-            if lh.len() != next_lh.len() {
-                return Err(AddressingError::InvalidConfig("commit_step long_histories lane count mismatch".into()));
+        match (long_histories, staged.next_long_histories.as_ref()) {
+            (Some(lh), Some(next_lh)) => {
+                if lh.len() != next_lh.len() || lh.len() != cursors.len() {
+                    return Err(AddressingError::InvalidConfig(
+                        "commit_step long_histories lane count mismatch".into(),
+                    ));
+                }
+                for (dst, src) in lh.iter_mut().zip(next_lh.iter()) {
+                    dst.clone_from(src);
+                }
             }
-            for (dst, src) in lh.iter_mut().zip(next_lh.iter()) {
-                dst.clone_from(src);
+            (None, None) => {}
+            (Some(_), None) => {
+                return Err(AddressingError::InvalidConfig(
+                    "commit_step missing staged long_histories".into(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(AddressingError::InvalidConfig(
+                    "commit_step requires long_histories matching staged plan".into(),
+                ));
             }
         }
         cursors.copy_from_slice(&staged.next_cursors);
@@ -275,7 +312,11 @@ fn plan_qwen4_step(
     let max_prev = cfg.ngram_size - 1;
     let batch_size = cursors.len();
     let mut next_cursors = cursors.to_vec();
-    let mut reqs = Vec::with_capacity(batch.len() * nh);
+    let req_cap = batch
+        .len()
+        .checked_mul(nh)
+        .ok_or_else(|| AddressingError::InvalidConfig("Qwen4PlePlan request count overflow".into()))?;
+    let mut reqs = Vec::with_capacity(req_cap);
 
     for b in 0..batch_size {
         let mut lane_cursor = cursors[b];
@@ -332,7 +373,15 @@ pub(super) fn plan_deepseek41_step(
     let keep = plan.ngram_size - 1;
     let nh = plan.heads_per_token();
     let batch_size = cursors.len();
-    if plan.needs_long_history() && long_histories.is_none_or(|lh| lh.len() != batch_size) {
+    if let Some(lh) = long_histories
+        && lh.len() != batch_size
+    {
+        return Err(AddressingError::InvalidConfig(format!(
+            "DeepSeekEngramPlan long_histories lane count {} != batch_size {batch_size}",
+            lh.len()
+        )));
+    }
+    if plan.needs_long_history() && long_histories.is_none() {
         return Err(AddressingError::InvalidConfig(format!(
             "DeepSeekEngramPlan ngram_size {} > {} requires explicit long_histories per lane",
             plan.ngram_size,
@@ -340,12 +389,16 @@ pub(super) fn plan_deepseek41_step(
         )));
     }
 
+    let req_cap = batch
+        .len()
+        .checked_mul(nh)
+        .ok_or_else(|| AddressingError::InvalidConfig("DeepSeekEngramPlan request count overflow".into()))?;
     let mut next_cursors = cursors.to_vec();
     let mut next_long = long_histories.map(|lh| lh.to_vec());
     let mut layer_requests: Vec<Vec<(u16, Option<u64>)>> = plan
         .layers
         .iter()
-        .map(|_| Vec::with_capacity(batch.len() * nh))
+        .map(|_| Vec::with_capacity(req_cap))
         .collect();
 
     for b in 0..batch_size {

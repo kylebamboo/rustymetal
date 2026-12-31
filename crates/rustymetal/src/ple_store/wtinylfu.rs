@@ -169,6 +169,31 @@ impl ShardedRowCache {
         shard.read_way_words(shard.sets[set_idx].ways[way_idx], self.dt)
     }
 
+    /// Copy a resident row's packed bytes into `dst` without allocating or mutating recency,
+    /// sketch counters, or hit/miss stats.
+    pub fn peek_into_bytes(&self, key: RowKey, dst: &mut [u8]) -> bool {
+        if self.shards.is_empty() {
+            return false;
+        }
+        let (h1, h2) = hash_row_key(key);
+        let shard = &self.shards[(h1 as usize) & (WTINYLFU_SHARDS - 1)];
+        let set_idx = shard.set_index(h2);
+        let Some(way_idx) = shard.sets[set_idx].find(key) else {
+            return false;
+        };
+        shard.copy_way_into_bytes(shard.sets[set_idx].ways[way_idx], dst)
+    }
+
+    /// Commit a previously peeked cache hit (updates sketch, recency, tier, and hit counter).
+    pub fn record_hit(&mut self, key: RowKey) -> bool {
+        self.lookup_and_promote(key).is_some()
+    }
+
+    /// Commit staged cache misses to the miss counter (for disabled or post-publish accounting).
+    pub fn record_misses_count(&mut self, count: u64) {
+        self.misses = self.misses.saturating_add(count);
+    }
+
     /// Copy a resident row's packed bytes into `dst` without allocating, updating W-TinyLFU recency.
     pub fn get_into_bytes(&mut self, key: RowKey, dst: &mut [u8]) -> bool {
         let Some((shard_idx, set_idx, way_idx)) = self.lookup_and_promote(key) else {

@@ -164,6 +164,12 @@ impl PleAddressResolver {
                 Ok(Self { scheme, table_rows: rows, heads_per_token: nh, table_row_limits: limits })
             }
             AddressingScheme::DeepSeek41Engram(plan) => {
+                if plan.layers.len() != 1 {
+                    return Err(AddressingError::InvalidConfig(format!(
+                        "PleAddressResolver DeepSeek41Engram requires exactly 1 layer (got {}); use NgramIndexPlan::plan_step for multi-layer plans",
+                        plan.layers.len()
+                    )));
+                }
                 plan.validate(&limits)?;
                 let rows = limits.get(&plan.layers[0].table_id).copied().unwrap_or(0);
                 let nh = plan.heads_per_token();
@@ -239,6 +245,15 @@ impl PleAddressResolver {
         tokens: &[u32],
         batch_size: usize,
     ) -> core::result::Result<Vec<(u16, Option<u64>)>, AddressingError> {
+        if let AddressingScheme::DeepSeek41Engram(p) = &self.scheme
+            && p.needs_long_history()
+        {
+            return Err(AddressingError::InvalidConfig(format!(
+                "PleAddressResolver::resolve_cursor cannot serve DeepSeek41Engram with ngram_size {} > {}; use NgramIndexPlan::plan_step/commit_step with explicit long_histories",
+                p.ngram_size,
+                MAX_ENGRAM_HISTORY + 1
+            )));
+        }
         let max_prev = match &self.scheme {
             AddressingScheme::Direct1Gram { .. } => 0,
             AddressingScheme::Qwen4Native(c) => c.ngram_size - 1,
@@ -293,6 +308,12 @@ impl PleAddressResolver {
                 resolve_hashed_ngram(c, self.table_rows, self.heads_per_token, prev, tokens, batch_size)
             }
             AddressingScheme::DeepSeek41Engram(plan) => {
+                if plan.layers.len() != 1 {
+                    return Err(AddressingError::InvalidConfig(format!(
+                        "PleAddressResolver DeepSeek41Engram requires exactly 1 layer (got {}); use NgramIndexPlan::plan_step for multi-layer plans",
+                        plan.layers.len()
+                    )));
+                }
                 let seq_len = tokens.len() / batch_size;
                 let mut cursors = vec![EngramContextCursor::new(); batch_size];
                 if batch_size == 1 {
@@ -341,7 +362,11 @@ fn resolve_hashed_ngram(
     batch_size: usize,
 ) -> core::result::Result<Vec<(u16, Option<u64>)>, AddressingError> {
     let seq_len = tokens.len() / batch_size;
-    let mut out = Vec::with_capacity(tokens.len() * nh);
+    let out_cap = tokens
+        .len()
+        .checked_mul(nh)
+        .ok_or_else(|| AddressingError::InvalidConfig("HashedNgram output length overflow".into()))?;
+    let mut out = Vec::with_capacity(out_cap);
     let map_tok = |raw: u32| -> core::result::Result<Option<u64>, AddressingError> {
         let &cid = c
             .compression_map

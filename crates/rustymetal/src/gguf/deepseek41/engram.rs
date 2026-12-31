@@ -52,7 +52,13 @@ fn resolve_hash_metadata(
             let primes = consecutive_primes_after(DEEPSEEK41_NGRAM_VOCAB_BASE, total_heads)
                 .map_err(md_err)?;
             let (offsets, _) = checked_prefix_offsets(&primes, 0).map_err(md_err)?;
-            let mut mult = Vec::with_capacity(layers.len().saturating_mul(ngram));
+            let mult_len = layers
+                .len()
+                .checked_mul(ngram)
+                .ok_or_else(|| md_err("deepseek41 engram multiplier count overflow"))?;
+            let mut mult = Vec::new();
+            mult.try_reserve_exact(mult_len)
+                .map_err(|e| md_err(format!("deepseek41 engram multiplier allocation failed: {e}")))?;
             for &layer_id in layers {
                 let lm = deepseek41_layer_multipliers(layer_id, ngram, compressed_vocab)
                     .map_err(md_err)?;
@@ -163,15 +169,9 @@ pub(super) fn load(gguf: &Gguf, vocab: usize, blocks: usize) -> Result<Option<Lo
             buckets: b.to_vec(),
         })
         .collect();
+    let engram = Engram::new(table, map.to_vec(), id, pad, ngram, heads, hashes)?;
     Ok(Some(LoadedEngram {
-        engram: Engram {
-            table,
-            map: map.to_vec(),
-            pad,
-            ngram,
-            heads,
-            layers: hashes,
-        },
+        engram,
         layers: layers.into_iter().map(|i| i as usize).collect(),
         width,
     }))

@@ -4,7 +4,10 @@
 #![deny(unsafe_code)]
 
 pub use super::pread_file::{PreadFile, should_enable_ple_f_nocache, try_enable_nocache};
-pub use super::scatter_pool::{ScatterPanicHook, ScatterPrefetchPool};
+pub use super::scatter_pool::{
+    ScatterHookPoint, ScatterPanicHook, ScatterPrefetchPool, ScatterScheduleHook,
+    StagedCacheCommit,
+};
 
 use super::cache_2q::{PleRowCache2Q, RowKey, RowWords};
 use super::shard_resolver::PleTensorDescriptor;

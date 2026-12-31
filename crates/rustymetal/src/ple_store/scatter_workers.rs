@@ -4,9 +4,9 @@
 
 use super::cache_2q::{RowKey, RowWords};
 use super::layout::{PhysicalRowSpan, RowReadFragment, TableExtent, TableLayout};
-use super::scatter_pool::ScatterPanicHook;
+use super::scatter_pool::{ScatterHookPoint, ScatterPanicHook, ScatterScheduleHook};
 use super::PleStoreError;
-use crate::ple_ring::{HostVecRingChannel, RING_SLOTS, TableRingChannel};
+use crate::ple_ring::{HostVecRingChannel, RING_SLOTS, RingSlotError, TableRingChannel};
 use crate::{Dtype, Error, Result};
 use kernels::metal::sys::scatter::{AlignedDiskRead, ScatterReadBackend};
 use std::collections::{BTreeMap, VecDeque};
@@ -57,7 +57,9 @@ pub(super) struct ScatterShared {
     pub(super) pending_decode: VecDeque<ReadyWave>,
     pub(super) wave_results: Vec<Option<Result<WaveDecodedRows>>>,
     pub(super) first_error: Option<Error>,
+    pub(super) ring_release_seq: u64,
     pub(super) panic_hook: ScatterPanicHook,
+    pub(super) schedule_hook: Option<ScatterScheduleHook>,
 }
 
 pub(super) type SharedSync = (Mutex<ScatterShared>, Condvar, Condvar, Condvar);
@@ -114,7 +116,19 @@ pub(super) fn build_planned_waves(
     let mut waves = Vec::new();
     let mut start = 0usize;
     while start < miss_keys.len() {
-        let end = (start + MAX_READS_PER_WAVE).min(miss_keys.len());
+        let mut end = start;
+        let mut est_reads = 0usize;
+        while end < miss_keys.len() {
+            let need = layout.estimate_read_count(miss_keys[end])?.max(1);
+            if end > start && est_reads.saturating_add(need) > MAX_READS_PER_WAVE {
+                break;
+            }
+            est_reads = est_reads.saturating_add(need);
+            end += 1;
+            if est_reads >= MAX_READS_PER_WAVE {
+                break;
+            }
+        }
         let plan = layout.build_coalesced_reads(&miss_keys[start..end])?;
         let mut row_jobs = Vec::with_capacity(plan.rows.len());
         let mut buf_offset = 0usize;
@@ -143,7 +157,16 @@ pub(super) fn build_planned_waves(
             });
             buf_offset = next_off;
         }
-        let padded_bytes = buf_offset.next_multiple_of(4).max(4);
+        let padded_bytes = buf_offset
+            .checked_next_multiple_of(4)
+            .ok_or(PleStoreError::DimensionOverflow {
+                table_id: 0,
+                row: 0,
+                col_cursor: buf_offset,
+                seg_cols: 4,
+                total_out_cols: 0,
+            })?
+            .max(4);
         waves.push(PlannedWave {
             wave_idx: waves.len(),
             reads: plan.reads,
@@ -167,7 +190,7 @@ pub(super) fn io_producer_loop(
     let _exit = WorkerExitGuard(&shared);
     let mut next_slot = 0usize;
     loop {
-        let (wave, panic_hook) = {
+        let (wave, panic_hook, schedule_hook) = {
             let mut st = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
             while !st.shutdown && (st.pending_io.is_empty() || st.cancelled) {
                 st = shared.1.wait(st).unwrap_or_else(PoisonError::into_inner);
@@ -179,7 +202,7 @@ pub(super) fn io_producer_loop(
                 continue;
             };
             st.io_in_progress += 1;
-            (w, st.panic_hook)
+            (w, st.panic_hook, st.schedule_hook.clone())
         };
         let mut jg = JobPanicGuard { shared: &shared, is_io: true, armed: true };
         if panic_hook == ScatterPanicHook::PanicInIo {
@@ -187,42 +210,67 @@ pub(super) fn io_producer_loop(
         }
 
         let active_f32_elems = wave.total_raw_bytes / 4;
-        let lease = loop {
-            let stop = {
+        let lease_res = loop {
+            let (stop, seen_seq) = {
                 let st = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
-                st.shutdown || st.cancelled || st.worker_panicked
+                (st.shutdown || st.cancelled || st.worker_panicked, st.ring_release_seq)
             };
             if stop {
-                break None;
+                break Ok(None);
             }
             let mut acquired = None;
+            let mut fatal_err = None;
             for off in 0..RING_SLOTS {
                 let slot = (next_slot + off) % RING_SLOTS;
-                if let Ok(l) =
-                    HostVecRingChannel::take_write_lease(&ring, slot, Dtype::F32, active_f32_elems)
+                match HostVecRingChannel::take_write_lease(&ring, slot, Dtype::F32, active_f32_elems)
                 {
-                    next_slot = (slot + 1) % RING_SLOTS;
-                    acquired = Some(l);
-                    break;
+                    Ok(l) => {
+                        next_slot = (slot + 1) % RING_SLOTS;
+                        acquired = Some(l);
+                        break;
+                    }
+                    Err(RingSlotError::SlotInFlight { .. } | RingSlotError::SlotReaderActive { .. }) => {
+                        continue;
+                    }
+                    Err(e) => {
+                        fatal_err = Some(Error::Internal(e.to_string()));
+                        break;
+                    }
                 }
             }
+            if let Some(err) = fatal_err {
+                break Err(err);
+            }
             if let Some(l) = acquired {
-                break Some(l);
+                break Ok(Some(l));
+            }
+            if let Some(ref hook) = schedule_hook {
+                hook(ScatterHookPoint::IoAfterProbeBusy);
             }
             let mut st = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
-            if st.shutdown || st.cancelled || st.worker_panicked {
-                break None;
+            while st.ring_release_seq == seen_seq
+                && !st.shutdown
+                && !st.cancelled
+                && !st.worker_panicked
+            {
+                st = shared.1.wait(st).unwrap_or_else(PoisonError::into_inner);
             }
-            st = shared.1.wait(st).unwrap_or_else(PoisonError::into_inner);
-            drop(st);
         };
 
-        let Some(mut lease) = lease else {
-            let mut st = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
-            st.io_in_progress = st.io_in_progress.saturating_sub(1);
-            jg.armed = false;
-            shared.3.notify_all();
-            continue;
+        let mut lease = match lease_res {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                let mut st = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+                st.io_in_progress = st.io_in_progress.saturating_sub(1);
+                jg.armed = false;
+                shared.3.notify_all();
+                continue;
+            }
+            Err(err) => {
+                let mut st = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+                fail_io_wave(&shared, &mut st, err, &mut jg);
+                continue;
+            }
         };
 
         let io_res = execute_wave_reads(&*backend, &shard_paths, &wave, lease.as_mut_bytes());
@@ -250,8 +298,10 @@ pub(super) fn io_producer_loop(
                             .unwrap_or_else(PoisonError::into_inner)
                             .cancel_published_slot(binding.slot, binding.generation);
                         let mut st = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        st.ring_release_seq = st.ring_release_seq.wrapping_add(1);
                         st.io_in_progress = st.io_in_progress.saturating_sub(1);
                         jg.armed = false;
+                        shared.1.notify_all();
                         shared.3.notify_all();
                     }
                     Err(e) => {
@@ -262,6 +312,8 @@ pub(super) fn io_producer_loop(
             Err(err) => {
                 drop(lease);
                 let mut st = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+                st.ring_release_seq = st.ring_release_seq.wrapping_add(1);
+                shared.1.notify_all();
                 fail_io_wave(&shared, &mut st, err, &mut jg);
             }
         }
@@ -293,70 +345,96 @@ fn execute_wave_reads(
         return Ok(());
     }
     let mut seen = vec![false; wave.reads.len()];
-    let mut callback_err: Option<Error> = None;
+    let mut chunk_start = 0usize;
+    while chunk_start < wave.reads.len() {
+        let chunk_end = (chunk_start + MAX_READS_PER_WAVE).min(wave.reads.len());
+        let chunk_reads = &wave.reads[chunk_start..chunk_end];
+        let chunk_len = chunk_reads.len();
+        let mut callback_err: Option<Error> = None;
 
-    let read_res = backend.read_scatter(&wave.reads, &mut |read_idx, data| {
-        if read_idx >= wave.reads.len() {
-            callback_err.get_or_insert(Error::Io(format!(
-                "offload: scatter callback index {read_idx} out of range ({})",
-                wave.reads.len()
-            )));
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "scatter callback index out of range",
-            ));
-        }
-        if seen[read_idx] {
-            callback_err.get_or_insert(Error::Io(format!(
-                "offload: duplicate scatter callback for read_idx {read_idx}"
-            )));
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "duplicate scatter callback",
-            ));
-        }
-        let want_valid = wave.expected_valid[read_idx];
-        if data.len() < want_valid {
-            let diag = format_truncated_read_for_wave(shard_paths, wave, Some(read_idx), Some(data.len()));
-            callback_err.get_or_insert(Error::Io(diag.clone()));
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, diag));
-        }
-        seen[read_idx] = true;
-        for frag in &wave.read_fragments[read_idx] {
-            let Some(src) = data.get(frag.src_offset..frag.src_offset.saturating_add(frag.len)) else {
-                let diag = format_truncated_read_for_wave(shard_paths, wave, Some(read_idx), Some(data.len()));
+        let read_res = backend.read_scatter(chunk_reads, &mut |local_idx, data| {
+            if local_idx >= chunk_len {
+                callback_err.get_or_insert(Error::Io(format!(
+                    "offload: scatter callback index {local_idx} out of range ({chunk_len})"
+                )));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "scatter callback index out of range",
+                ));
+            }
+            let read_idx = chunk_start + local_idx;
+            if seen[read_idx] {
+                callback_err.get_or_insert(Error::Io(format!(
+                    "offload: duplicate scatter callback for read_idx {read_idx}"
+                )));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "duplicate scatter callback",
+                ));
+            }
+            let want_valid = wave.expected_valid[read_idx];
+            if data.len() < want_valid {
+                let diag =
+                    format_truncated_read_for_wave(shard_paths, wave, Some(read_idx), Some(data.len()));
                 callback_err.get_or_insert(Error::Io(diag.clone()));
                 return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, diag));
-            };
-            let dst_base = wave.row_jobs[frag.row_slot].buf_offset + frag.dst_offset;
-            let Some(dst) = dst_raw.get_mut(dst_base..dst_base.saturating_add(frag.len)) else {
-                callback_err.get_or_insert(Error::Internal("scatter wave buffer overflow".into()));
-                return Err(std::io::Error::other("scatter wave buffer overflow"));
-            };
-            dst.copy_from_slice(src);
-        }
-        Ok(())
-    });
+            }
+            seen[read_idx] = true;
+            for frag in &wave.read_fragments[read_idx] {
+                let Some(src) = data.get(frag.src_offset..frag.src_offset.saturating_add(frag.len)) else {
+                    let diag =
+                        format_truncated_read_for_wave(shard_paths, wave, Some(read_idx), Some(data.len()));
+                    callback_err.get_or_insert(Error::Io(diag.clone()));
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, diag));
+                };
+                let placed = wave
+                    .row_jobs
+                    .get(frag.row_slot)
+                    .filter(|j| {
+                        frag.dst_offset
+                            .checked_add(frag.len)
+                            .is_some_and(|e| e <= j.row_bytes)
+                    })
+                    .and_then(|j| j.buf_offset.checked_add(frag.dst_offset))
+                    .and_then(|b| b.checked_add(frag.len).map(|e| (b, e)));
+                let Some((dst_base, dst_end)) = placed else {
+                    callback_err.get_or_insert(Error::Internal("scatter wave buffer overflow".into()));
+                    return Err(std::io::Error::other("scatter wave buffer overflow"));
+                };
+                let Some(dst) = dst_raw.get_mut(dst_base..dst_end) else {
+                    callback_err.get_or_insert(Error::Internal("scatter wave buffer overflow".into()));
+                    return Err(std::io::Error::other("scatter wave buffer overflow"));
+                };
+                dst.copy_from_slice(src);
+            }
+            Ok(())
+        });
 
-    if let Some(err) = callback_err {
-        return Err(err);
-    }
-    if let Err(io_err) = read_res {
-        if io_err.kind() == std::io::ErrorKind::UnexpectedEof {
-            let first_missing = seen.iter().position(|&b| !b);
-            return Err(Error::Io(format_truncated_read_for_wave(
-                shard_paths,
-                wave,
-                first_missing,
-                None,
+        if let Some(err) = callback_err {
+            return Err(err);
+        }
+        if let Err(io_err) = read_res {
+            if io_err.kind() == std::io::ErrorKind::UnexpectedEof {
+                let first_missing = seen[chunk_start..chunk_end]
+                    .iter()
+                    .position(|&b| !b)
+                    .map(|p| chunk_start + p);
+                return Err(Error::Io(format_truncated_read_for_wave(
+                    shard_paths,
+                    wave,
+                    first_missing,
+                    None,
+                )));
+            }
+            return Err(Error::Io(io_err.to_string()));
+        }
+        if let Some(local_missing) = seen[chunk_start..chunk_end].iter().position(|&b| !b) {
+            return Err(Error::Io(format!(
+                "offload: missing scatter completion for read_idx {}",
+                chunk_start + local_missing
             )));
         }
-        return Err(Error::Io(io_err.to_string()));
-    }
-    if let Some(missing_idx) = seen.iter().position(|&b| !b) {
-        return Err(Error::Io(format!(
-            "offload: missing scatter completion for read_idx {missing_idx}"
-        )));
+        chunk_start = chunk_end;
     }
     Ok(())
 }
@@ -398,7 +476,7 @@ pub(super) fn decode_consumer_loop(
     let _exit = WorkerExitGuard(&shared);
     let mut f32_buf = Vec::<f32>::new();
     loop {
-        let (ready, panic_hook) = {
+        let (ready, panic_hook, schedule_hook) = {
             let mut st = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
             while !st.shutdown && st.pending_decode.is_empty() {
                 st = shared.2.wait(st).unwrap_or_else(PoisonError::into_inner);
@@ -410,9 +488,13 @@ pub(super) fn decode_consumer_loop(
                 continue;
             };
             st.decode_in_progress += 1;
-            (rw, st.panic_hook)
+            (rw, st.panic_hook, st.schedule_hook.clone())
         };
         let mut jg = JobPanicGuard { shared: &shared, is_io: false, armed: true };
+        if let Some(ref hook) = schedule_hook {
+            hook(ScatterHookPoint::DecodeBeforeAcquire);
+        }
+        let mut released_slot = false;
         let decoded = match HostVecRingChannel::take_read_lease(&ring, ready.slot, ready.generation) {
             Ok(lease) => {
                 if panic_hook == ScatterPanicHook::PanicInDecode {
@@ -449,23 +531,32 @@ pub(super) fn decode_consumer_loop(
                     }
                 }
                 let _ = lease.release();
+                released_slot = true;
                 dec_res.map(|()| out)
             }
             Err(e) => Err(Error::Internal(e.to_string())),
         };
 
-        let mut st = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Err(ref e) = decoded {
-            st.first_error.get_or_insert_with(|| e.clone());
-            st.cancelled = true;
-            st.pending_io.clear();
+        {
+            let mut st = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if released_slot {
+                st.ring_release_seq = st.ring_release_seq.wrapping_add(1);
+            }
+            if let Err(ref e) = decoded {
+                st.first_error.get_or_insert_with(|| e.clone());
+                st.cancelled = true;
+                st.pending_io.clear();
+            }
+            if ready.wave_idx < st.wave_results.len() {
+                st.wave_results[ready.wave_idx] = Some(decoded);
+            }
+            st.decode_in_progress = st.decode_in_progress.saturating_sub(1);
+            jg.armed = false;
+            shared.1.notify_all();
+            shared.3.notify_all();
         }
-        if ready.wave_idx < st.wave_results.len() {
-            st.wave_results[ready.wave_idx] = Some(decoded);
+        if released_slot && let Some(ref hook) = schedule_hook {
+            hook(ScatterHookPoint::DecodeAfterReleaseNotify);
         }
-        st.decode_in_progress = st.decode_in_progress.saturating_sub(1);
-        jg.armed = false;
-        shared.1.notify_all();
-        shared.3.notify_all();
     }
 }

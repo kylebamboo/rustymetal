@@ -219,6 +219,27 @@ impl TableLayout {
         Ok(PhysicalRowSpan { key, file_idx: t.file_idx, byte_offset, row_bytes: t.row_bytes })
     }
 
+    /// Exact upper bound on physical `AlignedDiskRead` fragments needed for one row before coalescing.
+    pub fn estimate_read_count(&self, key: RowKey) -> Result<usize, PleStoreError> {
+        let span = self.resolve_physical(key)?;
+        if span.row_bytes == 0 {
+            return Ok(0);
+        }
+        let shard_len = self.shards.lens()[span.file_idx as usize];
+        let win = outward_align_direct_window(
+            span.byte_offset,
+            span.row_bytes,
+            shard_len,
+            DIRECT_ALIGN,
+        )
+        .map_err(PleStoreError::Backend)?;
+        if win.direct_read_len <= BOUNCE_SLOT_STRIDE {
+            Ok(1)
+        } else {
+            Ok(win.direct_read_len.div_ceil(BOUNCE_SLOT_STRIDE))
+        }
+    }
+
     /// Build a validated scatter read batch for `keys`, coalescing normal `<= 8 KiB` aligned spans
     /// within each shard via upstream `build_coalesced_4k_reads` and splitting wider spans across
     /// bounded `<= 8 KiB` page-aligned fragments.
