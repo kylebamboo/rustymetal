@@ -566,3 +566,135 @@ fn loop_guard_stays_eager_when_kernels_present_without_static_encoder_and_paged_
     }
     assert_eq!(guard.pending_forced_close_len(), 0);
 }
+
+#[test]
+fn graph_planners_fall_back_eagerly_above_max_graph_slots_without_mutating_state() {
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    const N: usize = MAX_GRAPH_SLOTS + 1;
+    let model = tiny_fast_model();
+    let sched = make_sched();
+    let ad = make_lora_adapter(&model);
+    sched.lora.install(vec![LoadedLora::new("a".into(), ad)], vec![1.0]).unwrap();
+    let indices: Vec<usize> = (0..N).collect();
+    let tok_arrs: Vec<[u32; 1]> = (0..N).map(|i| [((i % 3) + 1) as u32]).collect();
+    let tok_slices: Vec<&[u32]> = tok_arrs.iter().map(|t| t.as_slice()).collect();
+
+    // 1. Contiguous planner: establish baseline KV fingerprint + synced bank_gen with 1 steady slot,
+    //    then call `plan_contiguous_graph_step` directly with 17 primed slots (`require_live_kernels = false`).
+    let mut exec_c = DecodeGraphExecutor::new(1);
+    let mut base_c = model.new_cache();
+    let bp = model.forward(&[1, 2, 3, 4], &mut base_c, false).unwrap();
+    let mut broots = base_c.arrays();
+    broots.push(&bp);
+    crate::eval(&broots).unwrap();
+    let base_slot = make_slot(0, base_c.into(), SlotLora::default());
+    let base_out = plan_contiguous_graph_step(
+        &model, &sched, &mut exec_c, std::slice::from_ref(&base_slot), &[0], &[&[5u32]], false, false, None, false,
+    )
+    .unwrap();
+    assert!(matches!(base_out, LiveGraphPlanOutcome::StaticEncoderReady { key, .. } if key.bucket == 1));
+    let c_epoch_before = exec_c.kv_epoch();
+    let c_bank_gen_before = exec_c.bank_gen();
+    let sched_gen_before = sched.lora.bank_generation();
+
+    let contig_slots: Vec<EngineSlot> = (0..N)
+        .map(|i| {
+            let mut c = model.new_cache();
+            let p = model.forward(&[1, 2, 3, 4], &mut c, false).unwrap();
+            let mut roots = c.arrays();
+            roots.push(&p);
+            crate::eval(&roots).unwrap();
+            make_slot(i, c.into(), SlotLora::default())
+        })
+        .collect();
+    let contig_out = plan_contiguous_graph_step(
+        &model, &sched, &mut exec_c, &contig_slots, &indices, &tok_slices, false, false, None, false,
+    )
+    .unwrap();
+    assert!(matches!(
+        contig_out,
+        LiveGraphPlanOutcome::Eager(CaptureDecision::Uncaptured {
+            reason: GraphBoundaryReason::H11RaggedOrUnsupported,
+            bump_kv_epoch: false,
+        })
+    ));
+    assert_eq!(exec_c.kv_epoch(), c_epoch_before, "17-slot contiguous fallback must not bump kv_epoch");
+    assert_eq!(exec_c.bank_gen(), c_bank_gen_before, "17-slot contiguous fallback must not bump bank_gen");
+    assert_eq!(sched.lora.bank_generation(), sched_gen_before, "17-slot contiguous fallback must keep bank cold");
+    // Re-running the baseline steady slot must observe unchanged KV fingerprint (no epoch bump).
+    let base_again = plan_contiguous_graph_step(
+        &model, &sched, &mut exec_c, &[base_slot], &[0], &[&[5u32]], false, false, None, false,
+    )
+    .unwrap();
+    assert!(matches!(base_again, LiveGraphPlanOutcome::StaticEncoderReady { key, .. } if key.bucket == 1));
+    assert_eq!(exec_c.kv_epoch(), c_epoch_before, "17-slot contiguous fallback must not overwrite KV fingerprint");
+
+    // 2. Paged planner: establish baseline fingerprint on a 2-slot pool, then call
+    //    `plan_paged_graph_step` directly on an unsplit 17-slot group from a distinct pool
+    //    (`group_uses_bank = true`, `require_live_kernels = false`).
+    let mut exec_p = DecodeGraphExecutor::new(2);
+    let mut base_pool = PagedKvPool::for_model(&model, 8, 4, &KvCacheConfig::default()).unwrap();
+    let mut base_seq = base_pool.new_seq();
+    let _ = model.forward_batch_tokens_paged(&mut base_pool, &mut [&mut base_seq], &[&[1, 2]], &[false]).unwrap();
+    let base_paged_slot = make_slot(0, SlotKv::Paged(base_seq), SlotLora::default());
+    let paged_base_out = plan_paged_graph_step(
+        &model, &sched, &mut exec_p, &base_pool, std::slice::from_ref(&base_paged_slot),
+        &[0], &[&[3u32]], false, false, 0, None, false,
+    )
+    .unwrap();
+    assert!(matches!(paged_base_out, LiveGraphPlanOutcome::StaticEncoderReady { key, .. } if key.bucket == 1));
+    let p_epoch_before = exec_p.kv_epoch();
+    let p_bank_gen_before = exec_p.bank_gen();
+
+    let mut big_pool = PagedKvPool::for_model(&model, 2 * N, 4, &KvCacheConfig::default()).unwrap();
+    let paged_slots: Vec<EngineSlot> = (0..N)
+        .map(|i| {
+            let mut seq = big_pool.new_seq();
+            let _ = model.forward_batch_tokens_paged(&mut big_pool, &mut [&mut seq], &[&[1, 2]], &[false]).unwrap();
+            make_slot(i, SlotKv::Paged(seq), SlotLora::default())
+        })
+        .collect();
+    let paged_out = plan_paged_graph_step(
+        &model, &sched, &mut exec_p, &big_pool, &paged_slots, &indices, &tok_slices,
+        true, false, 0, None, false,
+    )
+    .unwrap();
+    assert!(matches!(
+        paged_out,
+        LiveGraphPlanOutcome::Eager(CaptureDecision::Uncaptured {
+            reason: GraphBoundaryReason::H11RaggedOrUnsupported,
+            bump_kv_epoch: false,
+        })
+    ));
+    assert_eq!(exec_p.kv_epoch(), p_epoch_before, "17-slot paged fallback must not bump kv_epoch");
+    assert_eq!(exec_p.bank_gen(), p_bank_gen_before, "17-slot paged fallback must not bump bank_gen");
+    assert_eq!(sched.lora.bank_generation(), sched_gen_before, "17-slot paged fallback must keep bank cold");
+    // Re-running the baseline pool slot must observe unchanged KV fingerprint (no epoch bump).
+    let paged_again = plan_paged_graph_step(
+        &model, &sched, &mut exec_p, &base_pool, &[base_paged_slot],
+        &[0], &[&[3u32]], false, false, 0, None, false,
+    )
+    .unwrap();
+    assert!(matches!(paged_again, LiveGraphPlanOutcome::StaticEncoderReady { key, .. } if key.bucket == 1));
+    assert_eq!(exec_p.kv_epoch(), p_epoch_before, "17-slot paged fallback must not overwrite KV fingerprint");
+
+    // 3. Lower-level classifier stays strictly fail-closed at 17 slots.
+    let strict_input = DecodeEligibilityInput {
+        active_slots: N,
+        tokens_per_slot: vec![1; N],
+        has_prefill: false,
+        has_speculative: false,
+        is_dynamic_ntk: false,
+        has_dora_or_ia3: false,
+        needs_kv_growth: false,
+        needs_dyadic_seal: false,
+        needs_cow_prologue: false,
+        kv_address_changed: false,
+        loop_guard_eager_latched: false,
+        loop_guard_close_len: 0,
+    };
+    assert_eq!(
+        classify_decode_step(&strict_input).unwrap_err(),
+        Error::InvalidArgument("step control: batch size must be in 1..=16".into())
+    );
+}

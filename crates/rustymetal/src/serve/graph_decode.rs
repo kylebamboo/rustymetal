@@ -19,6 +19,7 @@ use crate::eval::cuda_graph::{
     ERR_STATIC_SCB_DECODE_ENCODER_UNAVAILABLE, KvMode, classify_decode_step,
 };
 use crate::eval::decode_arena::DecodeArenaConfig;
+use crate::eval::step_control::MAX_GRAPH_SLOTS;
 use crate::kvcache::{KvCache, KvPlane, KvQuant, PagedKvPool, PagedSeq};
 use crate::nn::LlamaModel;
 use crate::{Array, Device, Error, ExecMode, Result};
@@ -271,6 +272,12 @@ pub(crate) fn plan_contiguous_graph_step(
         }));
     }
     let active_slots = plan_indices.len();
+    if active_slots > MAX_GRAPH_SLOTS {
+        return Ok(LiveGraphPlanOutcome::Eager(CaptureDecision::Uncaptured {
+            reason: crate::eval::cuda_graph::GraphBoundaryReason::H11RaggedOrUnsupported,
+            bump_kv_epoch: false,
+        }));
+    }
     let tokens_per_slot: Vec<usize> = token_slices.iter().map(|s| s.len()).collect();
     let mut kv_targets: Vec<Arc<Storage>> = Vec::new();
     let mut needs_kv_growth = false;
@@ -466,6 +473,12 @@ pub(crate) fn plan_paged_graph_step(
         }));
     }
     let active_slots = indices.len();
+    if active_slots > MAX_GRAPH_SLOTS {
+        return Ok(LiveGraphPlanOutcome::Eager(CaptureDecision::Uncaptured {
+            reason: crate::eval::cuda_graph::GraphBoundaryReason::H11RaggedOrUnsupported,
+            bump_kv_epoch: false,
+        }));
+    }
     let tokens_per_slot: Vec<usize> = tok_slices.iter().map(|s| s.len()).collect();
     let mut needs_kv_growth = false;
     let mut needs_dyadic_seal = false;
