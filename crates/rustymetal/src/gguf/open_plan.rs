@@ -5,8 +5,9 @@ use crate::filemap::{FileImage, OpenBarrier, format_err, open_file_nonblocking};
 use crate::moe_store::gguf_load::{PlanningFacts, gguf_open_placement, planning_facts, resident_tensor_bytes};
 use crate::offload::{OffloadOptions, OffloadRung, OffloadWeightFormat};
 use crate::{Device, Error, Result};
+use kernels::metal::sys::fs::{FileStamp, file_stamp};
 use std::collections::HashMap;
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -47,48 +48,31 @@ impl EmbedEligibility {
 #[derive(Debug)]
 struct Shard {
     path: PathBuf,
-    metadata: Metadata,
+    stamp: FileStamp,
     data_start: usize,
     tensors: std::ops::Range<usize>,
 }
 
-fn same_file(before: &Metadata, after: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if before.dev() != after.dev()
-            || before.ino() != after.ino()
-            || before.ctime() != after.ctime()
-            || before.ctime_nsec() != after.ctime_nsec()
-        {
-            return false;
-        }
-    }
-    after.is_file()
-        && before.len() == after.len()
-        && before.modified().ok() == after.modified().ok()
-}
-
-fn open_file(path: &Path) -> Result<(File, Metadata)> {
+fn open_file(path: &Path) -> Result<(File, FileStamp)> {
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let file = open_file_nonblocking(path).map_err(io)?;
     let meta = file.metadata().map_err(io)?;
     if !meta.is_file() {
         return Err(format_err(path, "expected a regular GGUF file"));
     }
-    Ok((file, meta))
+    let stamp = file_stamp(&file).map_err(io)?;
+    Ok((file, stamp))
 }
 
-fn read_shard(path: &Path) -> Result<(Header, Metadata)> {
-    let (mut file, meta) = open_file(path)?;
+fn read_shard(path: &Path) -> Result<(Header, FileStamp)> {
+    let (mut file, stamp) = open_file(path)?;
     let (header, _) = split::read_header_directory(&mut file, path, split::MAX_GGUF_HEADER_BYTES)?;
-    let after = file
-        .metadata()
+    let after = file_stamp(&file)
         .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-    if !same_file(&meta, &after) {
+    if stamp != after {
         return Err(format_err(path, "GGUF changed during header validation"));
     }
-    Ok((header, meta))
+    Ok((header, stamp))
 }
 
 /// Structurally validated primary descriptors for metadata-only model discovery.
@@ -96,16 +80,16 @@ fn read_shard(path: &Path) -> Result<(Header, Metadata)> {
 pub struct GgufPrimaryHeader {
     path: PathBuf,
     header: Header,
-    metadata: Metadata,
+    stamp: FileStamp,
 }
 
 impl GgufPrimaryHeader {
     pub fn read(path: &Path) -> Result<Self> {
-        let (header, metadata) = read_shard(path)?;
+        let (header, stamp) = read_shard(path)?;
         Ok(Self {
             path: path.to_owned(),
             header,
-            metadata,
+            stamp,
         })
     }
 
@@ -145,7 +129,7 @@ pub struct GgufPlacement {
     pub(crate) moe: Option<Arc<crate::moe_store::gguf_load::PlannedMoeOffload>>,
 }
 
-fn embed_eligibility(primary: &Header, shards: &[(Header, Metadata, PathBuf)]) -> EmbedEligibility {
+fn embed_eligibility(primary: &Header, shards: &[(Header, FileStamp, PathBuf)]) -> EmbedEligibility {
     let find = |name: &str| {
         shards.iter().enumerate().find_map(|(idx, (h, _, _))| {
             h.tensors.iter().find(|t| t.name == name).map(|t| (idx, t))
@@ -203,7 +187,7 @@ impl GgufHeaderPlan {
         let GgufPrimaryHeader {
             path,
             header: primary,
-            metadata,
+            stamp,
         } = primary;
         let path = path.as_path();
         let (count, mut total) = split::primary_split_meta(path, &primary)?;
@@ -218,7 +202,7 @@ impl GgufHeaderPlan {
         } else {
             (None, None)
         };
-        let mut headers = vec![(primary, metadata, path.to_owned())];
+        let mut headers = vec![(primary, stamp, path.to_owned())];
         let mut missing = None;
         let mut skipped = 0;
         let mut names = std::collections::HashSet::new();
@@ -235,7 +219,7 @@ impl GgufHeaderPlan {
                     }
                     return Err(split::missing_shard(&shard, i, count));
                 }
-                let (mut header, meta) = read_shard(&shard)?;
+                let (mut header, stamp) = read_shard(&shard)?;
                 split::validate_sibling_split_meta(&shard, &header, i, count, &mut total)?;
                 for t in &header.tensors {
                     split::insert_split_name(&mut names, &mut name_bytes, t.name.clone())?;
@@ -247,13 +231,13 @@ impl GgufHeaderPlan {
                             .is_some_and(|id| ov.contains_key(&id))
                     })
                 {
-                    parse::validate_payload(&mut header, meta.len() as usize)
+                    parse::validate_payload(&mut header, stamp.len as usize)
                         .map_err(|m| format_err(&shard, m))?;
                     skipped += header.tensors.len();
                     continue;
                 }
                 header.metadata.clear();
-                headers.push((header, meta, shard));
+                headers.push((header, stamp, shard));
             }
         }
         let eligibility = embed_eligibility(&headers[0].0, &headers);
@@ -275,8 +259,8 @@ impl GgufHeaderPlan {
         if offload.offload_embed {
             eligibility.check()?;
         }
-        for (header, meta, shard) in &mut headers {
-            parse::validate_payload(header, meta.len() as usize)
+        for (header, stamp, shard) in &mut headers {
+            parse::validate_payload(header, stamp.len as usize)
                 .map_err(|m| format_err(shard, m))?;
         }
         let (arch, block_count, mtp_count) = {
@@ -307,13 +291,13 @@ impl GgufHeaderPlan {
         };
         let mut shards = Vec::with_capacity(headers.len());
         let mut tensor_shard = Vec::new();
-        for (mut shard, metadata, path) in headers {
+        for (mut shard, stamp, path) in headers {
             let first = header.tensors.len();
             tensor_shard.resize(first + shard.tensors.len(), shards.len());
             header.tensors.append(&mut shard.tensors);
             shards.push(Shard {
                 path,
-                metadata,
+                stamp,
                 data_start: shard.data_start,
                 tensors: first..header.tensors.len(),
             });
@@ -347,7 +331,7 @@ impl GgufHeaderPlan {
         self.0.shards.iter().map(|s| {
             (
                 s.path.as_path(),
-                s.metadata.len(),
+                s.stamp.len,
                 s.data_start,
                 &self.header().tensors[s.tensors.clone()],
             )
@@ -433,8 +417,8 @@ impl GgufHeaderPlan {
         }
         let mut images = Vec::with_capacity(self.0.shards.len());
         for shard in &self.0.shards {
-            let (mut file, metadata) = open_file(&shard.path)?;
-            if !same_file(&shard.metadata, &metadata) {
+            let (mut file, stamp) = open_file(&shard.path)?;
+            if shard.stamp != stamp {
                 return Err(format_err(
                     &shard.path,
                     "GGUF changed after header validation",
@@ -458,7 +442,7 @@ impl GgufHeaderPlan {
                 &shard.path,
                 &mut file,
                 max,
-                metadata.len() as usize,
+                stamp.len as usize,
                 shard.data_start,
                 &spans,
                 &barriers,

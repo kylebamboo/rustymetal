@@ -490,7 +490,7 @@ fn prepare_start(args: &[String], usage_str: &str) -> (StartOpts, ServeSpawnSpec
         .clone()
         .or(resolved.default_model)
         .unwrap_or_else(|| fail("no model specified (pass <model> or run `rustymetal models use`)"));
-    let resolved_model = models::resolve_daemon_model(&model_query, &resolved.models_dir, opts.dry_run);
+    let resolved_model = models::resolve::resolve_daemon_model(&model_query, &resolved.models_dir, opts.dry_run);
     let (model_path, primary) = resolved_model.unzip();
     let model = model_path.as_deref().unwrap_or_else(|| Path::new(&model_query));
     let path = model.to_string_lossy();

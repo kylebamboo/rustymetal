@@ -3,8 +3,8 @@
 use super::{TmpFile, fill_pattern, make_layer_desc};
 use rustymetal::moe_store::repack::load_expert_into_slices;
 use rustymetal::moe_store::{
-    ComponentPoolAllocation, ComponentRole, ComponentSpec, MoeOffloadStore, MoeStoreError,
-    MoeTopologyKind, PartitionedMoePlan, PrefillStagingMode,
+    ComponentPoolAllocation, ComponentRole, ComponentSpec, MoeArchKind, MoeOffloadStore, MoeStoreError,
+    MoeTopologyKind, PartitionedMoePlan, PrefillStagingMode, use_fused_gate_up_arena,
 };
 use rustymetal::offload::{ExpertKey, OffloadRung, OffloadWeightFormat};
 use rustymetal::ple_store::{PreadFile, RandomAccessBlob};
@@ -194,5 +194,31 @@ pub(super) fn check_short_pread_and_retry() {
             1,
             "{gfmt:?}"
         );
+    }
+}
+
+#[test]
+fn gguf_offload_preads_verbatim_into_the_qs_arena() {
+    for (gfmt, cols, bytes) in [(GgufFormat::Q1_0, 128, 54), (GgufFormat::Q2K, 256, 252), (GgufFormat::Q3K, 256, 330)] {
+        let fmt = OffloadWeightFormat::Gguf(gfmt);
+        let spec = ComponentSpec::from_format("w", fmt, 3, cols).unwrap();
+        assert!(fmt.is_verbatim_single_plane(), "{gfmt:?}");
+        assert_eq!((spec.raw_expert_bytes, spec.arena_qs_expert_bytes, spec.arena_meta_expert_bytes), (bytes, bytes, 0));
+        let raw = fill_pattern(3 * bytes, 0x61);
+        let file = TmpFile::write(gfmt.name(), &raw);
+        let blob = Arc::new(PreadFile::open(&file.0, 0, 0).unwrap());
+        let layer = make_layer_desc(0, MoeTopologyKind::SplitGateUpDown, 3, 1, vec![
+            (ComponentRole::Down, spec, blob, 0, 0),
+        ]);
+        let mut qs = vec![0; bytes];
+        let mut scratch = Vec::new();
+        load_expert_into_slices(0, 1, 0, &layer.components[0], &mut scratch, &mut qs, &mut []).unwrap();
+        assert_eq!(qs, raw[bytes..2 * bytes], "{gfmt:?}");
+        assert!(scratch.is_empty(), "{gfmt:?} must pread straight into the arena");
+    }
+    for arch in [MoeArchKind::Gemma4, MoeArchKind::DeepSeek2] {
+        assert!(use_fused_gate_up_arena(arch, OffloadWeightFormat::Gguf(GgufFormat::Q2K), 1, 256));
+        assert!(use_fused_gate_up_arena(arch, OffloadWeightFormat::Gguf(GgufFormat::Q3K), 2, 256));
+        assert!(!use_fused_gate_up_arena(arch, OffloadWeightFormat::Gguf(GgufFormat::Q3K), 1, 256));
     }
 }

@@ -174,6 +174,30 @@ fn force_host() -> OffloadOptions {
 }
 
 #[test]
+fn gguf_plan_rejects_replaced_split_shard() -> Result<()> {
+    let _lock = crate::TELEMETRY_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = TmpPath::dir("host-embed-fence", "replaced-shard");
+    let path = fixture(&dir, GgmlType::BF16, 32, false, true, false);
+    let offload = force_host();
+    let plan = GgufHeaderPlan::read(&path, &offload)?;
+    let placement = plan.placement(Device::Gpu, GgufLoadOptions::default(), &offload, None, None)?;
+    let tail = dir.join("model-00002-of-00002.gguf");
+    let saved = dir.join("original-tail.gguf");
+    fs::rename(&tail, &saved).unwrap();
+    fs::copy(&saved, &tail).unwrap();
+    let modified = fs::metadata(&saved).unwrap().modified().unwrap();
+    fs::OpenOptions::new().write(true).open(&tail).unwrap().set_modified(modified).unwrap();
+
+    assert!(matches!(
+        Gguf::open_planned(&plan, Device::Gpu, &placement),
+        Err(Error::Format(s)) if s == format!("{}: GGUF changed after header validation", tail.display())
+    ));
+    Ok(())
+}
+
+#[test]
 fn gguf_host_embed_and_mtp_fence_reclaim_windows_with_bit_exact_logits() -> Result<()> {
     let _lock = crate::TELEMETRY_LOCK
         .lock()
