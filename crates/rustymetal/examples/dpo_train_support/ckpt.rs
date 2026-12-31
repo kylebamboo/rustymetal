@@ -4,9 +4,10 @@ use rustymetal::dpo::ref_cache::{NONE_SHA256, PI_REF_BASE, PI_REF_INIT_ADAPTER};
 use rustymetal::dpo::{DpoTrainer, RefPolicyMode};
 use rustymetal::json::{self, Json};
 use rustymetal::lora::checkpoint::{
-    CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, LatestCheckpoint, PeriodicCheckpointConfig,
-    PeriodicSaveResult, SaveReason, SavedTrainPlan, TrainerCheckpointMeta, save_peft_atomic,
-    save_periodic_checkpoint, write_atomic_file_checked, write_latest_checkpoint,
+    CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE, LatestCheckpoint, MAX_JSON_BYTES,
+    PeriodicCheckpointConfig, PeriodicSaveResult, SaveReason, SavedTrainPlan,
+    TrainerCheckpointMeta, save_peft_atomic, save_periodic_checkpoint, write_atomic_file_checked,
+    write_latest_checkpoint,
 };
 use rustymetal::lora::telemetry::{
     CheckpointWriteEvent, TrainingTelemetrySession, checkpoint_written_bytes,
@@ -31,12 +32,14 @@ pub(super) fn save_dpo_ref_meta_atomic(dir: &Path, pi_ref: &str, init_adapter_sh
 
 pub(super) fn load_dpo_ref_meta(dir: &Path) -> Result<Option<(RefPolicyMode, String)>> {
     let path = dir.join(DPO_REF_META_FILE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::InvalidArgument(format!("dpo-train: failed to read {}: {e}", path.display()))),
-    };
-    let j = json::parse(&text)
+    }
+    let raw = rustymetal::wsp::read_bounded_file(&path, MAX_JSON_BYTES as u64)
+        .map_err(|e| Error::InvalidArgument(format!("dpo-train: failed to read {}: {e}", path.display())))?;
+    let j = json::parse_bytes(&raw)
         .map_err(|e| Error::InvalidArgument(format!("dpo-train: malformed {}: {e}", path.display())))?;
     let pi_ref = j.get("pi_ref").and_then(Json::as_str).ok_or_else(|| {
         Error::InvalidArgument(format!("dpo-train: malformed {}: missing string \"pi_ref\"", path.display()))

@@ -10,14 +10,16 @@ pub mod selection;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_admission;
 
 pub use budget::{
     LIVE_STOP_CAP_NUM, MAX_PROBE_SWAP_DELTA_BYTES, PCT_DEN, PROJECTION_CAP_NUM, ProbeBudget,
     ProbeLiveTelemetry, compute_live_budget,
 };
 pub use cli::{
-    TrainPlanCliConfig, adapter_dir_trains_lm_head, format_adapter_kernel_flags,
-    run_detached_resume_preflight,
+    TrainPlanCliConfig, adapter_dir_trains_lm_head, detached_resume_need,
+    format_adapter_kernel_flags, run_detached_resume_preflight,
 };
 pub use profile::{
     TRAIN_PROFILE_MAX_BYTES, TrainProfileV1, default_train_profile_dir,
@@ -31,7 +33,7 @@ pub use profile_key::{
 pub use selection::{
     PhaseBAnchor, PhaseBAnchorSample, PhaseBFloorModel, PhaseCFinalist, PhaseCOutcome,
     PhaseCTrialResult, TrialAbort, TrialStepObservation, build_phase_c_finalists,
-    format_climb_stop, live_limit_error, run_phase_c_trials, trial_is_better,
+    format_climb_stop, live_limit_error, run_phase_b_anchors, run_phase_c_trials, trial_is_better,
 };
 
 use crate::lora::telemetry::{AutoProbeEvent, unix_time_ms};
@@ -161,6 +163,41 @@ pub fn resolve_or_calibrate_train_plan(
     model: &mut LlamaModel,
     facts: &Facts,
     req: TrainAutotuneRequest<'_>,
+    ntk_allowed: impl FnMut(usize) -> bool,
+    analytical_need: impl FnMut(&LlamaModel, usize, usize, &[bool]) -> Result<(Need, u64)>,
+    phase_b_assess_level: impl FnMut(&LlamaModel, usize, &[bool]) -> Result<Level>,
+    run_probe_step: impl FnMut(&mut LlamaModel, usize, usize, &ProbeBudget) -> std::result::Result<usize, TrialAbort>,
+) -> Result<TrainAutotuneResult> {
+    let fallback_cpu = facts.cpu;
+    resolve_or_calibrate_train_plan_with_refresh(
+        model,
+        req,
+        move || {
+            crate::alloc::reset_step_peak();
+            let f = if fallback_cpu {
+                crate::preflight::probe_cpu()
+            } else {
+                crate::preflight::probe()
+            };
+            (f, ProbeLiveTelemetry::capture())
+        },
+        ProbeLiveTelemetry::capture,
+        ntk_allowed,
+        analytical_need,
+        phase_b_assess_level,
+        run_probe_step,
+    )
+}
+
+/// Test-hookable core of [`resolve_or_calibrate_train_plan`] with injectable live fact/telemetry
+/// refresh closure so deterministic CPU tests can exercise post-materialization admission,
+/// Phase B anchor refusal, and Phase C headroom shrink without Metal hardware.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_or_calibrate_train_plan_with_refresh(
+    model: &mut LlamaModel,
+    req: TrainAutotuneRequest<'_>,
+    mut refresh_facts: impl FnMut() -> (Facts, ProbeLiveTelemetry),
+    mut capture_step_snap: impl FnMut() -> ProbeLiveTelemetry,
     mut ntk_allowed: impl FnMut(usize) -> bool,
     mut analytical_need: impl FnMut(&LlamaModel, usize, usize, &[bool]) -> Result<(Need, u64)>,
     mut phase_b_assess_level: impl FnMut(&LlamaModel, usize, &[bool]) -> Result<Level>,
@@ -172,13 +209,13 @@ pub fn resolve_or_calibrate_train_plan(
     let probe_width = req.max_data_width.clamp(1, 1024);
     let full_width = req.max_data_width.max(1);
 
-    // 1. Pre-probe lazy AdamW materialization + pool clear -> measure static baseline.
+    // 1. Pre-probe lazy AdamW materialization + pool clear -> refresh facts & static baseline.
     if !req.opt_state_to_materialize.is_empty() {
         crate::eval(req.opt_state_to_materialize)?;
     }
     crate::alloc::clear_cache();
-    let static_snap = ProbeLiveTelemetry::capture();
-    let mut budget = ProbeBudget::initialize(req.cmd, facts, static_snap, req.explicit_mem_budget)?;
+    let (init_facts, static_snap) = refresh_facts();
+    let mut budget = ProbeBudget::initialize(req.cmd, &init_facts, static_snap, req.explicit_mem_budget)?;
     if budget.swap_unavailable {
         eprintln!("{}", ProbeBudget::swap_unavailable_warning(req.cmd));
     }
@@ -254,46 +291,59 @@ pub fn resolve_or_calibrate_train_plan(
     }
 
     // 4. Fresh Mode-A probe guarded by RAII ProbeGuard.
-    let mut guard = ProbeGuard::enter(model);
     let anchor_counts = PhaseBFloorModel::anchor_counts(num_layers);
-    let mut anchor_samples = Vec::with_capacity(anchor_counts.len());
-
+    let mut anchor_plans: Vec<(usize, Vec<bool>, Need, u64)> = Vec::with_capacity(anchor_counts.len());
     for anchor_n in anchor_counts {
-        let mask = guard.model().deterministic_checkpoint_mask(anchor_n)?;
-        let (_, analytical_transient) = analytical_need(guard.model(), 1, probe_width, &mask)?;
-        guard.set_schedule(TrainingCheckpointSchedule::Mask(mask))?;
-        guard.clear_pool();
-        crate::alloc::reset_step_peak();
-        let step_res = run_probe_step(guard.model_mut(), 1, probe_width, &budget);
-        let snap = ProbeLiveTelemetry::capture();
-        guard.clear_pool();
-        match step_res {
-            Ok(_) => {
-                if let Err(reason) = budget.check_live_limits(snap) {
-                    return Err(live_limit_error(req.cmd, &reason));
-                }
-                let measured_delta = snap.alloc_step_peak_bytes.saturating_sub(budget.m_static_live);
-                anchor_samples.push(PhaseBAnchorSample {
-                    ckpt_layers: anchor_n,
-                    probe_width,
-                    analytical_transient_bytes: analytical_transient,
-                    measured_delta_bytes: measured_delta,
-                    step_peak_bytes: snap.alloc_step_peak_bytes,
-                });
-            }
-            Err(TrialAbort::LiveLimit(reason)) => return Err(live_limit_error(req.cmd, &reason)),
-            Err(TrialAbort::Fatal(e)) => return Err(e),
-        }
+        let mask = model.deterministic_checkpoint_mask(anchor_n)?;
+        let (need, analytical_transient) = analytical_need(model, 1, probe_width, &mask)?;
+        anchor_plans.push((anchor_n, mask, need, analytical_transient));
     }
+    let mut guard = ProbeGuard::enter(model);
+    let anchor_samples = run_phase_b_anchors(
+        req.cmd,
+        num_layers,
+        probe_width,
+        &mut budget,
+        req.explicit_mem_budget,
+        &mut refresh_facts,
+        |anchor_n| {
+            let (_, _, need, transient) = anchor_plans
+                .iter()
+                .find(|(n, _, _, _)| *n == anchor_n)
+                .ok_or_else(|| crate::Error::Internal(format!("missing Phase B anchor plan for {anchor_n}")))?;
+            Ok((need.clone(), *transient))
+        },
+        |anchor_n, cur_budget| {
+            let mask = anchor_plans
+                .iter()
+                .find(|(n, _, _, _)| *n == anchor_n)
+                .map(|(_, m, _, _)| m.clone())
+                .ok_or_else(|| {
+                    TrialAbort::Fatal(crate::Error::Internal(format!(
+                        "missing Phase B anchor mask for {anchor_n}"
+                    )))
+                })?;
+            guard
+                .set_schedule(TrainingCheckpointSchedule::Mask(mask))
+                .map_err(TrialAbort::Fatal)?;
+            guard.clear_pool();
+            crate::alloc::reset_step_peak();
+            let step_res = run_probe_step(guard.model_mut(), 1, probe_width, cur_budget);
+            let snap = capture_step_snap();
+            guard.clear_pool();
+            step_res.map(|_| snap)
+        },
+    )?;
 
     let floor = PhaseBFloorModel::from_samples(anchor_samples, static_max);
+    let (post_b_facts, _) = refresh_facts();
     let finalists = build_phase_c_finalists(
         num_layers,
         full_width,
         req.pinned_batch,
         &budget,
         &floor,
-        facts,
+        &post_b_facts,
         ntk_allowed,
         |b, ckpt_n| {
             let mask = guard.model().deterministic_checkpoint_mask(ckpt_n)?;
@@ -307,7 +357,7 @@ pub fn resolve_or_calibrate_train_plan(
         &finalists,
         &mut budget,
         req.explicit_mem_budget,
-        || (crate::preflight::probe(), ProbeLiveTelemetry::capture()),
+        &mut refresh_facts,
         |batch, ckpt_n, cur_budget| {
             let mask = guard
                 .model()
@@ -321,7 +371,7 @@ pub fn resolve_or_calibrate_train_plan(
             let t0 = Instant::now();
             let rows = run_probe_step(guard.model_mut(), batch, full_width, cur_budget)?;
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
-            let telemetry = ProbeLiveTelemetry::capture();
+            let telemetry = capture_step_snap();
             guard.clear_pool();
             Ok(TrialStepObservation {
                 elapsed_ms,

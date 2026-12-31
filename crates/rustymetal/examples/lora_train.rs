@@ -223,6 +223,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut sched_kind_opt, mut warmup_opt, mut min_lr_opt) = (None::<LrScheduleKind>, None::<usize>, None::<f32>);
     let mut loraplus_opt = None::<f32>;
     let (mut batch_opt, mut accum_opt) = (None::<usize>, None::<usize>);
+    let mut batch_raw: Option<String> = None;
     let (mut resume, mut init_adapter) = (None::<String>, None::<String>);
     let (mut max_steps_this_run, mut save_trainer_state_flag) = (None::<usize>, false);
     let (mut cpu, mut mlp, mut data, mut out, mut model_path) = (false, false, None, None, None);
@@ -419,7 +420,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
                 }
             }
             "--seed" => cfg.seed = int(val("an integer")),
-            "--batch" => batch_opt = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
+            "--batch" => batch_raw = Some(val("a count")),
             "--accum" => accum_opt = Some(usize::try_from(int(val("a count"))).ok().filter(|&n| n > 0).unwrap_or_else(|| usage())),
             "--data" => data = Some(val("a file")),
             "--out" => out = Some(val("a directory")),
@@ -464,6 +465,16 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         None if preflight_only => String::new(),
         None => usage(),
     };
+    if let Some(raw) = batch_raw {
+        if let Ok(v) = raw.parse::<usize>() {
+            batch_opt = Some(v);
+        } else if train_plan_cli.probe_enabled() && raw.parse::<i128>().is_ok() {
+            batch_opt = Some(0);
+        } else {
+            eprintln!("expected a non-negative integer, got {raw:?}");
+            usage();
+        }
+    }
     train_plan_cli.validate_cli_flags(
         "lora-train",
         false,

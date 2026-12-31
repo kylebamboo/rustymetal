@@ -82,8 +82,10 @@ pub struct ResumeExpectations {
     pub allow_completed: bool,
     /// Optional CLI command prefix (`"lora-train"` / `"dpo-train"`) for exact CLI mismatch errors.
     pub cli_cmd: Option<&'static str>,
-    /// Explicit CLI `--checkpoint-every N` (or `--grad-checkpoint` -> `Some(1)`) assertion.
+    /// Explicit CLI `--checkpoint-every N` assertion.
     pub expected_checkpoint_every: Option<usize>,
+    /// Explicit CLI `--grad-checkpoint` (`Interval(1)`) assertion (validated independently).
+    pub expected_grad_checkpoint: bool,
     /// Explicit CLI `--checkpoint-layers N` assertion.
     pub expected_checkpoint_layers: Option<usize>,
     /// Reject routed-experts adapters before mutating `model` (set by `DpoTrainer::from_checkpoint`).
@@ -117,6 +119,7 @@ impl ResumeExpectations {
             allow_completed: false,
             cli_cmd: None,
             expected_checkpoint_every: None,
+            expected_grad_checkpoint: false,
             expected_checkpoint_layers: None,
             reject_routed_experts: false,
             require_frozen_lm_head_for_selective: false,

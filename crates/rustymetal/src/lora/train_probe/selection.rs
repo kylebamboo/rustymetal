@@ -2,8 +2,8 @@
 //! auto-probe (`approved-spec.md` §4.3). Pure algorithmic core with injectable observation hooks so
 //! CPU unit tests can verify every edge case without Metal hardware.
 
-use super::budget::{ProbeBudget, ProbeLiveTelemetry};
-use crate::preflight::{Facts, Level, Need, assess};
+use super::budget::{LIVE_STOP_CAP_NUM, PCT_DEN, ProbeBudget, ProbeLiveTelemetry};
+use crate::preflight::{Facts, Level, Need, assess, gt_frac};
 use crate::{Error, Result};
 
 /// Phase B anchor specification (`B = 1`, width `min(1024, max_data_width)`).
@@ -220,8 +220,75 @@ pub struct TrialStepObservation {
     pub telemetry: ProbeLiveTelemetry,
 }
 
+/// Execute Phase B anchor calibration (`N = L` and, when `L > 1`, `N = L - delta_n`), refreshing
+/// live facts/headroom and enforcing Phase B assessment, live limits, and `<= 94%` projected peak
+/// admission BEFORE dispatching each anchor.
+#[allow(clippy::too_many_arguments)]
+pub fn run_phase_b_anchors(
+    cmd: &str,
+    num_layers: usize,
+    probe_width: usize,
+    budget: &mut ProbeBudget,
+    explicit_mem_budget: Option<u64>,
+    mut refresh_facts: impl FnMut() -> (Facts, ProbeLiveTelemetry),
+    mut analytical_need: impl FnMut(usize) -> Result<(Need, u64)>,
+    mut run_anchor_step: impl FnMut(usize, &ProbeBudget) -> std::result::Result<ProbeLiveTelemetry, TrialAbort>,
+) -> Result<Vec<PhaseBAnchorSample>> {
+    let static_max = budget.m_static_live.max(budget.m_static_metal);
+    let anchor_counts = PhaseBFloorModel::anchor_counts(num_layers);
+    let mut anchor_samples = Vec::with_capacity(anchor_counts.len());
+
+    for anchor_n in anchor_counts {
+        let (fresh_facts, fresh_snap) = refresh_facts();
+        budget.refresh_live_headroom(cmd, &fresh_facts, fresh_snap, explicit_mem_budget)?;
+        if let Err(reason) = budget.check_live_limits(fresh_snap) {
+            return Err(live_limit_error(cmd, &reason));
+        }
+        let (need, analytical_transient) = analytical_need(anchor_n)?;
+        let projected = static_max.saturating_add(analytical_transient);
+        if assess(&need, &fresh_facts).level == Level::Refuse
+            || !budget.projection_admissible(projected)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "{cmd}: training autotune found no plan within the memory budget"
+            )));
+        }
+        match run_anchor_step(anchor_n, budget) {
+            Ok(snap) => {
+                if let Err(reason) = budget.check_live_limits(snap) {
+                    return Err(live_limit_error(cmd, &reason));
+                }
+                let measured_delta = snap.alloc_step_peak_bytes.saturating_sub(budget.m_static_live);
+                anchor_samples.push(PhaseBAnchorSample {
+                    ckpt_layers: anchor_n,
+                    probe_width,
+                    analytical_transient_bytes: analytical_transient,
+                    measured_delta_bytes: measured_delta,
+                    step_peak_bytes: snap.alloc_step_peak_bytes,
+                });
+            }
+            Err(TrialAbort::LiveLimit(reason)) => return Err(live_limit_error(cmd, &reason)),
+            Err(TrialAbort::Fatal(e)) => return Err(e),
+        }
+    }
+
+    Ok(anchor_samples)
+}
+
+fn winner_is_safe(w: &PhaseCTrialResult, budget: &ProbeBudget) -> bool {
+    budget.effective_budget_bytes > 0
+        && budget.projection_admissible(w.predicted_peak_bytes)
+        && !gt_frac(
+            w.measured_step_peak_bytes,
+            budget.effective_budget_bytes,
+            LIVE_STOP_CAP_NUM,
+            PCT_DEN,
+        )
+}
+
 /// Execute Phase C trials over `finalists` (`1` warmup + `2` timed synthetic steps per finalist),
-/// refreshing live headroom before each trial and aborting on live limit violation.
+/// refreshing live headroom before each trial, rechecking `<= 94%` projected admission before
+/// warmup, retaining only a still-safe completed winner, and aborting on live limit violation.
 #[allow(clippy::too_many_arguments)]
 pub fn run_phase_c_trials(
     cmd: &str,
@@ -245,6 +312,9 @@ pub fn run_phase_c_trials(
     for cand in finalists {
         let (fresh_facts, fresh_snap) = refresh_facts();
         budget.refresh_live_headroom(cmd, &fresh_facts, fresh_snap, explicit_mem_budget)?;
+        if best.as_ref().is_some_and(|w| !winner_is_safe(w, budget)) {
+            best = None;
+        }
         if let Err(reason) = budget.check_live_limits(fresh_snap) {
             if best.is_none() {
                 return Err(live_limit_error(cmd, &reason));
@@ -253,6 +323,19 @@ pub fn run_phase_c_trials(
             on_climb_stop(&msg);
             stopped_climb_reason = Some(reason);
             break;
+        }
+        if !budget.projection_admissible(cand.predicted_peak_bytes) {
+            if best.is_some() && stopped_climb_reason.is_none() {
+                let reason = format!(
+                    "projected peak {:.2} GiB exceeded 94% of refreshed {:.2} GiB budget",
+                    cand.predicted_peak_bytes as f64 / (1u64 << 30) as f64,
+                    budget.effective_budget_bytes as f64 / (1u64 << 30) as f64,
+                );
+                let msg = format_climb_stop(cmd, cand.batch, cand.ckpt_layers, num_layers, &reason);
+                on_climb_stop(&msg);
+                stopped_climb_reason = Some(reason);
+            }
+            continue;
         }
 
         candidates_tried += 1;

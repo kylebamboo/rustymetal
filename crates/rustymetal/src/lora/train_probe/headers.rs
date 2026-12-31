@@ -14,7 +14,7 @@ use crate::lora::TrainingMemorySpec;
 use crate::nn::SelectiveLayerGeometry;
 use crate::sha256::Sha256;
 use crate::{Error, Result};
-use kernels::metal::sys::fs::{open_nofollow, read_exact_at};
+use kernels::metal::sys::fs::{open_read_nonblock, read_exact_at};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -29,8 +29,32 @@ pub struct TrainHeaderTopology {
     pub num_layers: usize,
     pub hidden_size: usize,
     pub vocab_size: usize,
+    pub max_intermediate_size: usize,
+    pub hc_count: usize,
     pub selective_supported: bool,
     pub memory_spec: Option<TrainingMemorySpec>,
+}
+
+impl TrainHeaderTopology {
+    fn unsupported(
+        model_arch: String,
+        num_layers: usize,
+        hidden_size: usize,
+        vocab_size: usize,
+        max_intermediate_size: usize,
+        hc_count: usize,
+    ) -> Self {
+        Self {
+            model_arch,
+            num_layers,
+            hidden_size,
+            vocab_size,
+            max_intermediate_size,
+            hc_count,
+            selective_supported: false,
+            memory_spec: None,
+        }
+    }
 }
 
 fn json_usize(obj: &Json, key: &str) -> Option<usize> {
@@ -39,22 +63,48 @@ fn json_usize(obj: &Json, key: &str) -> Option<usize> {
         .and_then(|v| usize::try_from(v).ok())
 }
 
+fn gguf_val<'a>(md: &'a [(String, GgufValue)], key: &str) -> Option<&'a GgufValue> {
+    md.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
 fn gguf_str<'a>(md: &'a [(String, GgufValue)], key: &str) -> Option<&'a str> {
-    md.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.as_str())
+    gguf_val(md, key).and_then(|v| v.as_str())
 }
 
 fn gguf_usize(md: &[(String, GgufValue)], key: &str) -> Option<usize> {
-    md.iter()
-        .find(|(k, _)| k == key)
-        .and_then(|(_, v)| v.as_u64())
+    gguf_val(md, key)
+        .and_then(|v| v.as_u64())
         .and_then(|v| usize::try_from(v).ok())
 }
 
+fn gguf_max_usize(md: &[(String, GgufValue)], key: &str) -> usize {
+    match gguf_val(md, key) {
+        Some(v) if v.as_array().is_some() => v
+            .as_array()
+            .and_then(|a| a.to_u64s())
+            .and_then(|us| us.into_iter().max())
+            .and_then(|u| usize::try_from(u).ok())
+            .unwrap_or(0),
+        Some(v) => v.as_u64().and_then(|u| usize::try_from(u).ok()).unwrap_or(0),
+        None => 0,
+    }
+}
+
 fn gguf_bool(md: &[(String, GgufValue)], key: &str) -> Option<bool> {
-    md.iter().find(|(k, _)| k == key).and_then(|(_, v)| match v {
+    gguf_val(md, key).and_then(|v| match v {
         GgufValue::Bool(b) => Some(*b),
         _ => None,
     })
+}
+
+fn gguf_activation_dtype_bytes(h: &crate::gguf::Header) -> usize {
+    h.tensors
+        .iter()
+        .find(|t| t.name == "token_embd.weight")
+        .and_then(|t| t.ty.dtype())
+        .unwrap_or(crate::Dtype::F32)
+        .size()
+        .max(1)
 }
 
 fn gguf_vocab_len(md: &[(String, GgufValue)], arch: &str) -> usize {
@@ -93,6 +143,14 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
     let vocab_size = json_usize(text, "vocab_size")
         .or_else(|| json_usize(cfg_root, "vocab_size"))
         .unwrap_or(0);
+    let max_intermediate_size = json_usize(text, "intermediate_size")
+        .or_else(|| json_usize(cfg_root, "intermediate_size"))
+        .unwrap_or(0)
+        .max(
+            json_usize(text, "moe_intermediate_size")
+                .or_else(|| json_usize(text, "expert_intermediate_size"))
+                .unwrap_or(0),
+        );
     let act_dt = match text
         .get("torch_dtype")
         .or_else(|| cfg_root.get("torch_dtype"))
@@ -103,14 +161,7 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
     };
 
     if num_layers == 0 || hidden_size == 0 || offload_active {
-        return Ok(TrainHeaderTopology {
-            model_arch: mt,
-            num_layers,
-            hidden_size,
-            vocab_size,
-            selective_supported: false,
-            memory_spec: None,
-        });
+        return Ok(TrainHeaderTopology::unsupported(mt, num_layers, hidden_size, vocab_size, max_intermediate_size, 1));
     }
 
     if matches!(mt.as_str(), "llama" | "qwen2" | "qwen3") {
@@ -133,14 +184,7 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
             .unwrap_or(false)
             || text.get("attn_temp_scale").is_some();
         if has_moe || has_hybrid || has_gate {
-            return Ok(TrainHeaderTopology {
-                model_arch: mt,
-                num_layers,
-                hidden_size,
-                vocab_size,
-                selective_supported: false,
-                memory_spec: None,
-            });
+            return Ok(TrainHeaderTopology::unsupported(mt, num_layers, hidden_size, vocab_size, max_intermediate_size, 1));
         }
         let num_heads = json_usize(text, "num_attention_heads").unwrap_or(1).max(1);
         let num_kv_heads = json_usize(text, "num_key_value_heads").unwrap_or(num_heads).max(1);
@@ -165,6 +209,8 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
             num_layers,
             hidden_size,
             vocab_size,
+            max_intermediate_size: intermediate,
+            hc_count: 1,
             selective_supported: true,
             memory_spec: Some(TrainingMemorySpec {
                 hidden_size,
@@ -179,21 +225,25 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
         let d_ple = json_usize(text, "hidden_size_per_layer_input").unwrap_or(0);
         let shared_kv = json_usize(text, "num_kv_shared_layers").unwrap_or(0);
         if d_ple > 0 || shared_kv > 0 {
-            return Ok(TrainHeaderTopology {
-                model_arch: mt,
-                num_layers,
-                hidden_size,
-                vocab_size,
-                selective_supported: false,
-                memory_spec: None,
-            });
+            return Ok(TrainHeaderTopology::unsupported(mt, num_layers, hidden_size, vocab_size, max_intermediate_size, 1));
         }
         let num_heads = json_usize(text, "num_attention_heads").unwrap_or(1).max(1);
         let swa_kv = json_usize(text, "num_key_value_heads").unwrap_or(num_heads).max(1);
-        let glo_kv = json_usize(text, "num_global_key_value_heads").unwrap_or(swa_kv).max(1);
+        let attention_k_eq_v = text
+            .get("attention_k_eq_v")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let num_global_kv = json_usize(text, "num_global_key_value_heads").filter(|&n| n > 0);
+        let glo_kv = if attention_k_eq_v {
+            num_global_kv.unwrap_or(swa_kv)
+        } else {
+            swa_kv
+        };
         let swa_hd = json_usize(text, "head_dim").unwrap_or_else(|| (hidden_size / num_heads).max(1));
-        let glo_hd = json_usize(text, "global_head_dim").unwrap_or(swa_hd);
-        let swa_w = json_usize(text, "sliding_window").unwrap_or(0);
+        let glo_hd = json_usize(text, "global_head_dim")
+            .or_else(|| json_usize(cfg_root, "global_head_dim"))
+            .unwrap_or(512);
+        let swa_w = json_usize(text, "sliding_window").unwrap_or(512);
         let dense_inter = json_usize(text, "intermediate_size").unwrap_or(hidden_size.saturating_mul(4));
         let has_moe = text
             .get("enable_moe_block")
@@ -214,18 +264,46 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
         } else {
             0
         };
-        let layer_types = text.get("layer_types").and_then(Json::as_array);
-        let pattern = json_usize(text, "sliding_window_pattern").unwrap_or(6).max(1);
+        // Mirror `gemma4/safetensors.rs:209-237`: default 5:1 sliding:full, last layer always full_attention.
+        let mut is_swa_vec: Vec<bool> = match text.get("layer_types").filter(|v| !v.is_null()) {
+            None => (0..num_layers)
+                .map(|i| !((i + 1).is_multiple_of(6)))
+                .collect(),
+            Some(v) => {
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| Error::Format("config.json: layer_types is not an array".into()))?;
+                if arr.len() != num_layers {
+                    return Err(Error::Format(format!(
+                        "config.json: layer_types has {} entries, need {num_layers}",
+                        arr.len()
+                    )));
+                }
+                let mut out = Vec::with_capacity(num_layers);
+                for x in arr {
+                    let lt = x
+                        .as_str()
+                        .ok_or_else(|| Error::Format("config.json: layer_types entry is not a string".into()))?;
+                    if lt != "sliding_attention" && lt != "full_attention" {
+                        return Err(Error::Unsupported(format!(
+                            "Gemma 4 layer_types entry {lt:?} is not supported"
+                        )));
+                    }
+                    out.push(lt == "sliding_attention");
+                }
+                out
+            }
+        };
+        if let Some(last) = is_swa_vec.last_mut() {
+            *last = false;
+        }
+        if is_swa_vec.iter().any(|&s| s) && swa_w == 0 {
+            return Err(Error::Format(
+                "config.json: sliding_window must be >= 1 when sliding_attention layers are active".into(),
+            ));
+        }
         let mut layers = Vec::with_capacity(num_layers);
-        for i in 0..num_layers {
-            let is_swa = if let Some(arr) = layer_types {
-                arr.get(i)
-                    .and_then(Json::as_str)
-                    .is_some_and(|s| s == "sliding_attention")
-                    && swa_w > 0
-            } else {
-                swa_w > 0 && !((i + 1).is_multiple_of(pattern))
-            };
+        for (i, &is_swa) in is_swa_vec.iter().enumerate() {
             layers.push(SelectiveLayerGeometry {
                 physical_idx: i,
                 is_swa,
@@ -243,6 +321,8 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
             num_layers,
             hidden_size,
             vocab_size,
+            max_intermediate_size: dense_inter.max(moe_inter),
+            hc_count: 1,
             selective_supported: true,
             memory_spec: Some(TrainingMemorySpec {
                 hidden_size,
@@ -253,14 +333,7 @@ fn parse_hf_train_topology(cfg_root: &Json, offload_active: bool) -> Result<Trai
         });
     }
 
-    Ok(TrainHeaderTopology {
-        model_arch: mt,
-        num_layers,
-        hidden_size,
-        vocab_size,
-        selective_supported: false,
-        memory_spec: None,
-    })
+    Ok(TrainHeaderTopology::unsupported(mt, num_layers, hidden_size, vocab_size, max_intermediate_size, 1))
 }
 
 fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainHeaderTopology> {
@@ -272,15 +345,16 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
     let num_layers = gguf_usize(md, &format!("{arch}.block_count")).unwrap_or(0);
     let hidden_size = gguf_usize(md, &format!("{arch}.embedding_length")).unwrap_or(0);
     let vocab_size = gguf_vocab_len(md, &arch);
+    let max_intermediate_size = gguf_max_usize(md, &format!("{arch}.feed_forward_length"))
+        .max(gguf_max_usize(md, &format!("{arch}.expert_feed_forward_length")));
+    let hc_count = if arch == "qwen4exp" {
+        gguf_usize(md, &format!("{arch}.hyper_connection.count")).unwrap_or(1)
+    } else {
+        1
+    };
+    let act_dt = gguf_activation_dtype_bytes(&h);
     if num_layers == 0 || hidden_size == 0 || offload_active {
-        return Ok(TrainHeaderTopology {
-            model_arch: arch,
-            num_layers,
-            hidden_size,
-            vocab_size,
-            selective_supported: false,
-            memory_spec: None,
-        });
+        return Ok(TrainHeaderTopology::unsupported(arch, num_layers, hidden_size, vocab_size, max_intermediate_size, hc_count));
     }
 
     if matches!(arch.as_str(), "llama" | "qwen2" | "qwen3") {
@@ -289,14 +363,7 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
         let has_hybrid = gguf_usize(md, &format!("{arch}.ssm.conv_kernel")).is_some()
             || gguf_usize(md, &format!("{arch}.full_attention_interval")).is_some();
         if has_moe || has_gate || has_hybrid {
-            return Ok(TrainHeaderTopology {
-                model_arch: arch,
-                num_layers,
-                hidden_size,
-                vocab_size,
-                selective_supported: false,
-                memory_spec: None,
-            });
+            return Ok(TrainHeaderTopology::unsupported(arch, num_layers, hidden_size, vocab_size, max_intermediate_size, hc_count));
         }
         let num_heads = gguf_usize(md, &format!("{arch}.attention.head_count")).unwrap_or(1).max(1);
         let num_kv_heads = gguf_usize(md, &format!("{arch}.attention.head_count_kv"))
@@ -325,11 +392,13 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
             num_layers,
             hidden_size,
             vocab_size,
+            max_intermediate_size: intermediate,
+            hc_count,
             selective_supported: true,
             memory_spec: Some(TrainingMemorySpec {
                 hidden_size,
                 vocab_size,
-                activation_dtype_bytes: 2,
+                activation_dtype_bytes: act_dt,
                 layers,
             }),
         });
@@ -339,52 +408,170 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
         let d_ple = gguf_usize(md, "gemma4.embedding_length_per_layer_input").unwrap_or(0);
         let shared_kv = gguf_usize(md, "gemma4.attention.shared_kv_layers").unwrap_or(0);
         if d_ple > 0 || shared_kv > 0 {
-            return Ok(TrainHeaderTopology {
-                model_arch: arch,
-                num_layers,
-                hidden_size,
-                vocab_size,
-                selective_supported: false,
-                memory_spec: None,
-            });
+            return Ok(TrainHeaderTopology::unsupported(arch, num_layers, hidden_size, vocab_size, max_intermediate_size, hc_count));
         }
         let num_heads = gguf_usize(md, "gemma4.attention.head_count").unwrap_or(1).max(1);
-        let swa_kv_default = gguf_usize(md, "gemma4.attention.head_count_kv")
-            .unwrap_or(num_heads)
-            .max(1);
-        let swa_hd = gguf_usize(md, "gemma4.attention.key_length_swa")
-            .or_else(|| gguf_usize(md, "gemma4.attention.key_length"))
-            .unwrap_or_else(|| (hidden_size / num_heads).max(1));
         let glo_hd = gguf_usize(md, "gemma4.attention.key_length")
-            .unwrap_or(swa_hd);
+            .unwrap_or_else(|| (hidden_size / num_heads).max(1));
+        let swa_hd = gguf_usize(md, "gemma4.attention.key_length_swa").unwrap_or(glo_hd);
         let swa_w = gguf_usize(md, "gemma4.attention.sliding_window").unwrap_or(0);
-        let dense_inter = gguf_usize(md, "gemma4.feed_forward_length")
-            .unwrap_or(hidden_size.saturating_mul(4));
-        let moe_inter = gguf_usize(md, "gemma4.expert_feed_forward_length").unwrap_or(0);
-        let moe_top_k = gguf_usize(md, "gemma4.expert_used_count").unwrap_or(0);
-        let swa_pattern = md.iter().find(|(k, _)| k == "gemma4.attention.sliding_window_pattern");
-        let kv_per_layer = md.iter().find(|(k, _)| k == "gemma4.attention.head_count_kv");
+
+        // Mirror `gguf/gemma4.rs:52-81`: per-layer integer array or scalar `gemma4.feed_forward_length`.
+        let dense_inter_per_layer: Vec<usize> = match gguf_val(md, "gemma4.feed_forward_length") {
+            None => vec![hidden_size.saturating_mul(4); num_layers],
+            Some(v) if v.as_array().is_some() => {
+                let raw = v
+                    .as_array()
+                    .and_then(|a| a.to_u64s())
+                    .ok_or_else(|| Error::Format("GGUF metadata: gemma4.feed_forward_length must be a non-negative integer array".into()))?;
+                if raw.len() != num_layers {
+                    return Err(Error::Format(format!(
+                        "GGUF metadata: gemma4.feed_forward_length has {} entries, need {num_layers}",
+                        raw.len()
+                    )));
+                }
+                raw.iter()
+                    .map(|&x| {
+                        usize::try_from(x)
+                            .ok()
+                            .filter(|&w| w > 0)
+                            .ok_or_else(|| Error::Format("GGUF metadata: gemma4.feed_forward_length entry must be positive".into()))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            }
+            Some(v) => {
+                let f = v
+                    .as_u64()
+                    .and_then(|x| usize::try_from(x).ok())
+                    .filter(|&w| w > 0)
+                    .ok_or_else(|| Error::Format("GGUF metadata: gemma4.feed_forward_length must be a positive integer".into()))?;
+                vec![f; num_layers]
+            }
+        };
+
+        // Mirror `gguf/gemma4.rs:213-226`: `expert_count` / `expert_used_count` / uniform `expert_feed_forward_length`.
+        let num_experts = gguf_usize(md, "gemma4.expert_count").unwrap_or(0);
+        let (moe_top_k, moe_inter) = if num_experts > 0 {
+            let k_used = gguf_usize(md, "gemma4.expert_used_count").unwrap_or(0);
+            let eff = match gguf_val(md, "gemma4.expert_feed_forward_length") {
+                None => 0,
+                Some(v) if v.as_array().is_some() => {
+                    let raw = v
+                        .as_array()
+                        .and_then(|a| a.to_u64s())
+                        .ok_or_else(|| Error::Format("GGUF metadata: gemma4.expert_feed_forward_length must be a non-negative integer array".into()))?;
+                    if raw.len() != num_layers {
+                        return Err(Error::Format(format!(
+                            "GGUF metadata: gemma4.expert_feed_forward_length has {} entries, need {num_layers}",
+                            raw.len()
+                        )));
+                    }
+                    let first = raw[0];
+                    if !raw.iter().all(|&x| x == first) {
+                        return Err(Error::Format(
+                            "GGUF metadata: gemma4.expert_feed_forward_length array must be uniform".into(),
+                        ));
+                    }
+                    usize::try_from(first).map_err(|_| {
+                        Error::Format("GGUF metadata: gemma4.expert_feed_forward_length overflow".into())
+                    })?
+                }
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|x| usize::try_from(x).ok())
+                    .ok_or_else(|| Error::Format("GGUF metadata: gemma4.expert_feed_forward_length must be a non-negative integer".into()))?,
+            };
+            (k_used, eff)
+        } else {
+            (0, 0)
+        };
+
+        // Mirror `gguf/gemma4.rs:162-184`: boolean array, scalar integer period, or default period 6.
+        let is_swa_vec: Vec<bool> = match gguf_val(md, "gemma4.attention.sliding_window_pattern") {
+            Some(v) if v.as_array().is_some() => {
+                if let Some(bs) = v.as_array().and_then(|a| a.as_bools()) {
+                    if bs.len() < num_layers {
+                        return Err(Error::Format(format!(
+                            "GGUF metadata: gemma4.attention.sliding_window_pattern has {} entries, need {num_layers}",
+                            bs.len()
+                        )));
+                    }
+                    bs[..num_layers].to_vec()
+                } else if let Some(us) = v.as_array().and_then(|a| a.to_u64s()) {
+                    if us.len() < num_layers {
+                        return Err(Error::Format(format!(
+                            "GGUF metadata: gemma4.attention.sliding_window_pattern has {} entries, need {num_layers}",
+                            us.len()
+                        )));
+                    }
+                    us[..num_layers].iter().map(|&u| u != 0).collect()
+                } else {
+                    return Err(Error::Format(
+                        "GGUF metadata: gemma4.attention.sliding_window_pattern must be a boolean array or integer period".into(),
+                    ));
+                }
+            }
+            Some(v) => {
+                let p = v
+                    .as_u64()
+                    .and_then(|x| usize::try_from(x).ok())
+                    .ok_or_else(|| Error::Format("GGUF metadata: gemma4.attention.sliding_window_pattern must be a boolean array or non-negative integer".into()))?;
+                reference::muse::swa_pattern_from_period(num_layers, p)
+            }
+            None => reference::muse::swa_pattern_from_period(num_layers, 6),
+        };
+        if is_swa_vec.iter().any(|&s| s) && swa_w == 0 {
+            return Err(Error::Format(
+                "GGUF metadata: gemma4.attention.sliding_window must be >= 1 when SWA layers are active".into(),
+            ));
+        }
+
+        // Mirror `gguf/gemma4.rs:83-113`: scalar or any non-negative integer array `head_count_kv`.
+        let kv_per_layer: Vec<usize> = match gguf_val(md, "gemma4.attention.head_count_kv") {
+            None => vec![num_heads; num_layers],
+            Some(v) if v.as_array().is_some() => {
+                let raw = v
+                    .as_array()
+                    .and_then(|a| a.to_u64s())
+                    .ok_or_else(|| Error::Format("GGUF metadata: gemma4.attention.head_count_kv must be a non-negative integer array".into()))?;
+                if raw.len() < num_layers {
+                    return Err(Error::Format(format!(
+                        "GGUF metadata: gemma4.attention.head_count_kv has {} entries, need {num_layers}",
+                        raw.len()
+                    )));
+                }
+                raw[..num_layers]
+                    .iter()
+                    .map(|&x| {
+                        usize::try_from(x)
+                            .ok()
+                            .filter(|&k| k > 0)
+                            .ok_or_else(|| Error::Format("GGUF metadata: gemma4.attention.head_count_kv entry must be positive".into()))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            }
+            Some(v) => {
+                let hkv = v
+                    .as_u64()
+                    .and_then(|x| usize::try_from(x).ok())
+                    .filter(|&k| k > 0)
+                    .ok_or_else(|| Error::Format("GGUF metadata: gemma4.attention.head_count_kv must be a positive integer or array".into()))?;
+                vec![hkv; num_layers]
+            }
+        };
+
+        let max_dense = dense_inter_per_layer.iter().copied().max().unwrap_or(0);
         let mut layers = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
-            let is_swa = match swa_pattern.map(|(_, v)| v) {
-                Some(GgufValue::Array(ArrayValue::Bool(bs))) => bs.get(i).copied().unwrap_or(false) && swa_w > 0,
-                Some(GgufValue::Array(ArrayValue::U32(us))) => us.get(i).copied().unwrap_or(0) != 0 && swa_w > 0,
-                _ => swa_w > 0 && !((i + 1).is_multiple_of(6)),
-            };
-            let n_kv = match kv_per_layer.map(|(_, v)| v) {
-                Some(GgufValue::Array(ArrayValue::U32(us))) => {
-                    us.get(i).copied().map(|v| v as usize).unwrap_or(swa_kv_default).max(1)
-                }
-                _ => swa_kv_default,
-            };
+            let is_swa = is_swa_vec[i];
             layers.push(SelectiveLayerGeometry {
                 physical_idx: i,
                 is_swa,
                 head_dim: if is_swa { swa_hd } else { glo_hd },
                 num_heads,
-                num_kv_heads: n_kv,
+                num_kv_heads: kv_per_layer[i],
                 sliding_window: if is_swa { swa_w } else { 0 },
-                dense_intermediate: dense_inter,
+                dense_intermediate: dense_inter_per_layer[i],
                 moe_intermediate: moe_inter,
                 moe_top_k,
             });
@@ -394,24 +581,19 @@ fn parse_gguf_train_topology(path: &Path, offload_active: bool) -> Result<TrainH
             num_layers,
             hidden_size,
             vocab_size,
+            max_intermediate_size: max_dense.max(moe_inter),
+            hc_count,
             selective_supported: true,
             memory_spec: Some(TrainingMemorySpec {
                 hidden_size,
                 vocab_size,
-                activation_dtype_bytes: 2,
+                activation_dtype_bytes: act_dt,
                 layers,
             }),
         });
     }
 
-    Ok(TrainHeaderTopology {
-        model_arch: arch,
-        num_layers,
-        hidden_size,
-        vocab_size,
-        selective_supported: false,
-        memory_spec: None,
-    })
+    Ok(TrainHeaderTopology::unsupported(arch, num_layers, hidden_size, vocab_size, max_intermediate_size, hc_count))
 }
 
 /// Inspect model topology using bounded header-only reads (zero `mmap`, zero GPU allocation).
@@ -434,11 +616,7 @@ pub fn inspect_train_header(path: &Path, offload_active: bool) -> Result<TrainHe
 }
 
 fn open_regular_nonblock(path: &Path) -> Result<File> {
-    let md = std::fs::symlink_metadata(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-    if md.file_type().is_symlink() || !md.is_file() {
-        return Err(Error::InvalidArgument(format!("{} is not a regular file", path.display())));
-    }
-    let file = open_nofollow(path)
+    let file = open_read_nonblock(path)
         .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     let fmd = file.metadata().map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     if !fmd.is_file() {
@@ -447,12 +625,14 @@ fn open_regular_nonblock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hash_file_prefix_and_4k_samples(
     h: &mut Sha256,
     file: &mut File,
     path: &Path,
     file_len: u64,
     header_len: u64,
+    max_prefix_read: u64,
     first_sample: Option<(u64, usize)>,
     last_sample: Option<(u64, usize)>,
 ) -> Result<()> {
@@ -460,7 +640,7 @@ fn hash_file_prefix_and_4k_samples(
     h.update_u64_le(header_len);
     file.seek(SeekFrom::Start(0))
         .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-    let mut rem = header_len;
+    let mut rem = header_len.min(max_prefix_read);
     let mut buf = [0u8; 8192];
     while rem > 0 {
         let take = rem.min(buf.len() as u64) as usize;
@@ -514,7 +694,8 @@ pub fn hash_model_header_and_samples_sha256(path: &Path) -> Result<String> {
             (first, last)
         };
         let (f_s, l_s) = sample_bounds(&head0);
-        hash_file_prefix_and_4k_samples(&mut h, &mut f0, path, len0, head0.data_start as u64, f_s, l_s)?;
+        let gguf_cap = crate::gguf::MAX_GGUF_HEADER_BYTES as u64;
+        hash_file_prefix_and_4k_samples(&mut h, &mut f0, path, len0, head0.data_start as u64, gguf_cap, f_s, l_s)?;
         if split_count > 1 {
             let (dir, stem, ext) = parse_gguf_split_shard1_parts(path, split_count)?;
             for idx in 2..=split_count {
@@ -522,7 +703,7 @@ pub fn hash_model_header_and_samples_sha256(path: &Path) -> Result<String> {
                 let mut fs = open_regular_nonblock(&sib)?;
                 let (hs, lens) = crate::gguf::parse_header_from_open_file(&mut fs, &sib)?;
                 let (fs1, ls1) = sample_bounds(&hs);
-                hash_file_prefix_and_4k_samples(&mut h, &mut fs, &sib, lens, hs.data_start as u64, fs1, ls1)?;
+                hash_file_prefix_and_4k_samples(&mut h, &mut fs, &sib, lens, hs.data_start as u64, gguf_cap, fs1, ls1)?;
             }
         }
         return Ok(h.finalize_hex());
@@ -552,7 +733,7 @@ pub fn hash_model_header_and_samples_sha256(path: &Path) -> Result<String> {
                 last = Some((off, nbytes));
             }
         }
-        hash_file_prefix_and_4k_samples(&mut h, &mut f, shard, len, data_start as u64, first, last)?;
+        hash_file_prefix_and_4k_samples(&mut h, &mut f, shard, len, data_start as u64, data_start as u64, first, last)?;
     }
     Ok(h.finalize_hex())
 }

@@ -3,6 +3,8 @@
 
 #[path = "../support/gguf_writer.rs"]
 pub(crate) mod gguf_writer;
+#[path = "../support/gemma4_safetensors.rs"]
+pub(crate) mod gemma4_safetensors;
 pub(crate) use gguf_writer::tmp_path;
 
 pub(crate) static TELEMETRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

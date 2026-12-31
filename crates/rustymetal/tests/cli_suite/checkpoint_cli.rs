@@ -254,5 +254,43 @@ fn phase_b_need_honors_checkpoint_every_and_dpo_activation_multiplier() {
         },
     );
     assert_eq!(dpo_seq_cached, dpo_seq_no_ret + (16 << 20));
+
+    // Verify detached header topology matches loaded HF Gemma 4 (forced final Global layer)
+    // and GGUF Gemma 4 (scalar SWA period != 6 + array FFN/KV-head metadata) Phase B billing!
+    {
+        let work = crate::TmpPath::dir("ckpt_cli_g4_det", "hdrs");
+        let hf_dir = work.join("hf_g4");
+        std::fs::create_dir_all(&hf_dir).unwrap();
+        // 3 layers, omitting `layer_types`, `global_head_dim`, and `sliding_window`:
+        // HF loader defaults sliding_window=512, global_head_dim=512, and forces layer 2 Global.
+        std::fs::write(
+            hf_dir.join("config.json"),
+            r#"{"model_type":"gemma4","text_config":{"model_type":"gemma4_text","hidden_size":32,"num_hidden_layers":3,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":16,"intermediate_size":64,"vocab_size":64}}"#,
+        )
+        .unwrap();
+        let hf_topo = rustymetal::lora::train_probe::headers::inspect_train_header(&hf_dir, false).unwrap();
+        let hf_spec = hf_topo.memory_spec.unwrap();
+        assert_eq!(hf_spec.layers.len(), 3);
+        assert!(hf_spec.layers[0].is_swa && hf_spec.layers[1].is_swa && !hf_spec.layers[2].is_swa);
+        assert_eq!(hf_spec.layers[0].sliding_window, 512);
+        assert_eq!(hf_spec.layers[2].head_dim, 512);
+        let (hf_act, hf_log) = estimate_exact_activations_and_logits(
+            &hf_spec,
+            &TrainingCheckpointSchedule::Mask(vec![true, true, true]),
+            ScheduleTrainShape { seq_len: 1024, batch: 1, dpo: DpoMemoryMode::None },
+        );
+        // Compared to an all-SWA spec (the pre-fix bug where layer 2 stayed SWA hd=16), the forced
+        // final Global layer (hd=512, window=0) produces strictly higher peak replay & VJP scratch!
+        let mut buggy_all_swa = hf_spec.clone();
+        buggy_all_swa.layers[2].is_swa = true;
+        buggy_all_swa.layers[2].head_dim = 16;
+        buggy_all_swa.layers[2].sliding_window = 512;
+        let (swa_only_act, _) = estimate_exact_activations_and_logits(
+            &buggy_all_swa,
+            &TrainingCheckpointSchedule::Mask(vec![true, true, true]),
+            ScheduleTrainShape { seq_len: 1024, batch: 1, dpo: DpoMemoryMode::None },
+        );
+        assert!(hf_act > swa_only_act && hf_log > 0);
+    }
     let _ = (legacy_phantom_square_4096, estimate_memory_for_schedule);
 }

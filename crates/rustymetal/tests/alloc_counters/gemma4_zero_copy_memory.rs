@@ -7,8 +7,7 @@
 //! Its own test binary: these assertions read the process-wide allocator counters, which other
 //! tests running in parallel threads would disturb; the test takes `SERIAL`.
 
-#[path = "../support/gemma4_safetensors.rs"]
-mod g4st;
+use crate::gemma4_safetensors as g4st;
 #[allow(unused_imports)]
 pub(crate) use crate::tmp_path;
 

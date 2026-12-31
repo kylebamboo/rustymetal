@@ -366,3 +366,300 @@ fn train_plan_t1_fork_matches_autotune_and_static() {
         assert_eq!(a.to_bits().unwrap(), b.to_bits().unwrap(), "DPO yield fork 0-ULP AdamW parity");
     }
 }
+
+fn write_tiny_hf_qwen3_2l(dir: &std::path::Path) {
+    use reference::rng::Rng;
+    use rustymetal::{Array, Dtype, safetensors};
+
+    fs::create_dir_all(dir).unwrap();
+    let (v, d, hd, layers) = (64usize, 16usize, 8usize, 2usize);
+    let cfg_json = format!(
+        r#"{{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":{layers},"num_attention_heads":2,"num_key_value_heads":2,"head_dim":{hd},"intermediate_size":32,"vocab_size":{v},"rms_norm_eps":1e-6,"tie_word_embeddings":false,"rope_theta":10000.0}}"#
+    );
+    fs::write(dir.join("config.json"), cfg_json).unwrap();
+
+    let mut vocab_entries = vec![r#""<unk>":0"#.to_string(), r#"" ":1"#.to_string()];
+    for (idx, ch) in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".chars().enumerate() {
+        vocab_entries.push(format!("\"{ch}\":{}", idx + 2));
+    }
+    let tok_json = format!(
+        r#"{{"version":"1.0","model":{{"type":"BPE","vocab":{{{}}},"merges":[]}},"pre_tokenizer":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}},"decoder":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}},"added_tokens":[]}}"#,
+        vocab_entries.join(",")
+    );
+    fs::write(dir.join("tokenizer.json"), tok_json).unwrap();
+
+    let mut r = Rng::new(404);
+    let mut make = |shape: &[usize], scale: f32, center: f32| {
+        let n: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..n).map(|_| center + r.uniform(-scale, scale)).collect();
+        Array::from_slice(&vals, shape, Device::Cpu).unwrap().try_astype(Dtype::BF16).unwrap()
+    };
+    let mut owned: Vec<(String, Array)> = vec![("model.embed_tokens.weight".into(), make(&[v, d], 0.3, 0.0))];
+    for i in 0..layers {
+        let p = format!("model.layers.{i}");
+        for n in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+            owned.push((format!("{p}.self_attn.{n}.weight"), make(&[d, d], 0.2, 0.0)));
+        }
+        owned.push((format!("{p}.self_attn.q_norm.weight"), make(&[hd], 0.1, 1.0)));
+        owned.push((format!("{p}.self_attn.k_norm.weight"), make(&[hd], 0.1, 1.0)));
+        owned.push((format!("{p}.input_layernorm.weight"), make(&[d], 0.1, 1.0)));
+        owned.push((format!("{p}.post_attention_layernorm.weight"), make(&[d], 0.1, 1.0)));
+        owned.push((format!("{p}.mlp.gate_proj.weight"), make(&[32, d], 0.2, 0.0)));
+        owned.push((format!("{p}.mlp.up_proj.weight"), make(&[32, d], 0.2, 0.0)));
+        owned.push((format!("{p}.mlp.down_proj.weight"), make(&[d, 32], 0.2, 0.0)));
+    }
+    owned.push(("model.norm.weight".into(), make(&[d], 0.1, 1.0)));
+    owned.push(("lm_head.weight".into(), make(&[v, d], 0.2, 0.0)));
+    let refs: Vec<(&str, &Array)> = owned.iter().map(|(k, a)| (k.as_str(), a)).collect();
+    safetensors::save(dir.join("model.safetensors"), &refs, &[]).unwrap();
+}
+
+fn load_safetensor_bits(path: &std::path::Path) -> Vec<(String, Vec<u32>)> {
+    let st = rustymetal::safetensors::SafeTensors::open(path, Device::Cpu).unwrap();
+    let mut keys: Vec<String> = st.names().map(str::to_string).collect();
+    keys.sort();
+    keys.into_iter()
+        .map(|k| {
+            let bits = st.get(&k).unwrap().to_bits().unwrap();
+            (k, bits)
+        })
+        .collect()
+}
+
+fn parse_step_loss_and_gn_bits(jsonl_path: &std::path::Path) -> (Option<String>, Vec<(u64, u64)>) {
+    let text = fs::read_to_string(jsonl_path).unwrap();
+    let mut auto_src = None;
+    let mut seen_run_start = false;
+    let mut steps = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let j = json::parse(line).unwrap();
+        match j.get("event").and_then(json::Json::as_str) {
+            Some("auto_probe") => {
+                assert!(!seen_run_start, "auto_probe must appear before run_start");
+                auto_src = j.get("source").and_then(json::Json::as_str).map(str::to_string);
+            }
+            Some("run_start") => seen_run_start = true,
+            Some("opt_step") => {
+                let l = j.get("loss").and_then(json::Json::as_f64).unwrap().to_bits();
+                let g = j.get("grad_norm").and_then(json::Json::as_f64).unwrap().to_bits();
+                steps.push((l, g));
+            }
+            _ => {}
+        }
+    }
+    (auto_src, steps)
+}
+
+#[test]
+fn train_plan_real_autotune_matches_static_metal_zero_ulp() {
+    let _g = alloc_guard();
+    if kernels::metal::Device::system_default().is_ok() {
+        run_real_autotune_matches_static_metal_zero_ulp();
+    }
+}
+
+fn run_real_autotune_matches_static_metal_zero_ulp() {
+    use std::process::Command;
+
+    let tmp = TmpPath::dir("t10_autotune_parity", "metal");
+    let model_dir = tmp.join("model");
+    write_tiny_hf_qwen3_2l(&model_dir);
+    let model_s = model_dir.to_str().unwrap();
+    let cache_home = tmp.join("xdg_cache");
+    fs::create_dir_all(&cache_home).unwrap();
+
+    let run_bin = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+            .args(args)
+            .env("XDG_CACHE_HOME", &cache_home)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cmd {args:?} failed ({:?}):\nstdout: {}\nstderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    };
+
+    // --- 1. Real Metal `lora-train --autotune` -> static rerun with consumed `(batch, mask, accum)` -> 0-ULP ---
+    let lora_data = tmp.join("lora.jsonl");
+    fs::write(
+        &lora_data,
+        "{\"prompt\":\"alpha\",\"response\":\"beta\"}\n{\"prompt\":\"gamma\",\"response\":\"delta\"}\n{\"prompt\":\"eps\",\"response\":\"zeta\"}\n{\"prompt\":\"eta\",\"response\":\"theta\"}\n",
+    )
+    .unwrap();
+    let lora_auto_out = tmp.join("lora_auto");
+    let lora_auto_tel = tmp.join("lora_auto.jsonl");
+    run_bin(&[
+        "lora-train",
+        "--autotune",
+        "--mem-budget", "2G",
+        "--steps", "2",
+        "--accum", "1",
+        "--lr", "1e-3",
+        "--rank", "2",
+        "--alpha", "4",
+        "--dropout", "0.1",
+        "--seed", "42",
+        "--raw",
+        "--data", lora_data.to_str().unwrap(),
+        "--save-trainer-state",
+        "--telemetry-jsonl", lora_auto_tel.to_str().unwrap(),
+        "--out", lora_auto_out.to_str().unwrap(),
+        model_s,
+    ]);
+    let lora_state = peek_trainer_state(&lora_auto_out, true).unwrap();
+    let (lora_auto_src, lora_auto_steps) = parse_step_loss_and_gn_bits(&lora_auto_tel);
+    assert_eq!(lora_auto_src.as_deref(), Some("calibrated"));
+    assert_eq!(lora_auto_steps.len(), 2);
+    let lora_win_mask = match &lora_state.train_plan {
+        Some(SavedTrainPlan::Mask { ckpt_mask }) => ckpt_mask.clone(),
+        other => panic!("expected SavedTrainPlan::Mask from --autotune, got {other:?}"),
+    };
+    let lora_ckpt_k = lora_win_mask.iter().filter(|&&b| b).count();
+
+    let lora_static_out = tmp.join("lora_static");
+    let lora_static_tel = tmp.join("lora_static.jsonl");
+    let lora_b_s = lora_state.batch.to_string();
+    let lora_k_s = lora_ckpt_k.to_string();
+    run_bin(&[
+        "lora-train",
+        "--no-autotune",
+        "--batch", &lora_b_s,
+        "--checkpoint-layers", &lora_k_s,
+        "--steps", "2",
+        "--accum", "1",
+        "--lr", "1e-3",
+        "--rank", "2",
+        "--alpha", "4",
+        "--dropout", "0.1",
+        "--seed", "42",
+        "--raw",
+        "--data", lora_data.to_str().unwrap(),
+        "--save-trainer-state",
+        "--telemetry-jsonl", lora_static_tel.to_str().unwrap(),
+        "--out", lora_static_out.to_str().unwrap(),
+        model_s,
+    ]);
+    let lora_static_state = peek_trainer_state(&lora_static_out, true).unwrap();
+    let (lora_static_src, lora_static_steps) = parse_step_loss_and_gn_bits(&lora_static_tel);
+    assert_eq!(lora_static_src, None);
+    assert_eq!(lora_state.train_plan, lora_static_state.train_plan);
+    assert_eq!(lora_auto_steps, lora_static_steps, "LoRA --autotune vs static step loss/grad_norm 0-ULP");
+    assert_eq!(
+        load_safetensor_bits(&lora_auto_out.join("adapter_model.safetensors")),
+        load_safetensor_bits(&lora_static_out.join("adapter_model.safetensors")),
+        "LoRA --autotune vs static adapter 0-ULP"
+    );
+    assert_eq!(
+        load_safetensor_bits(&lora_auto_out.join(OPTIMIZER_STATE_FILE)),
+        load_safetensor_bits(&lora_static_out.join(OPTIMIZER_STATE_FILE)),
+        "LoRA --autotune vs static AdamW 0-ULP"
+    );
+
+    // Second LoRA --autotune run hits cache and stays 0-ULP identical.
+    let lora_hit_out = tmp.join("lora_hit");
+    let lora_hit_tel = tmp.join("lora_hit.jsonl");
+    run_bin(&[
+        "lora-train",
+        "--autotune",
+        "--mem-budget", "2G",
+        "--steps", "2",
+        "--accum", "1",
+        "--lr", "1e-3",
+        "--rank", "2",
+        "--alpha", "4",
+        "--dropout", "0.1",
+        "--seed", "42",
+        "--raw",
+        "--data", lora_data.to_str().unwrap(),
+        "--save-trainer-state",
+        "--telemetry-jsonl", lora_hit_tel.to_str().unwrap(),
+        "--out", lora_hit_out.to_str().unwrap(),
+        model_s,
+    ]);
+    let (lora_hit_src, lora_hit_steps) = parse_step_loss_and_gn_bits(&lora_hit_tel);
+    assert_eq!(lora_hit_src.as_deref(), Some("cache_hit"));
+    assert_eq!(lora_hit_steps, lora_static_steps);
+
+    // --- 2. Real Metal `dpo-train --autotune` -> static rerun with consumed `(batch, mask, accum)` -> 0-ULP ---
+    let dpo_data = tmp.join("dpo.jsonl");
+    fs::write(
+        &dpo_data,
+        "{\"prompt\":\"ab\",\"chosen\":\"cdef\",\"rejected\":\"gh\"}\n{\"prompt\":\"ij\",\"chosen\":\"klmn\",\"rejected\":\"opq\"}\n{\"prompt\":\"rs\",\"chosen\":\"tuvw\",\"rejected\":\"xy\"}\n{\"prompt\":\"za\",\"chosen\":\"bcde\",\"rejected\":\"fg\"}\n",
+    )
+    .unwrap();
+    let dpo_auto_out = tmp.join("dpo_auto");
+    let dpo_auto_tel = tmp.join("dpo_auto.jsonl");
+    run_bin(&[
+        "dpo-train",
+        "--autotune",
+        "--mem-budget", "2G",
+        "--steps", "2",
+        "--accum", "1",
+        "--lr", "5e-4",
+        "--rank", "2",
+        "--alpha", "4",
+        "--dropout", "0.1",
+        "--seed", "42",
+        "--raw",
+        "--data", dpo_data.to_str().unwrap(),
+        "--save-trainer-state",
+        "--telemetry-jsonl", dpo_auto_tel.to_str().unwrap(),
+        "--out", dpo_auto_out.to_str().unwrap(),
+        model_s,
+    ]);
+    let dpo_state = peek_trainer_state(&dpo_auto_out, true).unwrap();
+    let (dpo_auto_src, dpo_auto_steps) = parse_step_loss_and_gn_bits(&dpo_auto_tel);
+    assert_eq!(dpo_auto_src.as_deref(), Some("calibrated"));
+    assert_eq!(dpo_auto_steps.len(), 2);
+    let dpo_win_mask = match &dpo_state.train_plan {
+        Some(SavedTrainPlan::Mask { ckpt_mask }) => ckpt_mask.clone(),
+        other => panic!("expected SavedTrainPlan::Mask from dpo --autotune, got {other:?}"),
+    };
+    let dpo_ckpt_k = dpo_win_mask.iter().filter(|&&b| b).count();
+
+    let dpo_static_out = tmp.join("dpo_static");
+    let dpo_static_tel = tmp.join("dpo_static.jsonl");
+    let dpo_b_s = dpo_state.batch.to_string();
+    let dpo_k_s = dpo_ckpt_k.to_string();
+    run_bin(&[
+        "dpo-train",
+        "--no-autotune",
+        "--batch", &dpo_b_s,
+        "--checkpoint-layers", &dpo_k_s,
+        "--steps", "2",
+        "--accum", "1",
+        "--lr", "5e-4",
+        "--rank", "2",
+        "--alpha", "4",
+        "--dropout", "0.1",
+        "--seed", "42",
+        "--raw",
+        "--data", dpo_data.to_str().unwrap(),
+        "--save-trainer-state",
+        "--telemetry-jsonl", dpo_static_tel.to_str().unwrap(),
+        "--out", dpo_static_out.to_str().unwrap(),
+        model_s,
+    ]);
+    let dpo_static_state = peek_trainer_state(&dpo_static_out, true).unwrap();
+    let (dpo_static_src, dpo_static_steps) = parse_step_loss_and_gn_bits(&dpo_static_tel);
+    assert_eq!(dpo_static_src, None);
+    assert_eq!(dpo_state.train_plan, dpo_static_state.train_plan);
+    assert_eq!(dpo_auto_steps, dpo_static_steps, "DPO --autotune vs static step loss/grad_norm 0-ULP");
+    assert_eq!(
+        load_safetensor_bits(&dpo_auto_out.join("adapter_model.safetensors")),
+        load_safetensor_bits(&dpo_static_out.join("adapter_model.safetensors")),
+        "DPO --autotune vs static adapter 0-ULP"
+    );
+    assert_eq!(
+        load_safetensor_bits(&dpo_auto_out.join(OPTIMIZER_STATE_FILE)),
+        load_safetensor_bits(&dpo_static_out.join(OPTIMIZER_STATE_FILE)),
+        "DPO --autotune vs static AdamW 0-ULP"
+    );
+}

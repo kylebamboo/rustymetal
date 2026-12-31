@@ -1,6 +1,5 @@
 //! Post-load Mode-A autotune runner and detached width helper for `lora-train`.
 
-use rustymetal::dpo::chat::{ChatDelimiters, parse_lora_jsonl};
 use rustymetal::lora::checkpoint::model_arch_fingerprint;
 use rustymetal::lora::telemetry::AutoProbeEvent;
 use rustymetal::lora::{
@@ -37,34 +36,17 @@ pub(super) fn estimate_detached_width_lora(
     data: Option<&str>,
     raw_mode: bool,
     no_append_eos: bool,
-) -> usize {
-    if model_path.is_dir()
-        && let Ok(tok) = Tokenizer::from_file(model_path.join("tokenizer.json"))
-        && let Some(data_path) = data
-        && let Ok(text) = std::fs::read_to_string(data_path)
-        && let Ok(rows) = parse_lora_jsonl(&text, data_path)
-    {
-        let delim = if raw_mode {
-            Ok(ChatDelimiters::raw())
-        } else {
-            ChatDelimiters::detect(&tok)
-        };
-        if let Ok(d) = delim {
-            let max_len = rows
-                .iter()
-                .enumerate()
-                .filter_map(|(i, r)| {
-                    d.encode_lora_row(&tok, r, !no_append_eos, data_path, i + 1).ok()
-                })
-                .map(|(t, _)| t.len().saturating_sub(1))
-                .max()
-                .unwrap_or(0);
-            if max_len > 0 {
-                return max_len;
-            }
-        }
-    }
-    512
+) -> Result<usize> {
+    let tok = if model_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+        let header = rustymetal::gguf::parse_header_from_file(model_path)?;
+        Tokenizer::from_gguf_header(&header)?
+    } else {
+        Tokenizer::from_file(model_path.join("tokenizer.json"))?
+    };
+    let data_owned = data.map(str::to_string);
+    let (examples, _) = super::setup::encode_dataset(&tok, &data_owned, raw_mode, no_append_eos)?;
+    let max_seq = examples.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
+    Ok(max_seq.saturating_sub(1).max(1))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -115,6 +97,7 @@ pub(super) fn run_lora_autotune(
             trainer.loop_aux_exit_weight() > 0.0,
         ),
         max_seq_len: max_width,
+        dpo_seq_widths: None,
         dynamic_ntk_cap,
         budget_bytes: 0,
         pinned_batch,

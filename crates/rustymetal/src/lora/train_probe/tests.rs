@@ -420,6 +420,7 @@ fn profile_atomic_io_and_live_revalidation() {
         map_weight_files: true,
         adapter_and_kernel_flags: "r=8".into(),
         max_seq_len: 512,
+        dpo_seq_widths: None,
         dynamic_ntk_cap: None,
         budget_bytes: gib(8),
         pinned_batch: None,

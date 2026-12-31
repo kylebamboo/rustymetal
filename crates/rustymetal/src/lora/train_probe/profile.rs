@@ -19,6 +19,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Hard read cap for cached training profile JSON files (`64 KiB`).
 pub const TRAIN_PROFILE_MAX_BYTES: usize = 64 * 1024;
 
+/// Return true iff `key` is a valid 64-character lowercase ASCII hexadecimal SHA-256 digest.
+pub(crate) fn is_valid_profile_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn normalize_dir(dir: &Path) -> PathBuf {
+    PathBuf::from_iter(dir.components())
+}
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Serialized schema-v1 Mode-A training profile record.
@@ -89,7 +98,7 @@ impl TrainProfileV1 {
         let profile_key = j
             .get("profile_key")
             .and_then(Json::as_str)
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .filter(|s| is_valid_profile_key(s))
             .ok_or_else(|| "invalid profile_key".to_string())?
             .to_string();
         let num_layers = j
@@ -247,6 +256,8 @@ pub fn revalidate_cached_profile(
 }
 
 fn open_dir_nofollow(dir: &Path) -> std::result::Result<File, String> {
+    let norm = normalize_dir(dir);
+    let dir = norm.as_path();
     let md = std::fs::symlink_metadata(dir).map_err(|e| format!("dir stat failed: {e}"))?;
     if md.file_type().is_symlink() || !md.is_dir() {
         return Err("cache directory is not a real directory".into());
@@ -270,6 +281,8 @@ fn open_dir_nofollow(dir: &Path) -> std::result::Result<File, String> {
 /// Ensure `dir` exists as a real `0o700` directory hierarchy (refusing any symlinked component
 /// at `rustymetal/` or `profiles/`).
 fn ensure_private_dir(dir: &Path) -> Result<File> {
+    let norm = normalize_dir(dir);
+    let dir = norm.as_path();
     // Check existing ancestors that we own (`dir`, and its parent `rustymetal` if present).
     for ancestor in [dir.parent(), Some(dir)].into_iter().flatten() {
         match std::fs::symlink_metadata(ancestor) {
@@ -291,8 +304,13 @@ fn ensure_private_dir(dir: &Path) -> Result<File> {
 
 /// Read and parse a cached `train-<sha256>.json` file with `O_NOFOLLOW | O_NONBLOCK`, regular-file
 /// verification, and a hard `64 KiB` cap. Returns `Ok(None)` on `NotFound`, `Err(reason)` on any
-/// unsafe path, oversized file, or malformed JSON.
+/// unsafe path, invalid key, oversized file, or malformed JSON.
 pub fn read_train_profile(dir: &Path, key_hex: &str) -> std::result::Result<Option<TrainProfileV1>, String> {
+    if !is_valid_profile_key(key_hex) {
+        return Err("invalid profile_key (expected 64 lowercase hex characters)".into());
+    }
+    let norm = normalize_dir(dir);
+    let dir = norm.as_path();
     let path = train_profile_path(dir, key_hex);
     match std::fs::symlink_metadata(dir) {
         Ok(md) => {
@@ -386,6 +404,13 @@ pub fn write_train_profile_atomic_with_hook<F>(
 where
     F: FnOnce(&Path) -> Result<()>,
 {
+    if !is_valid_profile_key(&profile.profile_key) {
+        return Err(Error::InvalidArgument(
+            "train profile cache: invalid profile_key (expected 64 lowercase hex characters)".into(),
+        ));
+    }
+    let norm = normalize_dir(dir);
+    let dir = norm.as_path();
     let dir_fd = ensure_private_dir(dir)?;
     let dir_id = file_id(&dir_fd).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
     let target = train_profile_path(dir, &profile.profile_key);

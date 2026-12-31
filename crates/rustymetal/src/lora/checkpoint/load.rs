@@ -72,6 +72,14 @@ pub fn load_trainer_checkpoint(
                     ERR_RESUME_PLAN_MISMATCH,
                 )));
             }
+            if expect.expected_grad_checkpoint
+                && !matches!(saved_plan, SavedTrainPlan::Interval { checkpoint_every: 1 })
+            {
+                return Err(Error::InvalidArgument(cli_msg(
+                    expect.cli_cmd,
+                    ERR_RESUME_PLAN_MISMATCH,
+                )));
+            }
             if let Some(exp_layers) = expect.expected_checkpoint_layers {
                 match saved_plan {
                     SavedTrainPlan::Mask { ckpt_mask } => {

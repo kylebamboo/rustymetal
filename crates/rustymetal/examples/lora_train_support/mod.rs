@@ -188,16 +188,13 @@ pub(super) fn run(args: Args) -> Result<()> {
         }
     }
     let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
-    if preflight_only
-        && let Some(ref st) = pre_resumed_state
-        && (!gguf || _pre_topo.as_ref().is_some_and(|t| t.selective_supported) || st.train_plan.is_some())
-    {
+    if preflight_only && let Some(ref st) = pre_resumed_state {
         let w = estimate_detached_width_lora(
             path,
             data.as_deref(),
             raw_mode || st.raw_mode,
             no_append_eos || st.no_append_eos,
-        );
+        )?;
         return run_detached_resume_preflight(
             path,
             offload_active,
@@ -335,8 +332,8 @@ pub(super) fn run(args: Args) -> Result<()> {
         expect.warmup_steps = warmup_opt;
         expect.loraplus_lr_ratio = loraplus_opt;
         expect.cli_cmd = Some("lora-train");
-        expect.expected_checkpoint_every =
-            explicit_checkpoint_every.or_else(|| grad_checkpoint.then_some(1));
+        expect.expected_checkpoint_every = explicit_checkpoint_every;
+        expect.expected_grad_checkpoint = grad_checkpoint;
         expect.expected_checkpoint_layers = train_plan_cli.checkpoint_layers;
         let loaded = LoraTrainer::from_checkpoint(rdir, &mut model, &expect)?;
         if loaded.state.train_plan.is_none() {

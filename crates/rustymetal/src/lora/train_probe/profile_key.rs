@@ -23,6 +23,9 @@ pub struct TrainProfileKeyInputs {
     pub map_weight_files: bool,
     pub adapter_and_kernel_flags: String,
     pub max_seq_len: usize,
+    /// Optional ordered `(chosen_width, rejected_width)` pair for preference trainers so a
+    /// `(1024, 32)` measurement cannot collide with `(1024, 1024)` under joint backward.
+    pub dpo_seq_widths: Option<(usize, usize)>,
     pub dynamic_ntk_cap: Option<usize>,
     pub budget_bytes: u64,
     pub pinned_batch: Option<usize>,
@@ -56,6 +59,14 @@ impl TrainProfileKeyInputs {
         }
         h.update(&[u8::from(self.map_weight_files)]);
         h.update_u64_le(self.max_seq_len as u64);
+        match self.dpo_seq_widths {
+            Some((cw, rw)) => {
+                h.update(&[1u8]);
+                h.update_u64_le(cw as u64);
+                h.update_u64_le(rw as u64);
+            }
+            None => h.update(&[0u8]),
+        }
         match self.dynamic_ntk_cap {
             Some(cap) => {
                 h.update(&[1u8]);

@@ -156,6 +156,10 @@ pub(super) fn run_contract() {
             (vec![cmd, "--autotune", "--skip-preflight", "--out", out_s, MISSING], "training autotune cannot be combined with --skip-preflight"),
             (vec![cmd, "--autotune", "--batch", "5", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
             (vec![cmd, "--autotune", "--batch=0", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
+            (vec![cmd, "--autotune", "--batch", "-1", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
+            (vec![cmd, "--autotune", "--batch=-1", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
+            (vec![cmd, "--recalibrate", "--batch", "-1", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
+            (vec![cmd, "--recalibrate", "--batch=-1", "--out", out_s, MISSING], "training autotune requires --batch in 1..=4"),
             // Deferred flags -> exact unknown flag exit 2
             (vec![cmd, "--seq-width", "512", "--out", out_s, MISSING], "unknown flag --seq-width"),
             (vec![cmd, "--max-seq-width=512", "--out", out_s, MISSING], "unknown flag --max-seq-width"),
@@ -250,11 +254,42 @@ pub(super) fn run_contract() {
     );
     let modern_dpo_head_s = modern_dpo_head_ckpt.to_str().unwrap();
 
+    let modern_int0_ckpt = work.join("modern_int0_ckpt");
+    build_tiny_ckpt(
+        &modern_int0_ckpt,
+        1,
+        Some(SavedTrainPlan::Interval { checkpoint_every: 0 }),
+        false,
+    );
+    let modern_int0_s = modern_int0_ckpt.to_str().unwrap();
+
+    let modern_int1_ckpt = work.join("modern_int1_ckpt");
+    build_tiny_ckpt(
+        &modern_int1_ckpt,
+        1,
+        Some(SavedTrainPlan::Interval { checkpoint_every: 1 }),
+        false,
+    );
+    let modern_int1_s = modern_int1_ckpt.to_str().unwrap();
+
     for cmd in ["lora-train", "dpo-train"] {
         // Legacy checkpoint + --checkpoint-layers -> refuses pre-mapping before touching MISSING model!
         let (code, _, err) = run_code(&[cmd, "--resume", legacy_s, "--checkpoint-layers", "1", "--out", out_s, MISSING]);
         assert_eq!(code, Some(2), "{cmd} legacy resume: {err}");
         assert_eq!(err, format!("{cmd}: --checkpoint-layers requires a saved training plan on --resume\n"));
+
+        // Simultaneous --checkpoint-every=0 --grad-checkpoint on Interval(0) checkpoint must fail
+        // because --grad-checkpoint asserts Interval(1) independently!
+        for extra in [
+            vec!["--checkpoint-every", "0", "--grad-checkpoint"],
+            vec!["--checkpoint-every=0", "--grad-checkpoint"],
+        ] {
+            let mut args = vec![cmd, "--resume", modern_int0_s, "--out", out_s, MISSING];
+            args.extend(extra);
+            let (code, _, err) = run_code(&args);
+            assert_eq!(code, Some(2), "{args:?}: {err}");
+            assert_eq!(err, format!("{cmd}: CLI training settings do not match the saved training plan\n"));
+        }
 
         // Modern checkpoint + mismatched --batch / --accum / --checkpoint-every / --grad-checkpoint / --checkpoint-layers
         for bad_flags in [
@@ -284,12 +319,21 @@ pub(super) fn run_contract() {
     let tiny_model_s = tiny_model_dir.to_str().unwrap();
     let poison_cache = work.join("poison_cache_file");
     fs::write(&poison_cache, b"not a directory").unwrap();
+    let short_lora_data = work.join("short_lora.jsonl");
+    let short_dpo_data = work.join("short_dpo.jsonl");
+    fs::write(&short_lora_data, "{\"prompt\":\"hello\",\"response\":\"world\"}\n").unwrap();
+    fs::write(&short_dpo_data, "{\"prompt\":\"ab\",\"chosen\":\"cdef\",\"rejected\":\"gh\"}\n").unwrap();
 
     for cmd in ["lora-train", "dpo-train"] {
+        let data_s = if cmd == "lora-train" {
+            short_lora_data.to_str().unwrap()
+        } else {
+            short_dpo_data.to_str().unwrap()
+        };
         // 1-layer model with 2-layer saved mask fails pre-mapping with exit 2.
         let (bad_code, _, bad_err) = run_with_cache_env(
             &poison_cache,
-            &[cmd, "--cpu", "--preflight-only", "--resume", modern_mask_s, tiny_model_s],
+            &[cmd, "--cpu", "--preflight-only", "--resume", modern_mask_s, "--data", data_s, tiny_model_s],
         );
         assert_eq!(bad_code, Some(2), "{cmd} mismatched mask length must fail: {bad_err}");
         assert!(bad_err.contains("does not match model layer count"), "{cmd}: {bad_err}");
@@ -297,7 +341,7 @@ pub(super) fn run_contract() {
         // 1-layer model with matching 1-layer saved mask succeeds with detached preflight.
         let (code, _, err) = run_with_cache_env(
             &poison_cache,
-            &[cmd, "--cpu", "--preflight-only", "--resume", modern_mask_1l_s, "--low-mem", tiny_model_s],
+            &[cmd, "--cpu", "--preflight-only", "--resume", modern_mask_1l_s, "--low-mem", "--data", data_s, tiny_model_s],
         );
         assert_eq!(code, Some(0), "{cmd} detached --preflight-only --resume failed: {err}");
         assert!(err.contains("preflight: estimated peak"), "{cmd} missing preflight report: {err}");
@@ -314,6 +358,154 @@ pub(super) fn run_contract() {
         );
         assert_eq!(code3, Some(0), "{cmd} --no-tune-profile preflight failed: {err3}");
         assert!(!err3.contains("autotune:"), "--no-tune-profile must never touch autotune cache: {err3}");
+
+        // Simultaneous matching --checkpoint-every 1 --grad-checkpoint on Interval(1) checkpoint succeeds.
+        let (code4, _, err4) = run_with_cache_env(
+            &poison_cache,
+            &[cmd, "--cpu", "--preflight-only", "--resume", modern_int1_s, "--checkpoint-every=1", "--grad-checkpoint", "--data", data_s, tiny_model_s],
+        );
+        assert_eq!(code4, Some(0), "{cmd} matching Interval(1) --checkpoint-every=1 --grad-checkpoint failed: {err4}");
     }
+
+    // 7. Detached --preflight-only --resume edge cases:
+    //    (a) Legacy GGUF LoRA runs detached Phase B WITHOUT mapping weights & honors >512 external rows!
+    //    (b) Non-selective modern interval bills non-zero activations (and refuses missing geometry).
+    //    (c) Malformed dataset propagates error instead of falling back to 512.
+    //    (d) Detached DPO never reads dpo_ref_meta.json (corrupt/unreadable sidecar still exits 0).
+    let parse_peak_mib = |stderr: &str| -> f64 {
+        // Format: `preflight: estimated peak X.XX GiB ...` or `activations Y.YY GiB`
+        for tok in stderr.split_whitespace() {
+            if let Ok(v) = tok.parse::<f64>()
+                && stderr.contains(&format!("estimated peak {tok} GiB"))
+            {
+                return v * 1024.0;
+            }
+        }
+        panic!("could not parse estimated peak from stderr: {stderr}");
+    };
+
+    // Build a header-valid GGUF with a real GPT-2 byte-level BPE tokenizer and intentionally tiny
+    // dummy tensor bytes so `Gguf::open`/`load_model` would fail, proving detached preflight never
+    // maps or loads weights!
+    let gguf_path = work.join("detached_header_only.gguf");
+    {
+        use rustymetal::gguf::{ArrayValue, GgmlType, Value};
+        use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+        let mut tok_strs = vec!["<unk>".to_string(), "Ġ".to_string()];
+        for ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!? ".chars() {
+            tok_strs.push(if ch == ' ' { " ".to_string() } else { ch.to_string() });
+        }
+        let vocab = tok_strs.len();
+        let md = vec![
+            ("general.architecture".into(), Value::String("qwen3".into())),
+            ("qwen3.block_count".into(), Value::U32(2)),
+            ("qwen3.context_length".into(), Value::U32(4096)),
+            ("qwen3.embedding_length".into(), Value::U32(256)),
+            ("qwen3.feed_forward_length".into(), Value::U32(512)),
+            ("qwen3.attention.head_count".into(), Value::U32(4)),
+            ("qwen3.attention.head_count_kv".into(), Value::U32(4)),
+            ("qwen3.attention.key_length".into(), Value::U32(64)),
+            ("qwen3.vocab_size".into(), Value::U32(vocab as u32)),
+            ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+            ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tok_strs))),
+            ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
+        ];
+        // Only token_embd.weight present (missing blk.0.* -> Gguf::load_model would immediately fail!).
+        let spec = TensorSpec { name: "token_embd.weight".into(), ty: GgmlType::F32, dims: vec![256, vocab] };
+        let f = fs::File::create(&gguf_path).unwrap();
+        let mut w = GgufWriter::new(f, &md, vec![spec]).unwrap();
+        w.write_tensor(&vec![0u8; 256 * vocab * 4]).unwrap();
+        w.finish().unwrap();
+    }
+    let gguf_s = gguf_path.to_str().unwrap();
+
+    let long_lora_data = work.join("long_lora.jsonl");
+    let bad_lora_data = work.join("bad_lora.jsonl");
+    let long_text = "a".repeat(2048);
+    fs::write(&long_lora_data, format!("{{\"prompt\":\"{long_text}\",\"response\":\"{long_text}\"}}\n")).unwrap();
+    fs::write(&bad_lora_data, "{not valid json\n").unwrap();
+
+    let (code_g_short, _, err_g_short) = run_with_cache_env(
+        &poison_cache,
+        &["lora-train", "--cpu", "--preflight-only", "--resume", legacy_s, "--data", short_lora_data.to_str().unwrap(), gguf_s],
+    );
+    assert_eq!(code_g_short, Some(0), "legacy GGUF LoRA detached resume failed: {err_g_short}");
+    assert!(err_g_short.contains("preflight: estimated peak"), "missing preflight output: {err_g_short}");
+
+    let (code_g_long, _, err_g_long) = run_with_cache_env(
+        &poison_cache,
+        &["lora-train", "--cpu", "--preflight-only", "--resume", legacy_s, "--data", long_lora_data.to_str().unwrap(), gguf_s],
+    );
+    assert_eq!(code_g_long, Some(0), "legacy GGUF LoRA long-row detached resume failed: {err_g_long}");
+    assert!(
+        parse_peak_mib(&err_g_long) > parse_peak_mib(&err_g_short),
+        "GGUF detached preflight must scale with >512 rows (short={err_g_short}, long={err_g_long})"
+    );
+
+    // Malformed dataset propagates error on both HF and GGUF detached preflight.
+    for model_arg in [tiny_model_s, gguf_s] {
+        let (code_bad, _, _) = run_with_cache_env(
+            &poison_cache,
+            &["lora-train", "--cpu", "--preflight-only", "--resume", modern_int0_s, "--data", bad_lora_data.to_str().unwrap(), model_arg],
+        );
+        assert_ne!(code_bad, Some(0), "malformed dataset must fail detached preflight on {model_arg}");
+    }
+
+    // HF external rows > 512 scale detached preflight peak above short rows.
+    let (code_hf_short, _, err_hf_short) = run_with_cache_env(
+        &poison_cache,
+        &["lora-train", "--cpu", "--preflight-only", "--resume", modern_int0_s, "--data", short_lora_data.to_str().unwrap(), tiny_model_s],
+    );
+    let (code_hf_long, _, err_hf_long) = run_with_cache_env(
+        &poison_cache,
+        &["lora-train", "--cpu", "--preflight-only", "--resume", modern_int0_s, "--data", long_lora_data.to_str().unwrap(), tiny_model_s],
+    );
+    assert_eq!(code_hf_short, Some(0), "{err_hf_short}");
+    assert_eq!(code_hf_long, Some(0), "{err_hf_long}");
+    assert!(
+        parse_peak_mib(&err_hf_long) > parse_peak_mib(&err_hf_short),
+        "HF detached preflight must scale with >512 rows"
+    );
+
+    // Non-selective model (MoE) modern Interval(0) detached resume without mapping weights:
+    // valid geometry bills non-zero conservative activations; missing intermediate_size refuses!
+    let nonsel_dir = work.join("nonsel_moe_hf");
+    fs::create_dir_all(&nonsel_dir).unwrap();
+    fs::copy(tiny_model_dir.join("tokenizer.json"), nonsel_dir.join("tokenizer.json")).unwrap();
+    fs::write(
+        nonsel_dir.join("config.json"),
+        r#"{"model_type":"qwen3","hidden_size":256,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":4,"head_dim":64,"intermediate_size":512,"vocab_size":64,"num_experts":4}"#,
+    )
+    .unwrap();
+    // Bogus non-loadable safetensors bytes: weight_bytes works from file size, load_model would fail!
+    fs::write(nonsel_dir.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+    let (code_ns, _, err_ns) = run_with_cache_env(
+        &poison_cache,
+        &["lora-train", "--cpu", "--preflight-only", "--resume", modern_int0_s, "--data", long_lora_data.to_str().unwrap(), nonsel_dir.to_str().unwrap()],
+    );
+    assert_eq!(code_ns, Some(0), "non-selective modern interval detached resume failed: {err_ns}");
+    assert!(parse_peak_mib(&err_ns) > 10.0, "non-selective detached resume must bill non-zero activations: {err_ns}");
+
+    let missing_geom_dir = work.join("missing_geom_hf");
+    fs::create_dir_all(&missing_geom_dir).unwrap();
+    fs::copy(tiny_model_dir.join("tokenizer.json"), missing_geom_dir.join("tokenizer.json")).unwrap();
+    fs::write(missing_geom_dir.join("config.json"), r#"{"model_type":"unknown_arch","hidden_size":32,"num_hidden_layers":2,"vocab_size":64}"#).unwrap();
+    fs::write(missing_geom_dir.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+    let (code_mg, _, err_mg) = run_with_cache_env(
+        &poison_cache,
+        &["lora-train", "--cpu", "--preflight-only", "--resume", modern_int0_s, "--data", short_lora_data.to_str().unwrap(), missing_geom_dir.to_str().unwrap()],
+    );
+    assert_ne!(code_mg, Some(0), "missing geometry must refuse detached preflight instead of billing 0: {err_mg}");
+
+    // Detached DPO must NOT touch dpo_ref_meta.json (even if it is corrupt or a directory!).
+    let dpo_corrupt_ref = work.join("dpo_corrupt_ref_ckpt");
+    build_tiny_ckpt(&dpo_corrupt_ref, 1, Some(SavedTrainPlan::Mask { ckpt_mask: vec![true] }), false);
+    fs::create_dir_all(dpo_corrupt_ref.join("dpo_ref_meta.json")).unwrap();
+    let (code_dpo_det, _, err_dpo_det) = run_with_cache_env(
+        &poison_cache,
+        &["dpo-train", "--cpu", "--preflight-only", "--resume", dpo_corrupt_ref.to_str().unwrap(), "--data", short_dpo_data.to_str().unwrap(), tiny_model_s],
+    );
+    assert_eq!(code_dpo_det, Some(0), "detached DPO must ignore unreadable dpo_ref_meta.json: {err_dpo_det}");
     let _ = TrainingCheckpointSchedule::Interval(0);
 }

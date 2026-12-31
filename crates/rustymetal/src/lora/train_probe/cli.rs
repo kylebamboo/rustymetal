@@ -8,7 +8,7 @@ use crate::lora::checkpoint::{
 };
 use crate::lora::telemetry::TelemetryCliConfig;
 use crate::lora::{
-    CONFIG_FILE, DpoMemoryMode, LoraConfig, ScheduleTrainShape,
+    CONFIG_FILE, DpoMemoryMode, LoraConfig, ScheduleTrainShape, chunked_logit_bytes,
     estimate_exact_activations_and_logits, modules_to_save_includes_lm_head,
 };
 use crate::nn::{
@@ -213,13 +213,14 @@ impl TrainPlanCliConfig {
                         "{cmd}: {ERR_RESUME_PLAN_MISMATCH}"
                     )));
                 }
-                if let Some(exp_every) = checkpoint_every {
-                    if !matches!(saved_plan, SavedTrainPlan::Interval { checkpoint_every: n } if *n == exp_every) {
-                        return Err(Error::InvalidArgument(format!(
-                            "{cmd}: {ERR_RESUME_PLAN_MISMATCH}"
-                        )));
-                    }
-                } else if grad_checkpoint
+                if let Some(exp_every) = checkpoint_every
+                    && !matches!(saved_plan, SavedTrainPlan::Interval { checkpoint_every: n } if *n == exp_every)
+                {
+                    return Err(Error::InvalidArgument(format!(
+                        "{cmd}: {ERR_RESUME_PLAN_MISMATCH}"
+                    )));
+                }
+                if grad_checkpoint
                     && !matches!(saved_plan, SavedTrainPlan::Interval { checkpoint_every: 1 })
                 {
                     return Err(Error::InvalidArgument(format!(
@@ -343,11 +344,12 @@ pub fn adapter_dir_trains_lm_head(dir: &Path) -> bool {
     modules_to_save_includes_lm_head(&entries)
 }
 
-/// Detached pre-mapping `--preflight-only --resume` estimation: computes mask-aware Phase B
-/// memory need strictly from bounded `trainer_state.json` + bounded model headers (ZERO weight
-/// mapping, ZERO optimizer/adapter tensor loads, ZERO DPO ref I/O, ZERO training-cache syscalls).
+/// Compute the detached pre-mapping Phase B [`Need`] strictly from bounded `trainer_state.json`
+/// and bounded model headers (ZERO weight mapping, ZERO optimizer/adapter tensor loads, ZERO DPO
+/// ref I/O, ZERO training-cache syscalls). Propagates header errors and refuses unavailable
+/// activation geometry rather than billing zero bytes.
 #[allow(clippy::too_many_arguments)]
-pub fn run_detached_resume_preflight(
+pub fn detached_resume_need(
     model_path: &Path,
     offload_active: bool,
     state: &TrainerState,
@@ -355,9 +357,7 @@ pub fn run_detached_resume_preflight(
     is_dpo: bool,
     needs_online_ref: bool,
     widths: (usize, usize),
-    facts: &Facts,
-    skip_preflight: bool,
-) -> Result<()> {
+) -> Result<Need> {
     let base_weight_bytes = estimate_weight_bytes(model_path)?.saturating_mul(weight_multiplier());
     let total_trainable: u64 = state
         .params
@@ -371,9 +371,9 @@ pub fn run_detached_resume_preflight(
         Some(plan) => plan.to_schedule(),
         None => TrainingCheckpointSchedule::Interval(legacy_checkpoint_every),
     };
-    let topo = inspect_train_header(model_path, offload_active).ok();
-    let activation_bytes = if let Some(spec) = topo.as_ref().and_then(|t| t.memory_spec.as_ref()) {
-        let (cw, rw) = (widths.0.max(1), widths.1.max(1));
+    let topo = inspect_train_header(model_path, offload_active)?;
+    let (cw, rw) = (widths.0.max(1), widths.1.max(1));
+    let activation_bytes = if let Some(spec) = topo.memory_spec.as_ref() {
         let shape = if is_dpo {
             let dpo = if schedule.is_active() {
                 DpoMemoryMode::Sequential {
@@ -403,7 +403,57 @@ pub fn run_detached_resume_preflight(
         let (act, logits) = estimate_exact_activations_and_logits(spec, &schedule, shape);
         act.saturating_add(logits)
     } else {
-        0
+        let ck = match schedule {
+            TrainingCheckpointSchedule::Interval(n) => n,
+            TrainingCheckpointSchedule::Mask(_) => {
+                return Err(Error::Unsupported(ERR_SELECTIVE_UNSUPPORTED_MODEL.into()));
+            }
+        };
+        if topo.model_arch == "qwen4exp" && ck == 0 {
+            return Err(Error::InvalidArgument(
+                "lora-train: Qwen4 requires a positive checkpoint interval (--grad-checkpoint or --checkpoint-every N)".into(),
+            ));
+        }
+        if topo.num_layers == 0
+            || topo.hidden_size == 0
+            || topo.vocab_size == 0
+            || topo.max_intermediate_size == 0
+        {
+            return Err(Error::Unsupported(format!(
+                "detached --preflight-only --resume: unavailable activation geometry for model architecture {:?}",
+                topo.model_arch
+            )));
+        }
+        let seq_len = cw.max(rw);
+        let s = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
+        let layers_live = if ck == 0 {
+            topo.num_layers
+        } else {
+            ck.min(topo.num_layers)
+        };
+        let tokens = s(state.batch).saturating_mul(s(seq_len));
+        let per_layer = tokens.saturating_mul(4).saturating_mul(
+            s(topo.hidden_size)
+                .saturating_mul(32)
+                .saturating_add(s(topo.max_intermediate_size).saturating_mul(12)),
+        );
+        let boundary = s(topo.num_layers)
+            .saturating_mul(tokens)
+            .saturating_mul(s(topo.hidden_size))
+            .saturating_mul(s(topo.hc_count.max(1)))
+            .saturating_mul(4);
+        let attn_mask = s(topo.num_layers)
+            .saturating_mul(s(state.batch))
+            .saturating_mul(s(seq_len))
+            .saturating_mul(s(seq_len))
+            .saturating_mul(4);
+        let dpo_mult = if is_dpo { 2u64 } else { 1u64 };
+        let act = s(layers_live)
+            .saturating_mul(per_layer)
+            .saturating_add(boundary)
+            .saturating_add(attn_mask)
+            .saturating_mul(dpo_mult);
+        act.saturating_add(chunked_logit_bytes(topo.vocab_size))
     };
 
     let need = Need {
@@ -412,6 +462,39 @@ pub fn run_detached_resume_preflight(
         activation_bytes,
         pool_bytes: crate::alloc::max_cached_bytes() as u64,
     };
+    if topo.model_arch == "qwen4exp" && need.total() > (84u64 << 30) {
+        return Err(Error::Unsupported(format!(
+            "lora-train: Qwen4 estimated training peak {:.2} GiB exceeds 84.00 GiB",
+            need.total() as f64 / (1u64 << 30) as f64,
+        )));
+    }
+    Ok(need)
+}
+
+/// Detached pre-mapping `--preflight-only --resume` estimation: computes mask-aware Phase B
+/// memory need strictly from bounded `trainer_state.json` + bounded model headers (ZERO weight
+/// mapping, ZERO optimizer/adapter tensor loads, ZERO DPO ref I/O, ZERO training-cache syscalls).
+#[allow(clippy::too_many_arguments)]
+pub fn run_detached_resume_preflight(
+    model_path: &Path,
+    offload_active: bool,
+    state: &TrainerState,
+    legacy_checkpoint_every: usize,
+    is_dpo: bool,
+    needs_online_ref: bool,
+    widths: (usize, usize),
+    facts: &Facts,
+    skip_preflight: bool,
+) -> Result<()> {
+    let need = detached_resume_need(
+        model_path,
+        offload_active,
+        state,
+        legacy_checkpoint_every,
+        is_dpo,
+        needs_online_ref,
+        widths,
+    )?;
     run_with_facts(&need, facts, skip_preflight, true)
 }
 

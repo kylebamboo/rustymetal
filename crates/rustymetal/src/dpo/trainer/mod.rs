@@ -381,6 +381,16 @@ impl DpoTrainer {
         refs: Option<(Array, Array)>,
         on_eval_boundary: &mut impl FnMut() -> Result<()>,
     ) -> Result<(Array, Vec<Array>, Array, Array)> {
+        if model.checkpoint_mask().is_some_and(|m| m.iter().any(|&b| b))
+            && model
+                .adapter
+                .as_ref()
+                .is_some_and(crate::lora::LoraAdapter::has_trainable_lm_head)
+        {
+            return Err(Error::InvalidArgument(
+                crate::nn::ERR_SELECTIVE_FROZEN_LM_HEAD.into(),
+            ));
+        }
         let rewards_slot: RefCell<Option<(Array, Array)>> = RefCell::new(None);
         let cfg = self.config;
         let step = self.dropout_step;
@@ -575,6 +585,23 @@ impl DpoTrainer {
     ) -> Result<()> {
         let _ = self.accumulate_inner(model, batch, Some(pair_indices))?;
         Ok(())
+    }
+
+    /// The pending accumulation's final scaled gradients and loss (lazy graphs, in parameter order),
+    /// matching [`crate::lora::LoraTrainer::accumulated`] and what [`DpoTrainer::apply`] steps with.
+    pub fn accumulated(&self) -> Result<(Vec<Array>, Array, usize)> {
+        let a = self
+            .accum
+            .as_ref()
+            .ok_or_else(|| Error::InvalidArgument("no accumulated preference micro-batches".into()))?;
+        let dev = a.loss_sum.device();
+        let inv = Array::scalar(reference::ops::div(1.0, a.pairs as f32), dev)?;
+        let grads: Vec<Array> = a
+            .grads
+            .iter()
+            .map(|g| g.try_binary(&inv, BinaryOp::Mul))
+            .collect::<Result<_>>()?;
+        Ok((grads, a.loss_sum.try_binary(&inv, BinaryOp::Mul)?, a.pairs))
     }
 
     /// Apply accumulated preference micro-batches as one AdamW update.

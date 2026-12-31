@@ -160,27 +160,6 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         None
     };
 
-    let pre_resumed_ref_meta = if dpo_cfg.kind == PreferenceLossKind::Dpo
-        && let Some(resume_dir) = resume.as_deref()
-    {
-        let meta = load_dpo_ref_meta(Path::new(resume_dir))?;
-        if matches!(meta, Some((RefPolicyMode::AttachedInitAdapter, _))) {
-            if no_ref_cache {
-                return Err(Error::InvalidArgument(
-                    "dpo-train: --no-ref-cache cannot be combined with --resume on a checkpoint anchored to pi_ref = init_adapter".into(),
-                ));
-            }
-            if rewrite_ref_logprobs {
-                return Err(Error::InvalidArgument(
-                    "dpo-train: --rewrite-ref-logprobs cannot be combined with --resume on a checkpoint anchored to pi_ref = init_adapter".into(),
-                ));
-            }
-        }
-        meta
-    } else {
-        None
-    };
-
     // Stage 3: bounded header-only topology & init-adapter frozen-head pre-check (zero mmap).
     let _pre_topo = train_plan_cli.precheck_model_and_init_adapter(
         "dpo-train",
@@ -194,7 +173,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
     if preflight_only && let Some(ref st) = pre_resumed_state {
         let needs_online_ref = dpo_cfg.kind == PreferenceLossKind::Dpo && no_ref_cache;
-        let widths = estimate_detached_widths_dpo(path, data.as_deref(), raw_mode || st.raw_mode);
+        let widths = estimate_detached_widths_dpo(path, data.as_deref(), raw_mode || st.raw_mode)?;
         return run_detached_resume_preflight(
             path,
             false,
@@ -218,8 +197,29 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
     if preflight_only {
         return Ok(());
     }
+    // Load optional `dpo_ref_meta.json` only on real resume (zero ref-sidecar I/O on detached preflight).
+    let pre_resumed_ref_meta = if dpo_cfg.kind == PreferenceLossKind::Dpo
+        && let Some(resume_dir) = resume.as_deref()
+    {
+        let meta = load_dpo_ref_meta(Path::new(resume_dir))?;
+        if matches!(meta, Some((RefPolicyMode::AttachedInitAdapter, _))) {
+            if no_ref_cache {
+                return Err(Error::InvalidArgument(
+                    "dpo-train: --no-ref-cache cannot be combined with --resume on a checkpoint anchored to pi_ref = init_adapter".into(),
+                ));
+            }
+            if rewrite_ref_logprobs {
+                return Err(Error::InvalidArgument(
+                    "dpo-train: --rewrite-ref-logprobs cannot be combined with --resume on a checkpoint anchored to pi_ref = init_adapter".into(),
+                ));
+            }
+        }
+        meta
+    } else {
+        None
+    };
     let t0 = Instant::now();
-    let (tok, mut model) = if path.extension().is_some_and(|e| e == "gguf") {
+    let (tok, mut model) = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
         let g = rustymetal::gguf::Gguf::open(path, device)?;
         g.check_arch()?;
         (Tokenizer::from_gguf(&g)?, g.load_model()?)
@@ -304,8 +304,8 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         expect.warmup_steps = warmup_opt;
         expect.loraplus_lr_ratio = loraplus_opt;
         expect.cli_cmd = Some("dpo-train");
-        expect.expected_checkpoint_every =
-            explicit_checkpoint_every.or_else(|| grad_checkpoint.then_some(1));
+        expect.expected_checkpoint_every = explicit_checkpoint_every;
+        expect.expected_grad_checkpoint = grad_checkpoint;
         expect.expected_checkpoint_layers = train_plan_cli.checkpoint_layers;
         let loaded = DpoTrainer::from_checkpoint(rdir, &mut model, dpo_cfg, &expect)?;
         if loaded.state.train_plan.is_none() {

@@ -12,8 +12,9 @@
 
 use crate::tmp_path::TmpPath;
 use reference::rng::Rng;
+use rustymetal::extent::checkpoint_replay_count_for_test;
 use rustymetal::dpo::{
-    DpoConfig, DpoTrainer, PreferenceBatch, PreferenceLossKind, PreferencePair,
+    DpoConfig, DpoTrainer, PreferenceBatch, PreferenceLossKind, PreferencePair, compute_ref_nlls,
     requires_sequential_backward,
 };
 use rustymetal::gguf::{ArrayValue, GgmlType, Value};
@@ -208,9 +209,86 @@ fn snapshot_bits(model: &LlamaModel, opt_state: &[&Array]) -> Vec<Vec<u32>> {
     out
 }
 
+fn eval_bits(arrs: &[Array]) -> Vec<Vec<u32>> {
+    let refs: Vec<&Array> = arrs.iter().collect();
+    rustymetal::eval(&refs).unwrap();
+    arrs.iter().map(|a| a.to_bits().unwrap()).collect()
+}
+
+type StepBitSnapshot = (u32, u32, u32, Vec<Vec<u32>>, Vec<Vec<u32>>);
+
+fn verify_dpo_schedule_matrix(
+    tag: &str,
+    dev: Device,
+    load_model: &impl Fn(Device) -> LlamaModel,
+    schedules: &[(&str, TrainingCheckpointSchedule, bool, u64)],
+    kinds: &[(PreferenceLossKind, bool)],
+    pair: &PreferencePair,
+    cpu_baselines: &mut HashMap<(String, bool), StepBitSnapshot>,
+) {
+    let batch = PreferenceBatch::single(pair.clone()).unwrap();
+    let pairs_slice = std::slice::from_ref(pair);
+    for &(kind, use_ref_cache) in kinds {
+        let key = (format!("{kind:?}"), use_ref_cache);
+        let dcfg = match kind {
+            PreferenceLossKind::Dpo => DpoConfig::dpo(0.1),
+            PreferenceLossKind::Simpo => DpoConfig::simpo(2.0, 0.5),
+            PreferenceLossKind::Orpo => DpoConfig::orpo(0.1),
+        };
+        let mut ref_cache_pair = None;
+        if use_ref_cache {
+            let mut m_ref = load_model(dev);
+            ref_cache_pair = Some(compute_ref_nlls(&mut m_ref, pairs_slice, 0).unwrap());
+        }
+        for (label, sched, want_seq, want_replays) in schedules {
+            let mut m = load_model(dev);
+            m.apply_checkpoint_schedule(sched.clone()).unwrap();
+            assert_eq!(requires_sequential_backward(&m), *want_seq, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: seq mismatch");
+            let mut tr = DpoTrainer::new(&m, dcfg, 1e-3, 0.0).unwrap();
+            if let Some((ref rw, ref rl)) = ref_cache_pair {
+                tr = tr.with_ref_cache(rw.clone(), rl.clone()).unwrap();
+            }
+            let r_before = checkpoint_replay_count_for_test();
+            if use_ref_cache {
+                tr.accumulate_indexed(&mut m, &batch, &[0]).unwrap();
+            } else {
+                tr.accumulate(&mut m, &batch).unwrap();
+            }
+            let r_delta = checkpoint_replay_count_for_test() - r_before;
+            assert_eq!(r_delta, *want_replays, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: replay delta mismatch");
+            let (raw_grads, raw_loss, _) = tr.accumulated().unwrap();
+            rustymetal::eval(&[&raw_loss]).unwrap();
+            let raw_loss_bits = raw_loss.to_bits().unwrap()[0];
+            let raw_grad_bits = eval_bits(&raw_grads);
+            let st = tr.apply(&mut m).unwrap();
+            let state_bits = snapshot_bits(&m, &tr.opt.state());
+            let entry = (
+                raw_loss_bits,
+                st.loss.to_bits(),
+                st.grad_norm.to_bits(),
+                raw_grad_bits,
+                state_bits,
+            );
+            match cpu_baselines.get(&key) {
+                None => {
+                    cpu_baselines.insert(key.clone(), entry);
+                }
+                Some(base) => {
+                    assert_eq!(entry.0, base.0, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP raw loss");
+                    assert_eq!(entry.1, base.1, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP step loss");
+                    assert_eq!(entry.2, base.2, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP grad_norm");
+                    assert_eq!(entry.3, base.3, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP raw grads");
+                    assert_eq!(entry.4, base.4, "{tag}/{dev:?}/{kind:?}/cache={use_ref_cache}/{label}: 0-ULP weights/AdamW");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn dpo_selective_mask_exact_schedule() {
     let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let has_gpu = kernels::metal::Device::system_default().is_ok();
 
     // 1. Deterministic ordering with differing head dims and ties: (is_swa, Reverse(head_dim), physical_idx).
     let geoms = vec![
@@ -219,98 +297,95 @@ fn dpo_selective_mask_exact_schedule() {
         SelectiveLayerGeometry { physical_idx: 2, is_swa: false, head_dim: 128, num_heads: 4, num_kv_heads: 2, sliding_window: 0, dense_intermediate: 64, moe_intermediate: 0, moe_top_k: 0 },
         SelectiveLayerGeometry { physical_idx: 3, is_swa: false, head_dim: 128, num_heads: 4, num_kv_heads: 2, sliding_window: 0, dense_intermediate: 64, moe_intermediate: 0, moe_top_k: 0 },
     ];
-    // Order must be: 2 (Global, 128), 3 (Global, 128), 1 (Global, 64), 0 (SWA, 128).
     assert_eq!(deterministic_mask_from_geometries(&geoms, 1).unwrap(), vec![false, false, true, false]);
     assert_eq!(deterministic_mask_from_geometries(&geoms, 2).unwrap(), vec![false, false, true, true]);
     assert_eq!(deterministic_mask_from_geometries(&geoms, 3).unwrap(), vec![false, true, true, true]);
     assert_eq!(deterministic_mask_from_geometries(&geoms, 4).unwrap(), vec![true, true, true, true]);
 
-    // 2. Tiny Global+SWA Gemma 4 (dense and resident MoE) + asymmetric DPO pair + dropout on + frozen head.
+    let pair = PreferencePair {
+        chosen_tokens: vec![1, 2, 3, 4, 5, 6, 7],
+        rejected_tokens: vec![1, 2, 8, 9, 10],
+        prompt_len: 2,
+    };
+    let scheds_3l: Vec<(&str, TrainingCheckpointSchedule, bool, u64)> = vec![
+        ("interval_0", TrainingCheckpointSchedule::Interval(0), false, 0),
+        ("interval_1", TrainingCheckpointSchedule::Interval(1), true, 6),
+        ("mask_empty", TrainingCheckpointSchedule::Mask(vec![false, false, false]), false, 0),
+        ("mask_l0", TrainingCheckpointSchedule::Mask(vec![true, false, false]), true, 2),
+        ("mask_l1_global", TrainingCheckpointSchedule::Mask(vec![false, true, false]), true, 2),
+        ("mask_l2", TrainingCheckpointSchedule::Mask(vec![false, false, true]), true, 2),
+        ("mask_partial", TrainingCheckpointSchedule::Mask(vec![true, true, false]), true, 4),
+        ("mask_full", TrainingCheckpointSchedule::Mask(vec![true, true, true]), true, 6),
+    ];
+    let all_kinds = [
+        (PreferenceLossKind::Dpo, false),
+        (PreferenceLossKind::Dpo, true),
+        (PreferenceLossKind::Simpo, false),
+        (PreferenceLossKind::Orpo, false),
+    ];
+
+    // 2. Tiny Global+SWA Gemma 4 GGUF (dense and resident MoE): online DPO, cached indexed DPO,
+    //    SimPO, ORPO across full schedule matrix with exact replay deltas & raw gradient bits on CPU + Metal!
     let tmp = TmpPath::dir("t3_gemma4_dpo", "gguf");
     for (has_moe, tag) in [(false, "g4_dense.gguf"), (true, "g4_moe.gguf")] {
         let gpath = tmp.join(tag);
         write_tiny_gemma4_gguf(&gpath, has_moe);
-
         let load_g4 = |dev: Device| {
             let g = rustymetal::gguf::Gguf::open(&gpath, dev).unwrap();
             let mut m = g.load_model().unwrap();
-            assert!(m.supports_selective_checkpoint(), "{tag}: Gemma 4 must support selective checkpoint");
-            // Layer 1 is Global (hd=16), layers 0 and 2 are SWA (hd=8) -> N=1 selects [false, true, false].
+            assert!(m.supports_selective_checkpoint());
             assert_eq!(m.deterministic_checkpoint_mask(1).unwrap(), vec![false, true, false]);
             assert_eq!(m.deterministic_checkpoint_mask(2).unwrap(), vec![true, true, false]);
             let lcfg = LoraConfig { r: 2, alpha: 4.0, dropout: 0.1, seed: 19, ..LoraConfig::default() };
             LoraAdapter::new(&m, lcfg).unwrap().install_into(&mut m).unwrap();
             m
         };
-
-        let pair = PreferencePair {
-            chosen_tokens: vec![1, 2, 3, 4, 5, 6, 7],
-            rejected_tokens: vec![1, 2, 8, 9, 10],
-            prompt_len: 2,
-        };
-        let batch = PreferenceBatch::single(pair).unwrap();
-
-        let schedules: Vec<(&str, TrainingCheckpointSchedule, bool)> = vec![
-            ("interval_0", TrainingCheckpointSchedule::Interval(0), false),
-            ("interval_1", TrainingCheckpointSchedule::Interval(1), true),
-            ("mask_empty", TrainingCheckpointSchedule::Mask(vec![false, false, false]), false),
-            ("mask_l0", TrainingCheckpointSchedule::Mask(vec![true, false, false]), true),
-            ("mask_l1_global", TrainingCheckpointSchedule::Mask(vec![false, true, false]), true),
-            ("mask_l2", TrainingCheckpointSchedule::Mask(vec![false, false, true]), true),
-            ("mask_partial", TrainingCheckpointSchedule::Mask(vec![true, true, false]), true),
-            ("mask_full", TrainingCheckpointSchedule::Mask(vec![true, true, true]), true),
-        ];
-
-        for kind in [PreferenceLossKind::Dpo, PreferenceLossKind::Simpo, PreferenceLossKind::Orpo] {
-            let dcfg = match kind {
-                PreferenceLossKind::Dpo => DpoConfig::dpo(0.1),
-                PreferenceLossKind::Simpo => DpoConfig::simpo(2.0, 0.5),
-                PreferenceLossKind::Orpo => DpoConfig::orpo(0.1),
-            };
-            let mut baseline_loss_bits: Option<u32> = None;
-            let mut baseline_gn_bits: Option<u32> = None;
-            let mut baseline_state: Option<Vec<Vec<u32>>> = None;
-
-            for (label, sched, want_seq) in &schedules {
-                let mut m = load_g4(Device::Cpu);
-                m.apply_checkpoint_schedule(sched.clone()).unwrap();
-                assert_eq!(requires_sequential_backward(&m), *want_seq, "{tag}/{kind:?}/{label}: seq mismatch");
-                let mut tr = DpoTrainer::new(&m, dcfg, 1e-3, 0.0).unwrap();
-                let st = tr.step_batch(&mut m, &batch).unwrap();
-                let bits = snapshot_bits(&m, &tr.opt.state());
-                match (baseline_loss_bits, baseline_gn_bits, &baseline_state) {
-                    (None, None, None) => {
-                        baseline_loss_bits = Some(st.loss.to_bits());
-                        baseline_gn_bits = Some(st.grad_norm.to_bits());
-                        baseline_state = Some(bits);
-                    }
-                    (Some(lb), Some(gb), Some(bs)) => {
-                        assert_eq!(st.loss.to_bits(), lb, "{tag}/{kind:?}/{label}: 0-ULP loss mismatch");
-                        assert_eq!(st.grad_norm.to_bits(), gb, "{tag}/{kind:?}/{label}: 0-ULP grad_norm mismatch");
-                        assert_eq!(&bits, bs, "{tag}/{kind:?}/{label}: 0-ULP param/AdamW state mismatch");
-                    }
-                    _ => unreachable!(),
-                }
-            }
-
-            // Also verify CPU == GPU 0-ULP on partial mask when Metal GPU is available.
-            if !has_moe && kind == PreferenceLossKind::Dpo && kernels::metal::Device::system_default().is_ok() {
-                let mut mg = load_g4(Device::Gpu);
-                mg.apply_checkpoint_schedule(TrainingCheckpointSchedule::Mask(vec![false, true, false])).unwrap();
-                let mut trg = DpoTrainer::new(&mg, dcfg, 1e-3, 0.0).unwrap();
-                let stg = trg.step_batch(&mut mg, &batch).unwrap();
-                let gbits = snapshot_bits(&mg, &trg.opt.state());
-                assert_eq!(stg.loss.to_bits(), baseline_loss_bits.unwrap(), "GPU vs CPU 0-ULP loss");
-                assert_eq!(stg.grad_norm.to_bits(), baseline_gn_bits.unwrap(), "GPU vs CPU 0-ULP grad_norm");
-                assert_eq!(&gbits, baseline_state.as_ref().unwrap(), "GPU vs CPU 0-ULP weights/AdamW");
-            }
+        let mut baselines = HashMap::new();
+        verify_dpo_schedule_matrix(tag, Device::Cpu, &load_g4, &scheds_3l, &all_kinds, &pair, &mut baselines);
+        if has_gpu {
+            verify_dpo_schedule_matrix(tag, Device::Gpu, &load_g4, &scheds_3l, &all_kinds, &pair, &mut baselines);
         }
+    }
+
+    // 3. Tiny Global+SWA Gemma 4 HF SafeTensors loader (2 layers: L0 SWA, L1 Global + parallel MoE):
+    //    online DPO & cached indexed DPO across full schedule matrix on CPU + Metal!
+    let hf_dir = tmp.join("g4_hf");
+    crate::gemma4_safetensors::write_checkpoint(&hf_dir);
+    let load_g4_hf = |dev: Device| {
+        let mut m = LlamaModel::load(&hf_dir, dev).unwrap();
+        assert!(m.supports_selective_checkpoint());
+        assert_eq!(m.deterministic_checkpoint_mask(1).unwrap(), vec![false, true]);
+        let lcfg = LoraConfig { r: 2, alpha: 4.0, dropout: 0.1, seed: 23, ..LoraConfig::default() };
+        LoraAdapter::new(&m, lcfg).unwrap().install_into(&mut m).unwrap();
+        m
+    };
+    let scheds_2l: Vec<(&str, TrainingCheckpointSchedule, bool, u64)> = vec![
+        ("interval_0", TrainingCheckpointSchedule::Interval(0), false, 0),
+        ("interval_1", TrainingCheckpointSchedule::Interval(1), true, 4),
+        ("mask_empty", TrainingCheckpointSchedule::Mask(vec![false, false]), false, 0),
+        ("mask_l0", TrainingCheckpointSchedule::Mask(vec![true, false]), true, 2),
+        ("mask_l1_global", TrainingCheckpointSchedule::Mask(vec![false, true]), true, 2),
+        ("mask_full", TrainingCheckpointSchedule::Mask(vec![true, true]), true, 4),
+    ];
+    let mut hf_baselines = HashMap::new();
+    verify_dpo_schedule_matrix("g4_hf", Device::Cpu, &load_g4_hf, &scheds_2l, &all_kinds, &pair, &mut hf_baselines);
+    if has_gpu {
+        verify_dpo_schedule_matrix("g4_hf", Device::Gpu, &load_g4_hf, &scheds_2l, &all_kinds, &pair, &mut hf_baselines);
+    }
+
+    // 4. Generic dense Qwen3 fixture: online DPO, cached indexed DPO, SimPO, ORPO on CPU + Metal!
+    let load_q3 = |dev: Device| build_qwen3_3l(dev, 0.1);
+    let mut q3_baselines = HashMap::new();
+    verify_dpo_schedule_matrix("qwen3_dpo", Device::Cpu, &load_q3, &scheds_3l, &all_kinds, &pair, &mut q3_baselines);
+    if has_gpu {
+        verify_dpo_schedule_matrix("qwen3_dpo", Device::Gpu, &load_q3, &scheds_3l, &all_kinds, &pair, &mut q3_baselines);
     }
 }
 
 #[test]
 fn lora_selective_mask_exact_schedule() {
     let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let has_gpu = kernels::metal::Device::system_default().is_ok();
     let batch = Batch::new(
         vec![
             (vec![1, 2, 3, 4, 5, 6], vec![false, false, true, true, true, true]),
@@ -321,37 +396,44 @@ fn lora_selective_mask_exact_schedule() {
     .unwrap();
 
     let schedules = [
-        TrainingCheckpointSchedule::Interval(0),
-        TrainingCheckpointSchedule::Interval(1),
-        TrainingCheckpointSchedule::Mask(vec![false, false, false]),
-        TrainingCheckpointSchedule::Mask(vec![true, false, false]),
-        TrainingCheckpointSchedule::Mask(vec![false, true, false]),
-        TrainingCheckpointSchedule::Mask(vec![false, false, true]),
-        TrainingCheckpointSchedule::Mask(vec![true, false, true]),
-        TrainingCheckpointSchedule::Mask(vec![true, true, true]),
+        (TrainingCheckpointSchedule::Interval(0), 0u64),
+        (TrainingCheckpointSchedule::Interval(1), 3u64),
+        (TrainingCheckpointSchedule::Mask(vec![false, false, false]), 0u64),
+        (TrainingCheckpointSchedule::Mask(vec![true, false, false]), 1u64),
+        (TrainingCheckpointSchedule::Mask(vec![false, true, false]), 1u64),
+        (TrainingCheckpointSchedule::Mask(vec![false, false, true]), 1u64),
+        (TrainingCheckpointSchedule::Mask(vec![true, false, true]), 2u64),
+        (TrainingCheckpointSchedule::Mask(vec![true, true, true]), 3u64),
     ];
 
-    let mut base_loss = None;
-    let mut base_gn = None;
-    let mut base_bits = None;
-    for sched in &schedules {
-        let mut m = build_qwen3_3l(Device::Cpu, 0.1);
-        m.apply_checkpoint_schedule(sched.clone()).unwrap();
-        let mut tr = LoraTrainer::new(&m, 1e-3, 0.0).unwrap();
-        let st = tr.step_batch(&mut m, &batch).unwrap();
-        let bits = snapshot_bits(&m, &tr.opt().state());
-        match (base_loss, base_gn, &base_bits) {
-            (None, None, None) => {
-                base_loss = Some(st.loss.to_bits());
-                base_gn = Some(st.grad_norm.to_bits());
-                base_bits = Some(bits);
+    let mut base: Option<StepBitSnapshot> = None;
+    let devices: Vec<Device> = if has_gpu { vec![Device::Cpu, Device::Gpu] } else { vec![Device::Cpu] };
+    for dev in devices {
+        for (sched, want_replays) in &schedules {
+            let mut m = build_qwen3_3l(dev, 0.1);
+            m.apply_checkpoint_schedule(sched.clone()).unwrap();
+            let mut tr = LoraTrainer::new(&m, 1e-3, 0.0).unwrap();
+            let r_before = checkpoint_replay_count_for_test();
+            tr.accumulate(&m, &batch).unwrap();
+            let r_delta = checkpoint_replay_count_for_test() - r_before;
+            assert_eq!(r_delta, *want_replays, "LoRA {dev:?} {sched:?}: replay delta mismatch");
+            let (raw_grads, raw_loss, _) = tr.accumulated().unwrap();
+            rustymetal::eval(&[&raw_loss]).unwrap();
+            let raw_loss_bits = raw_loss.to_bits().unwrap()[0];
+            let raw_grad_bits = eval_bits(&raw_grads);
+            let st = tr.apply(&mut m).unwrap();
+            let state_bits = snapshot_bits(&m, &tr.opt().state());
+            let cur = (raw_loss_bits, st.loss.to_bits(), st.grad_norm.to_bits(), raw_grad_bits, state_bits);
+            match &base {
+                None => base = Some(cur),
+                Some(b) => {
+                    assert_eq!(cur.0, b.0, "LoRA {dev:?} {sched:?}: 0-ULP raw loss");
+                    assert_eq!(cur.1, b.1, "LoRA {dev:?} {sched:?}: 0-ULP step loss");
+                    assert_eq!(cur.2, b.2, "LoRA {dev:?} {sched:?}: 0-ULP grad_norm");
+                    assert_eq!(cur.3, b.3, "LoRA {dev:?} {sched:?}: 0-ULP raw grads");
+                    assert_eq!(cur.4, b.4, "LoRA {dev:?} {sched:?}: 0-ULP weights/AdamW");
+                }
             }
-            (Some(lb), Some(gb), Some(bb)) => {
-                assert_eq!(st.loss.to_bits(), lb, "sched {sched:?}: 0-ULP loss");
-                assert_eq!(st.grad_norm.to_bits(), gb, "sched {sched:?}: 0-ULP grad_norm");
-                assert_eq!(&bits, bb, "sched {sched:?}: 0-ULP weights/AdamW");
-            }
-            _ => unreachable!(),
         }
     }
 }

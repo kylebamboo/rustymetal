@@ -40,33 +40,45 @@ pub(super) fn estimate_detached_widths_dpo(
     model_path: &Path,
     data: Option<&str>,
     raw_mode: bool,
-) -> (usize, usize) {
-    if model_path.is_dir()
-        && let Ok(tok) = Tokenizer::from_file(model_path.join("tokenizer.json"))
-        && let Some(data_path) = data
-        && let Ok(text) = std::fs::read_to_string(data_path)
-        && let Ok(triples) = parse_preference_jsonl(&text, data_path)
-    {
-        let delim = if raw_mode {
-            Ok(ChatDelimiters::raw())
-        } else {
-            ChatDelimiters::detect(&tok)
-        };
-        if let Ok(d) = delim {
-            let mut max_w = 0usize;
-            let mut max_l = 0usize;
-            for (p, c, r) in &triples {
-                if let Ok(pair) = d.encode_pair(&tok, p, c, r) {
-                    max_w = max_w.max(pair.chosen_tokens.len().saturating_sub(1));
-                    max_l = max_l.max(pair.rejected_tokens.len().saturating_sub(1));
-                }
-            }
-            if max_w > 0 || max_l > 0 {
-                return (max_w.max(1), max_l.max(1));
-            }
+) -> Result<(usize, usize)> {
+    let tok = if model_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+        let header = rustymetal::gguf::parse_header_from_file(model_path)?;
+        Tokenizer::from_gguf_header(&header)?
+    } else {
+        Tokenizer::from_file(model_path.join("tokenizer.json"))?
+    };
+    let triples: Vec<(String, String, String)> = match data {
+        None => super::setup::BUILTIN_PREFS
+            .iter()
+            .map(|(p, c, r)| ((*p).to_string(), (*c).to_string(), (*r).to_string()))
+            .collect(),
+        Some(f) => {
+            let text = std::fs::read_to_string(f).map_err(|e| Error::Io(format!("{f}: {e}")))?;
+            parse_preference_jsonl(&text, f)?
         }
-    }
-    (512, 512)
+    };
+    let delim = if raw_mode {
+        ChatDelimiters::raw()
+    } else {
+        ChatDelimiters::detect(&tok)?
+    };
+    let pairs = triples
+        .iter()
+        .map(|(p, c, r)| delim.encode_pair(&tok, p, c, r))
+        .collect::<Result<Vec<_>>>()?;
+    let chosen_width = pairs
+        .iter()
+        .map(|p| p.chosen_tokens.len().saturating_sub(1))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let rejected_width = pairs
+        .iter()
+        .map(|p| p.rejected_tokens.len().saturating_sub(1))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    Ok((chosen_width, rejected_width))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -122,6 +134,7 @@ pub(super) fn run_dpo_autotune(
         map_weight_files: rustymetal::preflight::weight_multiplier() == 1,
         adapter_and_kernel_flags: format_adapter_kernel_flags(active_cfg, is_ia3, low_mem, false),
         max_seq_len: max_width,
+        dpo_seq_widths: Some((chosen_width, rejected_width)),
         dynamic_ntk_cap,
         budget_bytes: 0,
         pinned_batch,
