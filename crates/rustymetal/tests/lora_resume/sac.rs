@@ -17,11 +17,11 @@ use rustymetal::lora::checkpoint::{
     in_memory_model_sha256, peek_trainer_state, save_periodic_checkpoint, step_dir_name,
 };
 use rustymetal::lora::{
-    Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, OPTIMIZER_STATE_FILE,
+    Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, OPTIMIZER_STATE_FILE, SavedKind,
     TRAINER_STATE_FILE, loss_with_dropout, override_adapter,
 };
 use rustymetal::nn::{
-    Config, ERR_SAC_UNSUPPORTED_MODEL, LlamaModel, Mixer, SacDecoderFamily,
+    Config, ERR_SAC_UNSUPPORTED_MODEL, LlamaModel, SacDecoderFamily,
     TrainingCheckpointSchedule, Weights,
 };
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
@@ -100,29 +100,6 @@ fn seed_nonzero_params(model: &mut LlamaModel, seed: u64) {
     model.adapter = Some(ad);
 }
 
-fn resolve_live_saved_leaf(model: &LlamaModel, name: &str) -> Option<Array> {
-    if name == "model.norm.weight" {
-        return Some(model.norm.weight.clone());
-    }
-    let rest = name.strip_prefix("model.layers.")?;
-    let (idx_s, tail) = rest.split_once('.')?;
-    let idx: usize = idx_s.parse().ok()?;
-    let blk = &model.layers[idx];
-    match tail {
-        "input_layernorm.weight" => Some(blk.input_norm.weight.clone()),
-        "post_attention_layernorm.weight" => Some(blk.post_attn_norm.weight.clone()),
-        "self_attn.q_norm.weight" => match &blk.mixer {
-            Mixer::Attention(a) => a.q_norm.as_ref().map(|n| n.weight.clone()),
-            _ => None,
-        },
-        "self_attn.k_norm.weight" => match &blk.mixer {
-            Mixer::Attention(a) => a.k_norm.as_ref().map(|n| n.weight.clone()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 fn raw_loss_and_grad_bits(
     model: &LlamaModel,
     tokens: &[u32],
@@ -131,13 +108,12 @@ fn raw_loss_and_grad_bits(
     micro_batch: u32,
 ) -> (u32, Vec<Vec<u32>>) {
     let ad = model.adapter.as_ref().unwrap();
-    let masters = ad.params();
-    let names = ad.param_names();
-    let leaves: Vec<Array> = masters
-        .into_iter()
-        .zip(names.iter())
-        .map(|(m, name)| resolve_live_saved_leaf(model, name).unwrap_or(m))
-        .collect();
+    let mut leaves = ad.params();
+    let saved = ad.saved_kinds();
+    let n_lora = leaves.len() - saved.len();
+    for (slot, kind) in leaves[n_lora..].iter_mut().zip(saved) {
+        *slot = kind.model_weight(model).unwrap().clone();
+    }
     let (loss, grads) =
         value_and_grad(|_| loss_with_dropout(model, tokens, mask, step, micro_batch), &leaves).unwrap();
     let mut roots: Vec<&Array> = Vec::with_capacity(grads.len() + 1);
@@ -186,12 +162,14 @@ fn assert_sac_matches_baseline_grads(
             g_sac[0].iter().any(|&b| b != 0 && b != 0x8000_0000),
             "{label}: layer-0 pre-update grad must be non-zero (proving live dX)"
         );
-        let names = m_sac.adapter.as_ref().unwrap().param_names();
-        if let Some(idx) = names
-            .iter()
-            .position(|n| n == "model.layers.0.input_layernorm.weight")
-        {
-            let norm_g = &g_sac[idx];
+        let saved = m_sac.adapter.as_ref().unwrap().saved_kinds();
+        if !saved.is_empty() {
+            let n_lora = g_sac.len() - saved.len();
+            let pos = saved
+                .iter()
+                .position(|&k| k == SavedKind::InputNorm(0))
+                .expect("saved-norm fixture must include layer-0 input_layernorm");
+            let norm_g = &g_sac[n_lora + pos];
             assert!(
                 norm_g.iter().any(|&b| b != 0 && b != 0x8000_0000),
                 "{label}: live layer-0 saved input_layernorm cotangent must be non-zero"
