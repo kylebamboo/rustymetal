@@ -133,22 +133,46 @@ pub(super) fn check_header_and_path_flags() {
 }
 
 #[cfg(unix)]
+pub(super) fn check_reward_timeout_bounds() {
+    let f = Fixture::new("rl-reward-timeout-bounds");
+    let command = f.command("good");
+    let out = f.root.join("out");
+    for (ms, expected) in [("100", 0), ("600000", 0), ("600001", 2)] {
+        let (code, _, err) = run_code(&[
+            "rl-train",
+            f.model.to_str().unwrap(),
+            "--cpu",
+            "--raw",
+            "--data",
+            f.data.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--preflight-only",
+            "--reward-cmd",
+            &command,
+            "--reward-timeout-ms",
+            ms,
+        ]);
+        assert_eq!(code, Some(expected), "timeout {ms} ms: {err}");
+        if expected == 2 {
+            assert_eq!(
+                err,
+                "rl-train: --reward-timeout-ms must be in [100, 600000]\n"
+            );
+        }
+        assert!(!f.starts.exists(), "judge launched at {ms} ms");
+        assert!(!out.exists(), "preflight published output at {ms} ms");
+    }
+}
+
+#[cfg(unix)]
 pub(super) fn check_concrete_input_paths() {
     use rustymetal::lora::{CONFIG_FILE, EMA_EXPORT_DIR, WEIGHTS_FILE};
     use std::os::unix::fs::symlink;
 
     let f = Fixture::new("rl-concrete-paths");
     let command = f.command("good");
-    let started = f.root.join("judge-starts");
-    let script = fs::read_to_string(&f.script).unwrap();
-    fs::write(
-        &f.script,
-        format!(
-            "with open({:?}, 'a', encoding='utf-8') as startup:\n    startup.write('1')\n{script}",
-            started.to_str().unwrap()
-        ),
-    )
-    .unwrap();
+    let started = &f.starts;
     let train = [
         "--raw",
         "--steps=4",
@@ -305,7 +329,7 @@ pub(super) fn check_concrete_input_paths() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(fs::read(&base).unwrap(), original);
     assert!(nested.join("checkpoints/step-000002").is_dir());
-    let launches = fs::read(&started).unwrap();
+    let launches = fs::read(started).unwrap();
     assert_eq!(launches, b"1");
 
     let init = f.root.join("init");
@@ -329,7 +353,7 @@ pub(super) fn check_concrete_input_paths() {
         "rl-train: --init-adapter path overlaps a managed --out artifact\n"
     );
     assert_eq!(fs::read(&nested_weights).unwrap(), adapter);
-    assert_eq!(fs::read(&started).unwrap(), launches);
+    assert_eq!(fs::read(started).unwrap(), launches);
 }
 
 #[cfg(unix)]

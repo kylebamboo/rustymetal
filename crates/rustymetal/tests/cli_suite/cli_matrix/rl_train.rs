@@ -1,4 +1,6 @@
 mod flags;
+#[cfg(unix)]
+mod reward_limits;
 
 use crate::{MISSING, TmpPath, run_code, write_tiny_model};
 use rustymetal::json::{self, Json};
@@ -198,7 +200,10 @@ pub(super) fn rl_train_flags() {
     }
     flags::check_header_and_path_flags();
     #[cfg(unix)]
-    flags::check_concrete_input_paths();
+    {
+        flags::check_reward_timeout_bounds();
+        flags::check_concrete_input_paths();
+    }
 }
 
 fn missing_projection(original: &[u8]) -> Vec<u8> {
@@ -226,6 +231,8 @@ struct Fixture {
     data: PathBuf,
     script: PathBuf,
     log: PathBuf,
+    #[cfg(unix)]
+    starts: PathBuf,
 }
 
 impl Fixture {
@@ -248,10 +255,13 @@ impl Fixture {
             &script,
             r#"
 import json
+from pathlib import Path
 import sys
 import time
 
 mode, log = sys.argv[1:3]
+with Path(log).with_suffix('.starts').open('ab') as startup:
+    startup.write(b'1')
 for line in sys.stdin:
     req = json.loads(line)
     with open(log, 'a', encoding='utf-8') as file:
@@ -272,8 +282,21 @@ for line in sys.stdin:
         continue
     results = []
     for member in reversed(req['group']):
-        results.append({'idx': member['idx'], 'scalar': 0 if mode == 'equal' else member['idx']})
-    print(json.dumps({'req_id': req_id, 'results': results}), flush=True)
+        idx = member['idx']
+        result = {'idx': idx}
+        if mode == 'components':
+            # Admission requires variation from the 128-byte key.
+            result['components'] = {f'component-{i}': 1 for i in range(63)}
+            result['components']['λ' * 64] = idx
+        else:
+            result['scalar'] = 0 if mode == 'equal' else idx
+        if idx == 0 and mode.startswith('spans-'):
+            span_count = int(mode.split('-', 1)[1])
+            result['token_spans'] = [{'start': 0, 'end': 1, 'delta': 0}] * span_count
+        results.append(result)
+    response = json.dumps({'req_id': req_id, 'results': results})
+    assert len(response.encode('utf-8')) < 4 * 1024 * 1024
+    print(response, flush=True)
 "#,
         )
         .unwrap();
@@ -283,6 +306,8 @@ for line in sys.stdin:
             model,
             data,
             script,
+            #[cfg(unix)]
+            starts: log.with_extension("starts"),
             log,
         }
     }
@@ -322,6 +347,9 @@ for line in sys.stdin:
 
 #[cfg(unix)]
 pub(super) fn rl_train_reward_protocol() {
+    reward_limits::check_span_count();
+    reward_limits::check_component_weights();
+
     let f = Fixture::new("rl-protocol");
     for command in [
         "''", "a 'b", "a \\", "a; b", "a | b", "a & b", "a `b", "a $(b)", "a > b", "a < b",
