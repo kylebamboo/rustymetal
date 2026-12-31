@@ -8,6 +8,7 @@
 #![deny(unsafe_code)]
 #![allow(dead_code)]
 
+mod channel;
 mod guards;
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 mod live;
@@ -269,10 +270,13 @@ impl<O: CudaRingOps> CudaTableRingCore<O> {
             if st.device_slot_in_use[s] && !st.compute_event_valid[s] {
                 return Err(Error::Internal("cuda_ple_ring: missing valid compute_consumed event for in-use slot".into()));
             }
+            if st.slot_caps[s].is_none() {
+                return Err(Error::Internal("cuda_ple_ring: missing C0 device slot capability".into()));
+            }
+            let pinned_buf = staged.take_for_publish()?;
             let slot_cap = st.slot_caps[s]
                 .take()
                 .ok_or_else(|| Error::Internal("cuda_ple_ring: missing C0 device slot capability".into()))?;
-            let pinned_buf = staged.take_for_publish()?;
             let need_compute_wait = st.device_slot_in_use[s];
             st.phase[s] = SlotPhase::Publishing { epoch };
             (PublishScopeGuard::new(self, s, epoch, pinned_buf, slot_cap), need_compute_wait)
@@ -384,15 +388,26 @@ impl<O: CudaRingOps> CudaTableRingCore<O> {
 
         let _h2d_guard = self.h2d_enqueue_lock.lock().unwrap_or_else(PoisonError::into_inner);
         match self.ops.queue_synchronize(&res.h2d_queue) {
-            Ok(()) => {
+            Ok(h2d_proof) => {
                 revert.disarm();
                 let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(cap) = st.slot_caps[s].as_mut()
-                    && self.ops.cap_mark_h2d_drained(cap, &res.h2d_queue)
-                {
-                    st.device_slot_in_use[s] = false;
-                    st.compute_event_valid[s] = false;
-                    st.recompute_needs_compute_sync();
+                let mut fence_clear_err = None;
+                if let Some(cap) = st.slot_caps[s].as_mut() {
+                    match self.ops.cap_clear_h2d_with_proof(cap, &h2d_proof) {
+                        Ok(true) => {
+                            st.device_slot_in_use[s] = false;
+                            st.compute_event_valid[s] = false;
+                            st.recompute_needs_compute_sync();
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            st.poisoned = true;
+                            fence_clear_err = Some(e);
+                        }
+                    }
+                }
+                if let Some(e) = fence_clear_err {
+                    return Err(e);
                 }
                 st.slot_dma_pending[s] = false;
                 st.slot_event_stale[s] = false;
@@ -408,88 +423,51 @@ impl<O: CudaRingOps> CudaTableRingCore<O> {
     }
 
     fn recover_uncertain_compute(&self, slot: usize, slot_cap: Option<O::DeviceSlotCap>) {
-        let drained = self.resources.as_ref().is_some_and(|res| {
-            self.ops.make_current(&res.device).is_ok()
-                && self.ops.queue_synchronize(&res.compute_queue).is_ok()
+        let compute_proof = self.resources.as_ref().and_then(|res| {
+            if self.ops.check_capture_no_alloc().is_err() {
+                return None;
+            }
+            self.ops.make_current(&res.device).ok()?;
+            self.ops.queue_synchronize(&res.compute_queue).ok()
         });
-        if drained {
-            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(mut cap) = slot_cap {
-                self.ops.cap_mark_compute_drained(&mut cap);
-                st.slot_caps[slot] = Some(cap);
-            }
-            st.compute_launch_uncertain[slot] = false;
-            st.device_slot_in_use[slot] = false;
-            st.compute_event_valid[slot] = false;
-            st.recompute_needs_compute_sync();
-            st.phase[slot] = SlotPhase::Idle;
-        } else {
-            {
-                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                st.poisoned = true;
-                st.compute_launch_uncertain[slot] = true;
-                st.needs_compute_sync = true;
-                st.device_slot_in_use[slot] = true;
-                st.compute_event_valid[slot] = false;
-            }
-            if let Some(cap) = slot_cap {
-                self.ops.cap_quarantine(cap);
-            }
-        }
-    }
-}
-
-impl<O: CudaRingOps> Drop for CudaTableRingCore<O> {
-    fn drop(&mut self) {
-        let Some(res) = self.resources.take() else { return };
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let all_drained = if st.poisoned {
-            false
-        } else if self.ops.make_current(&res.device).is_err() {
-            st.poisoned = true;
-            false
-        } else {
-            let mut ok = true;
-            let need_compute_stream = st.needs_compute_sync
-                || st.compute_launch_uncertain[0]
-                || st.compute_launch_uncertain[1]
-                || (0..2).any(|s| st.device_slot_in_use[s] && !st.compute_event_valid[s]);
-            if need_compute_stream && self.ops.queue_synchronize(&res.compute_queue).is_err() {
-                ok = false;
-            }
-            for s in 0..2 {
-                if ok
-                    && st.device_slot_in_use[s]
-                    && st.compute_event_valid[s]
-                    && self.ops.event_synchronize(&res.compute_consumed_events[s]).is_err()
-                {
-                    ok = false;
+        let cleared_cap = match (compute_proof, slot_cap) {
+            (Some(proof), Some(mut cap)) => {
+                if self.ops.cap_clear_compute_with_proof(&mut cap, &proof).is_ok() {
+                    Ok(Some(cap))
+                } else {
+                    Err(Some(cap))
                 }
             }
-            if ok
-                && (st.needs_h2d_sync || st.slot_dma_pending[0] || st.slot_dma_pending[1])
-                && self.ops.queue_synchronize(&res.h2d_queue).is_err()
-            {
-                ok = false;
-            }
-            ok
+            (Some(_), None) => Ok(None),
+            (None, cap) => Err(cap),
         };
-
-        if all_drained {
-            st.slot_caps = [None, None];
-            st.pinned_slots = [None, None];
-            drop(st);
-            drop(res);
-        } else {
-            st.poisoned = true;
-            let caps = core::mem::take(&mut st.slot_caps);
-            let leaked_pinned = core::mem::take(&mut st.pinned_slots);
-            drop(st);
-            for cap in caps.into_iter().flatten() {
-                self.ops.cap_quarantine(cap);
+        match cleared_cap {
+            Ok(cap_opt) => {
+                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(cap) = cap_opt {
+                    st.slot_caps[slot] = Some(cap);
+                }
+                st.compute_launch_uncertain[slot] = false;
+                st.device_slot_in_use[slot] = false;
+                st.compute_event_valid[slot] = false;
+                st.recompute_needs_compute_sync();
+                st.phase[slot] = SlotPhase::Idle;
             }
-            self.ops.on_drain_or_leak(&res.device, &res.device_ring, &res.h2d_queue, &res.compute_queue);
-            core::mem::forget((leaked_pinned, res));
+            Err(cap_opt) => {
+                {
+                    let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.poisoned = true;
+                    st.compute_launch_uncertain[slot] = true;
+                    st.needs_compute_sync = true;
+                    st.device_slot_in_use[slot] = true;
+                    st.compute_event_valid[slot] = false;
+                }
+                if let Some(cap) = cap_opt {
+                    self.ops.cap_quarantine(cap);
+                }
+            }
         }
     }
 }
+
+// `Drop` and `TableRingChannel` implementations live in `channel.rs` to keep every module <= 500 L.

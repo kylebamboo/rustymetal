@@ -5,9 +5,11 @@
 
 use super::ops::{SlotPhase, capture_forbidden_err};
 use super::{CudaRingOps, CudaTableRingCore};
+use crate::ple_ring::{DeviceTableBinding, RingSlotError, StagingTransportMode};
 use core::marker::PhantomData;
 use kernels::metal::cuda::CaptureStatus;
 use kernels::metal::{Error, Pod, Result};
+use reference::dtype::Dtype;
 use std::sync::PoisonError;
 
 /// Move-only token identifying a published slot owned by a specific [`CudaTableRingCore`].
@@ -53,6 +55,8 @@ impl<'a, O: CudaRingOps> HostSlotWriteGuard<'a, O> {
     #[inline] pub const fn ring_id(&self) -> u64 { self.ring_id }
     #[inline] pub const fn slot(&self) -> usize { self.slot }
     #[inline] pub const fn epoch(&self) -> u64 { self.epoch }
+    #[inline] pub const fn generation(&self) -> u64 { self.epoch }
+    #[inline] pub const fn dtype(&self) -> Dtype { self.ring.dtype() }
     #[inline] pub const fn active_bytes(&self) -> usize { self.active_bytes }
 
     /// Write raw bytes into `[byte_offset, byte_offset + src.len())` within `active_bytes`.
@@ -113,6 +117,28 @@ impl<'a, O: CudaRingOps> HostSlotWriteGuard<'a, O> {
         let staged = self.finish_write();
         ring.publish_host_slot(staged, step_id)
     }
+
+    /// Stage and publish for `step_id`, returning both a [`DeviceTableBinding`] (matching
+    /// [`crate::ple_ring::TableRingChannel`]) and the ring-bound [`PublishedSlotToken`].
+    pub fn publish_binding(
+        self,
+        step_id: u64,
+    ) -> core::result::Result<(DeviceTableBinding, PublishedSlotToken), RingSlotError> {
+        let dtype = self.ring.dtype();
+        let active_elems = self.active_bytes / self.ring.elem_bytes();
+        let tok = self
+            .publish(step_id)
+            .map_err(|e| RingSlotError::StorageError(e.to_string()))?;
+        let binding = DeviceTableBinding {
+            slot: tok.slot(),
+            generation: tok.epoch(),
+            dtype,
+            active_elems,
+            byte_len: tok.active_bytes(),
+            transport: StagingTransportMode::CudaPinnedToGraphFixed,
+        };
+        Ok((binding, tok))
+    }
 }
 
 impl<O: CudaRingOps> Drop for HostSlotWriteGuard<'_, O> {
@@ -144,6 +170,8 @@ impl<O: CudaRingOps> StagedHostSlot<'_, O> {
     #[inline] pub const fn ring_id(&self) -> u64 { self.ring_id }
     #[inline] pub const fn slot(&self) -> usize { self.slot }
     #[inline] pub const fn epoch(&self) -> u64 { self.epoch }
+    #[inline] pub const fn generation(&self) -> u64 { self.epoch }
+    #[inline] pub const fn dtype(&self) -> Dtype { self.ring.dtype() }
     #[inline] pub const fn active_bytes(&self) -> usize { self.active_bytes }
 
     pub(super) fn take_for_publish(&mut self) -> Result<O::PinnedBuf> {
@@ -237,24 +265,26 @@ impl<O: CudaRingOps> Drop for PublishScopeGuard<'_, O> {
             }
             return;
         }
-        let drained = self.ring.resources.as_ref().is_some_and(|res| {
-            self.ring.ops.make_current(&res.device).is_ok()
-                && self.ring.ops.queue_synchronize(&res.h2d_queue).is_ok()
-        });
-        if drained {
-            let mut fence_cleared = false;
-            if self.fence_installed
-                && let (Some(res), Some(cap)) = (self.ring.resources.as_ref(), self.slot_cap.as_mut())
-            {
-                fence_cleared = self.ring.ops.cap_mark_h2d_drained(cap, &res.h2d_queue);
+        let h2d_proof = self.ring.resources.as_ref().and_then(|res| {
+            if self.ring.ops.check_capture_no_alloc().is_err() {
+                return None;
             }
+            self.ring.ops.make_current(&res.device).ok()?;
+            self.ring.ops.queue_synchronize(&res.h2d_queue).ok()
+        });
+        let clear_res = match (h2d_proof, self.slot_cap.as_mut()) {
+            (Some(ref proof), Some(cap)) => self.ring.ops.cap_clear_h2d_with_proof(cap, proof),
+            (Some(_), None) => Ok(false),
+            (None, _) => Err(Error::Internal("cuda_ple_ring: H2D drain unavailable".into())),
+        };
+        if let Ok(fence_cleared) = clear_res {
             let mut st = self.ring.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(buf) = self.pinned_buf.take() { st.pinned_slots[s] = Some(buf); }
             if let Some(cap) = self.slot_cap.take() { st.slot_caps[s] = Some(cap); }
             st.slot_dma_pending[s] = true;
             st.slot_event_stale[s] = true;
             st.needs_h2d_sync = true;
-            if fence_cleared {
+            if self.fence_installed && fence_cleared {
                 st.device_slot_in_use[s] = false;
                 st.compute_event_valid[s] = false;
                 st.recompute_needs_compute_sync();

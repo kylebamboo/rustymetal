@@ -51,7 +51,8 @@ pub use buffer::{
 };
 pub use buffer::slot_cap::{
     ERR_SLOT_EVENT_MISMATCH, ERR_SLOT_OVERLAP, ERR_SLOT_STREAM_MISMATCH, ERR_SLOT_UNFENCED_WRITE,
-    SlotCapCore, SlotFenceState, SlotRangeClaim, SlotRangeTable,
+    EventDrainProof, OrdinaryWriteGuard, PendingH2dWrite, SlotCapCore, SlotDropDisposition,
+    SlotFenceState, SlotRangeClaim, SlotRangeTable, StreamDrainProof,
 };
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use command::{

@@ -1,16 +1,17 @@
-//! C0-owned exclusive device-slot range claims and unforgeable compute-fence state machine
-//! (`SlotRangeTable`, `SlotCapCore`, and live CUDA `CudaDeviceSlotCap`).
+//! C0-owned unforgeable compute-fence state machine ([`SlotCapCore`]), drain proof tokens
+//! ([`StreamDrainProof`], [`EventDrainProof`]), and drop-time drain-or-quarantine decision logic.
 //!
-//! `SlotRangeTable` and `SlotCapCore` compile on all platforms so range exclusivity, checked
-//! overflow bounds, compute-fence ordering, idempotent same-stream/same-event retries, and
-//! quarantine semantics are verified on CPU as well as live CUDA.
+//! Range exclusivity and ordinary `Buffer` write coordination live in [`super::range_table`] and
+//! are re-exported here so existing imports stay intact.
 
+pub use super::range_table::{
+    ERR_SLOT_OVERLAP, OrdinaryWriteGuard, SlotRangeClaim, SlotRangeTable,
+};
 use crate::cuda::capture_state::BufferFlags;
 use crate::{Error, Result};
-use std::sync::{Mutex, PoisonError};
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Pinned diagnostic for overlapping exclusive device slot claims.
-pub const ERR_SLOT_OVERLAP: &str = "cuda_slot: overlapping exclusive device slot range";
 /// Pinned diagnostic for H2D writes to a consumed slot without an installed compute fence.
 pub const ERR_SLOT_UNFENCED_WRITE: &str = "cuda_slot: unfenced write to consumed device slot";
 /// Pinned diagnostic for H2D writes whose upload stream disagrees with the installed compute fence.
@@ -19,127 +20,65 @@ pub const ERR_SLOT_STREAM_MISMATCH: &str =
 /// Pinned diagnostic for waiting on an event that does not match the recorded compute consumer.
 pub const ERR_SLOT_EVENT_MISMATCH: &str = "cuda_slot: fence event mismatch";
 
-/// Validated exclusive byte range `[start, end)` claimed inside a [`SlotRangeTable`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct SlotRangeClaim {
-    pub start: usize,
-    pub end: usize,
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+static NEXT_FENCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+pub(crate) fn next_fence_seq() -> u64 {
+    NEXT_FENCE_SEQ.fetch_add(1, Ordering::SeqCst)
 }
 
-impl SlotRangeClaim {
-    #[inline]
-    pub const fn len(self) -> usize {
-        self.end - self.start
-    }
-
-    #[inline]
-    pub const fn is_empty(self) -> bool {
-        self.start == self.end
-    }
-}
-
-/// Exclusive non-overlapping byte-range claim table owned by a device buffer backing.
+/// Unforgeable C0 completion proof minted ONLY after a verified `CommandQueue::synchronize`
+/// (`cuStreamSynchronize == CUDA_SUCCESS`).
 ///
-/// Clean capability drops release their `[start, end)` interval; quarantined capabilities leave
-/// their interval permanently claimed so overlapping arena reclaims are refused forever.
-#[derive(Debug, Default)]
-pub struct SlotRangeTable {
-    claimed: Mutex<Vec<(usize, usize)>>,
+/// `drained_before_seq` is snapshotted strictly BEFORE `cuStreamSynchronize` begins, establishing
+/// a strict happens-before proof for any fence/DMA operation stamped with `seq < drained_before_seq`
+/// on `stream_id`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StreamDrainProof {
+    stream_id: u64,
+    drained_before_seq: u64,
 }
 
-impl SlotRangeTable {
-    pub fn new() -> Self {
-        Self::default()
+impl StreamDrainProof {
+    #[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
+    pub(crate) const fn new(stream_id: u64, drained_before_seq: u64) -> Self {
+        Self { stream_id, drained_before_seq }
     }
 
-    /// Atomically claim `[start, start + len)` within `capacity` bytes, refusing zero-length,
-    /// overflow, out-of-bounds, overlapping ranges, and poisoned backings.
-    pub fn try_claim(
-        &self,
-        start: usize,
-        len: usize,
-        capacity: usize,
-        flags: &BufferFlags,
-    ) -> Result<SlotRangeClaim> {
-        if len == 0 {
-            return Err(Error::InvalidArgument("cuda_slot: slot length must be non-zero".into()));
-        }
-        let Some(end) = start.checked_add(len) else {
-            return Err(Error::OutOfBounds { offset: start, len, capacity });
-        };
-        if end > capacity {
-            return Err(Error::OutOfBounds { offset: start, len, capacity });
-        }
-        let mut ranges = self.claimed.lock().unwrap_or_else(PoisonError::into_inner);
-        if ranges.iter().any(|&(a, b)| start < b && a < end) {
-            return Err(Error::InvalidArgument(ERR_SLOT_OVERLAP.into()));
-        }
-        flags.check_usable()?;
-        ranges.push((start, end));
-        Ok(SlotRangeClaim { start, end })
+    #[inline]
+    pub const fn stream_id(self) -> u64 {
+        self.stream_id
     }
 
-    /// Atomically claim two disjoint ping-pong slots `[base, base + slot_len)` and
-    /// `[base + slot_stride, base + slot_stride + slot_len)` within `capacity` bytes.
-    pub fn try_claim_two(
-        &self,
-        base_offset: usize,
-        slot_stride: usize,
-        slot_len: usize,
-        capacity: usize,
-        flags: &BufferFlags,
-    ) -> Result<[SlotRangeClaim; 2]> {
-        if slot_len == 0 {
-            return Err(Error::InvalidArgument("cuda_slot: slot length must be non-zero".into()));
-        }
-        if slot_len > slot_stride {
-            return Err(Error::InvalidArgument(
-                "cuda_slot: slot length exceeds slot stride".into(),
-            ));
-        }
-        let Some(ring_bytes) = slot_stride.checked_mul(2) else {
-            return Err(Error::OutOfBounds { offset: base_offset, len: usize::MAX, capacity });
-        };
-        let Some(ring_end) = base_offset.checked_add(ring_bytes) else {
-            return Err(Error::OutOfBounds { offset: base_offset, len: ring_bytes, capacity });
-        };
-        if ring_end > capacity {
-            return Err(Error::OutOfBounds { offset: base_offset, len: ring_bytes, capacity });
-        }
-        let Some(s0_end) = base_offset.checked_add(slot_len) else {
-            return Err(Error::OutOfBounds { offset: base_offset, len: slot_len, capacity });
-        };
-        let Some(s1_start) = base_offset.checked_add(slot_stride) else {
-            return Err(Error::OutOfBounds { offset: base_offset, len: slot_stride, capacity });
-        };
-        let Some(s1_end) = s1_start.checked_add(slot_len) else {
-            return Err(Error::OutOfBounds { offset: s1_start, len: slot_len, capacity });
-        };
-        let mut ranges = self.claimed.lock().unwrap_or_else(PoisonError::into_inner);
-        let overlaps = |s: usize, e: usize| ranges.iter().any(|&(a, b)| s < b && a < e);
-        if overlaps(base_offset, s0_end) || overlaps(s1_start, s1_end) {
-            return Err(Error::InvalidArgument(ERR_SLOT_OVERLAP.into()));
-        }
-        flags.check_usable()?;
-        ranges.push((base_offset, s0_end));
-        ranges.push((s1_start, s1_end));
-        Ok([
-            SlotRangeClaim { start: base_offset, end: s0_end },
-            SlotRangeClaim { start: s1_start, end: s1_end },
-        ])
+    #[inline]
+    pub const fn drained_before_seq(self) -> u64 {
+        self.drained_before_seq
+    }
+}
+
+/// Unforgeable C0 completion proof minted ONLY after a verified `CudaEvent::synchronize`
+/// (`cuEventSynchronize == CUDA_SUCCESS`) whose recording generation did not change during sync.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EventDrainProof {
+    event_id: u64,
+    record_gen: u64,
+}
+
+impl EventDrainProof {
+    #[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
+    pub(crate) const fn new(event_id: u64, record_gen: u64) -> Self {
+        Self { event_id, record_gen }
     }
 
-    /// Release a previously claimed `[start, end)` interval on clean capability drop.
-    pub fn release(&self, start: usize, end: usize) {
-        let mut ranges = self.claimed.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(pos) = ranges.iter().position(|&(a, b)| a == start && b == end) {
-            ranges.swap_remove(pos);
-        }
+    #[inline]
+    pub const fn event_id(self) -> u64 {
+        self.event_id
     }
 
-    /// Number of currently active (or permanently quarantined) claimed ranges.
-    pub fn active_count(&self) -> usize {
-        self.claimed.lock().unwrap_or_else(PoisonError::into_inner).len()
+    #[inline]
+    pub const fn record_gen(self) -> u64 {
+        self.record_gen
     }
 }
 
@@ -147,16 +86,45 @@ impl SlotRangeTable {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SlotFenceState {
     InitialUnconsumed,
-    ConsumedAwaitingFence { event_id: u64 },
-    FencedForStream { stream_id: u64, event_id: u64 },
+    ConsumedAwaitingFence {
+        compute_stream_id: u64,
+        event_id: u64,
+        event_record_gen: u64,
+        recorded_seq: u64,
+    },
+    FencedForStream {
+        compute_stream_id: u64,
+        h2d_stream_id: u64,
+        event_id: u64,
+        event_record_gen: u64,
+        recorded_seq: u64,
+        fenced_seq: u64,
+    },
     Quarantined,
 }
 
-/// Pure C0 state machine enforcing compute-fence ordering, bounds checks, idempotent
-/// same-stream/same-event retries, and verified-drain state clears.
+/// Pending async H2D DMA submission tracked by C0 so drop-time cleanup drains or quarantines
+/// even when no compute consumer has yet been recorded.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PendingH2dWrite {
+    pub stream_id: u64,
+    pub write_seq: u64,
+}
+
+/// Drop disposition decided by C0 [`SlotCapCore::resolve_drop`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SlotDropDisposition {
+    ReleaseClean,
+    QuarantineLeak,
+}
+
+/// Pure C0 state machine enforcing compute-fence ordering, exact event recording-generation
+/// binding, checked bounds, idempotent same-stream/same-recording retries, proof-verified clears,
+/// and drop-time drain-or-quarantine semantics.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SlotCapCore {
     fence: SlotFenceState,
+    pending_h2d_write: Option<PendingH2dWrite>,
 }
 
 impl Default for SlotCapCore {
@@ -167,34 +135,61 @@ impl Default for SlotCapCore {
 
 impl SlotCapCore {
     pub const fn new() -> Self {
-        Self { fence: SlotFenceState::InitialUnconsumed }
+        Self { fence: SlotFenceState::InitialUnconsumed, pending_h2d_write: None }
     }
 
     pub const fn fence_state(&self) -> SlotFenceState {
         self.fence
     }
 
-    /// Validate `wait_compute_consumed(h2d_stream_id, event_id)`.
+    pub const fn pending_h2d_write(&self) -> Option<PendingH2dWrite> {
+        self.pending_h2d_write
+    }
+
+    pub const fn is_busy_for_drop(&self) -> bool {
+        !matches!(self.fence, SlotFenceState::InitialUnconsumed) || self.pending_h2d_write.is_some()
+    }
+
+    /// Validate `wait_compute_consumed(h2d_stream_id, event_id, event_record_gen, event_recorded_stream_id)`.
     ///
+    /// Rejects externally re-recorded events (mismatched `event_record_gen` or recorded stream).
     /// Returns `Ok(true)` if the driver `cuStreamWaitEvent` must be issued, or `Ok(false)` for an
-    /// idempotent same-stream / same-event retry already in `FencedForStream`.
+    /// idempotent same-stream / same-event-recording retry already in `FencedForStream`.
     pub fn validate_wait_compute_consumed(
         &self,
         h2d_stream_id: u64,
         event_id: u64,
+        event_record_gen: u64,
+        event_recorded_stream_id: Option<u64>,
     ) -> Result<bool> {
         match self.fence {
-            SlotFenceState::ConsumedAwaitingFence { event_id: expected } => {
-                if event_id != expected {
+            SlotFenceState::ConsumedAwaitingFence {
+                compute_stream_id,
+                event_id: expected_ev,
+                event_record_gen: expected_gen,
+                ..
+            } => {
+                if event_id != expected_ev
+                    || event_record_gen == 0
+                    || event_record_gen != expected_gen
+                    || event_recorded_stream_id != Some(compute_stream_id)
+                {
                     return Err(Error::InvalidArgument(ERR_SLOT_EVENT_MISMATCH.into()));
                 }
                 Ok(true)
             }
             SlotFenceState::FencedForStream {
-                stream_id: expected_stream,
-                event_id: expected_event,
+                compute_stream_id,
+                h2d_stream_id: expected_stream,
+                event_id: expected_ev,
+                event_record_gen: expected_gen,
+                ..
             } => {
-                if event_id != expected_event {
+                if event_id != expected_ev
+                    || event_record_gen == 0
+                    || event_record_gen != expected_gen
+                    || event_recorded_stream_id != Some(compute_stream_id)
+                {
                     return Err(Error::InvalidArgument(ERR_SLOT_EVENT_MISMATCH.into()));
                 }
                 if h2d_stream_id != expected_stream {
@@ -211,10 +206,31 @@ impl SlotCapCore {
         }
     }
 
-    /// Record that `cuStreamWaitEvent(h2d_stream_id, event_id)` succeeded.
-    pub fn commit_wait_compute_consumed(&mut self, h2d_stream_id: u64, event_id: u64) {
-        if !matches!(self.fence, SlotFenceState::Quarantined) {
-            self.fence = SlotFenceState::FencedForStream { stream_id: h2d_stream_id, event_id };
+    /// Record that `cuStreamWaitEvent(h2d_stream_id, event)` succeeded for `(event_id, event_record_gen)`.
+    pub fn commit_wait_compute_consumed(
+        &mut self,
+        h2d_stream_id: u64,
+        event_id: u64,
+        event_record_gen: u64,
+        fenced_seq: u64,
+    ) {
+        if let SlotFenceState::ConsumedAwaitingFence {
+            compute_stream_id,
+            event_id: exp_ev,
+            event_record_gen: exp_gen,
+            recorded_seq,
+        } = self.fence
+            && exp_ev == event_id
+            && exp_gen == event_record_gen
+        {
+            self.fence = SlotFenceState::FencedForStream {
+                compute_stream_id,
+                h2d_stream_id,
+                event_id,
+                event_record_gen,
+                recorded_seq,
+                fenced_seq,
+            };
         }
     }
 
@@ -230,7 +246,8 @@ impl SlotCapCore {
     ) -> Result<()> {
         match self.fence {
             SlotFenceState::InitialUnconsumed => {}
-            SlotFenceState::FencedForStream { stream_id, .. } if stream_id == h2d_stream_id => {}
+            SlotFenceState::FencedForStream { h2d_stream_id: fenced_stream, .. }
+                if fenced_stream == h2d_stream_id => {}
             SlotFenceState::FencedForStream { .. } => {
                 return Err(Error::InvalidArgument(ERR_SLOT_STREAM_MISMATCH.into()));
             }
@@ -258,6 +275,13 @@ impl SlotCapCore {
         Ok(())
     }
 
+    /// Latch pending async H2D write after `cuMemcpyHtoDAsync_v2` succeeds.
+    pub fn commit_copy_from_pinned(&mut self, h2d_stream_id: u64, write_seq: u64) {
+        if !matches!(self.fence, SlotFenceState::Quarantined) {
+            self.pending_h2d_write = Some(PendingH2dWrite { stream_id: h2d_stream_id, write_seq });
+        }
+    }
+
     /// Validate `record_compute_consumed` before driver `cuEventRecord`.
     pub fn validate_record_compute_consumed(&self) -> Result<()> {
         if matches!(self.fence, SlotFenceState::Quarantined) {
@@ -268,265 +292,165 @@ impl SlotCapCore {
         Ok(())
     }
 
-    /// Record that `cuEventRecord(ev, compute_queue)` succeeded for `event_id`.
-    pub fn commit_record_compute_consumed(&mut self, event_id: u64) {
+    /// Record that `cuEventRecord(ev, compute_queue)` succeeded at `(event_record_gen, recorded_seq)`.
+    pub fn commit_record_compute_consumed(
+        &mut self,
+        compute_stream_id: u64,
+        event_id: u64,
+        event_record_gen: u64,
+        recorded_seq: u64,
+    ) {
         if !matches!(self.fence, SlotFenceState::Quarantined) {
-            self.fence = SlotFenceState::ConsumedAwaitingFence { event_id };
+            self.fence = SlotFenceState::ConsumedAwaitingFence {
+                compute_stream_id,
+                event_id,
+                event_record_gen,
+                recorded_seq,
+            };
         }
     }
 
-    /// Clear compute dependency ONLY after a verified `compute_queue.synchronize() == Ok(())`.
-    pub fn mark_compute_drained(&mut self) {
-        if matches!(
-            self.fence,
-            SlotFenceState::ConsumedAwaitingFence { .. } | SlotFenceState::FencedForStream { .. }
-        ) {
-            self.fence = SlotFenceState::InitialUnconsumed;
+    /// Clear compute dependency ONLY when `drained_stream_id` matches `compute_stream_id` and
+    /// `drained_before_seq > recorded_seq`.
+    pub fn clear_compute_with_seq(
+        &mut self,
+        drained_stream_id: u64,
+        drained_before_seq: u64,
+    ) -> Result<bool> {
+        match self.fence {
+            SlotFenceState::InitialUnconsumed => Ok(false),
+            SlotFenceState::Quarantined => Err(Error::Internal(
+                "cuda_slot: device slot capability is permanently quarantined".into(),
+            )),
+            SlotFenceState::ConsumedAwaitingFence { compute_stream_id, recorded_seq, .. }
+            | SlotFenceState::FencedForStream { compute_stream_id, recorded_seq, .. } => {
+                if drained_stream_id != compute_stream_id {
+                    return Err(Error::InvalidArgument(ERR_SLOT_STREAM_MISMATCH.into()));
+                }
+                if drained_before_seq <= recorded_seq {
+                    return Err(Error::InvalidArgument(
+                        "cuda_slot: stale stream drain proof predates compute consumption".into(),
+                    ));
+                }
+                self.fence = SlotFenceState::InitialUnconsumed;
+                Ok(true)
+            }
         }
     }
 
-    /// Clear a transitive compute dependency ONLY after a verified `h2d_queue.synchronize() == Ok(())`
-    /// on the exact fenced upload stream. Returns `true` iff `FencedForStream -> InitialUnconsumed`.
-    pub fn mark_h2d_stream_drained(&mut self, drained_stream_id: u64) -> bool {
-        if matches!(
-            self.fence,
-            SlotFenceState::FencedForStream { stream_id, .. } if stream_id == drained_stream_id
-        ) {
+    /// Clear compute dependency ONLY when `(event_id, record_gen)` matches the exact recorded
+    /// compute-consumed event generation.
+    pub fn clear_compute_with_event_gen(
+        &mut self,
+        event_id: u64,
+        record_gen: u64,
+    ) -> Result<bool> {
+        match self.fence {
+            SlotFenceState::InitialUnconsumed => Ok(false),
+            SlotFenceState::Quarantined => Err(Error::Internal(
+                "cuda_slot: device slot capability is permanently quarantined".into(),
+            )),
+            SlotFenceState::ConsumedAwaitingFence {
+                event_id: exp_ev,
+                event_record_gen: exp_gen,
+                ..
+            }
+            | SlotFenceState::FencedForStream {
+                event_id: exp_ev,
+                event_record_gen: exp_gen,
+                ..
+            } => {
+                if event_id != exp_ev || record_gen == 0 || record_gen != exp_gen {
+                    return Err(Error::InvalidArgument(ERR_SLOT_EVENT_MISMATCH.into()));
+                }
+                self.fence = SlotFenceState::InitialUnconsumed;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Clear transitive compute dependency AND/OR pending H2D DMA ONLY when `drained_stream_id`
+    /// matches the fenced/writing H2D stream and `drained_before_seq` strictly post-dates the wait
+    /// / DMA submission. Returns `Ok(true)` iff `FencedForStream -> InitialUnconsumed`.
+    pub fn clear_h2d_with_seq(
+        &mut self,
+        drained_stream_id: u64,
+        drained_before_seq: u64,
+    ) -> Result<bool> {
+        if matches!(self.fence, SlotFenceState::Quarantined) {
+            return Err(Error::Internal(
+                "cuda_slot: device slot capability is permanently quarantined".into(),
+            ));
+        }
+        if let Some(pending) = self.pending_h2d_write
+            && pending.stream_id == drained_stream_id
+            && drained_before_seq > pending.write_seq
+        {
+            self.pending_h2d_write = None;
+        }
+        if let SlotFenceState::FencedForStream { h2d_stream_id, fenced_seq, .. } = self.fence
+            && h2d_stream_id == drained_stream_id
+            && drained_before_seq > fenced_seq
+        {
             self.fence = SlotFenceState::InitialUnconsumed;
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
+    }
+
+    /// Verify a C0 [`StreamDrainProof`] to clear compute fence state.
+    pub fn clear_compute_with_proof(&mut self, proof: &StreamDrainProof) -> Result<bool> {
+        self.clear_compute_with_seq(proof.stream_id, proof.drained_before_seq)
+    }
+
+    /// Verify a C0 [`EventDrainProof`] to clear compute fence state.
+    pub fn clear_compute_with_event_proof(&mut self, proof: &EventDrainProof) -> Result<bool> {
+        self.clear_compute_with_event_gen(proof.event_id, proof.record_gen)
+    }
+
+    /// Verify a C0 [`StreamDrainProof`] to clear H2D fence and pending H2D write state.
+    pub fn clear_h2d_with_proof(&mut self, proof: &StreamDrainProof) -> Result<bool> {
+        self.clear_h2d_with_seq(proof.stream_id, proof.drained_before_seq)
     }
 
     /// Permanently quarantine this capability.
     pub fn quarantine(&mut self) {
         self.fence = SlotFenceState::Quarantined;
     }
-}
 
-// ---------------------------------------------------------------------------------------
-// Live CUDA C0 capability (`CudaDeviceSlotCap`)
-
-#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-pub(super) mod live {
-    use super::*;
-    use crate::cuda::buffer::{BufferBacking, PinnedHostBuf};
-    use crate::cuda::capture_state::ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC;
-    use crate::cuda::command::{CaptureStatus, CommandQueue};
-    use crate::cuda::device::DeviceInner;
-    use crate::cuda::ffi::{CUdeviceptr, check_cuda};
-    use crate::cuda::graph::CudaEvent;
-    use core::ffi::c_void;
-    use std::sync::Arc;
-
-    /// C0-owned capability granting exclusive H2D write rights over one fixed device byte range
-    /// `[dst_base, dst_base + slot_len)` with unforgeable compute-fence ordering.
-    pub struct CudaDeviceSlotCap {
-        backing: Arc<BufferBacking>,
-        dev_ptr: CUdeviceptr,
-        dst_base: usize,
-        slot_len: usize,
-        core: SlotCapCore,
-        released_or_quarantined: bool,
-    }
-
-    impl core::fmt::Debug for CudaDeviceSlotCap {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.debug_struct("CudaDeviceSlotCap")
-                .field("dst_base", &self.dst_base)
-                .field("slot_len", &self.slot_len)
-                .field("fence", &self.core.fence_state())
-                .finish()
+    /// C0 drop-time safety decision:
+    /// - If already clean (`InitialUnconsumed` and no pending H2D write): releases range claim.
+    /// - If busy/fenced: requires `!capture_no_alloc && try_drain()` to release; otherwise
+    ///   permanently quarantines the range in `table` and poisons `flags`.
+    pub fn resolve_drop(
+        &mut self,
+        table: &SlotRangeTable,
+        claim: SlotRangeClaim,
+        flags: &BufferFlags,
+        capture_no_alloc: bool,
+        try_drain: impl FnOnce() -> bool,
+    ) -> SlotDropDisposition {
+        if matches!(self.fence, SlotFenceState::Quarantined) {
+            table.mark_quarantined(claim.start, claim.end);
+            flags.mark_poisoned();
+            return SlotDropDisposition::QuarantineLeak;
         }
-    }
-
-    // SAFETY: Owns `Arc<BufferBacking>` and exclusive range claim; all mutation requires `&mut self`.
-    unsafe impl Send for CudaDeviceSlotCap {}
-    // SAFETY: No interior mutability without `&mut self`.
-    unsafe impl Sync for CudaDeviceSlotCap {}
-
-    impl Drop for CudaDeviceSlotCap {
-        fn drop(&mut self) {
-            if !self.released_or_quarantined {
-                self.backing.claimed_ranges().release(self.dst_base, self.dst_base + self.slot_len);
-            }
+        if !self.is_busy_for_drop() {
+            table.release(claim.start, claim.end);
+            return SlotDropDisposition::ReleaseClean;
         }
-    }
-
-    impl CudaDeviceSlotCap {
-        pub(crate) fn new(
-            backing: Arc<BufferBacking>,
-            dev_ptr: CUdeviceptr,
-            claim: SlotRangeClaim,
-        ) -> Self {
-            Self {
-                backing,
-                dev_ptr,
-                dst_base: claim.start,
-                slot_len: claim.len(),
-                core: SlotCapCore::new(),
-                released_or_quarantined: false,
-            }
-        }
-
-        #[inline]
-        pub fn dst_base(&self) -> usize {
-            self.dst_base
-        }
-
-        #[inline]
-        pub fn slot_len(&self) -> usize {
-            self.slot_len
-        }
-
-        fn check_device_match(&self, other: &Arc<DeviceInner>) -> Result<()> {
-            if !Arc::ptr_eq(&self.backing.device_inner_arc(), other) {
-                return Err(Error::InvalidArgument("cuda_slot: device/context mismatch".into()));
-            }
-            Ok(())
-        }
-
-        /// Install a GPU-side wait on `h2d_queue` for the recorded `compute_consumed` event.
-        ///
-        /// Idempotent when retried with the exact same `(h2d_queue, ev)` while already fenced.
-        pub fn wait_compute_consumed(
-            &mut self,
-            h2d_queue: &CommandQueue,
-            ev: &CudaEvent,
-        ) -> Result<()> {
-            self.backing.flags().check_usable()?;
-            self.check_device_match(&h2d_queue.device_arc())?;
-            self.check_device_match(&ev.device_arc())?;
-            let need_wait = self.core.validate_wait_compute_consumed(h2d_queue.stream_id(), ev.id())?;
-            let permit = h2d_queue.acquire_ordinary_permit()?;
-            let inner = self.backing.device_inner();
-            inner.make_current()?;
-            if h2d_queue.capture_status_current_with_permit(&permit)? != CaptureStatus::None {
-                return Err(Error::Internal(ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC.into()));
-            }
-            if need_wait {
-                // SAFETY: Stream and event belong to the active primary context; `permit` excludes capture.
-                let rc = unsafe {
-                    (inner.api.cu_stream_wait_event)(
-                        h2d_queue.raw_stream_with_permit(&permit),
-                        ev.event,
-                        0,
-                    )
-                };
-                check_cuda(rc, "cuStreamWaitEvent")?;
-                self.core.commit_wait_compute_consumed(h2d_queue.stream_id(), ev.id());
-            }
-            Ok(())
-        }
-
-        /// Enqueue a fence-checked asynchronous H2D DMA copy from `src` into this exclusive slot.
-        pub fn copy_from_pinned_async(
-            &mut self,
-            rel_dst_off: usize,
-            src: &PinnedHostBuf,
-            src_off: usize,
-            bytes: usize,
-            h2d_queue: &CommandQueue,
-        ) -> Result<()> {
-            self.backing.flags().check_usable()?;
-            self.check_device_match(&src.device_arc())?;
-            self.check_device_match(&h2d_queue.device_arc())?;
-            self.core.validate_copy_from_pinned(
-                rel_dst_off,
-                src_off,
-                bytes,
-                src.len(),
-                self.slot_len,
-                h2d_queue.stream_id(),
-            )?;
-            let permit = h2d_queue.acquire_ordinary_permit()?;
-            let inner = self.backing.device_inner();
-            inner.make_current()?;
-            if h2d_queue.capture_status_current_with_permit(&permit)? != CaptureStatus::None {
-                return Err(Error::Internal(ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC.into()));
-            }
-            if bytes == 0 {
-                return Ok(());
-            }
-            let Some(abs_off) = self.dst_base.checked_add(rel_dst_off) else {
-                return Err(Error::OutOfBounds {
-                    offset: rel_dst_off,
-                    len: bytes,
-                    capacity: self.slot_len,
-                });
-            };
-            let Some(dst_addr) = self.dev_ptr.checked_add(abs_off as u64) else {
-                return Err(Error::OutOfBounds {
-                    offset: abs_off,
-                    len: bytes,
-                    capacity: self.slot_len,
-                });
-            };
-            self.backing.mark_dma_in_flight();
-            src.mark_dma_in_flight();
-            // SAFETY: Fence state, context affinity, and `[rel_dst_off, rel_dst_off + bytes)` /
-            // `[src_off, src_off + bytes)` bounds are validated above; `permit` excludes capture;
-            // both `backing` and `src` are latched `dma_in_flight = true` before driver entry.
-            let rc = unsafe {
-                (inner.api.cu_memcpy_htod_async)(
-                    dst_addr,
-                    src.ptr().add(src_off).cast::<c_void>(),
-                    bytes,
-                    h2d_queue.raw_stream_with_permit(&permit),
-                )
-            };
-            check_cuda(rc, "cuMemcpyHtoDAsync_v2")
-        }
-
-        /// Record `ev` on `compute_queue` and latch `ConsumedAwaitingFence { event_id }`.
-        pub fn record_compute_consumed(
-            &mut self,
-            ev: &CudaEvent,
-            compute_queue: &CommandQueue,
-        ) -> Result<()> {
-            self.backing.flags().check_usable()?;
-            self.check_device_match(&ev.device_arc())?;
-            self.check_device_match(&compute_queue.device_arc())?;
-            self.core.validate_record_compute_consumed()?;
-            let permit = compute_queue.acquire_ordinary_permit()?;
-            let inner = self.backing.device_inner();
-            inner.make_current()?;
-            if compute_queue.capture_status_current_with_permit(&permit)? != CaptureStatus::None {
-                return Err(Error::Internal(ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC.into()));
-            }
-            // SAFETY: Event and stream belong to the active primary context; `permit` excludes capture.
-            let rc = unsafe {
-                (inner.api.cu_event_record)(ev.event, compute_queue.raw_stream_with_permit(&permit))
-            };
-            check_cuda(rc, "cuEventRecord")?;
-            ev.set_recorded_stream(compute_queue.stream_arc());
-            self.core.commit_record_compute_consumed(ev.id());
-            Ok(())
-        }
-
-        /// Clear compute dependency after a verified `compute_queue.synchronize() == Ok(())`.
-        pub fn mark_compute_drained(&mut self) {
-            self.core.mark_compute_drained();
-        }
-
-        /// Clear transitive compute dependency after a verified `h2d_queue.synchronize() == Ok(())`.
-        /// Returns `true` iff C0 transitioned `FencedForStream -> InitialUnconsumed`.
-        pub fn mark_h2d_stream_drained(&mut self, drained_h2d: &CommandQueue) -> bool {
-            self.core.mark_h2d_stream_drained(drained_h2d.stream_id())
-        }
-
-        /// Permanently quarantine this slot and its backing: leaves the claimed range locked in
-        /// `claimed_ranges` and leaks `Arc<BufferBacking>` so overlapping reclaims and frees
-        /// are permanently prevented.
-        pub fn quarantine(mut self) {
-            self.core.quarantine();
-            self.backing.flags().mark_poisoned();
-            self.released_or_quarantined = true;
-            core::mem::forget(self);
+        let drained = !capture_no_alloc && try_drain();
+        if drained {
+            self.fence = SlotFenceState::InitialUnconsumed;
+            self.pending_h2d_write = None;
+            table.release(claim.start, claim.end);
+            SlotDropDisposition::ReleaseClean
+        } else {
+            self.fence = SlotFenceState::Quarantined;
+            table.mark_quarantined(claim.start, claim.end);
+            flags.mark_poisoned();
+            SlotDropDisposition::QuarantineLeak
         }
     }
 }
-
-#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-pub use live::CudaDeviceSlotCap;

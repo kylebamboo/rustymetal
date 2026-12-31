@@ -59,6 +59,8 @@ pub trait CudaRingOps: Send + Sync + 'static {
     type PinnedBuf: Send + Sync;
     type DeviceBuf: Send + Sync;
     type DeviceSlotCap: Send + Sync;
+    type StreamProof: Send + Sync;
+    type EventProof: Send + Sync;
 
     fn make_current(&self, device: &Self::Device) -> Result<()>;
     fn alloc_pinned(&self, device: &Self::Device, bytes: usize) -> Result<Self::PinnedBuf>;
@@ -87,10 +89,10 @@ pub trait CudaRingOps: Send + Sync + 'static {
     fn check_capture_no_alloc(&self) -> Result<()>;
 
     fn queue_wait_event(&self, queue: &Self::Queue, event: &Self::Event) -> Result<()>;
-    fn queue_synchronize(&self, queue: &Self::Queue) -> Result<()>;
+    fn queue_synchronize(&self, queue: &Self::Queue) -> Result<Self::StreamProof>;
     fn event_record(&self, event: &Self::Event, queue: &Self::Queue) -> Result<()>;
     fn event_is_complete(&self, event: &Self::Event) -> Result<bool>;
-    fn event_synchronize(&self, event: &Self::Event) -> Result<()>;
+    fn event_synchronize(&self, event: &Self::Event) -> Result<Self::EventProof>;
 
     fn cap_wait_compute_consumed(
         &self,
@@ -113,9 +115,22 @@ pub trait CudaRingOps: Send + Sync + 'static {
         event: &Self::Event,
         compute_queue: &Self::Queue,
     ) -> Result<()>;
-    fn cap_mark_compute_drained(&self, cap: &mut Self::DeviceSlotCap);
-    /// Returns `true` iff C0 transitioned `FencedForStream -> InitialUnconsumed`.
-    fn cap_mark_h2d_drained(&self, cap: &mut Self::DeviceSlotCap, drained_h2d: &Self::Queue) -> bool;
+    fn cap_clear_compute_with_proof(
+        &self,
+        cap: &mut Self::DeviceSlotCap,
+        proof: &Self::StreamProof,
+    ) -> Result<bool>;
+    fn cap_clear_compute_with_event_proof(
+        &self,
+        cap: &mut Self::DeviceSlotCap,
+        proof: &Self::EventProof,
+    ) -> Result<bool>;
+    /// Returns `Ok(true)` iff C0 transitioned `FencedForStream -> InitialUnconsumed`.
+    fn cap_clear_h2d_with_proof(
+        &self,
+        cap: &mut Self::DeviceSlotCap,
+        proof: &Self::StreamProof,
+    ) -> Result<bool>;
     fn cap_quarantine(&self, cap: Self::DeviceSlotCap);
 
     fn on_drain_or_leak_slot(&self, _pinned: &Self::PinnedBuf) {}

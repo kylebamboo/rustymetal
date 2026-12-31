@@ -466,15 +466,29 @@ pub(crate) fn enqueue_registered_slab_h2d(
             device,
         });
     }
+    let write_guard = match dst_backing.claimed_ranges().begin_ordinary_write(
+        dst_byte_offset,
+        bytes,
+        dst_len,
+        true,
+    ) {
+        Ok(g) => g,
+        Err(e) => {
+            slab.finish_drained();
+            return Err(e);
+        }
+    };
     let permit = match queue.acquire_ordinary_permit() {
         Ok(p) => p,
         Err(e) => {
+            drop(write_guard);
             slab.finish_drained();
             return Err(e);
         }
     };
     if let Err(e) = device.make_current() {
         drop(permit);
+        drop(write_guard);
         slab.finish_drained();
         return Err(e);
     }
@@ -491,6 +505,7 @@ pub(crate) fn enqueue_registered_slab_h2d(
     };
     if let Err(e) = check_cuda(rc, "cuMemcpyHtoDAsync_v2") {
         drop(permit);
+        drop(write_guard);
         // Uncertain driver state: quarantine slab and poison destination unless context sync succeeds.
         let drained = device.try_drop_ctx_synchronize();
         if drained {
@@ -507,6 +522,7 @@ pub(crate) fn enqueue_registered_slab_h2d(
         (device.api.cu_event_record)(event.event, queue.raw_stream_with_permit(&permit))
     };
     drop(permit);
+    drop(write_guard);
     if let Err(e) = check_cuda(ev_rc, "cuEventRecord") {
         let drained = queue.synchronize().is_ok() || device.try_drop_ctx_synchronize();
         if drained {

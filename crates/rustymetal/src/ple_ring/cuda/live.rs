@@ -5,8 +5,8 @@
 
 use super::{CudaRingOps, CudaTableRingCore};
 use kernels::metal::cuda::{
-    Buffer, CaptureStatus, CommandQueue, CudaDeviceSlotCap, CudaEvent, Device, PinnedHostBuf,
-    check_capture_no_alloc,
+    Buffer, CaptureStatus, CommandQueue, CudaDeviceSlotCap, CudaEvent, Device, EventDrainProof,
+    PinnedHostBuf, StreamDrainProof, check_capture_no_alloc,
 };
 use kernels::metal::{Error, Pod, ResourceOptions, Result};
 use reference::dtype::Dtype;
@@ -23,6 +23,8 @@ impl CudaRingOps for LiveCudaRingOps {
     type PinnedBuf = PinnedHostBuf;
     type DeviceBuf = Buffer;
     type DeviceSlotCap = CudaDeviceSlotCap;
+    type StreamProof = StreamDrainProof;
+    type EventProof = EventDrainProof;
 
     fn make_current(&self, device: &Device) -> Result<()> {
         device.make_current()
@@ -115,8 +117,8 @@ impl CudaRingOps for LiveCudaRingOps {
         queue.wait_event(event)
     }
 
-    fn queue_synchronize(&self, queue: &CommandQueue) -> Result<()> {
-        queue.synchronize()
+    fn queue_synchronize(&self, queue: &CommandQueue) -> Result<StreamDrainProof> {
+        queue.synchronize_with_proof()
     }
 
     fn event_record(&self, event: &CudaEvent, queue: &CommandQueue) -> Result<()> {
@@ -127,8 +129,8 @@ impl CudaRingOps for LiveCudaRingOps {
         event.is_complete()
     }
 
-    fn event_synchronize(&self, event: &CudaEvent) -> Result<()> {
-        event.synchronize()
+    fn event_synchronize(&self, event: &CudaEvent) -> Result<EventDrainProof> {
+        event.synchronize_with_proof()
     }
 
     fn cap_wait_compute_consumed(
@@ -161,16 +163,28 @@ impl CudaRingOps for LiveCudaRingOps {
         cap.record_compute_consumed(event, compute_queue)
     }
 
-    fn cap_mark_compute_drained(&self, cap: &mut CudaDeviceSlotCap) {
-        cap.mark_compute_drained();
-    }
-
-    fn cap_mark_h2d_drained(
+    fn cap_clear_compute_with_proof(
         &self,
         cap: &mut CudaDeviceSlotCap,
-        drained_h2d: &CommandQueue,
-    ) -> bool {
-        cap.mark_h2d_stream_drained(drained_h2d)
+        proof: &StreamDrainProof,
+    ) -> Result<bool> {
+        cap.clear_compute_with_proof(proof)
+    }
+
+    fn cap_clear_compute_with_event_proof(
+        &self,
+        cap: &mut CudaDeviceSlotCap,
+        proof: &EventDrainProof,
+    ) -> Result<bool> {
+        cap.clear_compute_with_event_proof(proof)
+    }
+
+    fn cap_clear_h2d_with_proof(
+        &self,
+        cap: &mut CudaDeviceSlotCap,
+        proof: &StreamDrainProof,
+    ) -> Result<bool> {
+        cap.clear_h2d_with_proof(proof)
     }
 
     fn cap_quarantine(&self, cap: CudaDeviceSlotCap) {

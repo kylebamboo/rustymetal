@@ -1,14 +1,18 @@
 //! CUDA `Buffer` matching the `metal::Buffer` surface, with `BufferFlags` non-recyclable /
 //! poisoned latches, `CAPTURE_NO_ALLOC` sync/alloc guards, and `drain_or_leak` cleanup.
 
+mod range_table;
 pub mod slot_cap;
 pub use slot_cap::{
     ERR_SLOT_EVENT_MISMATCH, ERR_SLOT_OVERLAP, ERR_SLOT_STREAM_MISMATCH, ERR_SLOT_UNFENCED_WRITE,
-    SlotCapCore, SlotFenceState, SlotRangeClaim, SlotRangeTable,
+    EventDrainProof, OrdinaryWriteGuard, PendingH2dWrite, SlotCapCore, SlotDropDisposition,
+    SlotFenceState, SlotRangeClaim, SlotRangeTable, StreamDrainProof,
 };
 
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub mod host;
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+mod slot_cap_live;
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use host::{
     PinnedHostBuf, PinnedHostSlab, RegisteredHostMem, RegisteredSlabTransfer,
@@ -17,7 +21,7 @@ pub use host::{
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub(crate) use host::{PinnedHostBufInner, RegisteredHostMemInner};
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-pub use slot_cap::CudaDeviceSlotCap;
+pub use slot_cap_live::CudaDeviceSlotCap;
 
 #[cfg(test)]
 mod tests;
@@ -25,7 +29,8 @@ mod tests;
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 mod runtime {
 use super::host;
-use super::slot_cap::{CudaDeviceSlotCap, SlotRangeTable};
+use super::slot_cap::SlotRangeTable;
+use super::slot_cap_live::CudaDeviceSlotCap;
 use super::{PinnedHostBuf, RegisteredHostMem, RegisteredHostMemInner, RegisteredSlabTransfer};
 use crate::cuda::capture_state::{BufferFlags, check_capture_no_alloc};
 use crate::cuda::command::CommandQueue;
@@ -245,6 +250,15 @@ impl Buffer {
         Arc::ptr_eq(&self.device_inner_arc(), &device.inner)
     }
 
+    fn drain_prior_async_writes(&self) -> Result<()> {
+        let inner = self.device_inner();
+        let _permit = inner.admission.try_acquire_sync()?;
+        inner.make_current()?;
+        // SAFETY: Context is current and `_permit` excludes active stream captures on this context.
+        let rc = unsafe { (inner.api.cu_ctx_synchronize)() };
+        check_cuda(rc, "cuCtxSynchronize")
+    }
+
     /// Claim an exclusive writable device slot `[dst_base, dst_base + slot_len)` guarded by
     /// C0 range exclusivity and compute-fence state.
     pub fn claim_exclusive_slot(
@@ -260,11 +274,12 @@ impl Buffer {
                 "cuda_slot: exclusive device slot requires a device-backed buffer".into(),
             ));
         }
-        let claim = self.backing.claimed_ranges().try_claim(
+        let claim = self.backing.claimed_ranges().try_claim_with_drain(
             dst_base,
             slot_len,
             self.len,
             self.backing.flags(),
+            || self.drain_prior_async_writes(),
         )?;
         Ok(CudaDeviceSlotCap::new(Arc::clone(&self.backing), self.gpu_address(), claim))
     }
@@ -285,12 +300,13 @@ impl Buffer {
                 "cuda_slot: exclusive device slot requires a device-backed buffer".into(),
             ));
         }
-        let [c0, c1] = self.backing.claimed_ranges().try_claim_two(
+        let [c0, c1] = self.backing.claimed_ranges().try_claim_two_with_drain(
             base_offset,
             slot_stride,
             slot_len,
             self.len,
             self.backing.flags(),
+            || self.drain_prior_async_writes(),
         )?;
         let ptr = self.gpu_address();
         Ok([
@@ -362,6 +378,8 @@ impl Buffer {
         if bytes == 0 {
             return Ok(());
         }
+        let _write_guard =
+            self.backing.claimed_ranges().begin_ordinary_write(byte_off, bytes, self.len, false)?;
         let inner = self.device_inner();
         inner.make_current()?;
         // SAFETY: `[byte_off, byte_off + bytes)` is within `self.len`; `src` is valid for
@@ -394,6 +412,7 @@ impl Buffer {
         if len == 0 {
             return Ok(());
         }
+        self.backing.claimed_ranges().check_unclaimed(dst_off, len)?;
         let chunk_cap = len.min(4 << 20);
         let mut stage = vec![0u8; chunk_cap];
         let mut done = 0usize;
@@ -460,6 +479,12 @@ impl Buffer {
         if bytes == 0 {
             return Ok(());
         }
+        let _write_guard = self.backing.claimed_ranges().begin_ordinary_write(
+            dst_byte_offset,
+            bytes,
+            self.len,
+            true,
+        )?;
         let permit = queue.acquire_ordinary_permit()?;
         let inner = self.device_inner();
         inner.make_current()?;
@@ -555,6 +580,12 @@ impl Buffer {
         if bytes == 0 {
             return Ok(());
         }
+        let _write_guard = self.backing.claimed_ranges().begin_ordinary_write(
+            dst_byte_offset,
+            bytes,
+            self.len,
+            true,
+        )?;
         let permit = queue.acquire_ordinary_permit()?;
         let inner = self.device_inner();
         inner.make_current()?;
@@ -591,6 +622,12 @@ impl Buffer {
         if bytes == 0 {
             return Ok(());
         }
+        let _write_guard = self.backing.claimed_ranges().begin_ordinary_write(
+            dst_byte_offset,
+            bytes,
+            self.len,
+            true,
+        )?;
         let permit = queue.acquire_ordinary_permit()?;
         let inner = self.device_inner();
         inner.make_current()?;
@@ -617,6 +654,8 @@ impl Buffer {
         if self.len == 0 {
             return Ok(());
         }
+        let _write_guard =
+            self.backing.claimed_ranges().begin_ordinary_write(0, self.len, self.len, true)?;
         let permit = queue.acquire_ordinary_permit()?;
         let inner = self.device_inner();
         inner.make_current()?;
@@ -668,6 +707,12 @@ impl Buffer {
         {
             return Ok(crate::cuda::gds::GdsAttemptOutcome::IneligibleOrDisabled);
         }
+        let _write_guard = self.backing.claimed_ranges().begin_ordinary_write(
+            dst_off,
+            byte_len,
+            self.len,
+            false,
+        )?;
         self.device_inner().make_current()?;
         let mut ops = crate::cuda::gds::LinuxCuFileOps::new();
         Ok(gds.try_read_with_ops(

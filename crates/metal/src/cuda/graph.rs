@@ -1,6 +1,7 @@
 //! Safe RAII CUDA synchronization and graph replay handles: `CudaEvent`, `CaptureGuard`,
 //! `CudaGraph`, `CudaGraphExec`, and deduplicated `GraphRetained`.
 
+use super::buffer::slot_cap::{EventDrainProof, ERR_SLOT_EVENT_MISMATCH};
 use super::buffer::{BufferBacking, PinnedHostBufInner, RegisteredHostMemInner};
 use super::capture_state::{
     CaptureNoAllocGuard, GraphExecLifecycle, GraphRetainedCore, StreamCaptureReservation,
@@ -20,18 +21,25 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_EVENT_RECORD_GEN: AtomicU64 = AtomicU64::new(1);
+
+struct EventRecordState {
+    recorded_stream: Option<Arc<StreamInner>>,
+    record_gen: u64,
+}
 
 /// Deduplicated owner retention set shared across a captured [`CudaGraph`] and every instantiated
 /// [`CudaGraphExec`].
 pub(crate) type GraphRetained =
     GraphRetainedCore<ModuleInner, BufferBacking, PinnedHostBufInner, RegisteredHostMemInner>;
 
-/// Safe RAII handle to a CUDA event (`CUevent`) tracking its recorded stream for gate coordination.
+/// Safe RAII handle to a CUDA event (`CUevent`) tracking its recorded stream and monotonic
+/// recording generation for C0 fence binding and gate coordination.
 pub struct CudaEvent {
     id: u64,
     pub(crate) event: CUevent,
     inner: Arc<DeviceInner>,
-    recorded_stream: Mutex<Option<Arc<StreamInner>>>,
+    record_state: Mutex<EventRecordState>,
 }
 
 impl core::fmt::Debug for CudaEvent {
@@ -57,7 +65,12 @@ unsafe impl Sync for CudaEvent {}
 impl CudaEvent {
     pub(crate) fn from_raw(event: CUevent, inner: Arc<DeviceInner>) -> Self {
         let id = NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed);
-        Self { id, event, inner, recorded_stream: Mutex::new(None) }
+        Self {
+            id,
+            event,
+            inner,
+            record_state: Mutex::new(EventRecordState { recorded_stream: None, record_gen: 0 }),
+        }
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -68,26 +81,48 @@ impl CudaEvent {
         Arc::clone(&self.inner)
     }
 
-    pub(crate) fn set_recorded_stream(&self, stream: Arc<StreamInner>) {
-        *self.recorded_stream.lock().unwrap_or_else(PoisonError::into_inner) = Some(stream);
+    pub(crate) fn with_record_lock<R>(
+        &self,
+        f: impl FnOnce(u64, Option<u64>) -> Result<R>,
+    ) -> Result<R> {
+        let st = self.record_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let stream_id = st.recorded_stream.as_ref().map(|s| s.gate.stream_id());
+        f(st.record_gen, stream_id)
+    }
+
+    pub(crate) fn record_under_lock<T>(
+        &self,
+        stream: Arc<StreamInner>,
+        record_fn: impl FnOnce() -> Result<T>,
+    ) -> Result<(u64, T)> {
+        let mut st = self.record_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let val = record_fn()?;
+        let rec_gen = NEXT_EVENT_RECORD_GEN.fetch_add(1, Ordering::SeqCst);
+        st.recorded_stream = Some(stream);
+        st.record_gen = rec_gen;
+        Ok((rec_gen, val))
     }
 
     pub fn record(&self, queue: &CommandQueue) -> Result<()> {
         let permit = queue.acquire_ordinary_permit()?;
         self.inner.make_current()?;
-        // SAFETY: `self.event` and stream are live CUDA handles under `permit`.
-        let rc = unsafe {
-            (self.inner.api.cu_event_record)(self.event, queue.raw_stream_with_permit(&permit))
-        };
-        check_cuda(rc, "cuEventRecord")?;
-        *self.recorded_stream.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(queue.stream_arc());
+        let raw_stream = queue.raw_stream_with_permit(&permit);
+        let _ = self.record_under_lock(queue.stream_arc(), || {
+            // SAFETY: `self.event` and stream are live CUDA handles under `permit`.
+            let rc = unsafe { (self.inner.api.cu_event_record)(self.event, raw_stream) };
+            check_cuda(rc, "cuEventRecord")
+        })?;
         Ok(())
     }
 
     pub fn synchronize(&self) -> Result<()> {
         check_capture_no_alloc()?;
-        let stream = self.recorded_stream.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let stream = self
+            .record_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recorded_stream
+            .clone();
         let _permit = match stream {
             Some(s) => Some(s.gate.try_acquire_ordinary()?),
             None => None,
@@ -98,8 +133,39 @@ impl CudaEvent {
         check_cuda(rc, "cuEventSynchronize")
     }
 
+    /// Synchronize this event and mint an unforgeable C0 [`EventDrainProof`] bound to the exact
+    /// recording generation observed before and after `cuEventSynchronize`.
+    pub fn synchronize_with_proof(&self) -> Result<EventDrainProof> {
+        check_capture_no_alloc()?;
+        let (stream, gen_before) = {
+            let st = self.record_state.lock().unwrap_or_else(PoisonError::into_inner);
+            (st.recorded_stream.clone(), st.record_gen)
+        };
+        if gen_before == 0 {
+            return Err(Error::InvalidArgument(ERR_SLOT_EVENT_MISMATCH.into()));
+        }
+        let _permit = match stream {
+            Some(s) => Some(s.gate.try_acquire_ordinary()?),
+            None => None,
+        };
+        self.inner.make_current()?;
+        // SAFETY: `self.event` is a live `CUevent` and any recorded stream is non-capturing.
+        let rc = unsafe { (self.inner.api.cu_event_synchronize)(self.event) };
+        check_cuda(rc, "cuEventSynchronize")?;
+        let gen_after = self.record_state.lock().unwrap_or_else(PoisonError::into_inner).record_gen;
+        if gen_after != gen_before {
+            return Err(Error::InvalidArgument(ERR_SLOT_EVENT_MISMATCH.into()));
+        }
+        Ok(EventDrainProof::new(self.id, gen_before))
+    }
+
     pub fn is_complete(&self) -> Result<bool> {
-        let stream = self.recorded_stream.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let stream = self
+            .record_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recorded_stream
+            .clone();
         let _permit = match stream {
             Some(s) => Some(s.gate.try_acquire_ordinary()?),
             None => None,

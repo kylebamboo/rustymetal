@@ -36,10 +36,10 @@ pub(super) mod runtime {
     use super::*;
     use crate::CommandBufferStatus;
     use crate::cuda::{
-        buffer::BufferBacking,
+        buffer::{BufferBacking, StreamDrainProof, slot_cap::next_fence_seq},
         capture_state::{
             CaptureNoAllocGuard, ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC,
-            ERR_CAPTURE_MODE_THREAD_LOCAL, OrdinaryPermit, StreamGate,
+            ERR_CAPTURE_MODE_THREAD_LOCAL, OrdinaryPermit, StreamGate, check_capture_no_alloc,
         },
         compile::ModuleInner,
         device::DeviceInner,
@@ -465,13 +465,23 @@ pub(super) mod runtime {
         }
 
         pub fn synchronize(&self) -> Result<()> {
+            let _ = self.synchronize_with_proof()?;
+            Ok(())
+        }
+
+        /// Synchronize this stream (`cuStreamSynchronize`) outside `CAPTURE_NO_ALLOC` and mint an
+        /// unforgeable C0 [`StreamDrainProof`] whose sequence predates the synchronize call.
+        pub fn synchronize_with_proof(&self) -> Result<StreamDrainProof> {
+            check_capture_no_alloc()?;
             let permit = self.stream.gate.try_acquire_ordinary()?;
             self.stream.device.make_current()?;
+            let drained_before_seq = next_fence_seq();
             // SAFETY: `self.stream.stream` is a live non-capturing `CUstream` under `permit`.
             let rc = unsafe {
                 (self.stream.device.api.cu_stream_synchronize)(self.raw_stream_with_permit(&permit))
             };
-            check_cuda(rc, "cuStreamSynchronize")
+            check_cuda(rc, "cuStreamSynchronize")?;
+            Ok(StreamDrainProof::new(self.stream_id(), drained_before_seq))
         }
 
         pub fn is_complete(&self) -> Result<bool> {
