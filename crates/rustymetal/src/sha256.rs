@@ -91,6 +91,18 @@ impl Sha256 {
         self.update(&v.to_le_bytes());
     }
 
+    /// Hash a slice of `f32` values as packed little-endian IEEE-754 `u32` bit patterns.
+    pub fn update_f32_le_slice(&mut self, values: &[f32]) {
+        const CHUNK_FLOATS: usize = 1024;
+        let mut buf = [0u8; CHUNK_FLOATS * 4];
+        for chunk in values.chunks(CHUNK_FLOATS) {
+            for (dst, &v) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+                *dst = v.to_bits().to_le_bytes();
+            }
+            self.update(&buf[..chunk.len() * 4]);
+        }
+    }
+
     pub fn update_u64_le(&mut self, v: u64) {
         self.update(&v.to_le_bytes());
     }
@@ -207,5 +219,53 @@ mod tests {
         let n = h.update_reader(&mut cursor).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(n as usize, big.len());
         assert_eq!(h.finalize(), sha256(&big));
+    }
+
+    #[test]
+    fn update_f32_le_slice_matches_update_u32_le_across_boundaries() {
+        let special = [
+            0.0_f32,
+            -0.0_f32,
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            1.0_f32,
+            -1.5_f32,
+            f32::from_bits(0x7fc0_1234),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for &len in &[0usize, 1, 15, 16, 17, 1023, 1024, 1025, 2500] {
+            let mut vals = Vec::with_capacity(len);
+            for i in 0..len {
+                if i < special.len() {
+                    vals.push(special[i]);
+                } else {
+                    let bits = ((i as u32).wrapping_mul(2_654_435_761)) ^ 0x3f80_0000;
+                    vals.push(f32::from_bits(bits));
+                }
+            }
+            for prefix in [&b""[..], &b"rustymetal.nb-lora-basis.v1\0"[..]] {
+                let mut fast = Sha256::new();
+                let mut naive = Sha256::new();
+                if !prefix.is_empty() {
+                    fast.update(prefix);
+                    fast.update_u64_le(5);
+                    naive.update(prefix);
+                    naive.update_u64_le(5);
+                }
+                fast.update_f32_le_slice(&vals);
+                for &v in &vals {
+                    naive.update_u32_le(v.to_bits());
+                }
+                assert_eq!(
+                    fast.finalize(),
+                    naive.finalize(),
+                    "len={len} prefix_len={}",
+                    prefix.len()
+                );
+            }
+        }
     }
 }

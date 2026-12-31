@@ -202,18 +202,150 @@ pub(super) fn extract_subspace_svd(
     Ok((basis, k))
 }
 
+const PARALLEL_WORK_THRESHOLD: usize = 262_144;
+const MAX_WORKERS: usize = 16;
+const MAX_TILE_A: usize = 128;
+const GRAM_TILE_BUDGET_ELEMS: usize = 32_768;
+
+fn worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, MAX_WORKERS)
+}
+
+fn ortho_gram_tile(u: &[f64], d: usize, k: usize, a0: usize, a1: usize) -> Vec<f64> {
+    let tile_len = a1 - a0;
+    let mut gram = vec![0.0_f64; tile_len * k];
+    for j in 0..d {
+        let row = &u[j * k..(j + 1) * k];
+        for (local_a, &u_ja) in row[a0..a1].iter().enumerate() {
+            let g_row = &mut gram[local_a * k..(local_a + 1) * k];
+            for (g, &u_jb) in g_row.iter_mut().zip(row) {
+                *g += u_ja * u_jb;
+            }
+        }
+    }
+    gram
+}
+
+fn reduce_gram_tile(acc: &mut f64, gram: &[f64], k: usize, a0: usize, a1: usize) {
+    for local_a in 0..(a1 - a0) {
+        let a = a0 + local_a;
+        let g_row = &gram[local_a * k..(local_a + 1) * k];
+        for (b, &dot) in g_row.iter().enumerate() {
+            let diff = if a == b { dot - 1.0 } else { dot };
+            *acc += diff * diff;
+        }
+    }
+}
+
 /// Check `||U^T U - I_k||_F` in host `f64` for row-major `u [d, k]`.
 pub fn basis_ortho_err_f64(u: &[f64], d: usize, k: usize) -> f64 {
+    if k == 0 {
+        return sqrt_f64(0.0);
+    }
+    let max_tile_a = (GRAM_TILE_BUDGET_ELEMS / k).clamp(1, MAX_TILE_A);
+    let work = d.saturating_mul(k).saturating_mul(k);
+    let threads = if work >= PARALLEL_WORK_THRESHOLD {
+        worker_count()
+    } else {
+        1
+    };
+    let tile_a = if threads > 1 {
+        k.div_ceil(threads).max(4).min(max_tile_a)
+    } else {
+        max_tile_a
+    };
+    let n_tiles = k.div_ceil(tile_a);
+    let wave_workers = threads.min(n_tiles);
     let mut acc = 0.0_f64;
-    for a in 0..k {
-        for b in 0..k {
-            let mut dot = 0.0_f64;
-            for j in 0..d {
-                dot += u[j * k + a] * u[j * k + b];
+
+    if wave_workers <= 1 {
+        for tile_idx in 0..n_tiles {
+            let a0 = tile_idx * tile_a;
+            let a1 = (a0 + tile_a).min(k);
+            let gram = ortho_gram_tile(u, d, k, a0, a1);
+            reduce_gram_tile(&mut acc, &gram, k, a0, a1);
+        }
+    } else {
+        for w0 in (0..n_tiles).step_by(wave_workers) {
+            let w1 = (w0 + wave_workers).min(n_tiles);
+            let mut wave_grams: Vec<Vec<f64>> = vec![Vec::new(); w1 - w0];
+            std::thread::scope(|scope| {
+                for (offset, slot) in wave_grams.iter_mut().enumerate() {
+                    let a0 = (w0 + offset) * tile_a;
+                    let a1 = (a0 + tile_a).min(k);
+                    scope.spawn(move || {
+                        *slot = ortho_gram_tile(u, d, k, a0, a1);
+                    });
+                }
+            });
+            for (offset, gram) in wave_grams.iter().enumerate() {
+                let a0 = (w0 + offset) * tile_a;
+                let a1 = (a0 + tile_a).min(k);
+                reduce_gram_tile(&mut acc, gram, k, a0, a1);
             }
-            let diff = if a == b { dot - 1.0 } else { dot };
-            acc += diff * diff;
         }
     }
     sqrt_f64(acc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{basis_ortho_err_f64, sqrt_f64};
+
+    fn naive_basis_ortho_err_f64(u: &[f64], d: usize, k: usize) -> f64 {
+        let mut acc = 0.0_f64;
+        for a in 0..k {
+            for b in 0..k {
+                let mut dot = 0.0_f64;
+                for j in 0..d {
+                    dot += u[j * k + a] * u[j * k + b];
+                }
+                let diff = if a == b { dot - 1.0 } else { dot };
+                acc += diff * diff;
+            }
+        }
+        sqrt_f64(acc)
+    }
+
+    fn det_basis(d: usize, k: usize, seed: u64) -> Vec<f64> {
+        let mut state = seed;
+        let mut out = Vec::with_capacity(d * k);
+        for idx in 0..(d * k) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let val = if idx % 23 == 0 {
+                -0.0
+            } else if idx % 37 == 0 {
+                0.0
+            } else {
+                let u = ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                (u * 2.0 - 1.0) * 0.25
+            };
+            out.push(val);
+        }
+        out
+    }
+
+    #[test]
+    fn basis_ortho_err_f64_bit_parity_below_and_above_threshold() {
+        for &(d, k) in &[
+            (0usize, 0usize),
+            (0, 5),
+            (5, 0),
+            (32, 4),
+            (517, 29),
+            (640, 32),
+            (640, 260),
+        ] {
+            let u = det_basis(d, k, 0x1319_8a2e_0370_7344 ^ ((d as u64) << 16) ^ (k as u64));
+            let got = basis_ortho_err_f64(&u, d, k);
+            let want = naive_basis_ortho_err_f64(&u, d, k);
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "basis_ortho_err_f64 bit mismatch for ({d}, {k}): got={got:?} want={want:?}"
+            );
+        }
+    }
 }
