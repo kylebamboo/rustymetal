@@ -7,10 +7,8 @@
 //! is 0-ULP identical to a contiguous `N`-step run (`docs/FP_CONTRACT_LORA_RESUME.md`).
 
 use rustymetal::lora::{
-    DeltaNormClamp, DeltaNormMode, DpoMemoryMode, EmaCliConfig, LoraConfig, ScheduleTrainShape,
-    TrainShape, estimate_memory_for, estimate_memory_for_schedule, parse_merge_dtype,
+    DeltaNormClamp, DeltaNormMode, EmaCliConfig, LoraConfig, parse_merge_dtype,
 };
-use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
 use rustymetal::optim::LrScheduleKind;
 use rustymetal::lora::train_probe::TrainPlanCliConfig;
 use rustymetal::{Error, Result};
@@ -19,6 +17,9 @@ use rustymetal::{Error, Result};
 mod support;
 use rustymetal::lora::train_probe::optimizer_cli as optimizer;
 use support::Args;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use support::setup::{phase_b_need, phase_b_need_for_schedule};
 
 const WSP_PATCH_FLAG: &str = "--wsp-patch";
 
@@ -146,38 +147,6 @@ fn main() -> Result<()> {
 /// wins; otherwise `--grad-checkpoint` or `--low-mem` selects `1`; otherwise `0` (off).
 pub fn resolve_checkpoint_every(explicit: Option<usize>, grad_checkpoint: bool, low_mem: bool) -> usize {
     explicit.unwrap_or(usize::from(grad_checkpoint || low_mem))
-}
-
-/// Build the post-load Phase B preflight [`Need`](rustymetal::preflight::Need) using the resolved
-/// `checkpoint_every` interval (`is_dpo: false`).
-#[allow(dead_code)]
-pub(crate) fn phase_b_need(
-    model: &LlamaModel,
-    cfg: &LoraConfig,
-    checkpoint_every: usize,
-    seq_len: usize,
-    batch: usize,
-) -> Result<rustymetal::preflight::Need> {
-    let mem_est = estimate_memory_for(model, cfg, checkpoint_every, TrainShape { seq_len, batch, is_dpo: false })?;
-    Ok(mem_est.to_preflight_need())
-}
-
-/// Schedule-aware Phase B preflight [`Need`](rustymetal::preflight::Need) (`is_dpo: false`).
-#[allow(dead_code)]
-pub(crate) fn phase_b_need_for_schedule(
-    model: &LlamaModel,
-    cfg: &LoraConfig,
-    schedule: &TrainingCheckpointSchedule,
-    seq_len: usize,
-    batch: usize,
-) -> Result<rustymetal::preflight::Need> {
-    let mem_est = estimate_memory_for_schedule(
-        model,
-        cfg,
-        schedule,
-        ScheduleTrainShape { seq_len, batch, dpo: DpoMemoryMode::None },
-    )?;
-    Ok(mem_est.to_preflight_need())
 }
 
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
@@ -497,8 +466,8 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     if batch_zero || batch_opt == Some(0) {
         usage();
     }
-    telemetry_cfg.validate_flags("lora-train", preflight_only, cpu)?;
     support::check_adapter_source_flags(resume.is_some(), init_adapter.is_some(), &seen_flags)?;
+    telemetry_cfg.validate_flags("lora-train", preflight_only, cpu)?;
     if telemetry_cfg.is_any_enabled() {
         let mut reserved: Vec<&std::path::Path> = vec![std::path::Path::new(&model_path)];
         if !out.is_empty() {
@@ -523,12 +492,22 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             max_steps_this_run,
         )?;
     }
+    // These conflicts depend on whether the saved schedule is SAC.
+    if let Some(dir) = resume.as_deref()
+        && (train_plan_cli.probe_enabled()
+            || (preflight_only && train_plan_cli.checkpoint_layers.is_some()))
+    {
+        train_plan_cli.precheck_resume_state(
+            "lora-train", false, std::path::Path::new(dir), cpu, preflight_only, skip_preflight,
+            data.is_some(), batch_opt, accum_opt, checkpoint_every, grad_checkpoint,
+        )?;
+    }
     let optimizer = optimizer::select(
         "lora-train", optimizer_kind, std::path::Path::new(&model_path), resume.as_deref(), init_adapter.as_deref(),
         loraplus_opt, max_lora_frob.is_some(), if cpu { rustymetal::Device::Cpu } else { rustymetal::Device::Gpu },
         |path, device| rustymetal::gguf::GgufHeaderPlan::read_resident_training(path, device, &offload), use_ia3, cfg.use_dora,
         train_norms || train_lm_head || !extra_saved.is_empty(),
-    )?;
+    ).map_err(|error| nb.resume_error(error))?;
     if max_steps_this_run == Some(0) {
         return Err(Error::InvalidArgument("--max-steps-this-run must be >= 1".into()));
     }

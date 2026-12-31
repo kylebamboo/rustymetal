@@ -606,7 +606,7 @@ bits as little-endian u32 values.
 An NB checkpoint adds `nb_lora_state.safetensors` and an optional v1
 `nb_lora` manifest member containing `basis_sha256` and `state_sha256`.
 Only the length-prefixed tag `nb_lora_basis_sha256` and basis digest bytes
-are appended to the checkpoint identity after the EMA binding. Omission
+are appended to the checkpoint identity after the optional EMA and preference objective. Omission
 preserves the legacy manifest and identity bytes. The state digest verifies
 the entire sidecar, whose five metadata keys are `format`
 (`rustymetal.nb-lora-state`), `version` (`1`), `checkpoint_id`,
@@ -618,7 +618,7 @@ Metadata-only preflight verifies the saved binding and sidecar without
 deriving a complement. Training resume checks the effective basis identity
 before weight mapping, including with `--skip-preflight`.
 
-An NB-LoRA manifest cannot contain `ema` or `preference_objective` in Slice 1.
+An NB-LoRA manifest cannot contain `ema`, `preference_objective`, or `riemannion` in Slice 1.
 
 ## Riemannion optimizer state
 
@@ -627,14 +627,14 @@ Both adapter trainers can save the single tangent state described in the
 `optimizer_kind` to `riemannion`, carries a null `adamw`, and adds a
 `riemannion` object. The object binds `math_version`, `beta_bits`,
 `weight_decay_bits`, `ns_steps`, nullable `grad_clip_bits`, and the
-ordered `lr_mults_bits` and `wd_mults_bits` arrays. Checkpoint identity
-uses the v1 prefix (including the AdamW block when present), then appends
-the optional EMA record, the optional preference objective, and finally
-the Riemannion record. The absent Riemannion record contributes zero bytes
-to an AdamW checkpoint ID. The sidecar has the sixth metadata entry
+ordered `lr_mults_bits` and `wd_mults_bits` arrays. The sidecar has the sixth metadata entry
 `optimizer_kind="riemannion"` and contains one F32 `m.<canon_name>`
 tensor per canonical factor. Its length is `data_start + 4 * sum(numel)`.
 The reader preserves finite signed zeros on the owned, bounded path.
+
+The binding order is the fixed v1 prefix (including AdamW when present),
+then EMA, `preference_objective`, `nb_lora_basis_sha256`, and Riemannion.
+Absent optional records contribute zero bytes.
 
 Legacy manifests with no optimizer tag still resolve to AdamW. Both
 AdamW encodings retain their existing checkpoint ID framing. A known

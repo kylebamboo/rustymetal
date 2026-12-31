@@ -400,7 +400,7 @@ where
     let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to checkpoint".into()))?;
     ad.check_model(model)?;
     if ad.nb_basis_sha256().is_some()
-        && let Some(reason) = nb_state::incompatible_extension(ema_opt.is_some(), objective.is_some())
+        && let Some(reason) = nb_state::incompatible_extension(ema_opt.is_some(), objective.is_some(), opt.riemannion().is_some())
     {
         return Err(Error::InvalidArgument(reason.into()));
     }
@@ -730,46 +730,4 @@ where
     rename_one_staged(&mut staged_top[last_idx])?;
     sync_dir(dir)?;
     Ok(())
-}
-
-impl LoraTrainer {
-    /// Save a streaming 4-file atomic trainer checkpoint into `dir`.
-    pub fn save_checkpoint(
-        &self,
-        dir: impl AsRef<Path>,
-        model: &LlamaModel,
-        meta: &TrainerCheckpointMeta,
-    ) -> Result<()> {
-        save_trainer_checkpoint(dir.as_ref(), model, self, meta)
-    }
-
-    /// Save a streaming 4-file atomic trainer checkpoint into `dir` with an explicit [`SaveReason`].
-    pub fn save_checkpoint_with_reason(
-        &self,
-        dir: impl AsRef<Path>,
-        model: &LlamaModel,
-        meta: &TrainerCheckpointMeta,
-        save_reason: Option<SaveReason>,
-    ) -> Result<()> {
-        save_trainer_checkpoint_with_reason(dir.as_ref(), model, self, meta, save_reason)
-    }
-
-    /// Restore a [`LoraTrainer`] and its adapter into `model` from a 4-file checkpoint in `dir`.
-    pub fn from_checkpoint(
-        dir: impl AsRef<Path>,
-        model: &mut LlamaModel,
-        expect: &ResumeExpectations,
-    ) -> Result<LoadedTrainerCheckpoint> {
-        load_trainer_checkpoint(dir.as_ref(), model, expect)
-    }
-
-    /// Restore the exact masters and frozen basis of an NB-LoRA checkpoint.
-    pub fn from_null_basis_checkpoint(
-        dir: impl AsRef<Path>,
-        model: &mut LlamaModel,
-        expect: &ResumeExpectations,
-        basis: &crate::lora::null_basis::NullBasisSpec,
-    ) -> Result<LoadedTrainerCheckpoint> {
-        load::load_trainer_checkpoint_inner(dir.as_ref(), model, expect, Some(basis), None)
-    }
 }

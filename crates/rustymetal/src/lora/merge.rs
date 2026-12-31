@@ -4,18 +4,20 @@
 mod riemannion_memory;
 pub use riemannion_memory::RiemannionMemory;
 mod inspect;
+mod memory_estimate;
 mod patch;
 mod sac_memory;
 mod training_memory;
 
 pub use inspect::{
-    LoraMemoryEstimate, TrainShape, estimate_memory, estimate_memory_for,
+    TrainShape, estimate_memory, estimate_memory_for,
     estimate_memory_for_schedule, estimate_memory_for_schedule_with_ema, estimate_memory_for_schedule_with_optimizer,
 };
 pub use sac_memory::{
     SacLayerRootWidths, sac_layer_floor_saved_bytes, sac_layer_saved_bytes,
     sac_layer_saved_bytes_mixed,
 };
+pub use memory_estimate::LoraMemoryEstimate;
 pub use training_memory::{
     DpoMemoryMode, EMA_SAVE_WRITER_SCRATCH_BYTES, EmaMemoryFootprint, HeaderArchHints,
     ScheduleTrainShape, TrainingMemorySpec, attn_vjp_scratch_bytes, checkpoint_boundary_bytes,

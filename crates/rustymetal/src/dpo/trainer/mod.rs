@@ -17,8 +17,7 @@ use super::objective::TOKEN_REF_ERROR;
 use super::{DpoConfig, DpoStepStats, PreferenceBatch, PreferenceLossKind, PreferencePair};
 use crate::grad::value_and_grad;
 use crate::lora::{
-    DeltaNormClamp, DeltaNormSummary, EmaState, Trainable, UpdateFaultForTest, leaf_ids,
-    scalar_value, widen_saved_grads,
+    DeltaNormClamp, EmaState, Trainable, UpdateFaultForTest, leaf_ids, widen_saved_grads,
 };
 use crate::lora::checkpoint::{ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceReferenceKind};
 use crate::nn::LlamaModel;

@@ -9,7 +9,7 @@ pub(super) mod nb_args;
 mod nb_startup;
 mod nb_outputs;
 mod probe_runner;
-mod setup;
+pub(super) mod setup;
 mod train_loop;
 pub(super) mod yield_ctl;
 
@@ -29,7 +29,6 @@ use memory_trace::TrainingMemoryTrace;
 use rustymetal::dpo::ref_cache::model_and_tokenizer_sha256;
 use rustymetal::lora::checkpoint::{
     ResumeExpectations, SaveReason, SavedTrainPlan, dataset_sha256,
-    peek_trainer_state_metadata,
 };
 use rustymetal::lora::telemetry::{
     RunStartEvent, TrainingTelemetrySession, unix_time_ms,
@@ -44,8 +43,7 @@ use rustymetal::lora::{
 use train_loop::{TrainLoopCtx, run_train_loop};
 use rustymetal::nn::TrainingCheckpointSchedule;
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
-use rustymetal::tokenizer::Tokenizer;
-use rustymetal::{Device, Dtype, Error, Result};
+use rustymetal::{Device, Error, Result};
 use std::path::Path;
 use std::time::Instant;
 

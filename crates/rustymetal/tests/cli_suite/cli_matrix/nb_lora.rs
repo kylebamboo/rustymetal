@@ -160,6 +160,14 @@ pub(super) fn headers_and_preflight() {
     };
     make_bank(&bank, &model, &[(u32::MAX, &[0, 1])], 4, false);
     success(&admit(TARGETS));
+    for flags in [&["--optimizer=adamw"][..], &["--optimizer", "adamw"]] {
+        let args = admit(TARGETS);
+        let (command, rest) = args.split_first().unwrap();
+        let mut explicit_adamw = vec![*command];
+        explicit_adamw.extend_from_slice(flags);
+        explicit_adamw.extend_from_slice(rest);
+        success(&explicit_adamw);
+    }
     let unopened_out = root.join("refused-adapter");
     let source_bank = model.join("basis.safetensors");
     fs::copy(&bank, &source_bank).unwrap();

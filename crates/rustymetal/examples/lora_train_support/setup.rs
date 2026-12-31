@@ -9,6 +9,8 @@ use rustymetal::lora::{
     estimate_ema_footprint_from_headers_with_plan, estimate_memory_for_schedule_with_ema,
     parse_layers_spec,
 };
+#[cfg(test)]
+use rustymetal::lora::{TrainShape, estimate_memory_for, estimate_memory_for_schedule};
 use rustymetal::nn::{ERR_SAC_UNSUPPORTED_MODEL, LlamaModel, TrainingCheckpointSchedule};
 use rustymetal::offload::{OffloadMode, OffloadOptions};
 use rustymetal::preflight::Facts;
@@ -45,6 +47,40 @@ pub(crate) fn check_adapter_source_flags(
         )));
     }
     Ok(())
+}
+
+/// Build the post-load Phase B preflight [`Need`](rustymetal::preflight::Need) using the resolved
+/// `checkpoint_every` interval (`is_dpo: false`).
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn phase_b_need(
+    model: &LlamaModel,
+    cfg: &LoraConfig,
+    checkpoint_every: usize,
+    seq_len: usize,
+    batch: usize,
+) -> Result<rustymetal::preflight::Need> {
+    let mem_est = estimate_memory_for(model, cfg, checkpoint_every, TrainShape { seq_len, batch, is_dpo: false })?;
+    Ok(mem_est.to_preflight_need())
+}
+
+/// Schedule-aware Phase B preflight [`Need`](rustymetal::preflight::Need) (`is_dpo: false`).
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn phase_b_need_for_schedule(
+    model: &LlamaModel,
+    cfg: &LoraConfig,
+    schedule: &TrainingCheckpointSchedule,
+    seq_len: usize,
+    batch: usize,
+) -> Result<rustymetal::preflight::Need> {
+    let mem_est = estimate_memory_for_schedule(
+        model,
+        cfg,
+        schedule,
+        ScheduleTrainShape { seq_len, batch, dpo: DpoMemoryMode::None },
+    )?;
+    Ok(mem_est.to_preflight_need())
 }
 
 pub(super) fn phase_b_need_with_ema(

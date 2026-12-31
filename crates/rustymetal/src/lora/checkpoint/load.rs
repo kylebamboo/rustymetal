@@ -8,15 +8,15 @@ use super::ema_io;
 use super::ema_schema::is_ema_schema_error;
 use super::{ERR_LORA_PREFERENCE_RESUME, ERR_PREFERENCE_OBJECTIVE_MISMATCH, PreferenceObjective};
 use super::fs::{MAX_JSON_BYTES, hash_safe_regular_file, read_capped_regular_file};
-use super::identity::compute_checkpoint_id;
 use super::schema::{dtype_str, short16, verify_resume_wsp_patch_digest};
 use super::train_plan::{
     ERR_RESUME_NEEDS_SAVED_PLAN, ERR_RESUME_PLAN_MISMATCH, ERR_RESUME_SAC_NEEDS_SAVED_PLAN,
     SavedTrainPlan,
 };
 use super::{
-    LoadedTrainerCheckpoint, ResumeExpectations, drift_err, optim_io, param_err,
-    read_trainer_state_for_load, torn_err,
+    LoadedTrainerCheckpoint, ResumeExpectations, SaveReason, TrainerCheckpointMeta, drift_err,
+    optim_io, param_err, read_trainer_state_for_load, save_trainer_checkpoint,
+    save_trainer_checkpoint_with_reason, torn_err,
 };
 use crate::lora::{
     CONFIG_FILE, ERR_EMA_RESUME_MISMATCH, ERR_EMA_RESUME_WITHOUT_EMA,
@@ -584,4 +584,46 @@ pub(super) fn load_trainer_checkpoint_inner(
         seed: state.seed,
         state,
     })
+}
+
+impl LoraTrainer {
+    /// Save a streaming 4-file atomic trainer checkpoint into `dir`.
+    pub fn save_checkpoint(
+        &self,
+        dir: impl AsRef<Path>,
+        model: &LlamaModel,
+        meta: &TrainerCheckpointMeta,
+    ) -> Result<()> {
+        save_trainer_checkpoint(dir.as_ref(), model, self, meta)
+    }
+
+    /// Save a streaming 4-file atomic trainer checkpoint into `dir` with an explicit [`SaveReason`].
+    pub fn save_checkpoint_with_reason(
+        &self,
+        dir: impl AsRef<Path>,
+        model: &LlamaModel,
+        meta: &TrainerCheckpointMeta,
+        save_reason: Option<SaveReason>,
+    ) -> Result<()> {
+        save_trainer_checkpoint_with_reason(dir.as_ref(), model, self, meta, save_reason)
+    }
+
+    /// Restore a [`LoraTrainer`] and its adapter into `model` from a 4-file checkpoint in `dir`.
+    pub fn from_checkpoint(
+        dir: impl AsRef<Path>,
+        model: &mut LlamaModel,
+        expect: &ResumeExpectations,
+    ) -> Result<LoadedTrainerCheckpoint> {
+        load_trainer_checkpoint(dir.as_ref(), model, expect)
+    }
+
+    /// Restore the exact masters and frozen basis of an NB-LoRA checkpoint.
+    pub fn from_null_basis_checkpoint(
+        dir: impl AsRef<Path>,
+        model: &mut LlamaModel,
+        expect: &ResumeExpectations,
+        basis: &crate::lora::null_basis::NullBasisSpec,
+    ) -> Result<LoadedTrainerCheckpoint> {
+        load_trainer_checkpoint_inner(dir.as_ref(), model, expect, Some(basis), None)
+    }
 }

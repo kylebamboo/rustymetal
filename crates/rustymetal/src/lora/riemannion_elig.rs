@@ -24,6 +24,9 @@ pub(crate) fn validate_riemannion_adapter(
     ratio: f32,
     clamp: bool,
 ) -> Result<()> {
+    if ad.nb_basis_sha256().is_some() {
+        return Err(riemannion_refusal("--null-basis"));
+    }
     let layers = || ad.layers.iter().flatten().flatten();
     let nonresident = model.moe_offload_info().1 > 0
         || model.host_only_ple_owned_bytes() > 0

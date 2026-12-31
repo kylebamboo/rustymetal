@@ -85,8 +85,12 @@ pub(crate) fn detached_phase_b_need(
     let master_and_optim = riemannion.map_or(total_trainable.saturating_mul(12), RiemannionMemory::master_and_optim_bytes)
         .saturating_add(ema_fp.map_or(0, |fp| fp.persistent_shadow_bytes));
     let grad_and_accum = total_trainable.saturating_mul(8);
-    let trainable_state_bytes = master_and_optim.saturating_add(grad_and_accum)
-        .saturating_add(riemannion.map_or(0, |r| r.staging_and_workspace_bytes.saturating_add(r.allocation_padding_bytes(ema_fp.is_some()))))
+    let optimizer_workspace_bytes = riemannion.map_or(0, |r| {
+        r.staging_and_workspace_bytes.saturating_add(r.allocation_padding_bytes(ema_fp.is_some()))
+    });
+    let trainable_state_bytes = master_and_optim
+        .saturating_add(grad_and_accum)
+        .saturating_add(optimizer_workspace_bytes)
         .saturating_add(extra_trainable_bytes);
     let retained_grad_bytes = total_trainable.saturating_mul(4);
 

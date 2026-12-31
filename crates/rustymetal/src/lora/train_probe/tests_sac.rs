@@ -50,7 +50,7 @@ fn dummy_sac_state(batch: usize) -> TrainerState {
             warmup_steps: 0,
             total_steps: 4,
         },
-        adamw: AdamWState {
+        adamw: Some(AdamWState {
             b1_bits: 0.9f32.to_bits(),
             b2_bits: 0.999f32.to_bits(),
             eps_bits: 1e-8f32.to_bits(),
@@ -58,7 +58,8 @@ fn dummy_sac_state(batch: usize) -> TrainerState {
             loraplus_lr_ratio_bits: 1.0f32.to_bits(),
             lr_mults_bits: vec![],
             wd_mults_bits: vec![],
-        },
+        }),
+        riemannion: None,
         adapter_model_sha256: "0".repeat(64),
         adapter_config_sha256: "0".repeat(64),
         optimizer_state_sha256: "0".repeat(64),
@@ -307,6 +308,7 @@ fn sac_detached_gguf_bills_resident_untied_embed() {
             1024,
             0,
             0,
+            None,
             None,
             &TrainingCheckpointSchedule::Sac,
             1,

@@ -71,6 +71,14 @@ impl NbArgs {
         Ok(())
     }
 
+    pub fn resume_error(&self, error: Error) -> Error {
+        if self.path.is_some() {
+            super::nb_startup::checkpoint_error(error)
+        } else {
+            error
+        }
+    }
+
     pub fn validate(
         &self,
         flags: &[String],

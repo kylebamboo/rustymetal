@@ -64,11 +64,11 @@ pub(super) fn run_lora_autotune(
         _ => None,
     };
     let mut adapter_flags = format_adapter_kernel_flags(
-            active_cfg,
-            is_ia3,
-            low_mem,
-            trainer.loop_aux_exit_weight() > 0.0,
-        );
+        active_cfg,
+        is_ia3,
+        low_mem,
+        trainer.loop_aux_exit_weight() > 0.0,
+    );
     if let Some(basis) = model.adapter.as_ref().and_then(|ad| ad.nb_basis_sha256()) {
         adapter_flags.push_str(&format!(";nb_lora_basis_sha256={basis}"));
     }

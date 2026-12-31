@@ -21,39 +21,41 @@ impl TrainerState {
                 u(self.lr_schedule.warmup_steps as u64),
             ),
         ]);
-        let adamw_obj = adamw.as_ref().map_or(Json::Null, |adamw| Json::Object(vec![
-            ("b1_bits".into(), u(u64::from(adamw.b1_bits))),
-            ("b2_bits".into(), u(u64::from(adamw.b2_bits))),
-            ("eps_bits".into(), u(u64::from(adamw.eps_bits))),
-            (
-                "loraplus_lr_ratio_bits".into(),
-                u(u64::from(adamw.loraplus_lr_ratio_bits)),
-            ),
-            (
-                "lr_mults_bits".into(),
-                Json::Array(
-                    adamw
-                        .lr_mults_bits
-                        .iter()
-                        .map(|&b| u(u64::from(b)))
-                        .collect(),
+        let adamw_obj = self.adamw.as_ref().map_or(Json::Null, |adamw| {
+            Json::Object(vec![
+                ("b1_bits".into(), u(u64::from(adamw.b1_bits))),
+                ("b2_bits".into(), u(u64::from(adamw.b2_bits))),
+                ("eps_bits".into(), u(u64::from(adamw.eps_bits))),
+                (
+                    "loraplus_lr_ratio_bits".into(),
+                    u(u64::from(adamw.loraplus_lr_ratio_bits)),
                 ),
-            ),
-            (
-                "wd_mults_bits".into(),
-                Json::Array(
-                    adamw
-                        .wd_mults_bits
-                        .iter()
-                        .map(|&b| u(u64::from(b)))
-                        .collect(),
+                (
+                    "lr_mults_bits".into(),
+                    Json::Array(
+                        adamw
+                            .lr_mults_bits
+                            .iter()
+                            .map(|&b| u(u64::from(b)))
+                            .collect(),
+                    ),
                 ),
-            ),
-            (
-                "weight_decay_bits".into(),
-                u(u64::from(adamw.weight_decay_bits)),
-            ),
-        ]));
+                (
+                    "wd_mults_bits".into(),
+                    Json::Array(
+                        adamw
+                            .wd_mults_bits
+                            .iter()
+                            .map(|&b| u(u64::from(b)))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "weight_decay_bits".into(),
+                    u(u64::from(adamw.weight_decay_bits)),
+                ),
+            ])
+        });
         let params_arr = Json::Array(
             self.params
                 .iter()
@@ -311,7 +313,7 @@ impl TrainerState {
         }
         let optimizer_kind = match j.get("optimizer_kind") {
             None => OPTIMIZER_KIND_ADAMW.to_string(),
-            Some(Json::String(s)) if crate::optim::OptimizerKind::parse_cli(s).is_some() => s.clone(),
+            Some(Json::String(s)) if s.parse::<crate::optim::OptimizerKind>().is_ok() => s.clone(),
             Some(Json::String(s)) => {
                 return Err(Error::Format(format!(
                     "trainer_state.json: unsupported optimizer_kind {s:?} (expected adamw or riemannion)"
@@ -390,7 +392,7 @@ impl TrainerState {
         let riemannion = j.get("riemannion").map(RiemannionState::from_json).transpose()?;
         if adamw.is_some() == riemannion.is_some() {
             return Err(Error::Format(
-                "trainer_state.json: expected exactly one optimizer payload".into(),
+                "trainer_state.json: expected exactly one optimizer block".into(),
             ));
         }
 

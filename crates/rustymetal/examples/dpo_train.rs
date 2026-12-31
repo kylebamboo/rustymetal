@@ -485,7 +485,6 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     if batch_zero || batch_opt == Some(0) {
         usage();
     }
-    telemetry_cfg.validate_flags("dpo-train", preflight_only, cpu)?;
     let has_creation_flag = cfg.use_dora
         || cfg.dora_skip_normed
         || use_ia3
@@ -513,6 +512,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--resume loads an existing adapter and trainer state and cannot be combined with adapter-creation flags".into(),
         ));
     }
+    telemetry_cfg.validate_flags("dpo-train", preflight_only, cpu)?;
     if telemetry_cfg.is_any_enabled() {
         let mut reserved: Vec<&std::path::Path> = vec![std::path::Path::new(&model_path)];
         if !out.is_empty() {
@@ -530,6 +530,16 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             resume.as_deref().map(std::path::Path::new),
             steps_opt,
             max_steps_this_run,
+        )?;
+    }
+    // These conflicts depend on whether the saved schedule is SAC.
+    if let Some(dir) = resume.as_deref()
+        && (train_plan_cli.probe_enabled()
+            || (preflight_only && train_plan_cli.checkpoint_layers.is_some()))
+    {
+        train_plan_cli.precheck_resume_state(
+            "dpo-train", true, std::path::Path::new(dir), cpu, preflight_only, skip_preflight,
+            true, batch_opt, accum_opt, checkpoint_every, grad_checkpoint,
         )?;
     }
     let optimizer = optimizer::select(

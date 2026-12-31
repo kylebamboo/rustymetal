@@ -611,14 +611,14 @@ fn sac_checkpoint_fork_restores_plan_and_bits() {
         let b1 = PreferenceBatch::new(pairs[cur..cur + 2].to_vec(), 0).unwrap();
         let s1 = tr.step_batch(&mut m, &b1).unwrap();
         let pbits: Vec<Vec<u32>> = m.adapter.as_ref().unwrap().params().iter().map(|p| p.to_bits().unwrap()).collect();
-        let (ms, vs) = tr.opt.moments();
+        let (ms, vs) = tr.adamw().unwrap().moments();
         let mbits: Vec<Vec<u32>> = ms.iter().map(|a| a.to_bits().unwrap()).collect();
         let vbits: Vec<Vec<u32>> = vs.iter().map(|a| a.to_bits().unwrap()).collect();
         (
             saved_drop,
             s1.loss.to_bits(),
             s1.grad_norm.to_bits(),
-            tr.opt.steps(),
+            tr.optimizer().steps(),
             tr.dropout_step(),
             pbits,
             mbits,
@@ -636,17 +636,17 @@ fn sac_checkpoint_fork_restores_plan_and_bits() {
         assert_eq!(loaded.completed_steps, 1, "DPO SAC fork must restore completed_steps");
         assert_eq!(loaded.next_example_idx, 2, "DPO SAC fork must restore next_example_idx cursor");
         assert_eq!(loaded.trainer.dropout_step(), saved_dropout_step, "DPO SAC fork must restore dropout_step");
-        assert_eq!(loaded.trainer.opt.steps(), 1, "DPO SAC fork must restore AdamW step counter");
+        assert_eq!(loaded.trainer.optimizer().steps(), 1, "DPO SAC fork must restore AdamW step counter");
         let cur = loaded.next_example_idx;
         let b1 = PreferenceBatch::new(pairs[cur..cur + 2].to_vec(), 0).unwrap();
         let s1 = loaded.trainer.step_batch(&mut m, &b1).unwrap();
         let pbits: Vec<Vec<u32>> = m.adapter.as_ref().unwrap().params().iter().map(|p| p.to_bits().unwrap()).collect();
-        let (ms, vs) = loaded.trainer.opt.moments();
+        let (ms, vs) = loaded.trainer.adamw().unwrap().moments();
         let mbits: Vec<Vec<u32>> = ms.iter().map(|a| a.to_bits().unwrap()).collect();
         let vbits: Vec<Vec<u32>> = vs.iter().map(|a| a.to_bits().unwrap()).collect();
         assert_eq!(s1.loss.to_bits(), dpo_full_loss, "DPO SAC resumed step-2 loss must match 0-ULP");
         assert_eq!(s1.grad_norm.to_bits(), dpo_full_gn, "DPO SAC resumed step-2 grad_norm must match 0-ULP");
-        assert_eq!(loaded.trainer.opt.steps(), dpo_full_t, "DPO SAC resumed AdamW step t must match");
+        assert_eq!(loaded.trainer.optimizer().steps(), dpo_full_t, "DPO SAC resumed AdamW step t must match");
         assert_eq!(loaded.trainer.dropout_step(), dpo_full_drop, "DPO SAC resumed dropout_step must match");
         assert_eq!(pbits, dpo_full_params, "DPO SAC resumed params must match 0-ULP");
         assert_eq!(mbits, dpo_full_m, "DPO SAC resumed AdamW m moments must match 0-ULP");
@@ -679,7 +679,7 @@ fn sac_dpo_sequential_and_attached_ref_isolation() {
             let s0 = tr.step_batch(&mut m, &batch).unwrap();
             let s1 = tr.step_batch(&mut m, &batch).unwrap();
             let pbits: Vec<Vec<u32>> = m.adapter.as_ref().unwrap().params().iter().map(|p| p.to_bits().unwrap()).collect();
-            let (ms, vs) = tr.opt.moments();
+            let (ms, vs) = tr.adamw().unwrap().moments();
             let mbits: Vec<Vec<u32>> = ms.iter().map(|a| a.to_bits().unwrap()).collect();
             let vbits: Vec<Vec<u32>> = vs.iter().map(|a| a.to_bits().unwrap()).collect();
             ((s0.loss.to_bits(), s1.loss.to_bits(), s0.grad_norm.to_bits(), s1.grad_norm.to_bits()), pbits, mbits, vbits)

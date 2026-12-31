@@ -133,6 +133,43 @@ fn tail_ema_refused_at_enable_save_and_restore() {
 }
 
 #[test]
+fn riemannion_refuses_nb_training_and_manifest() {
+    use rustymetal::lora::checkpoint::RiemannionState;
+    use rustymetal::optim::{RIEMANNION_BETA, RIEMANNION_MATH_VERSION, RIEMANNION_NS_STEPS, RiemannionConfig};
+
+    let _lock = crate::alloc_guard();
+    let case = Case::new(NullBasisMode::Direct);
+    let (model, trainer) = case.setup(Device::Cpu, TrainingCheckpointSchedule::Interval(0));
+    let err = LoraTrainer::new_riemannion(&model, 1e-3, RiemannionConfig::default())
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("--null-basis"), "{err}");
+
+    let dir = case.root.join("nb_riemannion");
+    let m = meta(&model, 0, SavedTrainPlan::Interval { checkpoint_every: 0 });
+    trainer.save_checkpoint(&dir, &model, &m).unwrap();
+    let mut state = peek_trainer_state_metadata(&dir).unwrap();
+    state.optimizer_kind = "riemannion".into();
+    state.adamw = None;
+    state.riemannion = Some(RiemannionState {
+        math_version: RIEMANNION_MATH_VERSION,
+        beta_bits: RIEMANNION_BETA.to_bits(),
+        weight_decay_bits: 0,
+        ns_steps: RIEMANNION_NS_STEPS,
+        grad_clip_bits: None,
+        lr_mults_bits: vec![1.0f32.to_bits(); state.params.len()],
+        wd_mults_bits: vec![1.0f32.to_bits(); state.params.len()],
+    });
+    fs::write(dir.join(TRAINER_STATE_FILE), state.to_json()).unwrap();
+    let err = peek_trainer_state_metadata(&dir).unwrap_err();
+    assert!(
+        matches!(&err, rustymetal::Error::Format(msg)
+            if msg == "invalid NB-LoRA checkpoint: NB-LoRA cannot be combined with riemannion"),
+        "{err}"
+    );
+}
+
+#[test]
 fn preference_objective_refuses_nb_save_and_resume() {
     let _lock = crate::alloc_guard();
     let case = Case::new(NullBasisMode::Direct);
