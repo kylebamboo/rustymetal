@@ -457,6 +457,21 @@ pub(super) fn resume_contract() {
         &[
             "dpo-train",
             "--cpu",
+            "--loss",
+            "token-weighted",
+            "--resume",
+            s(&out),
+            "--out",
+            s(&second),
+            "/nonexistent/model",
+        ],
+        "dpo-train",
+        "--resume does not support NB-LoRA checkpoints; use the folded adapter with --init-adapter",
+    );
+    refused(
+        &[
+            "dpo-train",
+            "--cpu",
             "--resume",
             s(&out),
             "--out",

@@ -69,15 +69,8 @@ pub(super) fn prepare(args: &Args) -> Result<Startup> {
         .map(peek_trainer_state_metadata)
         .transpose()
         .map_err(checkpoint_error)?;
-    if let Some(state) = &state {
-        if state.nb_lora.is_none() {
-            return Err(cli(NB_RESUME_LEGACY));
-        }
-        if state.ema.is_some() {
-            return Err(cli(
-                "invalid NB-LoRA checkpoint: NB-LoRA cannot be combined with Tail-EMA",
-            ));
-        }
+    if state.as_ref().is_some_and(|state| state.nb_lora.is_none()) {
+        return Err(cli(NB_RESUME_LEGACY));
     }
     let path = Path::new(&args.model_path);
     let gguf = path

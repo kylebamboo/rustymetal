@@ -145,12 +145,6 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         ema_cli,
     } = args;
 
-    if let Some(dir) = &resume
-        && rustymetal::lora::checkpoint::peek_trainer_state_metadata(Path::new(dir))
-            .is_ok_and(|state| state.nb_lora.is_some())
-    {
-        return Err(Error::Unsupported(format!("dpo-train: {}", rustymetal::lora::checkpoint::DPO_NB_RESUME)));
-    }
     let explicit_checkpoint_every = checkpoint_every;
     let legacy_checkpoint_every = resolve_checkpoint_every(checkpoint_every, grad_checkpoint, low_mem);
     if low_mem {

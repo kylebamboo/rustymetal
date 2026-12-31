@@ -1,8 +1,9 @@
 use super::*;
 use rustymetal::dpo::{DpoConfig, DpoTrainer};
 use rustymetal::lora::checkpoint::{
-    DPO_NB_RESUME, NB_RESUME_BANK_REQUIRED, SaveReason, peek_trainer_state_metadata,
-    save_peft_atomic_and_unlink_stale, save_periodic_checkpoint, verify_nb_checkpoint,
+    DPO_NB_RESUME, NB_RESUME_BANK_REQUIRED, PreferenceObjective, SaveReason,
+    peek_trainer_state_metadata, save_peft_atomic_and_unlink_stale, save_periodic_checkpoint,
+    verify_nb_checkpoint,
 };
 use rustymetal::lora::{NB_LORA_STATE_FILE, TRAINER_STATE_FILE};
 use rustymetal::{Array, sha256};
@@ -129,6 +130,64 @@ fn tail_ema_refused_at_enable_save_and_restore() {
         err.to_string()
             .contains("NB-LoRA cannot be combined with Tail-EMA")
     );
+}
+
+#[test]
+fn preference_objective_refuses_nb_save_and_resume() {
+    let _lock = crate::alloc_guard();
+    let case = Case::new(NullBasisMode::Direct);
+    let schedule = TrainingCheckpointSchedule::Interval(0);
+    let (model, trainer) = case.setup(Device::Cpu, schedule.clone());
+    let dir = case.root.join("nb");
+    let meta = meta(
+        &model,
+        0,
+        SavedTrainPlan::Interval {
+            checkpoint_every: 0,
+        },
+    );
+    trainer.save_checkpoint(&dir, &model, &meta).unwrap();
+    let cfg = DpoConfig::token_weighted(2.0, 0.5);
+    let objective = PreferenceObjective::TokenWeighted {
+        beta_bits: cfg.beta.to_bits(),
+        gamma_bits: cfg.gamma.to_bits(),
+        weights_sha256: "0".repeat(64),
+    };
+
+    let mut target = case.model(Device::Cpu, schedule);
+    let err = DpoTrainer::from_checkpoint_with_objective(
+        &dir,
+        &mut target,
+        cfg,
+        &expect(&meta),
+        Some(&objective),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(err, rustymetal::Error::Unsupported(s) if s == DPO_NB_RESUME));
+    assert!(target.adapter.is_none());
+
+    LoraAdapter::new(&target, config())
+        .unwrap()
+        .install_into(&mut target)
+        .unwrap();
+    let dpo = DpoTrainer::new(&target, cfg, 1e-3, 0.0).unwrap();
+    let out = case.root.join("mixed");
+    let err = dpo
+        .save_checkpoint_with_objective(&out, &model, &meta, None, Some(&objective))
+        .unwrap_err();
+    let conflict = "NB-LoRA cannot be combined with preference_objective";
+    assert!(matches!(err, rustymetal::Error::InvalidArgument(s) if s == conflict));
+    assert!(!out.exists());
+
+    let mut mixed = peek_trainer_state_metadata(&dir).unwrap();
+    mixed.preference_objective = Some(objective);
+    fs::write(dir.join(TRAINER_STATE_FILE), mixed.to_json()).unwrap();
+    let err = peek_trainer_state_metadata(&dir).unwrap_err();
+    assert!(matches!(err, rustymetal::Error::Format(s) if s.ends_with(conflict)));
+    let basis = case.basis(&model, &config());
+    let err = verify_nb_checkpoint(&dir, &mixed, Some(&basis)).unwrap_err();
+    assert!(matches!(err, rustymetal::Error::Format(s) if s.ends_with(conflict)));
 }
 
 #[test]

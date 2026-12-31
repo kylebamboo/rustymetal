@@ -116,7 +116,7 @@ fn metadata<'a>(id: &'a str, basis: &'a str, count: &'a str) -> [(&'static str, 
 }
 
 pub(super) fn check_basis(state: &TrainerState, basis: Option<&NullBasisSpec>) -> Result<()> {
-    check_ema(state)?;
+    check_extensions(state)?;
     match (&state.nb_lora, basis) {
         (Some(_), None) => Err(Error::InvalidArgument(NB_RESUME_BANK_REQUIRED.into())),
         (None, Some(_)) => Err(Error::InvalidArgument(NB_RESUME_LEGACY.into())),
@@ -131,9 +131,22 @@ pub(super) fn check_basis(state: &TrainerState, basis: Option<&NullBasisSpec>) -
     }
 }
 
-fn check_ema(state: &TrainerState) -> Result<()> {
-    if state.nb_lora.is_some() && state.ema.is_some() {
-        return Err(invalid("NB-LoRA cannot be combined with Tail-EMA"));
+pub(super) fn incompatible_extension(ema: bool, preference: bool) -> Option<&'static str> {
+    if ema {
+        Some("NB-LoRA cannot be combined with Tail-EMA")
+    } else if preference {
+        Some("NB-LoRA cannot be combined with preference_objective")
+    } else {
+        None
+    }
+}
+
+pub(super) fn check_extensions(state: &TrainerState) -> Result<()> {
+    if state.nb_lora.is_some()
+        && let Some(reason) =
+            incompatible_extension(state.ema.is_some(), state.preference_objective.is_some())
+    {
+        return Err(invalid(reason));
     }
     Ok(())
 }
@@ -144,7 +157,7 @@ pub fn verify_nb_checkpoint(
     state: &TrainerState,
     basis: Option<&NullBasisSpec>,
 ) -> Result<()> {
-    check_ema(state)?;
+    check_extensions(state)?;
     if state.nb_lora.is_none() || basis.is_some() {
         check_basis(state, basis)?;
     }
@@ -291,7 +304,7 @@ pub(super) fn restore(
     model: &LlamaModel,
     adapter: &mut LoraAdapter,
 ) -> Result<()> {
-    check_ema(state)?;
+    check_extensions(state)?;
     if adapter.is_ia3() || adapter.config.use_dora || !adapter.saved.is_empty() {
         return Err(invalid("unexpected NB-LoRA adapter configuration"));
     }

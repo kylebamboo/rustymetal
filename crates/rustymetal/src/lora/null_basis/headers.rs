@@ -24,9 +24,11 @@ impl NullBasisHeaders {
             .ok_or_else(|| Error::Io(format!("{}: missing config.json", cfg_path.display())))?;
         let config = Config::from_json(&crate::json::parse_bytes(&raw)?)?;
         let shards =
-            match Weights::discover_shards_bounded_with_reader(dir, 64 << 20, 4096, &mut |dir| {
-                std::fs::read_dir(dir).map(|r| r.map(|e| e.map(|e| e.path())))
-            }) {
+            match Weights::discover_shards_bounded_with_reader(
+                dir, 64 << 20, 4096, true, &mut |dir| {
+                    std::fs::read_dir(dir).map(|r| r.map(|e| e.map(|e| e.path())))
+                },
+            ) {
                 BoundedShardsOutcome::Complete(shards) if !shards.is_empty() => shards,
                 BoundedShardsOutcome::Complete(_) => {
                     return Err(Error::Format(

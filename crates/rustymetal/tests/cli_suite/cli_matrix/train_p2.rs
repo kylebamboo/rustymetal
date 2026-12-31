@@ -34,7 +34,8 @@ fn refuse_shadowed_number(base: &[&str], flag: &str, bad: &str, good: &str, suff
     );
 }
 
-pub(super) fn flags() {
+#[test]
+fn preference_flags() {
     for cmd in ["dpo-train", "dpo_train", "dpo"] {
         let (code, stdout, stderr) = run_code(&[cmd, "--help"]);
         assert_eq!(code, Some(0), "{stderr}");
@@ -249,7 +250,8 @@ fn write_hf_short_head(path: &Path, tokenizer: &str) {
     // The valid index takes precedence over the original, full-width single file.
 }
 
-pub(super) fn data() {
+#[test]
+fn weighted_data() {
     let work = TmpPath::dir("train-p2-data", "root");
     let hf = work.join("hf");
     let gguf = work.join("bad_weights.gguf");
@@ -400,7 +402,8 @@ pub(super) fn data() {
     assert!(err.contains("prefix"), "{err}");
 }
 
-pub(super) fn resume() {
+#[test]
+fn objective_resume() {
     let work = TmpPath::dir("train-p2-resume", "root");
     let model = work.join("model");
     let data = work.join("weights.jsonl");

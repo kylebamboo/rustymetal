@@ -613,4 +613,4 @@ Metadata-only preflight verifies the saved binding and sidecar without
 deriving a complement. Training resume checks the effective basis identity
 before weight mapping, including with `--skip-preflight`.
 
-NB-LoRA and Tail-EMA are mutually exclusive in Slice 1.
+An NB-LoRA manifest cannot contain `ema` or `preference_objective` in Slice 1.

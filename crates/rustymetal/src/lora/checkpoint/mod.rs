@@ -278,6 +278,9 @@ fn read_trainer_state(
     let parsed = json::parse_bytes(&bytes)?;
     let (state, wsp_patch_digest_present) = TrainerState::from_json_with_presence(&parsed)?;
     if let Some(cmd) = cli_cmd {
+        if cmd == "dpo-train" && state.nb_lora.is_some() {
+            return Err(Error::Unsupported(format!("{cmd}: {DPO_NB_RESUME}")));
+        }
         verify_cli_checkpoint_id(cmd, dir, &state)?;
     } else if state.preference_objective.is_some() {
         verify_checkpoint_id(&state).map_err(|err| Error::Format(format!("trainer_state.json: preference_objective binding: {err}")))?;
@@ -389,8 +392,10 @@ where
     }
     let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to checkpoint".into()))?;
     ad.check_model(model)?;
-    if ema_opt.is_some() && ad.nb_basis_sha256().is_some() {
-        return Err(Error::InvalidArgument("NB-LoRA cannot be combined with Tail-EMA".into()));
+    if ad.nb_basis_sha256().is_some()
+        && let Some(reason) = nb_state::incompatible_extension(ema_opt.is_some(), objective.is_some())
+    {
+        return Err(Error::InvalidArgument(reason.into()));
     }
     if let Some(plan) = &meta.train_plan {
         plan.validate_matches_model(model)?;

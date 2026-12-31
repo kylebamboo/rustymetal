@@ -459,48 +459,47 @@ impl TrainerState {
             )));
         }
 
-        Ok((
-            TrainerState {
-                checkpoint_id: req_sha(j, "checkpoint_id")?,
-                adapter_model_sha256: req_sha(j, "adapter_model_sha256")?,
-                adapter_config_sha256: req_sha(j, "adapter_config_sha256")?,
-                optimizer_state_sha256: req_sha(j, "optimizer_state_sha256")?,
-                base_model_sha256: req_sha(j, "base_model_sha256")?,
-                wsp_patch_digest,
-                tokenizer_sha256: req_sha(j, "tokenizer_sha256")?,
-                model_arch_fingerprint: req_str(j, "model_arch_fingerprint")?,
-                peft_type,
-                peft_experts: req_bool(j, "peft_experts")?,
-                seed: req_u64(j, "seed")?,
-                dropout_bits: req_u64(j, "dropout_bits")?,
-                completed_steps,
-                dropout_step: req_u32(j, "dropout_step")?,
-                next_example_idx: req_usize(j, "next_example_idx")?,
-                dataset_len,
-                epoch: req_usize(j, "epoch")?,
-                dataset_sha256: req_sha(j, "dataset_sha256")?,
-                uses_external_data: req_bool(j, "uses_external_data")?,
-                raw_mode: req_bool(j, "raw_mode")?,
-                no_append_eos: req_bool(j, "no_append_eos")?,
-                batch,
-                accum,
-                lr_schedule,
-                optimizer_kind,
-                save_reason,
-                train_plan,
-                ema,
-                preference_objective: j
-                    .get(PREFERENCE_OBJECTIVE)
-                    .map(PreferenceObjective::from_json)
-                    .transpose()?,
-                nb_lora: j
-                    .get("nb_lora")
-                    .map(NbCheckpointState::from_json)
-                    .transpose()?,
-                adamw,
-                params,
-            },
-            wsp_patch_digest_present,
-        ))
+        let state = TrainerState {
+            checkpoint_id: req_sha(j, "checkpoint_id")?,
+            adapter_model_sha256: req_sha(j, "adapter_model_sha256")?,
+            adapter_config_sha256: req_sha(j, "adapter_config_sha256")?,
+            optimizer_state_sha256: req_sha(j, "optimizer_state_sha256")?,
+            base_model_sha256: req_sha(j, "base_model_sha256")?,
+            wsp_patch_digest,
+            tokenizer_sha256: req_sha(j, "tokenizer_sha256")?,
+            model_arch_fingerprint: req_str(j, "model_arch_fingerprint")?,
+            peft_type,
+            peft_experts: req_bool(j, "peft_experts")?,
+            seed: req_u64(j, "seed")?,
+            dropout_bits: req_u64(j, "dropout_bits")?,
+            completed_steps,
+            dropout_step: req_u32(j, "dropout_step")?,
+            next_example_idx: req_usize(j, "next_example_idx")?,
+            dataset_len,
+            epoch: req_usize(j, "epoch")?,
+            dataset_sha256: req_sha(j, "dataset_sha256")?,
+            uses_external_data: req_bool(j, "uses_external_data")?,
+            raw_mode: req_bool(j, "raw_mode")?,
+            no_append_eos: req_bool(j, "no_append_eos")?,
+            batch,
+            accum,
+            lr_schedule,
+            optimizer_kind,
+            save_reason,
+            train_plan,
+            ema,
+            preference_objective: j
+                .get(PREFERENCE_OBJECTIVE)
+                .map(PreferenceObjective::from_json)
+                .transpose()?,
+            nb_lora: j
+                .get("nb_lora")
+                .map(NbCheckpointState::from_json)
+                .transpose()?,
+            adamw,
+            params,
+        };
+        super::super::nb_state::check_extensions(&state)?;
+        Ok((state, wsp_patch_digest_present))
     }
 }
