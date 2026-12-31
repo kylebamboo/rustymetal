@@ -3,6 +3,7 @@
 //! Keys match `tokenizer/wordpiece_load.rs` and `tokenizer/unigram_gguf.rs`.
 
 use super::{ferr, read_json_opt, unsup};
+use crate::gguf::keys::SEP_ID_LEGACY;
 use crate::gguf::{ArrayValue, Value};
 use crate::json::Json;
 use crate::Result;
@@ -309,7 +310,7 @@ pub(super) fn wordpiece_metadata(dir: &Path, tj: &Json, vocab_size: usize, cfg: 
     }
     if let Some(id) = sep {
         // The GGUF reference spells this key with the 'e' (`wordpiece_load` accepts both).
-        md.push(("tokenizer.ggml.seperator_token_id".into(), Value::U32(id)));
+        md.push((SEP_ID_LEGACY.into(), Value::U32(id)));
     }
     if let Some(id) = eos {
         md.push(("tokenizer.ggml.eos_token_id".into(), Value::U32(id)));
@@ -549,7 +550,7 @@ pub(super) fn unigram_metadata(dir: &Path, tj: &Json, vocab_size: usize, cfg: &J
         md.push(("tokenizer.ggml.eos_token_id".into(), Value::U32(id)));
     }
     if let Some(id) = sep {
-        md.push(("tokenizer.ggml.seperator_token_id".into(), Value::U32(id)));
+        md.push((SEP_ID_LEGACY.into(), Value::U32(id)));
     }
     if let Some(id) = pad {
         md.push(("tokenizer.ggml.padding_token_id".into(), Value::U32(id)));
@@ -558,4 +559,133 @@ pub(super) fn unigram_metadata(dir: &Path, tj: &Json, vocab_size: usize, cfg: &J
         md.push(("tokenizer.ggml.mask_token_id".into(), Value::U32(id)));
     }
     Ok(md)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::keys::SEP_ID_ALIAS;
+    use crate::gguf_write::GgufWriter;
+    use crate::json;
+
+    fn serialize_md(md: &[(String, Value)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let writer = match GgufWriter::new(&mut out, md, Vec::new()) {
+            Ok(w) => w,
+            Err(e) => panic!("GgufWriter::new failed: {e}"),
+        };
+        if let Err(e) = writer.finish() {
+            panic!("GgufWriter::finish failed: {e}");
+        }
+        out
+    }
+
+    #[test]
+    fn encoder_tok_emits_legacy_separator_key_and_byte_identical_gguf() {
+        let wp_json = r###"{
+            "normalizer": {"type": "BertNormalizer", "clean_text": true, "handle_chinese_chars": true, "lowercase": true, "strip_accents": true},
+            "pre_tokenizer": {"type": "BertPreTokenizer"},
+            "model": {"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##", "vocab": {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "hello": 4, "##s": 5}},
+            "post_processor": {"type": "BertProcessing", "cls": ["[CLS]", 2], "sep": ["[SEP]", 3]},
+            "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": true},
+            "added_tokens": [
+                {"id": 0, "content": "[PAD]", "special": true},
+                {"id": 1, "content": "[UNK]", "special": true},
+                {"id": 2, "content": "[CLS]", "special": true},
+                {"id": 3, "content": "[SEP]", "special": true}
+            ]
+        }"###;
+        let wp_tj = match json::parse(wp_json) {
+            Ok(v) => v,
+            Err(e) => panic!("parse wp_json failed: {e}"),
+        };
+        let wp_md = match wordpiece_metadata(Path::new(""), &wp_tj, 6, &Json::Null) {
+            Ok(m) => m,
+            Err(e) => panic!("wordpiece_metadata failed: {e}"),
+        };
+        let wp_expected: Vec<(String, Value)> = vec![
+            ("tokenizer.ggml.model".into(), Value::String("bert".into())),
+            (
+                "tokenizer.ggml.tokens".into(),
+                Value::Array(ArrayValue::String(vec![
+                    "[PAD]".into(),
+                    "[UNK]".into(),
+                    "[CLS]".into(),
+                    "[SEP]".into(),
+                    "\u{2581}hello".into(),
+                    "s".into(),
+                ])),
+            ),
+            ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(vec![3, 2, 3, 3, 1, 1]))),
+            ("tokenizer.ggml.unknown_token_id".into(), Value::U32(1)),
+            ("tokenizer.ggml.add_bos_token".into(), Value::Bool(true)),
+            ("tokenizer.ggml.add_sep_token".into(), Value::Bool(true)),
+            ("tokenizer.ggml.normalizer.lowercase".into(), Value::Bool(true)),
+            ("tokenizer.ggml.normalizer.strip_accents".into(), Value::Bool(true)),
+            ("tokenizer.ggml.clean_spaces".into(), Value::Bool(true)),
+            ("tokenizer.ggml.bos_token_id".into(), Value::U32(2)),
+            ("tokenizer.ggml.seperator_token_id".into(), Value::U32(3)),
+        ];
+        assert!(wp_md.iter().any(|(k, v)| k == "tokenizer.ggml.seperator_token_id" && v == &Value::U32(3)));
+        assert!(wp_md.iter().all(|(k, _)| k != SEP_ID_ALIAS));
+        assert_eq!(wp_md, wp_expected);
+        assert_eq!(serialize_md(&wp_md), serialize_md(&wp_expected));
+
+        let ug_json = r###"{
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "add_prefix_space": true},
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"SpecialToken": {"id": "</s>", "type_id": 0}}
+                ],
+                "special_tokens": {
+                    "<s>": {"id": "<s>", "ids": [0], "tokens": ["<s>"]},
+                    "</s>": {"id": "</s>", "ids": [2], "tokens": ["</s>"]}
+                }
+            },
+            "added_tokens": [
+                {"id": 0, "content": "<s>", "special": true},
+                {"id": 1, "content": "<unk>", "special": true},
+                {"id": 2, "content": "</s>", "special": true}
+            ],
+            "model": {"type": "Unigram", "unk_id": 1, "vocab": [["<s>", 0.0], ["<unk>", 0.0], ["</s>", 0.0], ["▁hello", -1.0]]}
+        }"###;
+        let ug_tj = match json::parse(ug_json) {
+            Ok(v) => v,
+            Err(e) => panic!("parse ug_json failed: {e}"),
+        };
+        let ug_md = match unigram_metadata(Path::new(""), &ug_tj, 4, &Json::Null) {
+            Ok(m) => m,
+            Err(e) => panic!("unigram_metadata failed: {e}"),
+        };
+        let ug_expected: Vec<(String, Value)> = vec![
+            ("tokenizer.ggml.model".into(), Value::String("t5".into())),
+            (
+                "tokenizer.ggml.tokens".into(),
+                Value::Array(ArrayValue::String(vec![
+                    "<s>".into(),
+                    "<unk>".into(),
+                    "</s>".into(),
+                    "▁hello".into(),
+                ])),
+            ),
+            ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(vec![3, 2, 3, 1]))),
+            ("tokenizer.ggml.scores".into(), Value::Array(ArrayValue::F32(vec![0.0, 0.0, 0.0, -1.0]))),
+            ("tokenizer.ggml.unknown_token_id".into(), Value::U32(1)),
+            ("tokenizer.ggml.add_bos_token".into(), Value::Bool(true)),
+            ("tokenizer.ggml.add_eos_token".into(), Value::Bool(true)),
+            ("tokenizer.ggml.add_space_prefix".into(), Value::Bool(true)),
+            ("tokenizer.ggml.remove_extra_whitespaces".into(), Value::Bool(false)),
+            ("tokenizer.ggml.bos_token_id".into(), Value::U32(0)),
+            ("tokenizer.ggml.eos_token_id".into(), Value::U32(2)),
+            ("tokenizer.ggml.seperator_token_id".into(), Value::U32(2)),
+        ];
+        assert!(ug_md.iter().any(|(k, v)| k == "tokenizer.ggml.seperator_token_id" && v == &Value::U32(2)));
+        assert!(ug_md.iter().all(|(k, _)| k != SEP_ID_ALIAS));
+        assert_eq!(ug_md, ug_expected);
+        assert_eq!(serialize_md(&ug_md), serialize_md(&ug_expected));
+    }
 }

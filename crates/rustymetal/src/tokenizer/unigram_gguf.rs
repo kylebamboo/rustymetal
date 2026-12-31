@@ -15,6 +15,7 @@ use super::gguf::{TYPE_CONTROL, TYPE_NORMAL, TYPE_UNKNOWN, TYPE_UNUSED, TYPE_USE
 use super::unigram::{PrecompiledMap, Unigram};
 use super::{AddedToken, Classes, MAX_VOCAB, Tokenizer, byte_chars, unsupported};
 use crate::Result;
+use crate::gguf::keys::{SEP_ID_ALIAS, SEP_ID_LEGACY};
 use crate::gguf::{ArrayValue, Header, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -227,8 +228,8 @@ pub(super) fn from_gguf_header(h: &Header) -> Result<Option<Tokenizer>> {
         }
     };
     let in_vocab = |id: Option<u32>| id.filter(|&i| (i as usize) < n);
-    let sep = in_vocab(opt_id("tokenizer.ggml.seperator_token_id")?)
-        .or(in_vocab(opt_id("tokenizer.ggml.separator_token_id")?))
+    let sep = in_vocab(opt_id(SEP_ID_LEGACY)?)
+        .or(in_vocab(opt_id(SEP_ID_ALIAS)?))
         .or(if add_eos { Some(eos) } else { None });
     let arch = get("general.architecture").and_then(Value::as_str);
     let pair = super::pair::gguf_encoder_pair(arch, bos, sep);
@@ -425,5 +426,94 @@ mod tests {
             Err(e) => panic!("json parse failed: {e}"),
         };
         assert!(matches!(Unigram::from_hf_json(&ok_parsed), Ok(Some(_))));
+    }
+
+    fn roberta_t5_header(extra: Vec<(&str, Value)>) -> Header {
+        let mut metadata = vec![
+            ("general.architecture".into(), Value::String("xlm-roberta".into())),
+            ("tokenizer.ggml.model".into(), Value::String("t5".into())),
+            (
+                "tokenizer.ggml.tokens".into(),
+                Value::Array(ArrayValue::String(vec![
+                    "<s>".into(),
+                    "</s>".into(),
+                    "<unk>".into(),
+                    "▁hello".into(),
+                    "▁world".into(),
+                    "<sep_legacy>".into(),
+                    "<sep_alias>".into(),
+                ])),
+            ),
+            (
+                "tokenizer.ggml.token_type".into(),
+                Value::Array(ArrayValue::I32(vec![3, 3, 2, 1, 1, 3, 3])),
+            ),
+            (
+                "tokenizer.ggml.scores".into(),
+                Value::Array(ArrayValue::F32(vec![0.0, 0.0, 0.0, -1.0, -2.0, 0.0, 0.0])),
+            ),
+            ("tokenizer.ggml.add_space_prefix".into(), Value::Bool(true)),
+            ("tokenizer.ggml.add_bos_token".into(), Value::Bool(true)),
+            ("tokenizer.ggml.bos_token_id".into(), Value::U32(0)),
+            ("tokenizer.ggml.eos_token_id".into(), Value::U32(1)),
+            ("tokenizer.ggml.add_eos_token".into(), Value::Bool(true)),
+        ];
+        for (k, v) in extra {
+            metadata.retain(|(key, _)| key != k);
+            metadata.push((k.to_string(), v));
+        }
+        Header { version: 3, alignment: 32, data_start: 0, metadata, tensors: Vec::new() }
+    }
+
+    fn load_t5(h: &Header) -> Tokenizer {
+        match from_gguf_header(h) {
+            Ok(Some(t)) => t,
+            Ok(None) => panic!("expected Some(Tokenizer) for t5 header"),
+            Err(e) => panic!("expected t5 header to load, got {e}"),
+        }
+    }
+
+    #[test]
+    fn gguf_unigram_separator_key_variants_and_eager_alias_validation() {
+        // Legacy-only.
+        let legacy = load_t5(&roberta_t5_header(vec![(SEP_ID_LEGACY, Value::U32(5))]));
+        assert_eq!(legacy.encode_pair("hello", "world").ok(), Some((vec![0, 3, 5, 5, 4, 5], vec![0; 6])));
+        assert_eq!(legacy.chat_meta().sep_token.as_deref(), Some("<sep_legacy>"));
+
+        // Alias-only.
+        let alias = load_t5(&roberta_t5_header(vec![(SEP_ID_ALIAS, Value::U32(6))]));
+        assert_eq!(alias.encode_pair("hello", "world").ok(), Some((vec![0, 3, 6, 6, 4, 6], vec![0; 6])));
+        assert_eq!(alias.chat_meta().sep_token.as_deref(), Some("<sep_alias>"));
+
+        // Both conflicting: legacy wins.
+        let both = load_t5(&roberta_t5_header(vec![
+            (SEP_ID_LEGACY, Value::U32(5)),
+            (SEP_ID_ALIAS, Value::U32(6)),
+        ]));
+        assert_eq!(both.encode_pair("hello", "world").ok(), Some((vec![0, 3, 5, 5, 4, 5], vec![0; 6])));
+        assert_eq!(both.chat_meta().sep_token.as_deref(), Some("<sep_legacy>"));
+
+        // Malformed alias: Unigram validates alias eagerly via `.or(in_vocab(opt_id(SEP_ID_ALIAS)?))`,
+        // both when legacy is absent and when legacy is present.
+        let bad_alias = from_gguf_header(&roberta_t5_header(vec![(SEP_ID_ALIAS, Value::Bool(true))]));
+        assert!(matches!(bad_alias, Err(Error::Format(ref m)) if m.contains(SEP_ID_ALIAS)));
+
+        let legacy_plus_bad_alias = from_gguf_header(&roberta_t5_header(vec![
+            (SEP_ID_LEGACY, Value::U32(5)),
+            (SEP_ID_ALIAS, Value::Bool(true)),
+        ]));
+        assert!(matches!(legacy_plus_bad_alias, Err(Error::Format(ref m)) if m.contains(SEP_ID_ALIAS)));
+
+        let bad_legacy = from_gguf_header(&roberta_t5_header(vec![(SEP_ID_LEGACY, Value::Bool(true))]));
+        assert!(matches!(bad_legacy, Err(Error::Format(ref m)) if m.contains(SEP_ID_LEGACY)));
+
+        // Absent keys: fall back to eos_token_id when add_eos_token is true, else None (pair unsupported).
+        let absent_with_eos = load_t5(&roberta_t5_header(vec![]));
+        assert_eq!(absent_with_eos.encode_pair("hello", "world").ok(), Some((vec![0, 3, 1, 1, 4, 1], vec![0; 6])));
+        assert_eq!(absent_with_eos.chat_meta().sep_token, None);
+
+        let absent_no_eos = load_t5(&roberta_t5_header(vec![("tokenizer.ggml.add_eos_token", Value::Bool(false))]));
+        assert!(matches!(absent_no_eos.encode_pair("hello", "world"), Err(Error::Unsupported(_))));
+        assert_eq!(absent_no_eos.chat_meta().sep_token, None);
     }
 }

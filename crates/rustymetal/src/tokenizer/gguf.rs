@@ -30,6 +30,7 @@
 //! - decoding: control and user-defined tokens decode to their raw text.
 
 use super::{AddedToken, ChatTemplateMeta, Classes, MAX_VOCAB, Pattern, Tokenizer, byte_chars};
+use crate::gguf::keys::{SEP_ID_ALIAS, SEP_ID_LEGACY};
 use crate::gguf::{Gguf, Header, Value};
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
@@ -488,15 +489,17 @@ pub(super) fn extract_gguf_chat_meta(h: &Header, tokens: &[String]) -> ChatTempl
     meta.bos_token = tok_str("tokenizer.ggml.bos_token_id");
     meta.eos_token = tok_str("tokenizer.ggml.eos_token_id");
     meta.unk_token = tok_str("tokenizer.ggml.unknown_token_id");
-    meta.sep_token = tok_str("tokenizer.ggml.seperator_token_id")
-        .or_else(|| tok_str("tokenizer.ggml.separator_token_id"));
+    meta.sep_token = tok_str(SEP_ID_LEGACY)
+        .or_else(|| tok_str(SEP_ID_ALIAS));
     meta.pad_token = tok_str("tokenizer.ggml.padding_token_id");
     meta
 }
 
 #[cfg(test)]
 mod tests {
-    use super::can_overlap;
+    use super::{can_overlap, extract_gguf_chat_meta};
+    use crate::gguf::keys::{SEP_ID_ALIAS, SEP_ID_LEGACY};
+    use crate::gguf::{Header, Value};
 
     #[test]
     fn overlap() {
@@ -504,5 +507,46 @@ mod tests {
         assert!(can_overlap(b"|b>", b"<a|"));
         assert!(!can_overlap(b"<|a|>", b"<|b|>"));
         assert!(!can_overlap(b"ab", b"ab"[..0].as_ref()));
+    }
+
+    #[test]
+    fn gguf_chat_meta_separator_key_variants() {
+        let tokens: Vec<String> = ["<bos>", "<eos>", "<sep_legacy>", "<sep_alias>"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let meta_for = |entries: Vec<(&str, Value)>| {
+            let h = Header {
+                version: 3,
+                alignment: 32,
+                data_start: 0,
+                metadata: entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+                tensors: Vec::new(),
+            };
+            extract_gguf_chat_meta(&h, &tokens)
+        };
+
+        // Legacy-only.
+        assert_eq!(meta_for(vec![(SEP_ID_LEGACY, Value::U32(2))]).sep_token.as_deref(), Some("<sep_legacy>"));
+        // Alias-only.
+        assert_eq!(meta_for(vec![(SEP_ID_ALIAS, Value::U32(3))]).sep_token.as_deref(), Some("<sep_alias>"));
+        // Both conflicting: legacy wins.
+        assert_eq!(
+            meta_for(vec![(SEP_ID_LEGACY, Value::U32(2)), (SEP_ID_ALIAS, Value::U32(3))]).sep_token.as_deref(),
+            Some("<sep_legacy>")
+        );
+        // Malformed alias: ignored when legacy is absent; legacy wins when present.
+        assert_eq!(meta_for(vec![(SEP_ID_ALIAS, Value::String("bad".into()))]).sep_token, None);
+        assert_eq!(
+            meta_for(vec![(SEP_ID_LEGACY, Value::U32(2)), (SEP_ID_ALIAS, Value::Bool(true))]).sep_token.as_deref(),
+            Some("<sep_legacy>")
+        );
+        // Malformed legacy falls through to valid alias in chat_meta.
+        assert_eq!(
+            meta_for(vec![(SEP_ID_LEGACY, Value::Bool(true)), (SEP_ID_ALIAS, Value::U32(3))]).sep_token.as_deref(),
+            Some("<sep_alias>")
+        );
+        // Absent.
+        assert_eq!(meta_for(vec![]).sep_token, None);
     }
 }

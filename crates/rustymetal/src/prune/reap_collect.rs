@@ -6,6 +6,7 @@ use super::reap::{
     check_gguf_trailing_blocks, precheck_gguf_unloaded_mtp,
 };
 use super::safetensors_stream::write_atomic_bytes;
+use crate::gguf::keys::{SEP_ID_ALIAS, SEP_ID_LEGACY};
 use crate::gguf::{Gguf, GgufLoadOptions, Value};
 use crate::gguf_write::{check_interrupt, check_output};
 use crate::json::{self, Json};
@@ -683,7 +684,7 @@ pub fn collect_reap_path(
         let mut excl = Vec::new();
         for key in [
             "tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id", "tokenizer.ggml.padding_token_id",
-            "tokenizer.ggml.seperator_token_id", "tokenizer.ggml.separator_token_id",
+            SEP_ID_LEGACY, SEP_ID_ALIAS,
         ] {
             if let Some(id) = g.get(key).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()) {
                 excl.push(id);

@@ -42,6 +42,7 @@ mod deepseek41;
 mod embedding;
 mod host_embed;
 pub(crate) use host_embed::HostEmbedTable;
+pub(crate) mod keys;
 mod kimi_linear;
 mod gemma4;
 mod glm5;

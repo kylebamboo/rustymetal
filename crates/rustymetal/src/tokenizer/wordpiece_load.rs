@@ -2,6 +2,7 @@
 
 use super::wordpiece::{BertNormConfig, WordPiece, WordPieceMode};
 use super::{AddedToken, Classes, MAX_VOCAB, Tokenizer, byte_chars, fmt_err, unsupported};
+use crate::gguf::keys::{SEP_ID_ALIAS, SEP_ID_LEGACY};
 use crate::gguf::{Header, Value};
 use crate::json::Json;
 use crate::{Error, Result};
@@ -257,8 +258,8 @@ impl WordPiece {
         let in_vocab = |id: Option<u32>| id.filter(|&i| (i as usize) < n);
         let bos = Self::gguf_bos(h)?.flatten();
         // The GGUF reference spells the key `tokenizer.ggml.seperator_token_id` (with 'e'); accept both.
-        let sep = in_vocab(id_key("tokenizer.ggml.seperator_token_id")?)
-            .or_else(|| in_vocab(id_key("tokenizer.ggml.separator_token_id").ok().flatten()))
+        let sep = in_vocab(id_key(SEP_ID_LEGACY)?)
+            .or_else(|| in_vocab(id_key(SEP_ID_ALIAS).ok().flatten()))
             .or_else(|| in_vocab(id_key("tokenizer.ggml.eos_token_id").ok().flatten()))
             .unwrap_or(102);
         let add_sep = flag("tokenizer.ggml.add_sep_token", true)?;
@@ -465,4 +466,100 @@ fn parse_hf_post_processor(p: &Json, templates: &mut usize) -> Result<super::pai
         });
     }
     super::load::post_processor(p, templates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::ArrayValue;
+
+    fn wp_gguf_header(vocab_len: usize, extra: Vec<(&str, Value)>) -> Header {
+        let mut tokens: Vec<String> = ["[PAD]", "[CLS]", "[SEP]", "[UNK]", "hello", "world", "[SEP2]", "[EOS]"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        while tokens.len() < vocab_len {
+            tokens.push(format!("tok{}", tokens.len()));
+        }
+        let mut metadata = vec![
+            ("general.architecture".into(), Value::String("bert".into())),
+            ("tokenizer.ggml.model".into(), Value::String("bert".into())),
+            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
+            ("tokenizer.ggml.bos_token_id".into(), Value::U32(1)),
+            ("tokenizer.ggml.unknown_token_id".into(), Value::U32(3)),
+            ("tokenizer.ggml.add_sep_token".into(), Value::Bool(true)),
+        ];
+        for (k, v) in extra {
+            metadata.retain(|(key, _)| key != k);
+            metadata.push((k.to_string(), v));
+        }
+        Header { version: 3, alignment: 32, data_start: 0, metadata, tensors: Vec::new() }
+    }
+
+    fn load_wp(h: &Header) -> Tokenizer {
+        match WordPiece::from_gguf_header(h) {
+            Ok(Some(t)) => t,
+            Ok(None) => panic!("expected Some(Tokenizer) for bert header"),
+            Err(e) => panic!("expected WordPiece header to load, got {e}"),
+        }
+    }
+
+    #[test]
+    fn gguf_wordpiece_separator_key_variants_and_fallback() {
+        assert_eq!(SEP_ID_LEGACY, "tokenizer.ggml.seperator_token_id");
+        assert_eq!(SEP_ID_ALIAS, "tokenizer.ggml.separator_token_id");
+
+        // Legacy-only.
+        let legacy = load_wp(&wp_gguf_header(8, vec![(SEP_ID_LEGACY, Value::U32(2))]));
+        assert_eq!(legacy.encode("hello", true).ok(), Some(vec![1, 4, 2]));
+        assert_eq!(legacy.encode_pair("hello", "world").ok(), Some((vec![1, 4, 2, 5, 2], vec![0, 0, 0, 1, 1])));
+        assert_eq!(legacy.chat_meta().sep_token.as_deref(), Some("[SEP]"));
+
+        // Alias-only.
+        let alias = load_wp(&wp_gguf_header(8, vec![(SEP_ID_ALIAS, Value::U32(6))]));
+        assert_eq!(alias.encode("hello", true).ok(), Some(vec![1, 4, 6]));
+        assert_eq!(alias.encode_pair("hello", "world").ok(), Some((vec![1, 4, 6, 5, 6], vec![0, 0, 0, 1, 1])));
+        assert_eq!(alias.chat_meta().sep_token.as_deref(), Some("[SEP2]"));
+
+        // Both conflicting: legacy wins.
+        let both = load_wp(&wp_gguf_header(
+            8,
+            vec![(SEP_ID_LEGACY, Value::U32(2)), (SEP_ID_ALIAS, Value::U32(6))],
+        ));
+        assert_eq!(both.encode("hello", true).ok(), Some(vec![1, 4, 2]));
+        assert_eq!(both.encode_pair("hello", "world").ok(), Some((vec![1, 4, 2, 5, 2], vec![0, 0, 0, 1, 1])));
+        assert_eq!(both.chat_meta().sep_token.as_deref(), Some("[SEP]"));
+
+        // Malformed alias: WordPiece reads alias lazily with `.ok().flatten()`, so malformed alias
+        // falls through to eos_token_id (or default 102) when legacy is absent, and is ignored when
+        // legacy is valid; malformed legacy still fails eagerly.
+        let bad_alias_eos = load_wp(&wp_gguf_header(
+            8,
+            vec![(SEP_ID_ALIAS, Value::Bool(true)), ("tokenizer.ggml.eos_token_id", Value::U32(7))],
+        ));
+        assert_eq!(bad_alias_eos.encode("hello", true).ok(), Some(vec![1, 4, 7]));
+        assert_eq!(bad_alias_eos.chat_meta().sep_token, None);
+
+        let legacy_plus_bad_alias = load_wp(&wp_gguf_header(
+            8,
+            vec![(SEP_ID_LEGACY, Value::U32(2)), (SEP_ID_ALIAS, Value::Bool(true))],
+        ));
+        assert_eq!(legacy_plus_bad_alias.encode("hello", true).ok(), Some(vec![1, 4, 2]));
+        assert_eq!(legacy_plus_bad_alias.chat_meta().sep_token.as_deref(), Some("[SEP]"));
+
+        let bad_legacy = WordPiece::from_gguf_header(&wp_gguf_header(8, vec![(SEP_ID_LEGACY, Value::Bool(true))]));
+        assert!(matches!(bad_legacy, Err(Error::Format(ref m)) if m.contains(SEP_ID_LEGACY)));
+
+        // Absent keys: fall back to eos_token_id, else default 102 (error if out-of-vocab).
+        let absent_eos = load_wp(&wp_gguf_header(8, vec![("tokenizer.ggml.eos_token_id", Value::U32(7))]));
+        assert_eq!(absent_eos.encode("hello", true).ok(), Some(vec![1, 4, 7]));
+        assert_eq!(absent_eos.chat_meta().sep_token, None);
+
+        let absent_oob = WordPiece::from_gguf_header(&wp_gguf_header(8, vec![]));
+        assert!(matches!(absent_oob, Err(Error::Format(ref m)) if m.contains("SEP token id outside the vocabulary")));
+
+        let absent_default = load_wp(&wp_gguf_header(103, vec![]));
+        assert_eq!(absent_default.encode("hello", true).ok(), Some(vec![1, 4, 102]));
+        assert_eq!(absent_default.chat_meta().sep_token, None);
+    }
 }
