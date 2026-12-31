@@ -49,6 +49,7 @@ mod ple_identity;
 mod kimi_linear;
 mod gemma4;
 mod glm5;
+pub mod hf_synth;
 mod lfm2;
 mod nemochonk;
 pub(crate) mod nemochonk_sidecar;

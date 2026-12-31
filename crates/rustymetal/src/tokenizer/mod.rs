@@ -32,6 +32,7 @@
 mod encode;
 pub mod engram_map;
 mod gguf;
+pub mod hf_synth;
 pub mod jinja;
 mod gguf_ref_case_tables;
 mod gguf_ref_ps_tables;

@@ -40,7 +40,7 @@ pub(super) const TYPE_UNKNOWN: i32 = 2;
 pub(super) const TYPE_CONTROL: i32 = 3;
 pub(super) const TYPE_USER_DEFINED: i32 = 4;
 pub(super) const TYPE_UNUSED: i32 = 5;
-const TYPE_BYTE: i32 = 6;
+pub(super) const TYPE_BYTE: i32 = 6;
 
 pub(super) fn ferr(m: impl std::fmt::Display) -> Error {
     Error::Format(format!("GGUF tokenizer: {m}"))
@@ -52,7 +52,7 @@ fn unsupported(m: impl std::fmt::Display) -> Error {
 
 /// Tokens the GGUF reference marks as control tokens by their text when the metadata does not name
 /// the token of that role (`(id key, texts)`; at most one per role is promoted).
-const PROMOTED_BY_ROLE: [(&str, &[&str]); 8] = [
+pub(super) const PROMOTED_BY_ROLE: [(&str, &[&str]); 8] = [
     (
         "tokenizer.ggml.eot_token_id",
         &["<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<end_of_turn>", "<|endoftext|>", "<|end_of_text|>", "<EOT>", "_<EOT>", "[EOT]", "<｜end▁of▁sentence｜>", "<end_of_utterance>"],
@@ -67,11 +67,11 @@ const PROMOTED_BY_ROLE: [(&str, &[&str]); 8] = [
 ];
 
 /// Deprecated keys the GGUF reference also reads for a role.
-const ROLE_ALIASES: [(&str, &str); 3] =
+pub(super) const ROLE_ALIASES: [(&str, &str); 3] =
     [("tokenizer.ggml.fim_pre_token_id", "tokenizer.ggml.prefix_token_id"), ("tokenizer.ggml.fim_suf_token_id", "tokenizer.ggml.suffix_token_id"), ("tokenizer.ggml.fim_mid_token_id", "tokenizer.ggml.middle_token_id")];
 
 /// End-of-generation texts the GGUF reference always marks as control tokens.
-const PROMOTED_EOG: &[&str] = &[
+pub(super) const PROMOTED_EOG: &[&str] = &[
     "<|eot_id|>",
     "<|eot|>",
     "<|im_end|>",
@@ -97,7 +97,7 @@ const PROMOTED_EOG: &[&str] = &[
 ];
 
 /// Texts the GGUF reference always makes user-defined (special, but not control) tokens.
-const FORCED_USER_DEFINED: &[&str] = &["<|channel|>", "<|message|>", "<|start|>", "<|constrain|>"];
+pub(super) const FORCED_USER_DEFINED: &[&str] = &["<|channel|>", "<|message|>", "<|start|>", "<|constrain|>"];
 
 /// Whether some suffix of `a` is a prefix of `b` (or vice versa), so that occurrences of
 /// two different same-length tokens could overlap in a text.
@@ -108,19 +108,133 @@ pub(super) fn can_overlap(a: &[u8], b: &[u8]) -> bool {
 
 /// Pre-tokenizer names of the Qwen2 family, Qwen3.5/Qwen4 (`\p{M}` joined to letters; no BOS
 /// by default), and Llama 3 (BOS by default).
-const QWEN2_PRES: [&str; 2] = ["qwen2", "deepseek-r1-qwen"];
-const QWEN35_PRES: [&str; 2] = ["qwen35", "qwen4"];
-const LLAMA3_PRES: [&str; 3] = ["llama3", "llama-v3", "llama-bpe"];
+pub(super) const QWEN2_PRES: [&str; 2] = ["qwen2", "deepseek-r1-qwen"];
+pub(super) const QWEN35_PRES: [&str; 2] = ["qwen35", "qwen4"];
+pub(super) const LLAMA3_PRES: [&str; 3] = ["llama3", "llama-v3", "llama-bpe"];
 /// Tekken's two names (`pixtral` is Mistral Small 3.1 / 4's, read by the reference as Tekken).
-const TEKKEN_PRES: [&str; 2] = ["tekken", "pixtral"];
+pub(super) const TEKKEN_PRES: [&str; 2] = ["tekken", "pixtral"];
 /// `llama4` and `gpt-4o` (gpt-oss, o200k): the reference's `PRE_TYPE_GPT4O` splitter, no BOS by default.
-const LLAMA4_PRES: [&str; 2] = ["llama4", "gpt-4o"];
-const INKLING2_PRES: [&str; 1] = ["inkling2"];
-const GEMMA4_PRES: [&str; 1] = ["gemma4"];
+pub(super) const LLAMA4_PRES: [&str; 2] = ["llama4", "gpt-4o"];
+pub(super) const INKLING2_PRES: [&str; 1] = ["inkling2"];
+pub(super) const GEMMA4_PRES: [&str; 1] = ["gemma4"];
 /// Kimi K2 / Kimi-Linear (`PRE_TYPE_KIMI_K2`), no BOS by default.
-const KIMI_K2_PRES: [&str; 1] = ["kimi-k2"];
+pub(super) const KIMI_K2_PRES: [&str; 1] = ["kimi-k2"];
 /// DeepSeek-V3 / DeepSeek-V4.1 (`PRE_TYPE_DEEPSEEK3_LLM`), no BOS by default.
-const DEEPSEEK_V3_PRES: [&str; 1] = ["deepseek-v3"];
+pub(super) const DEEPSEEK_V3_PRES: [&str; 1] = ["deepseek-v3"];
+
+/// Shared GGUF special-token promotion, demotion, and overlap validation used by both
+/// [`Tokenizer::from_gguf_header`] and [`super::hf_synth`].
+pub(super) struct GgufSpecialClassification {
+    pub(super) special: Vec<bool>,
+    pub(super) control: Vec<bool>,
+    pub(super) unknown: Vec<bool>,
+    pub(super) added: Vec<AddedToken>,
+}
+
+pub(super) fn classify_gguf_specials(
+    h: &Header,
+    tokens: &[String],
+    types: &[i32],
+    vocab: &HashMap<String, u32>,
+) -> Result<GgufSpecialClassification> {
+    let n = tokens.len();
+    let get = |k: &str| h.metadata.iter().find(|(key, _)| key == k).map(|(_, v)| v);
+    let id_key = |k: &str| -> Result<Option<u32>> {
+        match get(k) {
+            None => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .and_then(|x| u32::try_from(x).ok())
+                .map(Some)
+                .ok_or_else(|| ferr(format!("{k} must be a token id"))),
+        }
+    };
+    let in_vocab = |id: Option<u32>| id.filter(|&i| (i as usize) < n);
+
+    let mut special: Vec<bool> = types
+        .iter()
+        .map(|&t| matches!(t, TYPE_CONTROL | TYPE_USER_DEFINED | TYPE_UNKNOWN))
+        .collect();
+    let mut control: Vec<bool> = types.iter().map(|&t| t == TYPE_CONTROL).collect();
+    let mut unknown: Vec<bool> = types.iter().map(|&t| t == TYPE_UNKNOWN).collect();
+    let mut promote = |id: u32| {
+        special[id as usize] = true;
+        control[id as usize] = true;
+    };
+    for (key, texts) in PROMOTED_BY_ROLE {
+        let alias = ROLE_ALIASES.iter().find(|(k, _)| *k == key).map(|(_, a)| *a);
+        let named = in_vocab(id_key(key)?).is_some()
+            || alias.map(|a| id_key(a).map(in_vocab)).transpose()?.flatten().is_some();
+        if named {
+            continue;
+        }
+        let found: Vec<u32> = texts.iter().filter_map(|t| vocab.get(*t).copied()).collect();
+        if found.len() > 1 && found.iter().any(|&i| types[i as usize] != TYPE_CONTROL) {
+            return Err(unsupported(format!(
+                "several candidate tokens {found:?} for {key}: which one the GGUF reference promotes is unspecified"
+            )));
+        }
+        found.into_iter().for_each(&mut promote);
+    }
+    PROMOTED_EOG.iter().filter_map(|t| vocab.get(*t).copied()).for_each(&mut promote);
+    // gemma4 has a normal `</s>` token (the GGUF reference: demoted when `<|tool_response>` is an EOG token)
+    if vocab.get("<|tool_response>").is_some_and(|&id| control[id as usize])
+        && let Some(&s_id) = vocab.get("</s>")
+        && types[s_id as usize] != TYPE_CONTROL
+    {
+        special[s_id as usize] = false;
+        control[s_id as usize] = false;
+        unknown[s_id as usize] = false;
+    }
+    let has = |t: &str| vocab.contains_key(t);
+    let mut forced: Vec<&str> = FORCED_USER_DEFINED.to_vec();
+    if has("<|end|>")
+        && ((has("<|return|>") && (has("<|call|>") || has("<|calls|>")))
+            || (has("<|call|>") && has("<|flush|>")))
+    {
+        forced.push("<|end|>");
+    }
+    for t in forced {
+        if let Some(&i) = vocab.get(t) {
+            special[i as usize] = true;
+            control[i as usize] = false;
+            unknown[i as usize] = false;
+        }
+    }
+
+    let mut added = vec![];
+    for (i, t) in tokens.iter().enumerate() {
+        if special[i] {
+            if t.is_empty() {
+                return Err(ferr(format!("special token {i} is empty")));
+            }
+            added.push(AddedToken {
+                content: t.clone(),
+                match_content: t.clone(),
+                id: i as u32,
+                normalized: false,
+                lstrip: false,
+                rstrip: false,
+                user_defined: !control[i] && !unknown[i],
+            });
+        }
+    }
+    added.sort_by(|a, b| b.content.len().cmp(&a.content.len()).then(a.id.cmp(&b.id)));
+    for group in added.chunk_by(|a, b| a.content.len() == b.content.len()) {
+        for (x, a) in group.iter().enumerate() {
+            if let Some(b) = group[x + 1..]
+                .iter()
+                .find(|b| a.content == b.content || can_overlap(a.content.as_bytes(), b.content.as_bytes()))
+            {
+                return Err(unsupported(format!(
+                    "special tokens {:?} ({}) and {:?} ({}) can overlap; the GGUF reference's order between them is unspecified",
+                    a.content, a.id, b.content, b.id
+                )));
+            }
+        }
+    }
+    Ok(GgufSpecialClassification { special, control, unknown, added })
+}
 
 impl Tokenizer {
     /// The GGUF reference's BOS decision for the vocabulary in GGUF metadata:
@@ -283,51 +397,8 @@ impl Tokenizer {
         }
 
         // special (partitioned) and control (skipped on decode) tokens
-        let mut special: Vec<bool> = types.iter().map(|&t| matches!(t, TYPE_CONTROL | TYPE_USER_DEFINED | TYPE_UNKNOWN)).collect();
-        let mut control: Vec<bool> = types.iter().map(|&t| t == TYPE_CONTROL).collect();
-        // The GGUF reference's UNKNOWN attribute (kept unless a token is forced to USER_DEFINED)
-        let mut unknown: Vec<bool> = types.iter().map(|&t| t == TYPE_UNKNOWN).collect();
-        let mut promote = |id: u32| {
-            special[id as usize] = true;
-            control[id as usize] = true;
-        };
-        for (key, texts) in PROMOTED_BY_ROLE {
-            let alias = ROLE_ALIASES.iter().find(|(k, _)| *k == key).map(|(_, a)| *a);
-            let named = in_vocab(id_key(key)?).is_some() || alias.map(|a| id_key(a).map(in_vocab)).transpose()?.flatten().is_some();
-            if named {
-                continue;
-            }
-            let found: Vec<u32> = texts.iter().filter_map(|t| vocab.get(*t).copied()).collect();
-            if found.len() > 1 && found.iter().any(|&i| types[i as usize] != TYPE_CONTROL) {
-                return Err(unsupported(format!("several candidate tokens {found:?} for {key}: which one the GGUF reference promotes is unspecified")));
-            }
-            found.into_iter().for_each(&mut promote);
-        }
-        PROMOTED_EOG.iter().filter_map(|t| vocab.get(*t).copied()).for_each(&mut promote);
-        // gemma4 has a normal `</s>` token (the GGUF reference: demoted when `<|tool_response>` is an EOG token)
-        if vocab.get("<|tool_response>").is_some_and(|&id| control[id as usize])
-            && let Some(&s_id) = vocab.get("</s>")
-            && types[s_id as usize] != TYPE_CONTROL
-        {
-            special[s_id as usize] = false;
-            control[s_id as usize] = false;
-            unknown[s_id as usize] = false;
-        }
-        // o200k_harmony and solar-open: `<|end|>` closes a message, it does not end generation, so
-        // next to `<|return|>` + `<|call|>` (or `<|call|>` + `<|flush|>`) the reference turns it
-        // from an end-of-generation control token into a plain user-defined one.
-        let has = |t: &str| vocab.contains_key(t);
-        let mut forced: Vec<&str> = FORCED_USER_DEFINED.to_vec();
-        if has("<|end|>") && ((has("<|return|>") && (has("<|call|>") || has("<|calls|>"))) || (has("<|call|>") && has("<|flush|>"))) {
-            forced.push("<|end|>");
-        }
-        for t in forced {
-            if let Some(&i) = vocab.get(t) {
-                special[i as usize] = true;
-                control[i as usize] = false;
-                unknown[i as usize] = false;
-            }
-        }
+        let GgufSpecialClassification { special, control, unknown: _, added } =
+            classify_gguf_specials(h, tokens, &types, &vocab)?;
 
         // merges ("gpt2"/"gemma4") or scores ("llama" VOCAB_TYPE_SPM)
         let (merges, spm_bpe) = if is_llama_spm {
@@ -381,35 +452,6 @@ impl Tokenizer {
         let mut byte_ids = [None; 256];
         for (b, c) in bc.iter().enumerate() {
             byte_ids[b] = vocab.get(&c.to_string()).copied();
-        }
-        // special tokens, longest first (ties by id); refuse ties the GGUF reference could order
-        // either way with a different result
-        let mut added = vec![];
-        for (i, t) in tokens.iter().enumerate() {
-            if special[i] {
-                if t.is_empty() {
-                    return Err(ferr(format!("special token {i} is empty")));
-                }
-                // split even without parse_special: attribute USER_DEFINED without CONTROL
-                // or UNKNOWN (tokenizer_st_partition)
-                added.push(AddedToken {
-                    content: t.clone(),
-                    match_content: t.clone(),
-                    id: i as u32,
-                    normalized: false,
-                    lstrip: false,
-                    rstrip: false,
-                    user_defined: !control[i] && !unknown[i],
-                });
-            }
-        }
-        added.sort_by(|a, b| b.content.len().cmp(&a.content.len()).then(a.id.cmp(&b.id)));
-        for group in added.chunk_by(|a, b| a.content.len() == b.content.len()) {
-            for (x, a) in group.iter().enumerate() {
-                if let Some(b) = group[x + 1..].iter().find(|b| a.content == b.content || can_overlap(a.content.as_bytes(), b.content.as_bytes())) {
-                    return Err(unsupported(format!("special tokens {:?} ({}) and {:?} ({}) can overlap; the GGUF reference's order between them is unspecified", a.content, a.id, b.content, b.id)));
-                }
-            }
         }
         let order: Vec<usize> = (0..added.len()).collect();
         let mut added_by_first: HashMap<u8, Vec<usize>> = HashMap::new();
