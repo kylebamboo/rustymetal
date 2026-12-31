@@ -2,8 +2,8 @@ use super::*;
 use rustymetal::lora::checkpoint::{ParamManifestEntry, TrainerState, peek_trainer_state_metadata};
 use rustymetal::lora::null_basis::NullBasisHeaders;
 use rustymetal::lora::train_probe::{detached_null_basis_need, detached_resume_need};
-use rustymetal::preflight::{Facts, Level, assess};
-use rustymetal::{Array, safetensors};
+use rustymetal::preflight::{Facts, Level, Need, assess};
+use rustymetal::{Array, Error, safetensors};
 use std::fs;
 
 fn state(case: &Case) -> TrainerState {
@@ -79,15 +79,19 @@ fn qwen4_ceiling_includes_nb_basis_and_fold_bytes() {
     assert!(ordinary.total() - ordinary.base_weight_bytes + base_at_equality + 1 < ceiling);
 }
 
-#[test]
-fn fresh_and_resume_budget_include_host_device_installation_overlap() {
-    let _lock = crate::alloc_guard();
-    let case = Case::new(NullBasisMode::Complement);
-    let mut saved = state(&case);
+const WIDE_DIM: usize = 1024;
+
+fn wide_complement_plan(case: &Case, qwen4: bool) -> (PathBuf, NullBasisPlan) {
     let dir = case.root.join("large-headers");
     fs::create_dir(&dir).unwrap();
-    let d = 1024;
-    fs::write(dir.join("config.json"), r#"{"model_type":"qwen3","hidden_size":1024,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":1,"head_dim":64,"intermediate_size":128,"vocab_size":64,"rms_norm_eps":1e-6,"rope_theta":10000.0}"#).unwrap();
+    let d = WIDE_DIM;
+    let config = r#"{"model_type":"qwen3","hidden_size":1024,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":1,"head_dim":64,"intermediate_size":128,"vocab_size":64,"rms_norm_eps":1e-6,"rope_theta":10000.0}"#;
+    let config = if qwen4 {
+        config.replace("\"qwen3\"", "\"qwen4exp\",\"partial_rotary_factor\":1.0")
+    } else {
+        config.to_owned()
+    };
+    fs::write(dir.join("config.json"), config).unwrap();
     let weight = Array::from_slice(&vec![0.0; 256 * d], &[256, d], Device::Cpu).unwrap();
     safetensors::save(
         dir.join("model.safetensors"),
@@ -122,6 +126,15 @@ fn fresh_and_resume_budget_include_host_device_installation_overlap() {
         ..LoraConfig::default()
     };
     let plan = NullBasisPlan::from_headers(&headers, &cfg, &bank, 0, case.mode).unwrap();
+    (dir, plan)
+}
+
+#[test]
+fn fresh_and_resume_budget_include_host_device_installation_overlap() {
+    let _lock = crate::alloc_guard();
+    let case = Case::new(NullBasisMode::Complement);
+    let mut saved = state(&case);
+    let (dir, plan) = wide_complement_plan(&case, false);
     saved.params = vec![ParamManifestEntry {
         name: "sizing-only".into(),
         shape: vec![plan.trainable_elements() as usize],
@@ -144,7 +157,7 @@ fn fresh_and_resume_budget_include_host_device_installation_overlap() {
             detached_resume_need(&dir, false, &saved, 0, false, false, (1, 1)).unwrap();
         steady.base_weight_bytes = base;
         steady.trainable_state_bytes += plan.basis_bytes();
-        steady.activation_bytes += (2 * d * 4) as u64; // one folded A and its VJP scratch
+        steady.activation_bytes += (2 * WIDE_DIM * 4) as u64; // one folded A and its VJP scratch
         let install = base + 2 * plan.basis_bytes() + steady.pool_bytes;
         assert!(steady.total() < install);
         let facts = Facts {
@@ -167,5 +180,81 @@ fn fresh_and_resume_budget_include_host_device_installation_overlap() {
         .unwrap();
         assert_eq!(peak.total(), install);
         assert_eq!(assess(&peak, &facts).level, Level::Refuse);
+    }
+}
+
+#[test]
+fn qwen4_installation_ceiling_for_fresh_and_saved_schedules() {
+    let _lock = crate::alloc_guard();
+    let case = Case::new(NullBasisMode::Complement);
+    let mut saved = state(&case);
+    let saved_plan = saved.train_plan.take().unwrap();
+    let (dir, plan) = wide_complement_plan(&case, true);
+    saved.params = vec![ParamManifestEntry {
+        name: "sizing-only".into(),
+        shape: vec![plan.trainable_elements() as usize],
+        dtype: "F32".into(),
+        saved_storage_dtype: None,
+    }];
+    let ceiling = 84u64 << 30;
+    let basis_bytes = (WIDE_DIM * (WIDE_DIM - 1) * size_of::<f32>()) as u64;
+    let pool_bytes = rustymetal::alloc::max_cached_bytes() as u64;
+    let base_at_ceiling = ceiling - 2 * basis_bytes - pool_bytes;
+    let facts = Facts {
+        cpu: true,
+        physical_memory: Some(128u64 << 30),
+        ..Facts::default()
+    };
+    let fresh_interval = 2;
+    for (source, train_plan) in [("fresh", None), ("saved", Some(saved_plan))] {
+        let schedule = train_plan.as_ref().map_or(
+            TrainingCheckpointSchedule::Interval(fresh_interval),
+            SavedTrainPlan::to_schedule,
+        );
+        saved.train_plan = train_plan;
+        let mut steady =
+            detached_resume_need(&dir, false, &saved, fresh_interval, false, false, (1, 1))
+                .unwrap();
+        steady.base_weight_bytes = base_at_ceiling + 1;
+        steady.trainable_state_bytes += basis_bytes;
+        steady.activation_bytes += (2 * WIDE_DIM * size_of::<f32>()) as u64;
+        assert!(
+            steady.total() < ceiling,
+            "{source} training peak must remain below the ceiling at installation + 1 B: {steady:?}"
+        );
+
+        let need = |base| {
+            detached_null_basis_need(
+                &dir,
+                Device::Cpu,
+                Some(base),
+                false,
+                &plan,
+                &schedule,
+                saved.batch,
+                1,
+                &facts,
+            )
+        };
+        let peak = need(base_at_ceiling).unwrap();
+        assert_eq!(
+            peak,
+            Need {
+                base_weight_bytes: base_at_ceiling,
+                trainable_state_bytes: basis_bytes,
+                activation_bytes: basis_bytes,
+                pool_bytes,
+            },
+            "{source} installation must account for both basis copies and the pool"
+        );
+        assert_eq!(peak.total(), ceiling, "{source} installation peak");
+        assert_eq!(assess(&peak, &facts).level, Level::Pass);
+
+        let err = need(base_at_ceiling + 1).expect_err("Qwen4 installation exceeds 84 GiB by 1 B");
+        assert!(
+            matches!(&err, Error::Unsupported(message)
+                if message == "lora-train: Qwen4 estimated training peak 84.00 GiB exceeds 84.00 GiB"),
+            "{source} installation must hit the Qwen4 ceiling: {err:?}"
+        );
     }
 }
