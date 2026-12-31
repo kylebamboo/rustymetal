@@ -832,7 +832,7 @@ arithmetic routes through `reference::ops` (no raw float math methods even on `f
 
 ### EXL2 pre-shuffle serialized reconstruction (`reference::transcode::exl2`)
 
-Sibling to the EXL3 contract ([FP_CONTRACT_EXL3.md](../FP_CONTRACT_EXL3.md)), sharing exact software
+Sibling to the EXL3 contract ([FP_CONTRACT_EXL3.md](../FP_CONTRACT_EXL3.md)) and the Sushi STQ contract ([FP_CONTRACT_STQ.md](../FP_CONTRACT_STQ.md)), sharing exact software
 binary16 arithmetic (`reference::ops::half`).
 
 - **Pinned upstream oracle:** `turboderp-org/exllamav2` commit `7dc12af3a81f34ac3f27cd7602ed539b638933ca`
@@ -891,6 +891,10 @@ diagnostic context exposed separately via `detail(&self) -> &str`):
 | `UnsupportedExl3Codebook` | `unsupported EXL3 codebook` |
 | `InvalidExl3TensorLayout` | `invalid EXL3 tensor layout` |
 | `InvalidExl2TensorLayout` | `invalid EXL2 tensor layout` |
+| `UnsupportedStqCodebook` | `unsupported STQ codebook` |
+| `StqCodebookTableMismatch` | `STQ codebook table mismatch` |
+| `InvalidStqTensorLayout` | `invalid STQ tensor layout` |
+| `UnsupportedSeparateStqGlobalScale` | `unsupported separate STQ global scale` |
 | `NonFiniteDecodedWeightOrScale` | `non-finite decoded weight or scale` |
 
 ---

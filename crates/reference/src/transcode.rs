@@ -11,6 +11,7 @@ pub mod cuda_pack;
 pub mod exl2;
 pub mod exl3;
 pub mod microscale;
+pub mod stq;
 pub mod swizzle;
 
 #[cfg(test)]
@@ -28,6 +29,10 @@ pub const ERR_FIDELITY_MISMATCH: &str = "requested fidelity cannot preserve deco
 pub const ERR_UNSUPPORTED_EXL3_CODEBOOK: &str = "unsupported EXL3 codebook";
 pub const ERR_INVALID_EXL3_TENSOR_LAYOUT: &str = "invalid EXL3 tensor layout";
 pub const ERR_INVALID_EXL2_TENSOR_LAYOUT: &str = "invalid EXL2 tensor layout";
+pub const ERR_UNSUPPORTED_STQ_CODEBOOK: &str = "unsupported STQ codebook";
+pub const ERR_STQ_CODEBOOK_TABLE_MISMATCH: &str = "STQ codebook table mismatch";
+pub const ERR_INVALID_STQ_TENSOR_LAYOUT: &str = "invalid STQ tensor layout";
+pub const ERR_UNSUPPORTED_SEPARATE_STQ_GLOBAL_SCALE: &str = "unsupported separate STQ global scale";
 pub const ERR_NON_FINITE_DECODED_WEIGHT_OR_SCALE: &str = "non-finite decoded weight or scale";
 
 /// Typed error returned by all `reference::transcode` codecs and certificates.
@@ -44,6 +49,10 @@ pub enum TranscodeError {
     UnsupportedExl3Codebook { detail: String },
     InvalidExl3TensorLayout { detail: String },
     InvalidExl2TensorLayout { detail: String },
+    UnsupportedStqCodebook { detail: String },
+    StqCodebookTableMismatch { detail: String },
+    InvalidStqTensorLayout { detail: String },
+    UnsupportedSeparateStqGlobalScale { detail: String },
     NonFiniteDecodedWeightOrScale { detail: String },
 }
 
@@ -80,6 +89,22 @@ impl TranscodeError {
         Self::InvalidExl2TensorLayout { detail: detail.into() }
     }
 
+    pub fn unsupported_stq_codebook(detail: impl Into<String>) -> Self {
+        Self::UnsupportedStqCodebook { detail: detail.into() }
+    }
+
+    pub fn stq_codebook_table_mismatch(detail: impl Into<String>) -> Self {
+        Self::StqCodebookTableMismatch { detail: detail.into() }
+    }
+
+    pub fn invalid_stq_tensor_layout(detail: impl Into<String>) -> Self {
+        Self::InvalidStqTensorLayout { detail: detail.into() }
+    }
+
+    pub fn unsupported_separate_stq_global_scale(detail: impl Into<String>) -> Self {
+        Self::UnsupportedSeparateStqGlobalScale { detail: detail.into() }
+    }
+
     pub fn non_finite_decoded_weight_or_scale(detail: impl Into<String>) -> Self {
         Self::NonFiniteDecodedWeightOrScale { detail: detail.into() }
     }
@@ -95,6 +120,10 @@ impl TranscodeError {
             | Self::UnsupportedExl3Codebook { detail }
             | Self::InvalidExl3TensorLayout { detail }
             | Self::InvalidExl2TensorLayout { detail }
+            | Self::UnsupportedStqCodebook { detail }
+            | Self::StqCodebookTableMismatch { detail }
+            | Self::InvalidStqTensorLayout { detail }
+            | Self::UnsupportedSeparateStqGlobalScale { detail }
             | Self::NonFiniteDecodedWeightOrScale { detail } => detail,
         }
     }
@@ -110,6 +139,10 @@ impl TranscodeError {
             Self::UnsupportedExl3Codebook { .. } => ERR_UNSUPPORTED_EXL3_CODEBOOK,
             Self::InvalidExl3TensorLayout { .. } => ERR_INVALID_EXL3_TENSOR_LAYOUT,
             Self::InvalidExl2TensorLayout { .. } => ERR_INVALID_EXL2_TENSOR_LAYOUT,
+            Self::UnsupportedStqCodebook { .. } => ERR_UNSUPPORTED_STQ_CODEBOOK,
+            Self::StqCodebookTableMismatch { .. } => ERR_STQ_CODEBOOK_TABLE_MISMATCH,
+            Self::InvalidStqTensorLayout { .. } => ERR_INVALID_STQ_TENSOR_LAYOUT,
+            Self::UnsupportedSeparateStqGlobalScale { .. } => ERR_UNSUPPORTED_SEPARATE_STQ_GLOBAL_SCALE,
             Self::NonFiniteDecodedWeightOrScale { .. } => ERR_NON_FINITE_DECODED_WEIGHT_OR_SCALE,
         }
     }
