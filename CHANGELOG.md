@@ -7,6 +7,28 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Stage 0 Exact LoRA backward GPU time attribution (`stage0_attribution` in
+  `rmx-train-kernel-trace-v1` on selected `lora-train` Metal GPU steps;
+  `crates/rustymetal/src/array/train_trace.rs`,
+  `crates/rustymetal/src/eval/profile/train_attribution{,/window}.rs`,
+  `crates/rustymetal/src/gemma4/train_trace.rs`, `crates/rustymetal/src/grad/cotangent_trace.rs`,
+  `crates/rustymetal/src/grad_attention/trace.rs`, `crates/rustymetal/src/lora/batch/head_route.rs`,
+  `crates/rustymetal/src/lora/telemetry/{attribution,trace}.rs`,
+  `crates/rustymetal/examples/lora_train_support/train_loop.rs`):
+  - Adds diagnostic-only thread-local producer provenance (`train_trace`) across Gemma 4 layers,
+    checkpoint replay, attention / GQA / key-fold VJPs, head-loss replay / hidden-gradient /
+    log-softmax cotangent joins, and AdamW updates without altering graph identity, fusion, or
+    scheduling.
+  - Acquires an exclusive `TrainAttributionWindow` via `KernelTraceGuard::enter_attributed` (saving
+    and restoring prior profiler/trace flags and leaving them untouched on refusal), reconciles
+    per-command-buffer GPU nanoseconds and dispatch counts against full-step evaluator counters
+    (`|measured_ns - ledger_ns| <= measured_buffers`), scores `3A Exact` / `3A Fast` / `3B Fast`
+    against the inclusive 20% step-share threshold, emits `stage0_attribution` in `StepKernelTrace`
+    (`dpo-train` omits it), and prints `TrainAttributionReport::diagnostic()` to stderr on
+    `incomplete` or `no_winner`.
+    [LoRA resume contract](docs/FP_CONTRACT_LORA_RESUME.md) ·
+    [CLI reference](docs/CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags) ·
+    [Training guide](docs/lora.md#training-telemetry-and-kernel-tracing)
 - Selective per-layer activation checkpointing (`LlamaModel::checkpoint_mask`, `--checkpoint-layers N`),
   mask-aware 256-row Phase B preflight, `SavedTrainPlan` v1 checkpoint identity, and swap-safe
   Mode-A startup training auto-probe (`--autotune`, `--recalibrate`, `--mem-budget`, `--no-autotune`

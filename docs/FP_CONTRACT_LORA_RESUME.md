@@ -281,20 +281,36 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     `grad_norm`, adapter parameters, and AdamW moments) across fused `accum == 1` (`null`
     per-micro-batch timings) and accumulated `accum > 1` steps. `--telemetry-jsonl` alone preserves
     exact dispatch and command-buffer counts; scoped Metal profiling (`--trace-kernels`) arms
-    `alloc::set_kernel_profile(true)` (`src/lora/telemetry/trace.rs:90-95`), which flushes after
-    each GPU node and fused region (`src/eval.rs:381-391,606-611`), submitting and waiting on
-    separate Metal command buffers within those existing `eval` calls (`src/eval/profile.rs:25-26`,
-    `src/eval.rs:692-700`).
-  - `KernelTraceGuard` arms `alloc::set_kernel_profile(true)` and `alloc::set_kernel_trace(true)`
-    strictly around selected real 1-based global optimizer updates (`N` or `N..=M` in
+    `alloc::set_kernel_trace(true)` and `alloc::set_kernel_profile(true)`
+    (`src/lora/telemetry/trace.rs:118-124`), which flushes after each GPU node and fused region
+    (`src/eval.rs:384-391,609-614`), submitting and waiting on separate Metal command buffers within
+    those existing `eval` calls (`src/eval/profile.rs:27-28`, `src/eval.rs:695-714`).
+  - `KernelTraceGuard` saves the prior `(kernel_profile_active(), kernel_trace_active())` flags and
+    arms both strictly around selected real 1-based global optimizer updates (`N` or `N..=M` in
     `(start_step + 1)..=end_step`, excluding DPO step-0 parity checks, loop-depth probes, disk
     I/O, telemetry writes, and post-step logging; optional LoRA `--trace-peak-mem` phase logging
     may still run while the guard is armed). On normal completion, `KernelTraceGuard::finish()`
-    disables `kernel_profile` and drains `kernel_profile()` + `kernel_trace()` **before**
-    `set_kernel_trace(false)` (because `set_kernel_trace` clears `PROFILE_TRACE`,
-    `src/lora/telemetry/trace.rs:100-105`, `src/alloc/diag.rs:50-53`). On error, early exit, or
-    panic unwind before `finish()`, `Drop` disables both flags and drains/clears both tables,
-    discarding any partial trace (`src/lora/telemetry/trace.rs:122-131`).
+    drains `kernel_profile()` + `kernel_trace()` **before** restoring the saved flags via
+    `restore(flags)` (because `set_kernel_trace` clears `PROFILE_TRACE`,
+    `src/lora/telemetry/trace.rs:126-165`, `src/alloc/diag.rs:53-56`). On error, early exit, or
+    panic unwind before `finish()`, `Drop` cancels any active attribution window, drains
+    `kernel_profile()`, and restores the saved flags (`src/lora/telemetry/trace.rs:168-182`).
+  - On `lora-train` Metal GPU steps (`examples/lora_train_support/train_loop.rs:103-110,152-157`),
+    `KernelTraceGuard::enter_attributed(opt_step)` acquires an exclusive `TrainAttributionWindow`
+    (`src/eval/profile/train_attribution/window.rs:56-66`) before arming flags (a refused window
+    leaves evaluator flags untouched, reports `is_armed() == false`, and records
+    `"eval work already open or in flight"`), attaches diagnostic-only thread-local producer
+    provenance (`src/array/train_trace.rs`, zero graph-handle, fusion, or scheduling impact), and
+    emits `stage0_attribution` (`src/lora/telemetry/attribution.rs:139-252`) reconciling each
+    submitted command buffer's producer members, dispatch count, and integer GPU nanoseconds against
+    full-step `COMMAND_BUFFERS`/`DISPATCHES`/`GPU_NANOS` deltas
+    (`|measured_ns - ledger_ns| <= measured_buffers`,
+    `src/eval/profile/train_attribution.rs:198-301`) across `forward`, `replay`, `backward`, and
+    `optimizer`. It scores `3A Exact`, `3A Fast`, and `3B Fast` against the inclusive 20% threshold
+    (`ns * 5 >= measured_ns`), reports `incomplete` on foreign overlap, missing/failed timing,
+    counter mismatch, or rank/eligibility ambiguity, and prints `TrainAttributionReport::diagnostic()`
+    to stderr on `incomplete` or `no_winner`. (`dpo-train` uses `KernelTraceGuard::enter` and omits
+    `stage0_attribution`.)
   - On cooperative yield (`--yield-on-file`, `exit 75`), both `lora-train` and `dpo-train` run
     `TrainingTelemetrySession::finish` (closing+`sync_all()`ing any kernel trace and emitting+flushing
     `run_end`) strictly after the yield checkpoint save and strictly before `exit 75`.
@@ -345,15 +361,16 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     no-double-save with `yield_ctl` / `depth_guard`, live `checkpoint_id` invariance across
     `SaveReason`s + legacy full resume-validator load, `latest.json`/filename hardening, and CLI
     pre-load `exit 2` validation (`cli_suite::lora_resume::cli_matrix_periodic_checkpoint_preload_refusals`).
-  - T9 (`telemetry_trace.rs`, plus `tests/alloc_counters/train_telemetry_trace.rs` and
-    `tests/cli_suite/cli_matrix/train_s2.rs`): JSONL-only zero-extra-`eval` dispatch and
-    command-buffer count parity alongside `0-ULP` bit-parity
-    (`tests/alloc_counters/train_telemetry_trace.rs:143-153,270-276`), separate traced
+  - T9 (`telemetry_trace.rs`, plus `tests/alloc_counters/train_telemetry_trace.rs`,
+    `tests/alloc_counters/train_s4_attribution.rs`, and `tests/cli_suite/cli_matrix/train_s2.rs`):
+    JSONL-only zero-extra-`eval` dispatch and command-buffer count parity alongside `0-ULP`
+    bit-parity (`tests/alloc_counters/train_telemetry_trace.rs:143-153,270-276`), separate traced
     `KernelTraceGuard` `0-ULP` bit-parity and flag-restoration checks
-    (`tests/alloc_counters/train_telemetry_trace.rs:155-170,278-291`), RAII `KernelTraceGuard`
-    normal-`finish` vs `Drop`-discard and `(dev, ino)` `KernelTraceFile` cleanup, pre-yield
-    `run_end` + trace finalization before `exit 75`, and pre-load fail-closed CLI / bounded
-    discovery overlap matrix.
+    (`tests/alloc_counters/train_telemetry_trace.rs:155-170,278-291`), Stage 0 exclusive-window
+    lifecycle, producer provenance, and reconciled `stage0_attribution` ledger checks
+    (`tests/alloc_counters/train_s4_attribution.rs`), RAII `KernelTraceGuard` normal-`finish` vs
+    `Drop`-discard and `(dev, ino)` `KernelTraceFile` cleanup, pre-yield `run_end` + trace
+    finalization before `exit 75`, and pre-load fail-closed CLI / bounded discovery overlap matrix.
   - T10 (`train_plan.rs`): `SavedTrainPlan` v1 identity (`train_plan` strip/inject/flip ->
     `checkpoint_id mismatch` before opening `optimizer_state.safetensors`), byte-identical legacy
     `None` `save -> load -> save`, `0-ULP` `--autotune` vs static plan parity, and T1 periodic /
