@@ -624,12 +624,13 @@ fn riemannion_cli_warm_start_and_inherited_split_resume() {
                 "{cmd}: {filename}"
             );
         }
+        let singular_args = [
+            "--optimizer=riemannion",
+            "--init-adapter",
+            singular.to_str().unwrap(),
+        ];
         let err = run(
-            &[
-                "--optimizer=riemannion",
-                "--init-adapter",
-                singular.to_str().unwrap(),
-            ],
+            &[&singular_args[..], fresh_flags].concat(),
             &root.join("refused"),
             2,
         );
