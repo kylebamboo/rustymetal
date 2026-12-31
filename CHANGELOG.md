@@ -76,6 +76,38 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
     and `FP8 E4M3` validation.
     [Quantisation transcode contract](docs/fp-contract/quant.md#quantisation-transcode-codecs-and-fidelity-proofs-referencetranscode) ·
     [FP contract](docs/FP_CONTRACT.md)
+- M2 reverse GGUF-to-HF/MLX metadata, tokenizer, RoPE & MoE layout synthesis
+  (`crates/rustymetal/src/gguf/hf_synth{,.rs,/{arch_cfg,atomic_io,planner,planner_helpers,tests,tests_guards}.rs}`,
+  `crates/rustymetal/src/tokenizer/{gguf,hf_synth,hf_synth/tests,mod}.rs`):
+  - Adds zero-`mmap`, zero-GPU, `#![deny(unsafe_code)]` M2 metadata synthesis
+    (`synthesize_hf_config`, `synthesize_generation_config`, `synthesize_hf_quant_config`,
+    `synthesize_hf_metadata`, `write_hf_metadata_dir`) covering `llama`/`mistral3`/`ministral3`
+    (incl. Mixtral and Mistral SWA), `qwen2`/`qwen3`/`qwen2moe`/`qwen3moe`, `gemma4` (SWA/global,
+    PLE, shared KV, double-wide MLP, parallel MoE), `nanbeige`, `lfm2`/`lfm2moe`, and
+    `deepseek2`/`mistral4`/`kimi_k2`/`glm_moe_dsa`/`glm4_moe_lite` (refusing DSA-indexed
+    `glm5next`) with mutually exclusive `TargetQuantMeta::{Dense, MlxAffine, MlxFp4, CudaHf, ModelOptNvfp4}`,
+    `reference::rope::yarn_mscale` YaRN `attention_factor` synthesis, `MAX_SYNTH_LAYERS = 4096`
+    pre-expansion bounds, and fail-closed refusals for Prism Hadamard, `rope_freqs.*` /
+    `rope_factors_{long,short}.*`, active `attention.temperature_scale` (incl. implicit `0.1` on
+    `mistral4` + YaRN unless `0.0`), non-DeepSeek2 partial RoPE / `value_length != key_length`, and
+    unsupported `expert_gating_func` values.
+  - Adds `0-ULP` whole-row interleaved-to-split-half RoPE un-permutation (`rope_unpermute_heads`,
+    `unpermute_raw_rows_checked`, `Llama`/`Nanbeige` Q/K weights and biases) with lockstep `F32`
+    NVFP4 `.scale` validation, bit-exact reordering, and per-expert slicing
+    (`validate_nvfp4_scales`, `unpermute_f32_scale`, `unpermute_raw_rows_and_scale`,
+    `slice_nvfp4_expert_scale`, disambiguating Gemma 4 model-owned `ffn_gate_inp.scale` /
+    `ffn_down_exps.scale`), 1-D `ffn_gate_inp_shexp.weight` -> `[1, D]` reshape, and bounded
+    `<= 64 MiB` (`MOE_EXPERT_SLAB_BUDGET_BYTES`, `MAX_MOE_SLAB_DESCRIPTORS = 65_536`)
+    `plan_gguf_to_hf_tensors` / `plan_moe_expert_slabs` export planning for
+    `MoeExportLayout::{StackedSwitchMlp, SplitPerExpert}` plus legacy split-expert pre-validation.
+  - Adds reverse HF tokenizer synthesis (`tokenizer::hf_synth::{synthesize_hf_tokenizer_from_header, write_hf_tokenizer_files}`)
+    for admitted GGUF `gpt2` pre-tokenizer families and `gemma4`, sharing `classify_gguf_specials`
+    (factored out of `tokenizer/gguf.rs`) and `Tokenizer::gguf_bos` while refusing SPM, WordPiece,
+    Unigram, duplicate token strings, and `lstrip`/`rstrip` models, backed by symlink-safe
+    `write_atomic_batch_nofollow` publication with per-rename `FileId` checks and
+    `hf_quant_config.json` / `chat_template.{jinja,json}` sidecar exclusivity.
+    [Quantization synthesis contract](docs/fp-contract/quant.md#reverse-gguf-to-hfmlx-synthesis-ggufhf_synth-tokenizerhf_synth) ·
+    [Quantiser notes](docs/QUANTIZE.md)
 - Exact APO-Down (`--loss apo-down`), token-weighted preferences (`--loss token-weighted`),
   shifted-partition packed head scoring, and v1 `preference_objective` checkpoint binding for
   `rustymetal dpo-train`

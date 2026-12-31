@@ -892,3 +892,114 @@ diagnostic context exposed separately via `detail(&self) -> &str`):
 | `InvalidExl3TensorLayout` | `invalid EXL3 tensor layout` |
 | `InvalidExl2TensorLayout` | `invalid EXL2 tensor layout` |
 | `NonFiniteDecodedWeightOrScale` | `non-finite decoded weight or scale` |
+
+---
+
+## Reverse GGUF-to-HF/MLX synthesis (`gguf::hf_synth`, `tokenizer::hf_synth`)
+
+M2 library APIs (`crates/rustymetal/src/gguf/hf_synth{,.rs,/{arch_cfg,atomic_io,planner,planner_helpers}.rs}`
+and `crates/rustymetal/src/tokenizer/hf_synth.rs`; `#![deny(unsafe_code)]`, zero `mmap`, zero `Array`,
+zero GPU initialization, zero upward `M3..M8` imports; not yet wired to a CLI subcommand) synthesize
+canonical sorted HF/MLX metadata, tokenizers, and bounded tensor-export plans directly from `&Header`
+and raw byte slices.
+
+### Metadata, RoPE scaling, and fail-closed guards
+
+- **Admitted architectures (`resolve_admitted_arch`):** `llama` / `mistral3` / `ministral3`
+  (`MixtralForCausalLM` when `expert_count > 0`, `MistralForCausalLM` when active
+  `sliding_window < context_length` without `sliding_window_pattern`, else `LlamaForCausalLM`),
+  `qwen2`, `qwen3`, `qwen2moe`, `qwen3moe`, `gemma4` (`Gemma4ForCausalLM` / `gemma4_text`,
+  `gelu_pytorch_tanh`, SWA/global `head_dim`, `rope_parameters`, optional PLE, `shared_kv`,
+  double-wide shared-KV MLP, and parallel MoE), `nanbeige` (`NanbeigeForCausalLM` when `num_loops > 1`,
+  else `LlamaForCausalLM`), `lfm2`, `lfm2moe` (sigmoid gating `expert_gating_func == 2`, `conv_L_cache >= 2`,
+  `layer_types`), and `deepseek2` / `mistral4` / `kimi_k2` / `glm_moe_dsa` / `glm4_moe_lite`
+  (`Mistral4ForCausalLM` for `mistral4`, `DeepseekV2ForCausalLM` for others; DSA indexer-marked
+  `glm_moe_dsa` / `deepseek2` refused as `glm5next`).
+- **Fail-closed header checks (scoped by API):**
+  - *Both config synthesis (`synthesize_hf_config`) and tensor planning (`plan_gguf_to_hf_tensors`):*
+    `resolve_admitted_arch`, `block_count > MAX_SYNTH_LAYERS` (`4096`),
+    `block_count <= nextn_predict_layers` (refused before layer expansion; MTP layers `>= num_layers`
+    are skipped), Prism Hadamard metadata (`prism.hadamard.version`), and non-parametric RoPE tables
+    (`rope_freqs.weight`, `rope_factors_{long,short}.weight`, global or `blk.N.*`).
+  - *Config synthesis (`synthesize_hf_config`):* active attention temperature scaling
+    (`{arch}.attention.temperature_scale != 0.0`, including implicit `0.1` on `mistral4` + YaRN
+    unless explicitly overridden to `0.0`), non-DeepSeek2 `value_length != key_length` or partial
+    RoPE (`rope.dimension_count != head_dim`), Gemma 4 `value_length_swa != key_length_swa` or
+    partial SWA RoPE (`rope.dimension_count_swa != key_length_swa`), non-plain RoPE scaling on
+    `gemma4`/`lfm2`/`lfm2moe` (plain RoPE accepts absent/`none` or `linear` with absent/unit
+    `rope.scaling.factor == 1.0`, plus absent or unit `rope.scale_linear == 1.0`), combined YaRN +
+    non-unit `rope.scale_linear`, unsupported `rope.scaling.type` or non-positive linear/YaRN
+    scaling factors, and MoE `expert_gating_func` guards (`!= 2` on `lfm2moe`, not in `{None, 1, 2}`
+    on `deepseek2`, and—when supplied in the MoE path—`!= 1` on `llama`/`qwen2moe`/`qwen3moe`).
+- **YaRN scaling (`synthesize_rope_scaling_json`):** emitted only when `rope.scaling.type == "yarn"`
+  and `rope.scaling.factor = f > 1.0` (`f <= 0.0` fails; `0.0 < f <= 1.0` or absent omits
+  `rope_scaling`; non-finite float header values fail `header_f64` validation). `beta_fast` and
+  `beta_slow` honor finite, strictly positive `rope.scaling.yarn_beta_fast` /
+  `rope.scaling.yarn_beta_slow` header overrides when present and fall back to `32.0` / `1.0` when
+  missing or `<= 0.0`. `attention_factor` emits `1.0` for `Arch::DeepSeek2`, otherwise
+  `base_af * extra` where `base_af` is `yarn_mscale(f, 1.0) / yarn_mscale(f, m)` when
+  `rope.scaling.yarn_log_multiplier = m > 0` else `yarn_mscale(f, 1.0)` (via
+  `reference::rope::yarn_mscale`), and `extra` is `rope.scaling.attn_factor` (`> 0.0`, default
+  `1.0`). Emits `truncate = true`, with `original_max_position_embeddings` falling back through
+  strictly positive (skipping `0`) `rope.scaling.original_context_length` -> `8192` (`mistral4`) ->
+  strictly positive (skipping `0`) `context_length` -> `4096`.
+- **Target quant exclusivity (`TargetQuantMeta`):** mutually exclusive `Dense`, `MlxAffine`
+  (`group_size in {32, 64, 128}`, `bits in {2, 3, 4, 6, 8}`, default unquantized `lm_head`,
+  `model.embed_tokens`, and router modules, rejecting reserved keys `bits`/`group_size`/`mode`),
+  `MlxFp4` (`Mxfp4` `group_size = 32` or `Nvfp4` `group_size = 16`), `CudaHf`
+  (`compressed-tensors`/`awq`/`gptq`/`fp8` with `group_size > 0`, `bits > 0`), and `ModelOptNvfp4`
+  (sole variant emitting sibling `hf_quant_config.json` with `quant_algo = "NVFP4"`, `group_size = 16`).
+
+### 0-ULP RoPE un-permutation, NVFP4 `.scale` lockstep, and `64 MiB` MoE slabs
+
+- **Whole-row RoPE un-permutation (`rope_unpermute_heads`, `unpermute_raw_rows_checked`):** applies
+  strictly to `Arch::Llama | Arch::Nanbeige` `blk.{i}.attn_{q,k}.{weight,bias}` via exact byte-slice
+  copy `src = h * hd + 2 * i + j -> dst = h * hd + j * (hd / 2) + i` (`h < heads`, `i < hd / 2`,
+  `j < 2`, `hd` even and positive, `heads * hd == rows`; `0-ULP`, zero dequantization for any
+  `GgmlType` or 1-D bias), with slabs aligned to `head_dim`.
+- **Lockstep `0-ULP` NVFP4 `.scale` handling:**
+  - *Header-stage planner validation (`validate_nvfp4_scale_header`):* verifies that every
+    `GgmlType::NVFP4` tensor has a present companion `.scale` header of `GgmlType::F32` with
+    non-zero element count in `{1, lead, rows}` (packed 3-D MoE: `{1, E, E * out}`; legacy split
+    expert: `{1, out}`; other tensors: `{1, shape[0], rows}`).
+  - *Value-helper checks (`validate_nvfp4_scales`, `unpermute_f32_scale`,
+    `unpermute_raw_rows_and_scale`, `slice_nvfp4_expert_scale`):* require `GgmlType::F32`, an
+    admissible element count, and every scale value finite and strictly `> 0.0`. Q/K lockstep
+    un-permutation (`unpermute_f32_scale`) accepts `len == 1` (invariant) or `len == heads * head_dim`
+    and reorders via `f32::to_bits`/`f32::from_bits`. Split MoE expert slicing
+    (`slice_nvfp4_expert_scale`) matches `len == 1` (`Broadcast(f32)`), then `len == E`
+    (`PerExpert(f32)`), else `len == E * out` (`PerRow(&[f32])`), checked in that order when
+    lengths coincide.
+  - *Gemma 4 disambiguation:* model-owned `ffn_gate_inp.scale` and `ffn_down_exps.scale` are mapped
+    as model tensors (`router.scale`, `router.per_expert_scale`), and `NVFP4` weights on those two
+    tensors are refused.
+- **MoE layout & bounded slabs (`plan_gguf_to_hf_tensors`, `plan_moe_expert_slabs`):** enforces
+  `MOE_EXPERT_SLAB_BUDGET_BYTES = 64 MiB` per slab and `MAX_MOE_SLAB_DESCRIPTORS = 65_536` per slab
+  list (`try_reserve_exact`, overflow-checked offsets; under `SplitPerExpert`, each split output
+  expert receives its own slab list, so `65_536` caps each expert's list rather than the aggregate
+  plan). Exports packed 3-D `ffn_{gate,up,down}_exps.weight` as either
+  `MoeExportLayout::StackedSwitchMlp` (`switch_mlp.{gate,up,down}_proj.weight`) or
+  `MoeExportLayout::SplitPerExpert` (`experts.{e}.{gate,up,down}_proj.weight`, or Mixtral
+  `block_sparse_moe.experts.{e}.{w1,w3,w2}.weight`), reshapes 1-D `[D]` `ffn_gate_inp_shexp.weight` to
+  `[1, D]` (`HfTensorTransform::Reshape1DtoRow`), and pre-validates legacy split
+  `blk.{i}.ffn_{gate,up,down}.{e}.weight` groups (complete `0..expert_count`, uniform 2-D shape and
+  dtype, no packed+split mixing, refused under `StackedSwitchMlp`).
+
+### Tokenizer synthesis and atomic no-follow directory publication
+
+- **`tokenizer::hf_synth` (`synthesize_hf_tokenizer_from_header`, `write_hf_tokenizer_files`):**
+  admits GGUF `gpt2` (`qwen2`, `deepseek-r1-qwen`, `qwen35`, `qwen4`, `llama3`/`llama-v3`/`llama-bpe`,
+  `lfm2`, `glm4`, `llama4`/`gpt-4o`, `inkling2`, `tekken`/`pixtral` allowing empty merges) and
+  `gemma4` (`pre` absent or `gemma4`; `Replace(" " -> "▁")`, `Split(" ", MergedWithPrevious)`,
+  `ByteFallback`). Reuses `classify_gguf_specials` (`tokenizer/gguf.rs`) and `Tokenizer::gguf_bos`
+  for exact parity with `Tokenizer::from_gguf_header`; refuses `llama` SPM, `bert`/`wpm`, `t5`,
+  unknown `pre`, duplicate token strings, and `phi-3`/`phi3`/`modern-bert`/`nomic-bert-moe`/`jina-bert-v3`
+  (unmodelled `lstrip`/`rstrip`).
+- **Atomic no-follow publication (`write_atomic_batch_nofollow`, `write_hf_metadata_dir`,
+  `write_hf_tokenizer_files`):** binds the real target directory via `metal::sys::fs::open_dir_nofollow`
+  (refusing symlinks and non-regular targets), enforces sidecar exclusivity (`hf_quant_config.json`
+  forbidden unless `ModelOptNvfp4`; `chat_template.json` forbidden and `chat_template.jinja` emitted
+  only when `tokenizer.chat_template` is non-empty), stages exclusive temp files with `sync_all`,
+  re-verifies directory and temp `FileId` before every `rename_exclusive_at` (`!overwrite`) or
+  `rename_replacing` (`overwrite`), and cleans up owned temps via RAII `StagedTempGuard` only when
+  both directory and temp `FileId` match (never unlinking unproven or externally swapped files).
