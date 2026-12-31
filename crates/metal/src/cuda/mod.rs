@@ -45,7 +45,10 @@ mod gds_tests;
 mod tests;
 
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-pub use buffer::{Buffer, PinnedHostBuf, PinnedHostSlab, RegisteredHostMem, RegisteredSlabTransfer};
+pub use buffer::{
+    Buffer, PinnedHostBuf, PinnedHostSlab, RegisteredHostMem, RegisteredSlabTransfer,
+    pinned_host_live_bytes,
+};
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use command::{
     CaptureGuard, CaptureMode, CaptureStatus, CommandBuffer, CommandQueue, ComputeEncoder,

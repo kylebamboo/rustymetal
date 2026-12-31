@@ -611,3 +611,105 @@ fn capture_latched_error_skips_subsequent_dispatch_and_fails_end_capture() {
     assert_eq!(n, 2);
     assert!(!out[0].is_null() && !out[1].is_null());
 }
+
+#[test]
+fn graph_exec_drop_driver_order_and_failed_drain_skips_destroy_and_owner_drop() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct OrderedDropSentinel {
+        log: Rc<RefCell<Vec<&'static str>>>,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for OrderedDropSentinel {
+        fn drop(&mut self) {
+            self.log.borrow_mut().push("owner_drop");
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let gate = StreamGate::new(ContextAdmission::new());
+    let mut fake_exec = 0x1111usize;
+    let mut fake_ev = 0x2222usize;
+    let exec_ptr: *mut usize = &mut fake_exec;
+    let ev_ptr: *mut usize = &mut fake_ev;
+
+    // 1. Confirmed event drain executes exact driver order:
+    //    cuEventSynchronize -> cuGraphExecDestroy -> cuEventDestroy -> owner_drop.
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut lc = GraphExecLifecycle::new();
+    lc.check_and_prepare_launch(7).unwrap();
+    lc.record_launch_outcome(true, true);
+    let drained = super::slot::drop_graph_exec_handles(
+        &mut lc,
+        true,
+        Some(&gate),
+        exec_ptr,
+        ev_ptr,
+        Some(OrderedDropSentinel { log: Rc::clone(&log), drops: Arc::clone(&drops) }),
+        |ev| {
+            assert_eq!(ev, ev_ptr);
+            log.borrow_mut().push("cuEventSynchronize");
+            true
+        },
+        || {
+            log.borrow_mut().push("cuStreamSynchronize");
+            false
+        },
+        || {
+            log.borrow_mut().push("cuCtxSynchronize");
+            false
+        },
+        |exec| {
+            assert_eq!(exec, exec_ptr);
+            log.borrow_mut().push("cuGraphExecDestroy");
+        },
+        |ev| {
+            assert_eq!(ev, ev_ptr);
+            log.borrow_mut().push("cuEventDestroy");
+        },
+    );
+    assert!(drained);
+    assert_eq!(
+        *log.borrow(),
+        ["cuEventSynchronize", "cuGraphExecDestroy", "cuEventDestroy", "owner_drop"]
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    // 2. If cuEventSynchronize + stream + ctx fallbacks all fail, NEITHER cuGraphExecDestroy,
+    //    NOR cuEventDestroy, NOR owner_drop may run (zero in-flight UAF).
+    let fail_log = Rc::new(RefCell::new(Vec::new()));
+    let fail_drops = Arc::new(AtomicUsize::new(0));
+    let mut lc_fail = GraphExecLifecycle::new();
+    lc_fail.check_and_prepare_launch(7).unwrap();
+    lc_fail.record_launch_outcome(true, true);
+    let drained_fail = super::slot::drop_graph_exec_handles(
+        &mut lc_fail,
+        true,
+        Some(&gate),
+        exec_ptr,
+        ev_ptr,
+        Some(OrderedDropSentinel { log: Rc::clone(&fail_log), drops: Arc::clone(&fail_drops) }),
+        |_| {
+            fail_log.borrow_mut().push("cuEventSynchronize");
+            false
+        },
+        || {
+            fail_log.borrow_mut().push("cuStreamSynchronize");
+            false
+        },
+        || {
+            fail_log.borrow_mut().push("cuCtxSynchronize");
+            false
+        },
+        |_| fail_log.borrow_mut().push("cuGraphExecDestroy"),
+        |_| fail_log.borrow_mut().push("cuEventDestroy"),
+    );
+    assert!(!drained_fail);
+    assert_eq!(
+        *fail_log.borrow(),
+        ["cuEventSynchronize", "cuStreamSynchronize", "cuCtxSynchronize"]
+    );
+    assert_eq!(fail_drops.load(Ordering::SeqCst), 0);
+}

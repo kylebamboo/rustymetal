@@ -309,52 +309,40 @@ impl Drop for CudaGraphExec {
         let api = self.inner.api;
 
         // Keep stream + device + retained alive together if drain fails.
+        let gate = stream.as_ref().map(|s| &s.gate);
+        let raw_stream = stream.as_ref().map(|s| s.stream);
         let owners = (retained, stream.clone(), Arc::clone(&self.inner));
-        let drained = lc.drain_and_retire(
+        let drained = super::slot::drop_graph_exec_handles(
+            &mut lc,
+            ctx_ok,
+            gate,
+            exec,
+            ev,
             Some(owners),
-            || {
-                if super::capture_state::capture_no_alloc_active() || !ctx_ok || ev.is_null() {
-                    return false;
-                }
-                let Some(s) = stream.as_ref() else {
-                    return false;
-                };
-                let Ok(_permit) = s.gate.try_acquire_ordinary() else {
-                    return false;
-                };
-                // SAFETY: `ev` was recorded on `s.stream`, context is current, and `_permit`
+            |event| {
+                // SAFETY: `event` was recorded on `s.stream`, context is current, and `_permit`
                 // proves `s` is not actively capturing.
-                unsafe { (api.cu_event_synchronize)(ev) == CUDA_SUCCESS }
+                unsafe { (api.cu_event_synchronize)(event) == CUDA_SUCCESS }
             },
             || {
-                if super::capture_state::capture_no_alloc_active() || !ctx_ok {
-                    return false;
-                }
-                let Some(s) = stream.as_ref() else {
+                let Some(raw) = raw_stream else {
                     return false;
                 };
-                let Ok(_permit) = s.gate.try_acquire_ordinary() else {
-                    return false;
-                };
-                // SAFETY: `s.stream` is a live non-capturing `CUstream` under `_permit`.
-                unsafe { (api.cu_stream_synchronize)(s.stream) == CUDA_SUCCESS }
+                // SAFETY: `raw` is a live non-capturing `CUstream` under `_permit`.
+                unsafe { (api.cu_stream_synchronize)(raw) == CUDA_SUCCESS }
             },
             || {
                 // Final fallback to context-wide synchronize gated on ContextAdmission
                 // (`_permit` from `sync_event` / `sync_stream` is already dropped).
                 self.inner.try_drop_ctx_synchronize()
             },
-            || {
-                if ctx_ok {
-                    if !exec.is_null() {
-                        // SAFETY: Destroy exec after drain attempt.
-                        let _ = unsafe { (api.cu_graph_exec_destroy)(exec) };
-                    }
-                    if !ev.is_null() {
-                        // SAFETY: Destroy precreated launch event.
-                        let _ = unsafe { (api.cu_event_destroy)(ev) };
-                    }
-                }
+            |handle| {
+                // SAFETY: Destroy exec only after confirmed drain.
+                let _ = unsafe { (api.cu_graph_exec_destroy)(handle) };
+            },
+            |event| {
+                // SAFETY: Destroy precreated launch event only after confirmed drain.
+                let _ = unsafe { (api.cu_event_destroy)(event) };
             },
         );
         self.exec = core::ptr::null_mut();

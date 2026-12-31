@@ -100,8 +100,10 @@ pub fn eval_capture_graph(roots: &[&Array], arena: &DecodeArena) -> Result<Captu
 /// targets change or executables are evicted.
 pub struct DecodeGraphExecutor {
     model_id: u64,
-    arenas: [Option<DecodeArena>; 5],
+    // Declared BEFORE `arenas` so `Drop` drains/destroys cached `CudaGraphExec` handles
+    // (via fast `cuEventSynchronize`) strictly before arena pinned/device buffers.
     cache: DecodeGraphCache<CapturedDecodePlan>,
+    arenas: [Option<DecodeArena>; 5],
     kv_epoch: u64,
     bank_gen: u64,
     last_kv_fingerprint: Option<u64>,
@@ -115,8 +117,8 @@ impl DecodeGraphExecutor {
     pub fn new(model_id: u64) -> Self {
         Self {
             model_id,
-            arenas: Default::default(),
             cache: DecodeGraphCache::new(),
+            arenas: Default::default(),
             kv_epoch: 0,
             bank_gen: 0,
             last_kv_fingerprint: None,

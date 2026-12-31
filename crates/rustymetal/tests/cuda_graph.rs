@@ -63,7 +63,7 @@ fn public_capture_no_alloc_and_step_control_contract() {
 
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 mod cuda_1gpu_killers {
-    use kernels::metal::HOSTMEM_LIVE;
+    use kernels::metal::cuda::pinned_host_live_bytes;
     use kernels::step_control::{
         MODALITY_ALL, MODALITY_TEXT, SLOT_ACTIVE, SLOT_MODALITY_SHIFT, StepControlBlock,
     };
@@ -82,7 +82,6 @@ mod cuda_1gpu_killers {
     use rustymetal::{Array, Device, Dtype, ExecMode, alloc};
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
 
     const PEAK_CHILD_ENV: &str = "RUSTYMETAL_PEAK_MEM_CHILD";
 
@@ -140,12 +139,13 @@ mod cuda_1gpu_killers {
     ///   `cuMemcpyHtoDAsync_v2` -> `copy_done[i]`) AND live staged `arena.act_a` (updated in
     ///   `stage_tables` with zero allocations), plus `LoraBankStep::with_control_array` (`Prim::LoraMoeBankAdd`)
     ///   with zero-crossing route gains and `active_slots` transitions under one `bank_gen`.
-    /// - Compares EVERY step (`0..63`, including step-62 async output after `drop(exec)` with no
-    ///   manual sync) bit-exact (`0-ULP`) against precomputed eager reference outputs.
+    /// - Compares EVERY step (`0..63`, including step-62 async output after isolated `exec.clear()`
+    ///   with arenas + `h_act` kept alive and no manual sync) bit-exact (`0-ULP`) vs eager.
     /// - Brackets `alloc::total_alloc_calls()`, `Array::total_from_calls()`, and
     ///   `ctx.device.current_allocated_size()` strictly around ONLY captured replay steps (`== 0`).
-    /// - Launches the final step (`62`) via unsynchronized `execute_captured_roots_async` and drops
-    ///   `exec` immediately while the launch is pending, asserting zero `HOSTMEM_LIVE` / VRAM leaks.
+    /// - Launches the final step (`62`) via unsynchronized `execute_captured_roots_async`, drops
+    ///   ONLY the cached `CudaGraphExec` via `exec.clear()` while the launch is pending, verifies
+    ///   step-62 `0-ULP` parity, then drops `exec`/`h_act` and asserts zero pinned-host / VRAM leaks.
     #[test]
     #[ignore = "requires 1-GPU Linux CUDA runner and landed CUDA T1/SCB kernels"]
     fn scb_executor_steady_63_and_pending_async_drop_killer() {
@@ -230,7 +230,7 @@ mod cuda_1gpu_killers {
         assert_ne!(ref_outputs[1], ref_outputs[30], "active_slots transition must change outputs");
 
         alloc::clear_cache();
-        let base_hostmem = HOSTMEM_LIVE.load(Ordering::Relaxed);
+        let base_pinned = pinned_host_live_bytes();
         let base_vram = ctx.device.current_allocated_size();
         {
             let act_byte_len = 2 * d * size_of::<f32>();
@@ -323,6 +323,10 @@ mod cuda_1gpu_killers {
                         ctx.device.current_allocated_size() > base_vram,
                         "positive control: step 0 arena/graph allocations must increase ctx.device VRAM"
                     );
+                    assert!(
+                        pinned_host_live_bytes() > base_pinned,
+                        "positive control: h_act + arena pinned SCB slots must increase pinned_host_live_bytes"
+                    );
                 } else {
                     assert_eq!(
                         alloc::total_alloc_calls() - alloc_before,
@@ -369,10 +373,17 @@ mod cuda_1gpu_killers {
             assert_eq!(exec.stats().hits, 62);
             assert_eq!(exec.stats().recaptures, 0);
 
-            // Drop `exec` immediately while the unsynchronized step-62 async launch is pending!
-            // Do NOT call `ctx.queue.synchronize()` — reading `final_async_out[0]` immediately
-            // verifies `CudaGraphExec::drop` drained the pending launch before freeing resources.
-            drop(exec);
+            // Tear down ONLY the cached `CudaGraphExec` via `exec.clear()` while the unsynchronized
+            // step-62 async launch is pending, keeping `exec`, its `DecodeArena` (pinned SCB slots
+            // + `d_scb`), and `h_act` ALIVE so zero `PinnedHostBuf::drop` / `Buffer::drop`
+            // `cuCtxSynchronize` runs! Reading `final_async_out[0]` immediately without manual
+            // `ctx.queue.synchronize()` proves `CudaGraphExec::drop` drained the pending launch.
+            exec.clear();
+            assert_eq!(exec.cached_exec_count(), 0);
+            assert!(
+                pinned_host_live_bytes() > base_pinned,
+                "arena pinned SCB slots and h_act must stay alive during isolated CudaGraphExec::drop"
+            );
             let final_async_out = final_async_out.expect("step 62 async output must be retained");
             let cap_bytes = final_async_out[0]
                 .read_bytes(0, 2 * q_out * size_of::<u32>())
@@ -386,13 +397,14 @@ mod cuda_1gpu_killers {
                 .collect();
             assert_eq!(
                 cap_bits, ref_outputs[62],
-                "step 62: post-drop(exec) async output must match eager 0-ULP without manual sync"
+                "step 62: post-exec.clear() async output must match eager 0-ULP without manual sync"
             );
+            drop(exec);
             drop(final_async_out);
             drop(h_act);
         }
         alloc::clear_cache();
-        assert_eq!(HOSTMEM_LIVE.load(Ordering::Relaxed), base_hostmem);
+        assert_eq!(pinned_host_live_bytes(), base_pinned);
         assert_eq!(ctx.device.current_allocated_size(), base_vram);
     }
 

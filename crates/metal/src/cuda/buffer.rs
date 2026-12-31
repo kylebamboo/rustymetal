@@ -2,7 +2,10 @@
 //! poisoned latches, `CAPTURE_NO_ALLOC` sync/alloc guards, and `drain_or_leak` cleanup.
 
 pub mod host;
-pub use host::{PinnedHostBuf, PinnedHostSlab, RegisteredHostMem, RegisteredSlabTransfer};
+pub use host::{
+    PinnedHostBuf, PinnedHostSlab, RegisteredHostMem, RegisteredSlabTransfer,
+    pinned_host_live_bytes,
+};
 pub(crate) use host::{PinnedHostBufInner, RegisteredHostMemInner};
 
 use super::capture_state::{BufferFlags, check_capture_no_alloc};

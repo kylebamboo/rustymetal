@@ -490,6 +490,67 @@ pub(crate) fn finish_capture_reservation<G, R>(
     }
 }
 
+/// Shared production `CudaGraphExec::drop` drain-and-destroy sequence invoked directly by
+/// `impl Drop for CudaGraphExec` and exercised on CPU/macOS builds with mocked driver calls.
+///
+/// Enforces `!capture_no_alloc_active()`, `ctx_ok`, and `StreamGate::try_acquire_ordinary()`
+/// (releasing the stream permit before context fallback), then runs `cu_graph_exec_destroy`,
+/// `cu_event_destroy`, and drops `owners` strictly in that order ONLY when GPU drain is confirmed.
+#[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drop_graph_exec_handles<E, V, O>(
+    lc: &mut super::capture_state::GraphExecLifecycle,
+    ctx_ok: bool,
+    gate: Option<&std::sync::Arc<super::capture_state::StreamGate>>,
+    exec: *mut E,
+    ev: *mut V,
+    owners: Option<O>,
+    cu_event_synchronize: impl FnOnce(*mut V) -> bool,
+    cu_stream_synchronize: impl FnOnce() -> bool,
+    cu_ctx_synchronize: impl FnOnce() -> bool,
+    cu_graph_exec_destroy: impl FnOnce(*mut E),
+    cu_event_destroy: impl FnOnce(*mut V),
+) -> bool {
+    lc.drain_and_retire(
+        owners,
+        || {
+            if super::capture_state::capture_no_alloc_active() || !ctx_ok || ev.is_null() {
+                return false;
+            }
+            let Some(g) = gate else {
+                return false;
+            };
+            let Ok(_permit) = g.try_acquire_ordinary() else {
+                return false;
+            };
+            cu_event_synchronize(ev)
+        },
+        || {
+            if super::capture_state::capture_no_alloc_active() || !ctx_ok {
+                return false;
+            }
+            let Some(g) = gate else {
+                return false;
+            };
+            let Ok(_permit) = g.try_acquire_ordinary() else {
+                return false;
+            };
+            cu_stream_synchronize()
+        },
+        cu_ctx_synchronize,
+        || {
+            if ctx_ok {
+                if !exec.is_null() {
+                    cu_graph_exec_destroy(exec);
+                }
+                if !ev.is_null() {
+                    cu_event_destroy(ev);
+                }
+            }
+        },
+    )
+}
+
 /// Release retained GPU resource owners ONLY when `confirm_drain()` confirms GPU completion;
 /// otherwise intentionally leak them via `core::mem::forget` rather than unloading/unmapping
 /// live GPU memory. Returns `true` when owners were dropped (or already empty), `false` if leaked.

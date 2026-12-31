@@ -17,8 +17,18 @@ use crate::cuda::{check_range, checked_elem_range};
 use crate::host_scatter::{DIRECT_ALIGN, RegisteredSlab, SlabDmaLease};
 use crate::{Error, HostMem, Pod, Result};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+static PINNED_HOST_LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Live bytes currently backed by CUDA page-locked host allocations (`PinnedHostBuf`).
+///
+/// Incremented in [`PinnedHostBuf::from_raw`] and decremented in `PinnedHostBufInner::drop` ONLY
+/// after DMA drain is confirmed and `cuMemFreeHost` runs (leaked allocations remain counted).
+pub fn pinned_host_live_bytes() -> usize {
+    PINNED_HOST_LIVE_BYTES.load(Ordering::Relaxed)
+}
 
 // ---------------------------------------------------------------------------------------
 // PinnedHostBuf (Arc-backed so GraphRetained can retain without side-channel raw pointers)
@@ -56,6 +66,7 @@ impl Drop for PinnedHostBufInner {
         if can_free {
             // SAFETY: `self.ptr` was allocated by `cuMemAllocHost_v2` and DMA drain is confirmed.
             let _ = unsafe { (self.inner.api.cu_mem_free_host)(self.ptr.cast::<c_void>()) };
+            PINNED_HOST_LIVE_BYTES.fetch_sub(self.len, Ordering::Relaxed);
             self.ptr = core::ptr::null_mut();
         } else {
             // Fail closed: keep the primary context and driver library alive forever so in-flight
@@ -83,6 +94,9 @@ unsafe impl Sync for PinnedHostBuf {}
 
 impl PinnedHostBuf {
     pub(crate) fn from_raw(ptr: *mut u8, len: usize, device: Arc<DeviceInner>) -> Self {
+        if !ptr.is_null() {
+            PINNED_HOST_LIVE_BYTES.fetch_add(len, Ordering::Relaxed);
+        }
         Self {
             inner: Arc::new(PinnedHostBufInner {
                 ptr,

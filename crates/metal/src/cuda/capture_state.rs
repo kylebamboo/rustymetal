@@ -646,9 +646,8 @@ impl GraphExecLifecycle {
     /// 1. If never launched -> `destroy_exec()`, drop `owners`, return `true`.
     /// 2. If `last_launch_valid` -> try `sync_event()`.
     /// 3. Fallback `sync_stream()` -> fallback `sync_ctx()`.
-    /// 4. Call `destroy_exec()` after drain attempt.
-    /// 5. Drop `owners` ONLY if confirmed drained; otherwise `core::mem::forget(owners)` and
-    ///    return `false` (zero UAF).
+    /// 4. If confirmed drained -> call `destroy_exec()`, drop `owners`, return `true`.
+    /// 5. Otherwise skip `destroy_exec()`, `core::mem::forget(owners)`, return `false` (zero UAF).
     pub fn drain_and_retire<O>(
         &mut self,
         owners: Option<O>,
@@ -661,8 +660,8 @@ impl GraphExecLifecycle {
             || (self.last_launch_valid && sync_event())
             || sync_stream()
             || sync_ctx();
-        destroy_exec();
         if confirmed {
+            destroy_exec();
             drop(owners);
             true
         } else {
