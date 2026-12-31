@@ -1,30 +1,52 @@
 //! Multi-dtype 2-slot table ring channels (`TableRingChannel`, `HostVecRingChannel`,
-//! `MetalUmaTableChannel`) for streamed PLE/Engram staging and zero-copy publication.
+//! `MetalUmaTableChannel`, and `CudaTableRingCore` / `CudaPinnedGraphTableChannel`) for streamed
+//! PLE/Engram staging and zero-copy publication.
 //!
 //! Strictly `#![deny(unsafe_code)]` and a dependency sink within `crates/rustymetal` (imports
-//! only `reference::dtype::Dtype` and `std`) so `M2 ple_store -> M1 ple_ring` adds zero SCC
-//! growth and zero extra downward DAG paths.
+//! only `kernels::metal`, `reference::dtype::Dtype`, and `std`) so `M2 ple_store -> M1 ple_ring`
+//! adds zero SCC growth, zero `KernelsBypass`, and zero extra downward DAG paths.
 
 #![deny(unsafe_code)]
 #![allow(dead_code)]
 
+pub mod cuda;
 mod host;
 
+#[allow(unused_imports)]
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+pub use cuda::CudaPinnedGraphTableChannel;
+#[allow(unused_imports)]
+pub use cuda::{
+    ComputeLaunchLease, CudaRingOps, CudaTableRingCore, DeviceRingBacking, HostSlotWriteGuard,
+    PublishedSlotToken, StagedHostSlot,
+};
 pub use host::HostVecRingChannel;
 
 use core::fmt;
+use kernels::metal::{Error, Result as MetalResult};
 use reference::dtype::Dtype;
 use std::sync::Arc;
 
 /// Fixed double-buffered slot count for PLE/Engram table rings.
 pub const RING_SLOTS: usize = 2;
 
+/// Element byte width for supported PLE/Engram table ring dtypes (`F32`/`F16`/`BF16`).
+pub fn ple_ring_elem_bytes(dt: Dtype) -> MetalResult<usize> {
+    match dt {
+        Dtype::F32 => Ok(4),
+        Dtype::F16 | Dtype::BF16 => Ok(2),
+        other => Err(Error::InvalidArgument(format!(
+            "ple_ring: requires float dtype (F32/F16/BF16), got {other:?}"
+        ))),
+    }
+}
+
 /// Transport strategy implemented by a [`TableRingChannel`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StagingTransportMode {
     /// Apple Silicon UMA `Unpooled` `StorageModeShared` 2-slot ring (`EvalTicket::wait` + `Arc::get_mut`).
     MetalUmaZeroCopy,
-    /// Predeclared for S2 (`ple-tablering-s2-cuda-graph-ring-hal`): CUDA pinned-to-graph-fixed ring.
+    /// CUDA 2-device-slot pinned-to-graph-fixed ping-pong ring (`CudaPinnedGraphTableChannel`).
     CudaPinnedToGraphFixed,
     /// Pure-host 2-slot `Vec<u8>` reference/pipeline ring.
     HostReference,
@@ -357,5 +379,4 @@ impl<S: RingStorageBacking> MetalUmaTableChannel<S> {
 }
 
 #[cfg(test)]
-#[path = "ple_ring/tests.rs"]
 mod tests;

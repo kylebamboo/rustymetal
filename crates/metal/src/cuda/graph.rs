@@ -16,7 +16,10 @@ use super::ffi::{
 use crate::{Error, Result};
 use core::cell::Cell;
 use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+
+static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Deduplicated owner retention set shared across a captured [`CudaGraph`] and every instantiated
 /// [`CudaGraphExec`].
@@ -25,6 +28,7 @@ pub(crate) type GraphRetained =
 
 /// Safe RAII handle to a CUDA event (`CUevent`) tracking its recorded stream for gate coordination.
 pub struct CudaEvent {
+    id: u64,
     pub(crate) event: CUevent,
     inner: Arc<DeviceInner>,
     recorded_stream: Mutex<Option<Arc<StreamInner>>>,
@@ -52,7 +56,20 @@ unsafe impl Sync for CudaEvent {}
 
 impl CudaEvent {
     pub(crate) fn from_raw(event: CUevent, inner: Arc<DeviceInner>) -> Self {
-        Self { event, inner, recorded_stream: Mutex::new(None) }
+        let id = NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed);
+        Self { id, event, inner, recorded_stream: Mutex::new(None) }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn device_arc(&self) -> Arc<DeviceInner> {
+        Arc::clone(&self.inner)
+    }
+
+    pub(crate) fn set_recorded_stream(&self, stream: Arc<StreamInner>) {
+        *self.recorded_stream.lock().unwrap_or_else(PoisonError::into_inner) = Some(stream);
     }
 
     pub fn record(&self, queue: &CommandQueue) -> Result<()> {

@@ -18,6 +18,7 @@
 //! - [`CommandBuffer`] and [`ComputeEncoder`] are `!Send` and `!Sync` (matching macOS Metal).
 //! - [`CudaGraph`] and [`CudaGraphExec`] are `Send` and intentionally `!Sync`.
 
+pub mod buffer;
 pub mod cache;
 pub mod caps;
 pub mod capture_state;
@@ -29,8 +30,6 @@ pub mod ffi;
 pub mod gds;
 pub mod slot;
 
-#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-mod buffer;
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 mod device;
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
@@ -47,14 +46,18 @@ mod tests;
 
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use buffer::{
-    Buffer, PinnedHostBuf, PinnedHostSlab, RegisteredHostMem, RegisteredSlabTransfer,
-    pinned_host_live_bytes,
+    Buffer, CudaDeviceSlotCap, PinnedHostBuf, PinnedHostSlab, RegisteredHostMem,
+    RegisteredSlabTransfer, pinned_host_live_bytes,
+};
+pub use buffer::slot_cap::{
+    ERR_SLOT_EVENT_MISMATCH, ERR_SLOT_OVERLAP, ERR_SLOT_STREAM_MISMATCH, ERR_SLOT_UNFENCED_WRITE,
+    SlotCapCore, SlotFenceState, SlotRangeClaim, SlotRangeTable,
 };
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use command::{
-    CaptureGuard, CaptureMode, CaptureStatus, CommandBuffer, CommandQueue, ComputeEncoder,
-    CudaEvent, CudaGraph, CudaGraphExec,
+    CaptureGuard, CommandBuffer, CommandQueue, ComputeEncoder, CudaEvent, CudaGraph, CudaGraphExec,
 };
+pub use command::{CaptureMode, CaptureStatus};
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use compile::{CompileOptions, ComputePipeline, Function, Library, NvrtcCompiler};
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]

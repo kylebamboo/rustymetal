@@ -48,7 +48,8 @@ struct alignas(64) StepControlBlock {
     float wsp_scales[3];
     ushort wsp_head_idx;
     ushort _pad0;
-    uint _pad1[3];
+    uint ple_slot_idx;
+    uint _pad1[2];
     SlotControl slots[RX_MAX_GRAPH_SLOTS];
     uint head_modality_mask[RX_MAX_LORA_BANK_HEADS];
 };
@@ -82,7 +83,8 @@ RX_ASSERT_OFFSET(StepControlBlock, wsp_flags, 32);
 RX_ASSERT_OFFSET(StepControlBlock, wsp_scales, 36);
 RX_ASSERT_OFFSET(StepControlBlock, wsp_head_idx, 48);
 RX_ASSERT_OFFSET(StepControlBlock, _pad0, 50);
-RX_ASSERT_OFFSET(StepControlBlock, _pad1, 52);
+RX_ASSERT_OFFSET(StepControlBlock, ple_slot_idx, 52);
+RX_ASSERT_OFFSET(StepControlBlock, _pad1, 56);
 RX_ASSERT_OFFSET(StepControlBlock, slots, 64);
 RX_ASSERT_OFFSET(StepControlBlock, head_modality_mask, 1088);
 #undef RX_ASSERT_OFFSET

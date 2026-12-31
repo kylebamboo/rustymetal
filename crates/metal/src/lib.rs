@@ -230,6 +230,23 @@ macro_rules! pod {
 }
 pod!(u8, u16, u32, u64, i8, i16, i32, i64, f32, f64, usize, isize);
 
+/// Safely copy `src` (`T: Pod`) into `dst` as native-endian bytes.
+pub fn copy_pod_to_bytes<T: Pod>(src: &[T], dst: &mut [u8]) -> Result<()> {
+    let bytes = core::mem::size_of_val(src);
+    if bytes > dst.len() {
+        return Err(Error::OutOfBounds { offset: 0, len: bytes, capacity: dst.len() });
+    }
+    if bytes == 0 {
+        return Ok(());
+    }
+    // SAFETY: `T: Pod` has no padding and permits reading any bit pattern as bytes;
+    // `bytes <= dst.len()`, and `&[T]` and `&mut [u8]` are non-overlapping.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), dst.as_mut_ptr(), bytes);
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------
 // Shared platform-neutral Metal value types
 

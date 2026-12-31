@@ -99,7 +99,8 @@ pub struct StepControlBlock {
     pub wsp_scales: [f32; 3],
     pub wsp_head_idx: u16,
     pub _pad0: u16,
-    pub _pad1: [u32; 3],
+    pub ple_slot_idx: u32,
+    pub _pad1: [u32; 2],
     pub slots: [SlotControl; MAX_GRAPH_SLOTS],
     pub head_modality_mask: [u32; MAX_LORA_BANK_HEADS],
 }
@@ -130,10 +131,20 @@ impl StepControlBlock {
             wsp_scales: [0.0; 3],
             wsp_head_idx: NO_LORA_HEAD,
             _pad0: 0,
-            _pad1: [0; 3],
+            ple_slot_idx: 0,
+            _pad1: [0; 2],
             slots,
             head_modality_mask: [0; MAX_LORA_BANK_HEADS],
         })
+    }
+
+    /// Select the active 2-slot PLE device ring index (`0` or `1`).
+    pub fn set_ple_slot(&mut self, slot: usize) -> Result<()> {
+        if slot >= 2 {
+            return Err(Error::InvalidArgument("step control: ple_slot_idx must be 0 or 1".into()));
+        }
+        self.ple_slot_idx = slot as u32;
+        Ok(())
     }
 }
 
@@ -195,8 +206,9 @@ impl StepControlBlock {
         }
         put(&mut bytes, 48, self.wsp_head_idx.to_le_bytes());
         put(&mut bytes, 50, self._pad0.to_le_bytes());
+        put(&mut bytes, 52, self.ple_slot_idx.to_le_bytes());
         for (i, value) in self._pad1.iter().enumerate() {
-            put(&mut bytes, 52 + 4 * i, value.to_le_bytes());
+            put(&mut bytes, 56 + 4 * i, value.to_le_bytes());
         }
         for (i, slot) in self.slots.iter().enumerate() {
             put(&mut bytes, 64 + 64 * i, slot.to_bytes());
@@ -221,7 +233,8 @@ impl StepControlBlock {
             wsp_scales: core::array::from_fn(|i| f32::from_le_bytes(get(bytes, 36 + 4 * i))),
             wsp_head_idx: u16::from_le_bytes(get(bytes, 48)),
             _pad0: u16::from_le_bytes(get(bytes, 50)),
-            _pad1: core::array::from_fn(|i| u32::from_le_bytes(get(bytes, 52 + 4 * i))),
+            ple_slot_idx: u32::from_le_bytes(get(bytes, 52)),
+            _pad1: core::array::from_fn(|i| u32::from_le_bytes(get(bytes, 56 + 4 * i))),
             slots: core::array::from_fn(|i| SlotControl::from_bytes(&get(bytes, 64 + 64 * i))),
             head_modality_mask: core::array::from_fn(|i| u32::from_le_bytes(get(bytes, 1088 + 4 * i))),
         }
@@ -258,7 +271,8 @@ const _: () = {
     assert!(offset_of!(StepControlBlock, wsp_scales) == 36);
     assert!(offset_of!(StepControlBlock, wsp_head_idx) == 48);
     assert!(offset_of!(StepControlBlock, _pad0) == 50);
-    assert!(offset_of!(StepControlBlock, _pad1) == 52);
+    assert!(offset_of!(StepControlBlock, ple_slot_idx) == 52);
+    assert!(offset_of!(StepControlBlock, _pad1) == 56);
     assert!(offset_of!(StepControlBlock, slots) == 64);
     assert!(offset_of!(StepControlBlock, head_modality_mask) == 1088);
 };
@@ -287,14 +301,40 @@ mod tests {
         assert_eq!(StepControlBlock::from_bytes(&opaque).to_bytes(), opaque);
 
         let mut step = StepControlBlock::new(2, 17)?;
+        step.set_ple_slot(1)?;
         step.slots[1].set_lora_heads(&[(15, -0.5)])?;
         step.head_modality_mask[15] = MODALITY_AUDIO;
         let wire = step.to_bytes();
         assert_eq!(&wire[..4], &[0x43, 0x53, 0x58, 0x52]);
+        assert_eq!(&wire[52..56], &1u32.to_le_bytes());
         assert_eq!(&wire[128 + 40..128 + 42], &15u16.to_le_bytes());
         assert_eq!(&wire[128 + 48..128 + 52], &(-0.5f32).to_le_bytes());
         assert_eq!(&wire[1148..], &MODALITY_AUDIO.to_le_bytes());
         assert_eq!(StepControlBlock::from_bytes(&wire), step);
+        Ok(())
+    }
+
+    #[test]
+    fn ple_slot_idx_bounds_and_wire_offset() -> Result<()> {
+        let mut step = StepControlBlock::new(1, 0)?;
+        assert_eq!(step.ple_slot_idx, 0);
+        assert_eq!(&step.to_bytes()[52..56], &0u32.to_le_bytes());
+
+        step.set_ple_slot(1)?;
+        assert_eq!(step.ple_slot_idx, 1);
+        assert_eq!(&step.to_bytes()[52..56], &1u32.to_le_bytes());
+
+        for bad in [2, 3, usize::MAX] {
+            assert!(matches!(
+                step.set_ple_slot(bad),
+                Err(Error::InvalidArgument(msg)) if msg == "step control: ple_slot_idx must be 0 or 1"
+            ));
+            assert_eq!(step.ple_slot_idx, 1, "rejected set_ple_slot must not mutate state");
+        }
+
+        step.set_ple_slot(0)?;
+        assert_eq!(step.ple_slot_idx, 0);
+        assert_eq!(&step.to_bytes()[52..56], &0u32.to_le_bytes());
         Ok(())
     }
 

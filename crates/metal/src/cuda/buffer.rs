@@ -1,18 +1,37 @@
 //! CUDA `Buffer` matching the `metal::Buffer` surface, with `BufferFlags` non-recyclable /
 //! poisoned latches, `CAPTURE_NO_ALLOC` sync/alloc guards, and `drain_or_leak` cleanup.
 
+pub mod slot_cap;
+pub use slot_cap::{
+    ERR_SLOT_EVENT_MISMATCH, ERR_SLOT_OVERLAP, ERR_SLOT_STREAM_MISMATCH, ERR_SLOT_UNFENCED_WRITE,
+    SlotCapCore, SlotFenceState, SlotRangeClaim, SlotRangeTable,
+};
+
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub mod host;
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub use host::{
     PinnedHostBuf, PinnedHostSlab, RegisteredHostMem, RegisteredSlabTransfer,
     pinned_host_live_bytes,
 };
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub(crate) use host::{PinnedHostBufInner, RegisteredHostMemInner};
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+pub use slot_cap::CudaDeviceSlotCap;
 
-use super::capture_state::{BufferFlags, check_capture_no_alloc};
-use super::command::CommandQueue;
-use super::device::DeviceInner;
-use super::ffi::{CUdeviceptr, check_cuda};
-use super::{check_range, checked_elem_range};
+#[cfg(test)]
+mod tests;
+
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+mod runtime {
+use super::host;
+use super::slot_cap::{CudaDeviceSlotCap, SlotRangeTable};
+use super::{PinnedHostBuf, RegisteredHostMem, RegisteredHostMemInner, RegisteredSlabTransfer};
+use crate::cuda::capture_state::{BufferFlags, check_capture_no_alloc};
+use crate::cuda::command::CommandQueue;
+use crate::cuda::device::{Device, DeviceInner};
+use crate::cuda::ffi::{CUdeviceptr, check_cuda};
+use crate::cuda::{check_range, checked_elem_range};
 use crate::host_scatter::SlabDmaLease;
 use crate::{Error, Pod, Result};
 use core::ffi::c_void;
@@ -28,12 +47,14 @@ pub(crate) enum BufferBacking {
         alloc_len: usize,
         dma_in_flight: AtomicBool,
         flags: Arc<BufferFlags>,
+        claimed_ranges: SlotRangeTable,
         inner: Arc<DeviceInner>,
     },
     Registered {
         reg: RegisteredHostMem,
         dev_ptr: CUdeviceptr,
         flags: Arc<BufferFlags>,
+        claimed_ranges: SlotRangeTable,
     },
 }
 
@@ -79,6 +100,28 @@ impl BufferBacking {
     pub(crate) fn flags(&self) -> &Arc<BufferFlags> {
         match self {
             Self::Device { flags, .. } | Self::Registered { flags, .. } => flags,
+        }
+    }
+
+    pub(crate) fn claimed_ranges(&self) -> &SlotRangeTable {
+        match self {
+            Self::Device { claimed_ranges, .. } | Self::Registered { claimed_ranges, .. } => {
+                claimed_ranges
+            }
+        }
+    }
+
+    pub(crate) fn device_inner(&self) -> &DeviceInner {
+        match self {
+            Self::Device { inner, .. } => inner,
+            Self::Registered { reg, .. } => reg.device_inner(),
+        }
+    }
+
+    pub(crate) fn device_inner_arc(&self) -> Arc<DeviceInner> {
+        match self {
+            Self::Device { inner, .. } => Arc::clone(inner),
+            Self::Registered { reg, .. } => Arc::clone(&reg.inner.inner),
         }
     }
 
@@ -129,6 +172,7 @@ impl Buffer {
                 alloc_len,
                 dma_in_flight: AtomicBool::new(false),
                 flags: Arc::new(BufferFlags::new()),
+                claimed_ranges: SlotRangeTable::new(),
                 inner,
             }),
             len,
@@ -147,6 +191,7 @@ impl Buffer {
                 reg,
                 dev_ptr,
                 flags: Arc::new(BufferFlags::new()),
+                claimed_ranges: SlotRangeTable::new(),
             }),
             len,
             read_only,
@@ -190,6 +235,68 @@ impl Buffer {
             BufferBacking::Device { inner, .. } => Arc::clone(inner),
             BufferBacking::Registered { reg, .. } => Arc::clone(&reg.inner.inner),
         }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn belongs_to_device(&self, device: &Device) -> bool {
+        Arc::ptr_eq(&self.device_inner_arc(), &device.inner)
+    }
+
+    /// Claim an exclusive writable device slot `[dst_base, dst_base + slot_len)` guarded by
+    /// C0 range exclusivity and compute-fence state.
+    pub fn claim_exclusive_slot(
+        &self,
+        dst_base: usize,
+        slot_len: usize,
+    ) -> Result<CudaDeviceSlotCap> {
+        if self.read_only {
+            return Err(Error::Unsupported("cannot write to shared read-only host buffer".into()));
+        }
+        if !matches!(self.backing.as_ref(), BufferBacking::Device { .. }) {
+            return Err(Error::Unsupported(
+                "cuda_slot: exclusive device slot requires a device-backed buffer".into(),
+            ));
+        }
+        let claim = self.backing.claimed_ranges().try_claim(
+            dst_base,
+            slot_len,
+            self.len,
+            self.backing.flags(),
+        )?;
+        Ok(CudaDeviceSlotCap::new(Arc::clone(&self.backing), self.gpu_address(), claim))
+    }
+
+    /// Atomically claim two disjoint ping-pong device slots at `base_offset` and
+    /// `base_offset + slot_stride`, each of length `slot_len`.
+    pub fn claim_two_ring_slots(
+        &self,
+        base_offset: usize,
+        slot_stride: usize,
+        slot_len: usize,
+    ) -> Result<[CudaDeviceSlotCap; 2]> {
+        if self.read_only {
+            return Err(Error::Unsupported("cannot write to shared read-only host buffer".into()));
+        }
+        if !matches!(self.backing.as_ref(), BufferBacking::Device { .. }) {
+            return Err(Error::Unsupported(
+                "cuda_slot: exclusive device slot requires a device-backed buffer".into(),
+            ));
+        }
+        let [c0, c1] = self.backing.claimed_ranges().try_claim_two(
+            base_offset,
+            slot_stride,
+            slot_len,
+            self.len,
+            self.backing.flags(),
+        )?;
+        let ptr = self.gpu_address();
+        Ok([
+            CudaDeviceSlotCap::new(Arc::clone(&self.backing), ptr, c0),
+            CudaDeviceSlotCap::new(Arc::clone(&self.backing), ptr, c1),
+        ])
     }
 
     pub fn len(&self) -> usize {
@@ -537,18 +644,18 @@ impl Buffer {
         file: Arc<std::fs::File>,
         file_off: u64,
         byte_len: usize,
-        gds: &super::gds::GdsController,
+        gds: &crate::cuda::gds::GdsController,
         allow_gds: bool,
-    ) -> Result<super::gds::GdsAttemptOutcome> {
+    ) -> Result<crate::cuda::gds::GdsAttemptOutcome> {
         check_capture_no_alloc()?;
         if self.read_only
             || self.backing.flags().check_usable().is_err()
             || !matches!(self.backing.as_ref(), BufferBacking::Device { .. })
         {
-            return Ok(super::gds::GdsAttemptOutcome::IneligibleOrDisabled);
+            return Ok(crate::cuda::gds::GdsAttemptOutcome::IneligibleOrDisabled);
         }
         if gds.is_disabled()
-            || !super::gds::is_gds_request_eligible(
+            || !crate::cuda::gds::is_gds_request_eligible(
                 allow_gds,
                 true,
                 true,
@@ -559,10 +666,10 @@ impl Buffer {
                 self.len,
             )
         {
-            return Ok(super::gds::GdsAttemptOutcome::IneligibleOrDisabled);
+            return Ok(crate::cuda::gds::GdsAttemptOutcome::IneligibleOrDisabled);
         }
         self.device_inner().make_current()?;
-        let mut ops = super::gds::LinuxCuFileOps::new();
+        let mut ops = crate::cuda::gds::LinuxCuFileOps::new();
         Ok(gds.try_read_with_ops(
             allow_gds,
             true,
@@ -578,3 +685,9 @@ impl Buffer {
         ))
     }
 }
+}
+
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+pub(crate) use runtime::BufferBacking;
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+pub use runtime::Buffer;

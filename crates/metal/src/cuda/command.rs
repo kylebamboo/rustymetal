@@ -303,12 +303,23 @@ pub(super) mod runtime {
             Arc::clone(&self.stream.device)
         }
 
+        pub fn belongs_to_device(&self, device: &crate::cuda::device::Device) -> bool {
+            Arc::ptr_eq(&self.stream.device, &device.inner)
+        }
+
         pub(crate) fn acquire_ordinary_permit(&self) -> Result<OrdinaryPermit> {
             self.stream.gate.try_acquire_ordinary()
         }
 
         pub(crate) fn raw_stream_with_permit(&self, _permit: &OrdinaryPermit) -> CUstream {
             self.stream.stream
+        }
+
+        pub(crate) fn capture_status_current_with_permit(
+            &self,
+            _permit: &OrdinaryPermit,
+        ) -> Result<CaptureStatus> {
+            self.stream.capture_status_current()
         }
 
         pub(crate) fn create_event_for_transfer(&self) -> Result<CudaEvent> {

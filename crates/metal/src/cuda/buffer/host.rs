@@ -116,6 +116,10 @@ impl PinnedHostBuf {
         self.inner.ptr
     }
 
+    pub(crate) fn device_arc(&self) -> Arc<DeviceInner> {
+        Arc::clone(&self.inner.inner)
+    }
+
     pub(crate) fn mark_dma_in_flight(&self) {
         self.inner.mark_dma_in_flight();
     }
