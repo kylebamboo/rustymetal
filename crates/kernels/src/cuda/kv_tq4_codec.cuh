@@ -66,20 +66,20 @@ constexpr float TQ4_H64_SCALE = 0.125f;
 constexpr u16 TQ4_CANONICAL_NAN_F16 = 0x7e00u;
 
 RX_DEVICE u64 tq4_splitmix64(u64 key) {
-    u64 z = key + 0x9e3779b97f4a7c15ul;
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ul;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebul;
+    u64 z = key + 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
     return z ^ (z >> 31);
 }
 
 RX_DEVICE u64 tq4_sign_mask(u32 layer, u32 kv_head, u32 blk64, u32 is_v) {
-    u64 key = (u64(layer) << 32) | ((u64(kv_head) & 0xfffful) << 16) | ((u64(blk64) & 0x7ffful) << 1) | u64(is_v & 1u);
+    u64 key = (u64(layer) << 32) | ((u64(kv_head) & 0xffffull) << 16) | ((u64(blk64) & 0x7fffull) << 1) | u64(is_v & 1u);
     return tq4_splitmix64(key);
 }
 
 // Pure bit-31 sign XOR (no flush). Lane `sub` owns dims `4*sub .. +3`.
 RX_DEVICE RxTq4Vec tq4_apply_signs4(RxTq4Vec v, u64 mask, u32 sub) {
-    u32 bits4 = u32((mask >> (4u * sub)) & 0xful);
+    u32 bits4 = u32((mask >> (4u * sub)) & 0xfull);
     v.x = rx_as<float>(rx_as<u32>(v.x) ^ ((bits4 & 1u) << 31));
     v.y = rx_as<float>(rx_as<u32>(v.y) ^ (((bits4 >> 1) & 1u) << 31));
     v.z = rx_as<float>(rx_as<u32>(v.z) ^ (((bits4 >> 2) & 1u) << 31));

@@ -38,8 +38,19 @@ computed output. The CUDA contracts for [core ops](fp-contract/ops.md#cuda-exact
 [attention](fp-contract/attention.md#cuda-exact-attention), and
 [quantization](fp-contract/quant.md#cuda-exact-quantization) specify operation order
 and layout admission. CUDA device and artifact certification is pending a passing
-full native probe on each claimed route. Record only observed full passes in
-`docs/fp-baselines/CUDA-sm<SM>-<artifact>-<driver>.txt`.
+full native probe on each claimed route. Run `fpcheck --cuda-image embedded|ptx-jit|nvrtc --full`
+from a clean build with a known harness commit and compiler. The embedded route
+disables PTX JIT and requires the manifest to list a native CUBIN for the runtime SM.
+Build with an explicit `RUSTYMETAL_CUDA_ARCHS` containing `sm_100` for SM100 embedded
+certification. The default architecture list omits it. Record only observed full
+passes in `docs/fp-baselines/CUDA-sm<SM>-<artifact>-<driver>.txt`.
+
+On native CUDA, run the `rustymetal-kernels` `cuda_core` integration target with
+`--features cuda`. Also run `rustymetal`'s `attention_cfg` integration target with
+`--features cuda`, selecting the `cuda::` tests and
+`attention_scratch::exact_decode_passes_and_fused_kernel_equal_the_cpu`.
+These exercise public prefill and decode, scratch reuse, and TQ4 launch boundaries
+against independent reference results.
 
 ## Dual-Mode Execution Policy (`ExecMode::Fast` vs `ExecMode::Exact`)
 

@@ -1,7 +1,6 @@
 use metal::{Error, Result};
 
 mod registry;
-#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 mod route;
 mod source;
 #[cfg(test)]
@@ -14,7 +13,7 @@ pub(super) use route::{Modules, map_function_error};
 pub(crate) use source::digest;
 
 pub(super) fn check_sm((major, minor): (i32, i32), detailed: bool) -> Result<()> {
-    if major >= 8 {
+    if major >= 8 && minor >= 0 {
         return Ok(());
     }
     let message = if detailed {
@@ -33,21 +32,6 @@ fn missing_image(domain: &str) -> Error {
     Error::Unsupported(format!(
         "CUDA Exact embedded kernel image is missing: {domain}"
     ))
-}
-
-fn embedded(domain: &str) -> Result<&'static crate::cuda_embed::EmbeddedCudaDomain> {
-    embedded_from(crate::cuda_embed::EMBEDDED_CUDA_DOMAINS, domain)
-}
-
-fn embedded_from<'a>(
-    entries: &'a [crate::cuda_embed::EmbeddedCudaDomain],
-    domain: &str,
-) -> Result<&'a crate::cuda_embed::EmbeddedCudaDomain> {
-    use crate::cuda_embed::EmbeddedCudaTier::ExactT2;
-    entries
-        .iter()
-        .find(|entry| entry.name == domain && entry.tier == ExactT2)
-        .ok_or_else(|| missing_image(domain))
 }
 
 #[derive(Clone, Copy)]

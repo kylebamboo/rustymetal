@@ -9,12 +9,18 @@ fixed softmax tree, probability storage roundtrip, and ascending probability-val
 chain. GQA maps a query head to `h / (H / Hkv)`. Retain full key chains, including
 masked nonfinite operands, and validate widened position arithmetic before dispatch.
 Zero keys produce +0 in the default path. Fully masked, nonempty rows produce NaN.
+CUDA uses the staged scores, softmax and PV path for in-cap decode and prefill.
+Each PV output uses a scalar ascending FMA chain. The staged path reuses its score
+scratch in row passes and admits F32 queries over F16 or BF16 KV.
 
 Opt-in Flash keeps absolute key positions in its 32-lane reductions, 128-key
 segments and ascending partial merges. The running maximum, denominator, and
 output numerator stay F32 through the final divide. Masked keys skip dot and PV.
 Empty and negative-infinity blocks follow the reference skip rules. A fully
-invisible row divides zero by zero. Flash retains the BidirectionalWindow refusal.
+invisible row divides zero by zero. CUDA Flash requires Q, K, and V to have the
+same dtype. F32 Q over 16-bit KV fails with
+`CUDA Exact kernel layout is unsupported: cuda_flash_f32`. Flash retains the
+BidirectionalWindow refusal.
 
 ## Attention (`reference::attention` ↔ `attention.metal`)
 

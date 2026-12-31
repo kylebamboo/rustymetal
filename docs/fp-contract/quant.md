@@ -12,7 +12,8 @@ occupy individual 32-bit words and use shifted word loads during PV.
 Forward GGUF uses F32 dequantization and ascending FMA from +0 within each
 256-element segment. Add partials in segment order from -0 and store once.
 Transpose rounds the dequantized value through activation storage before its
-ascending chain. KV TQ4 uses independent half-warp masks for H_64 and its
+ascending chain. CUDA KV TQ4 flattens decode to a 1-D launch and limits
+attention scratch passes to 65,535 rows. KV TQ4 uses independent half-warp masks for H_64 and its
 16-lane subgroup reductions. Flush the quantizer input before the sign comparison.
 
 ## Quantised matmul family: f32 weights in the chain, pinned K segments

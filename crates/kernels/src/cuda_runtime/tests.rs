@@ -1,4 +1,4 @@
-use super::{Route, check_sm, embedded, embedded_from, missing_image, registry, source};
+use super::{Route, check_sm, registry, route::load_domain, source};
 use crate::{KvTq4Params, MatmulParams};
 use metal::Error;
 use metal::cuda::PtxCacheKey;
@@ -15,6 +15,7 @@ fn payload(err: Error) -> String {
 fn exact_sm_floor_refusals() {
     assert!(check_sm((8, 0), false).is_ok());
     assert!(check_sm((12, 0), true).is_ok());
+    assert!(check_sm((8, -1), true).is_err());
     assert_eq!(
         payload(check_sm((7, 5), false).unwrap_err()),
         "CUDA Exact requires SM80 or newer"
@@ -28,7 +29,17 @@ fn exact_sm_floor_refusals() {
 #[test]
 fn missing_domain_and_unknown_symbol_fail_closed() {
     assert_eq!(
-        payload(embedded("missing_test_domain").unwrap_err()),
+        payload(
+            load_domain::<()>(
+                Route::Default,
+                false,
+                &[],
+                "missing_test_domain",
+                |_| panic!("missing domain must stop before image load"),
+                |_| panic!("missing domain must not trigger NVRTC"),
+            )
+            .unwrap_err(),
+        ),
         "CUDA Exact embedded kernel image is missing: missing_test_domain"
     );
     assert_eq!(
@@ -60,31 +71,88 @@ fn embedded_route_precedes_msl_and_nvrtc() {
         sha256_hex: "exact",
         ..fast
     };
-    assert_eq!(
-        embedded_from(&[fast, exact], "elementwise").unwrap().bytes,
-        b"exact"
-    );
-    assert_eq!(
-        payload(embedded_from(&[fast], "elementwise").unwrap_err()),
-        payload(missing_image("elementwise"))
-    );
+    let entries = [fast, exact];
     assert!(!Route::Default.is_explicit());
-    assert!(!Route::Default.compile_source(false));
-    assert!(Route::Default.compile_source(true));
-    assert!(!Route::Embedded.compile_source(true));
-    assert!(!Route::PtxJit.compile_source(true));
-    assert!(Route::Nvrtc.compile_source(false));
+    let domain = "elementwise";
+    let log = "CUDA module rejected: original driver log";
+    // A T1 manifest entry must never satisfy the T2 lookup.
+    for (route, stub, domains, broken, calls, value) in [
+        (Route::Default, false, &entries[..], false, (1, 0), "exact"),
+        (
+            Route::Default,
+            false,
+            &entries[..1],
+            false,
+            (0, 0),
+            "missing",
+        ),
+        (
+            Route::Default,
+            false,
+            &entries[..],
+            true,
+            (1, 0),
+            "load error",
+        ),
+        (Route::Nvrtc, false, &entries[..], false, (0, 1), "source"),
+        (Route::Default, true, &[][..], false, (0, 1), "source"),
+        (Route::Embedded, true, &[][..], false, (0, 0), "missing"),
+        (Route::PtxJit, true, &[][..], false, (0, 0), "missing"),
+        (
+            Route::PtxJit,
+            false,
+            &entries[..],
+            true,
+            (1, 0),
+            "load error",
+        ),
+    ] {
+        let (mut loads, mut compiles) = (0, 0);
+        let result = load_domain(
+            route,
+            stub,
+            domains,
+            domain,
+            |image| {
+                loads += 1;
+                assert_eq!(image.bytes, b"exact");
+                if broken {
+                    Err(Error::Internal(log.into()))
+                } else {
+                    Ok("exact")
+                }
+            },
+            |name| {
+                compiles += 1;
+                assert_eq!(name, domain);
+                Ok("source")
+            },
+        );
+        assert_eq!((loads, compiles), calls, "{value}");
+        match value {
+            "missing" => assert_eq!(
+                payload(result.unwrap_err()),
+                "CUDA Exact embedded kernel image is missing: elementwise"
+            ),
+            "load error" => {
+                assert!(matches!(result, Err(Error::Internal(detail)) if detail == log))
+            }
+            _ => assert_eq!(result.unwrap(), value),
+        }
+    }
+    assert!(matches!(
+        load_domain::<()>(
+            Route::Nvrtc, false, &entries, domain,
+            |_| panic!("explicit NVRTC must not load an embedded image"),
+            |_| Err(Error::Internal("original NVRTC log".into())),
+        ),
+        Err(Error::Internal(detail)) if detail == "original NVRTC log"
+    ));
     assert_eq!(registry::owner("add_strided_f16").unwrap(), registry::CORE);
     assert_eq!(
         registry::DOMAINS[registry::owner("probe_fma3").unwrap()],
         "probe"
     );
-    for domain in registry::DOMAINS {
-        match embedded(domain) {
-            Ok(image) => assert_eq!(image.tier, crate::cuda_embed::EmbeddedCudaTier::ExactT2),
-            Err(err) => assert_eq!(payload(err), payload(missing_image(domain))),
-        }
-    }
 }
 
 #[test]
@@ -169,11 +237,30 @@ fn cuda_inventory_respects_size_and_source_policy() {
                 "fixture.cu",
                 &[("fixture.cu", text)],
                 &mut Vec::new(),
+                &mut Vec::new(),
                 &mut String::new()
             )
             .is_err()
         );
     }
+}
+
+#[test]
+fn cuda_source_rejects_include_cycles() {
+    let result = source::append(
+        "a.cuh",
+        &[
+            ("a.cuh", "#include \"b.cuh\""),
+            ("b.cuh", "#include \"a.cuh\""),
+        ],
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &mut String::new(),
+    );
+    assert!(matches!(
+        result,
+        Err(Error::Internal(detail)) if detail == "CUDA source include cycle: a.cuh"
+    ));
 }
 
 #[test]
@@ -203,6 +290,48 @@ fn prelude_flags_types_and_slot_contract() {
             .contains("T::bits*out,RxGatherParamsp,constvoid*,constu32*scratch")
     );
     assert!(gguf.contains(concat!("#define RX_", "MUTANT 0")));
+}
+
+#[test]
+fn cuda_tq4_decode_flattens_both_limited_grid_axes() {
+    use metal::MTLSize;
+
+    for extent in [65_535, 65_536] {
+        for (tk, heads) in [(extent, 1), (1, extent)] {
+            let p = KvTq4Params {
+                b: heads,
+                hkv: 1,
+                tk,
+                d: 64,
+                ..KvTq4Params::default()
+            };
+            let (threads, group) = p.decode_launch(true).unwrap();
+            assert_eq!(threads, MTLSize::x(extent as usize * 64));
+            assert_eq!(group, MTLSize::x(256));
+            assert_eq!(
+                threads.width.div_ceil(group.width),
+                (extent as usize).div_ceil(4)
+            );
+            assert_eq!(
+                p.decode_launch(false).unwrap(),
+                (
+                    MTLSize::new(64, tk as usize, heads as usize),
+                    MTLSize::x(64)
+                ),
+            );
+        }
+    }
+    let too_large = KvTq4Params {
+        b: u32::MAX,
+        hkv: u32::MAX,
+        d: 64,
+        tk: 2,
+        ..KvTq4Params::default()
+    };
+    assert_eq!(
+        payload(too_large.decode_launch(true).unwrap_err()),
+        "kv_tq4 decode extent overflow"
+    );
 }
 
 #[test]

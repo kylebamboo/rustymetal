@@ -133,10 +133,7 @@ RX_DEVICE void attn_softmax(typename T::bits *S, const RxAttnParams &P, u32 row,
 }
 
 // Stage 3: O[row, dd] = chain over j of rx_fma(p_j, v[j, dd], acc), j order as in the fused
-// kernel. One per (row, dd). Few rows means few chains, each Tk i64 and bound by
-// memory round trips, so each step issues RX_PV_U key loads before the FMAs that use them.
-// Grid (d, rows).
-#define RX_PV_U 32 // measured on M3 Ultra: 16 / 32 / 64 -> 536 / 473 / 1330 us at 8k keys (64 spills)
+// kernel. One thread per (row, dd) in the (d, rows) grid.
 #define RX_WRAP_attn_pv(NAME, T, KV)                                                                                   \
     RX_KERNEL void NAME(const typename T::bits *S, const typename KV::bits *V, typename T::bits *O,                    \
                         const RxAttnParams P, const u32 r0) {                                                          \
@@ -154,17 +151,7 @@ RX_DEVICE void attn_pv(const typename T::bits *S, const typename KV::bits *V, ty
     const typename T::bits *p = S + u64(gid.y) * P.tk;
     const typename KV::bits *v = V + (u64(b) * P.hkv + hk) * u64(P.kv_hs) + dd;
     float acc = 0.0f;
-    u32 j = 0;
-    for (; P.tk - j >= RX_PV_U; j += RX_PV_U) {
-        float pv[RX_PV_U], vv[RX_PV_U];
-        for (u32 u = 0; u < RX_PV_U; ++u) {
-            pv[u] = T::load(p[j + u]);
-            vv[u] = KV::load(v[u64(j + u) * P.d]);
-        }
-        for (u32 u = 0; u < RX_PV_U; ++u)
-            acc = rx_fma(pv[u], vv[u], acc);
-    }
-    for (; j < P.tk; ++j)
+    for (u32 j = 0; j < P.tk; ++j)
         acc = rx_fma(T::load(p[j]), KV::load(v[u64(j) * P.d]), acc);
     O[u64(row) * P.d + dd] = T::store(acc);
 }

@@ -171,7 +171,7 @@ RX_DEVICE void rx_moe_bucket(const u32 *idx, u32 *sc, const RxGatherParams &P, c
     __syncwarp(RX_WARP_MASK);
     for (u32 r0 = lo; r0 < hi; r0 += RX_SIMD) {
         const u32 r = r0 + lane;
-        const u32 b = r < hi ? rx_imin(idx[P.idx_off + r], E) : 0xffffffffu;
+        const u32 b = r < hi ? rx_imin(idx[u64(P.idx_off) + r], E) : 0xffffffffu;
         u32 before, same;
         rx_bucket_step(b, lane, before, same);
         if (r < hi && before + 1u == same) hist[b] += same;
@@ -211,7 +211,7 @@ RX_DEVICE void rx_moe_bucket(const u32 *idx, u32 *sc, const RxGatherParams &P, c
     __syncthreads();
     for (u32 r0 = lo; r0 < hi; r0 += RX_SIMD) {
         const u32 r = r0 + lane;
-        const u32 b = r < hi ? rx_imin(idx[P.idx_off + r], E) : 0xffffffffu;
+        const u32 b = r < hi ? rx_imin(idx[u64(P.idx_off) + r], E) : 0xffffffffu;
         u32 before, same;
         rx_bucket_step(b, lane, before, same);
         if (r < hi) order[cnt[b] + hist[b] + before] = r;

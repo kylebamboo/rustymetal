@@ -11,6 +11,8 @@ for FMA cancellation. The compiler disables implicit contraction. Only reference
 FMA steps use `__fmaf_rn`. Square root uses round-to-nearest binary32. Reciprocal
 square root uses binary64 square root and reciprocal, then rounds once to binary32.
 Both signed zeros produce signed infinities under reciprocal square root.
+Dividing `0x00ffffff` or `0x80ffffff` by `0x40000000` yields signed zero.
+Rounding the quotient before flushing would instead yield signed minimum normal.
 
 F16 storage uses PTX RNE conversions and preserves F16 subnormals. BF16 narrowing
 uses integer RNE on binary32 bits. Computed NaNs store as `0x7fc00000`, `0x7e00`,

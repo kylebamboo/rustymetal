@@ -271,6 +271,15 @@ fn t2_t1_flag_isolation() -> io::Result<()> {
 }
 
 #[test]
+fn normalizes_nvcc_compiler_version() {
+    assert_eq!(
+        build_support::normalize_compiler("  nvcc: NVIDIA compiler\r\nCUDA compilation tools, release 12.8  \n"),
+        "nvcc: NVIDIA compiler CUDA compilation tools, release 12.8"
+    );
+    assert_eq!(build_support::normalize_compiler("  \r\n "), "");
+}
+
+#[test]
 fn rejects_invalid_cuda_archs() {
     for value in [
         "",
@@ -354,6 +363,9 @@ fn deterministic_manifest() -> io::Result<()> {
     );
     let manifest = dir.join("cuda_embedded.rs");
     let contents = fs::read_to_string(&manifest)?;
+    assert!(contents.contains(
+        "EMBEDDED_CUDA_NATIVE_SMS: &[&str] = &[\"sm_80\", \"sm_86\", \"sm_89\", \"sm_90\", \"sm_120\"];"
+    ));
     let entries: Vec<_> = contents
         .lines()
         .filter(|line| line.contains("include_bytes!"))
@@ -385,13 +397,29 @@ fn deterministic_manifest() -> io::Result<()> {
     )
     .expect_err("compile failure must abort, including non-release builds");
     assert!(error.to_string().ends_with("compiler failed"));
-    assert_eq!(fs::read_to_string(manifest)?, contents);
+    assert_eq!(fs::read_to_string(&manifest)?, contents);
     for prefix in ["t1", "t2"] {
         assert_eq!(
             fs::read(published.join(format!("{prefix}_{digest}.fatbin")))?,
             b"abc"
         );
     }
+    build_with(
+        &dir,
+        &root,
+        |name| match name {
+            "RUSTYMETAL_CUDA_ARCHS" => Some("sm_100".into()),
+            _ => env(name),
+        },
+        |_| true,
+        |_, args| {
+            assert!(args.iter().any(|arg| arg == "arch=compute_100,code=sm_100"));
+            fs::write(Path::new(&args[args.len() - 2]), b"abc")
+        },
+    )?;
+    assert!(fs::read_to_string(manifest)?.contains(
+        "EMBEDDED_CUDA_NATIVE_SMS: &[&str] = &[\"sm_100\"];"
+    ));
     Ok(())
 }
 

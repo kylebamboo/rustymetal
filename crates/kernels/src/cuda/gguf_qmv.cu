@@ -6,7 +6,7 @@ template <class T, u32 Rows, u32 Cols, class Weight>
 RX_DEVICE void rx_gguf_qmv(const typename T::bits *a, typename T::bits *y, const RxMatmulParams &p, Weight weight) {
     const u32 first = blockIdx.y * Rows, n0 = blockIdx.x * Cols;
     const u32 col = n0 + threadIdx.x;
-    for (u32 row = first; row < p.m * p.batch && row - first < Rows; ++row) {
+    for (u32 row = first; u64(row) < u64(p.m) * p.batch && row - first < Rows; ++row) {
         const u32 batch = row / p.m;
         const float value = rx_qmv<T, Cols>(a + rx_a_row(p, batch, row % p.m), p.a_cs, weight, n0, p.n, p.k);
         if (threadIdx.x < Cols && col < p.n) y[u64(row) * p.n + col] = T::store(value);

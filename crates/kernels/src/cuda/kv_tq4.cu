@@ -13,7 +13,7 @@ template <typename T>
 RX_DEVICE void kv_tq4_encode(const typename T::bits *X, u32 *Qs, u16 *Meta, const RxKvTq4Params &P, u32 tg, u32 lt) {
     const u32 n_blk = P.d >> 6;
     const u64 total_blks = u64(P.b) * P.hkv * P.tq * n_blk;
-    const u64 blk_global = u64(tg) * 16ul + u64(lt >> 4);
+    const u64 blk_global = u64(tg) * 16ull + u64(lt >> 4);
     if (blk_global >= total_blks) return;
     const u32 sub = lt & 15u;
     const u32 blk = u32(blk_global % n_blk);
@@ -21,14 +21,14 @@ RX_DEVICE void kv_tq4_encode(const typename T::bits *X, u32 *Qs, u16 *Meta, cons
     const u32 ti = u32(row_id % P.tq);
     const u64 hd = row_id / P.tq;
     const u32 kv_h = u32(hd % P.hkv);
-    const u64 src_off = hd * P.src_hs + u64(ti) * P.d + u64(blk) * 64ul + u64(sub) * 4ul;
+    const u64 src_off = hd * P.src_hs + u64(ti) * P.d + u64(blk) * 64ull + u64(sub) * 4ull;
     const RxTq4Vec x4 =
-        RxTq4Vec(T::load(X[src_off]), T::load(X[src_off + 1ul]), T::load(X[src_off + 2ul]), T::load(X[src_off + 3ul]));
+        RxTq4Vec(T::load(X[src_off]), T::load(X[src_off + 1ull]), T::load(X[src_off + 2ull]), T::load(X[src_off + 3ull]));
     const u64 mask = tq4_sign_mask(P.kv_source_layer, kv_h, blk, P.is_v);
     u16 q16, meta_bits;
     tq4_encode_block(x4, mask, sub, q16, meta_bits);
     const u64 dst_row = u64(P.start_pos) + ti;
-    const u64 qs_off = hd * P.qs_hs + dst_row * (u64(n_blk) * 8ul) + u64(blk) * 8ul;
+    const u64 qs_off = hd * P.qs_hs + dst_row * (u64(n_blk) * 8ull) + u64(blk) * 8ull;
     const u32 peer = __shfl_xor_sync((lt & 16u) ? 0xffff0000u : 0x0000ffffu, u32(q16), 1, 16);
     if ((sub & 1u) == 0u) Qs[qs_off + sub / 2u] = u32(q16) | (peer << 16);
     if (sub == 0u) {
@@ -49,7 +49,7 @@ RX_DEVICE void kv_tq4_paged_write(const typename T::bits *X, const u32 *BlockIds
                                   const RxKvTq4Params &P, u32 tg, u32 lt) {
     const u32 n_blk = P.d >> 6;
     const u64 total_blks = u64(P.hkv) * P.tq * n_blk;
-    const u64 blk_global = u64(tg) * 16ul + u64(lt >> 4);
+    const u64 blk_global = u64(tg) * 16ull + u64(lt >> 4);
     if (blk_global >= total_blks || P.block_size == 0u) return;
     const u32 sub = lt & 15u;
     const u32 blk = u32(blk_global % n_blk);
@@ -62,15 +62,15 @@ RX_DEVICE void kv_tq4_paged_write(const typename T::bits *X, const u32 *BlockIds
     if (rel_blk >= P.n_write_blks) return;
     const u32 phys = BlockIds[rel_blk];
     if (phys >= P.num_blocks) return;
-    const u64 src_off = u64(kv_h) * P.src_hs + u64(ti) * P.d + u64(blk) * 64ul + u64(sub) * 4ul;
+    const u64 src_off = u64(kv_h) * P.src_hs + u64(ti) * P.d + u64(blk) * 64ull + u64(sub) * 4ull;
     const RxTq4Vec x4 =
-        RxTq4Vec(T::load(X[src_off]), T::load(X[src_off + 1ul]), T::load(X[src_off + 2ul]), T::load(X[src_off + 3ul]));
+        RxTq4Vec(T::load(X[src_off]), T::load(X[src_off + 1ull]), T::load(X[src_off + 2ull]), T::load(X[src_off + 3ull]));
     const u64 mask = tq4_sign_mask(P.kv_source_layer, kv_h, blk, P.is_v);
     u16 q16, meta_bits;
     tq4_encode_block(x4, mask, sub, q16, meta_bits);
     const u32 in_blk = pos % P.block_size;
     const u64 slot = (u64(phys) * P.hkv + kv_h) * P.block_size + in_blk;
-    const u64 qs_off = slot * (u64(n_blk) * 8ul) + u64(blk) * 8ul;
+    const u64 qs_off = slot * (u64(n_blk) * 8ull) + u64(blk) * 8ull;
     const u32 peer = __shfl_xor_sync((lt & 16u) ? 0xffff0000u : 0x0000ffffu, u32(q16), 1, 16);
     if ((sub & 1u) == 0u) PoolQs[qs_off + sub / 2u] = u32(q16) | (peer << 16);
     if (sub == 0u) {
@@ -78,27 +78,28 @@ RX_DEVICE void kv_tq4_paged_write(const typename T::bits *X, const u32 *BlockIds
     }
 }
 
-// Decode SoA (Qs, Meta) [B, Hkv, tk, D/8 + D/64] -> rotated-space Y [B, Hkv, tk, D].
+// Decode SoA (Qs, Meta) into rotated-space Y. Flatten channels, tokens and heads into grid.x.
 #define RX_WRAP_kv_tq4_decode(NAME, T)                                                                                 \
     RX_KERNEL void NAME(const u32 *Qs, const u16 *Meta, typename T::bits *Y, const RxKvTq4Params P) {                  \
-        kv_tq4_decode<T>(                                                                                              \
-            Qs, Meta, Y, P,                                                                                            \
-            RxU3(u32(rx_tid()), blockIdx.y * blockDim.y + threadIdx.y, blockIdx.z * blockDim.z + threadIdx.z));        \
+        kv_tq4_decode<T>(Qs, Meta, Y, P, rx_tid());                                                                     \
     }
 template <typename T>
-RX_DEVICE void kv_tq4_decode(const u32 *Qs, const u16 *Meta, typename T::bits *Y, const RxKvTq4Params &P, RxU3 gid) {
-    const u32 dd = gid.x, j = gid.y, hd = gid.z;
-    if (dd >= P.d || j >= P.tk || hd >= P.b * P.hkv) return;
+RX_DEVICE void kv_tq4_decode(const u32 *Qs, const u16 *Meta, typename T::bits *Y, const RxKvTq4Params &P, u64 idx) {
+    if (P.d == 0u || P.tk == 0u) return;
+    const u64 row = idx / P.d;
+    const u64 hd = row / P.tk;
+    if (hd >= u64(P.b) * P.hkv) return;
+    const u32 dd = u32(idx % P.d), j = u32(row % P.tk);
     const u32 n_blk = P.d >> 6;
     const u32 blk = dd >> 6;
     const u32 qs_w = dd >> 3;
     const u32 sh = (dd & 7u) * 4u;
-    const u64 qs_off = u64(hd) * P.qs_hs + u64(j) * (u64(n_blk) * 8ul) + u64(qs_w);
-    const u64 meta_off = u64(hd) * P.meta_hs + u64(j) * u64(n_blk) + u64(blk);
+    const u64 qs_off = hd * P.qs_hs + u64(j) * (u64(n_blk) * 8ull) + u64(qs_w);
+    const u64 meta_off = hd * P.meta_hs + u64(j) * u64(n_blk) + u64(blk);
     const u32 qn = (Qs[qs_off] >> sh) & 0xfu;
     const float scale = rx_f16_to_f32(Meta[meta_off]);
     const float v = rx_canon(rx_mul(scale, rx_as<float>(TQ4_C_BITS[qn])));
-    Y[(u64(hd) * P.tk + u64(j)) * P.d + u64(dd)] = T::store(v);
+    Y[idx] = T::store(v);
 }
 
 // Forward (`P.inverse == 0`) or inverse (`P.inverse == 1`) Block-H64 rotation on [B, H, tq, D].
@@ -111,22 +112,22 @@ template <typename T>
 RX_DEVICE void kv_tq4_rotate(const typename T::bits *X, typename T::bits *Y, const RxKvTq4Params &P, u32 tg, u32 lt) {
     const u32 n_blk = P.d >> 6;
     const u64 total_blks = u64(P.b) * P.h * P.tq * n_blk;
-    const u64 blk_global = u64(tg) * 16ul + u64(lt >> 4);
+    const u64 blk_global = u64(tg) * 16ull + u64(lt >> 4);
     if (blk_global >= total_blks) return;
     const u32 sub = lt & 15u;
     const u32 blk = u32(blk_global % n_blk);
     const u64 row = blk_global / n_blk;
     const u32 hh = u32((row / P.tq) % P.h);
     const u32 kv_h = hh / (P.h / P.hkv);
-    const u64 base = row * P.d + u64(blk) * 64ul + u64(sub) * 4ul;
+    const u64 base = row * P.d + u64(blk) * 64ull + u64(sub) * 4ull;
     const RxTq4Vec x4 =
-        RxTq4Vec(T::load(X[base]), T::load(X[base + 1ul]), T::load(X[base + 2ul]), T::load(X[base + 3ul]));
+        RxTq4Vec(T::load(X[base]), T::load(X[base + 1ull]), T::load(X[base + 2ull]), T::load(X[base + 3ull]));
     const u64 mask = tq4_sign_mask(P.kv_source_layer, kv_h, blk, P.is_v);
     const RxTq4Vec y4 = (P.inverse != 0u) ? tq4_h64_inverse(x4, mask, sub) : tq4_h64_forward(x4, mask, sub);
     Y[base] = T::store(y4.x);
-    Y[base + 1ul] = T::store(y4.y);
-    Y[base + 2ul] = T::store(y4.z);
-    Y[base + 3ul] = T::store(y4.w);
+    Y[base + 1ull] = T::store(y4.y);
+    Y[base + 2ull] = T::store(y4.z);
+    Y[base + 3ull] = T::store(y4.w);
 }
 
 // ---- T2 Exact attention (contiguous & paged, Tq4 & TqK8V4) ----------------------------------
@@ -161,9 +162,9 @@ RX_DEVICE void kv_tq4_scores_impl(const typename T::bits *Q, const u32 *KQs, con
         const u32 blk = lt.x >> 4;
         const u32 sub = lt.x & 15u;
         if (blk < n_blk) {
-            const u64 qoff = qrow * P.d + u64(blk) * 64ul + u64(sub) * 4ul;
+            const u64 qoff = qrow * P.d + u64(blk) * 64ull + u64(sub) * 4ull;
             const RxTq4Vec qv =
-                RxTq4Vec(T::load(Q[qoff]), T::load(Q[qoff + 1ul]), T::load(Q[qoff + 2ul]), T::load(Q[qoff + 3ul]));
+                RxTq4Vec(T::load(Q[qoff]), T::load(Q[qoff + 1ull]), T::load(Q[qoff + 2ull]), T::load(Q[qoff + 3ull]));
             const u64 mask_k = tq4_sign_mask(P.kv_source_layer, hk, blk, 0u);
             const RxTq4Vec qr = tq4_h64_forward(qv, mask_k, sub);
             const u32 d0 = blk * 64u + sub * 4u;
@@ -181,8 +182,8 @@ RX_DEVICE void kv_tq4_scores_impl(const typename T::bits *Q, const u32 *KQs, con
     const u32 l = tg.x * RX_TG + lt.x;
     const u32 vis_n = tq4_visible<PAGED>(P, bb, i, SeqLens, Offsets);
     if (l >= vis_n) return;
-    u64 k_qs_off = 0ul;
-    u64 k_meta_off = 0ul;
+    u64 k_qs_off = 0ull;
+    u64 k_meta_off = 0ull;
     if (PAGED) {
         const u32 blk_idx = l / P.block_size;
         const u32 in_blk = l % P.block_size;
@@ -296,9 +297,9 @@ RX_DEVICE void kv_tq4_pv_impl(const typename T::bits *Sc, const u32 *VQs, const 
     RxTq4Vec acc = RxTq4Vec(0.0f);
     if (!PAGED) {
         const u64 hd = u64(bb) * P.hkv + hk;
-        const u64 qs_base = hd * P.qs_hs + u64(blk) * 8ul;
+        const u64 qs_base = hd * P.qs_hs + u64(blk) * 8ull;
         const u64 meta_base = hd * P.meta_hs + u64(blk);
-        const u64 qs_row_stride = u64(n_blk) * 8ul;
+        const u64 qs_row_stride = u64(n_blk) * 8ull;
         const u64 meta_row_stride = u64(n_blk);
         for (u32 l = 0u; l < vis_n; ++l) {
             const float pl = T::load(p[l]);
@@ -312,14 +313,14 @@ RX_DEVICE void kv_tq4_pv_impl(const typename T::bits *Sc, const u32 *VQs, const 
     } else {
         u32 j = 0u;
         u32 blk_idx = 0u;
-        const u64 qs_row_stride = u64(n_blk) * 8ul;
+        const u64 qs_row_stride = u64(n_blk) * 8ull;
         const u64 meta_row_stride = u64(n_blk);
         while (j < vis_n && blk_idx < P.max_blocks) {
             const u32 phys = BlockTable[u64(bb) * P.max_blocks + blk_idx];
             const u32 take = rx_imin(P.block_size, vis_n - j);
             if (phys < P.num_blocks) {
                 const u64 slot0 = (u64(phys) * P.hkv + hk) * P.block_size;
-                const u64 qs_base = slot0 * qs_row_stride + u64(blk) * 8ul;
+                const u64 qs_base = slot0 * qs_row_stride + u64(blk) * 8ull;
                 const u64 meta_base = slot0 * meta_row_stride + u64(blk);
                 for (u32 u = 0u; u < take; ++u) {
                     const float pl = T::load(p[j + u]);
@@ -337,11 +338,11 @@ RX_DEVICE void kv_tq4_pv_impl(const typename T::bits *Sc, const u32 *VQs, const 
     }
     const u64 mask_v = tq4_sign_mask(P.kv_source_layer, hk, blk, 1u);
     const RxTq4Vec out4 = tq4_h64_inverse(acc, mask_v, sub);
-    const u64 o_base = qrow * P.d + u64(blk) * 64ul + u64(sub) * 4ul;
+    const u64 o_base = qrow * P.d + u64(blk) * 64ull + u64(sub) * 4ull;
     O[o_base] = T::store(out4.x);
-    O[o_base + 1ul] = T::store(out4.y);
-    O[o_base + 2ul] = T::store(out4.z);
-    O[o_base + 3ul] = T::store(out4.w);
+    O[o_base + 1ull] = T::store(out4.y);
+    O[o_base + 2ull] = T::store(out4.z);
+    O[o_base + 3ull] = T::store(out4.w);
 }
 
 #define RX_KV_TQ4_DT(TN, T)                                                                                            \

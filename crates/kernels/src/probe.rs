@@ -163,13 +163,46 @@ pub fn underflow_boundary(ctx: &Context) -> Result<Vec<Check>> {
         mismatches: if discriminating > 0 { 0 } else { 1 },
         example: Some(format!("{discriminating} inputs round up to 2^-126 under IEEE")),
     }];
-    let cases: [BinRef; 2] = [("probe_mul", &ops::mul), ("probe_div", &ops::div)];
-    for (k, f) in cases {
-        let g = ctx.map_f32(k, &[&a, &b])?;
-        out.push(compare_f32(&format!("{} (2^-126 boundary)", &k[6..]), &a, &b, &g, f));
+    let products = ctx.map_f32("probe_mul", &[&a, &b])?;
+    out.push(compare_f32("mul (2^-126 boundary)", &a, &b, &products, ops::mul));
+    if crate::CUDA_BACKEND {
+        out.push(division_boundary_discriminator());
+        a.extend(DIV_NUMERATORS);
+        b.extend([DIV_DENOMINATOR; DIV_NUMERATORS.len()]);
     }
+    let quotients = ctx.map_f32("probe_div", &[&a, &b])?;
+    out.push(compare_f32("div (2^-126 boundary)", &a, &b, &quotients, ops::div));
     out.extend(fma_underflow_boundary(ctx)?);
     Ok(out)
+}
+
+const DIV_NUMERATORS: [f32; 2] = [f32::from_bits(0x00ff_ffff), f32::from_bits(0x80ff_ffff)];
+const DIV_DENOMINATOR: f32 = f32::from_bits(0x4000_0000);
+
+fn division_boundary_discriminator() -> Check {
+    let mut result = Check {
+        name: "division boundary inputs discriminate".into(),
+        checked: DIV_NUMERATORS.len() as u64,
+        mismatches: 0,
+        example: None,
+    };
+    for x in DIV_NUMERATORS {
+        let sign = x.to_bits() & 0x8000_0000;
+        let before = ops::div(x, DIV_DENOMINATOR).to_bits();
+        let after = flush(x / DIV_DENOMINATOR).to_bits();
+        if (before, after) != (sign, sign | f32::MIN_POSITIVE.to_bits()) {
+            result.mismatches += 1;
+            result.example = Some(format!("x={:#010x} before={before:#010x} after={after:#010x}", x.to_bits()));
+        }
+    }
+    result
+}
+
+#[test]
+fn division_boundary_discriminates_both_signs() {
+    let result = division_boundary_discriminator();
+    assert_eq!(result.checked, 2);
+    assert!(result.ok(), "{result:?}");
 }
 
 /// fma(a, b, c) whose exact value straddles 2^-126, in two families:

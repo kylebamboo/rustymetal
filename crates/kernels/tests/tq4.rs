@@ -203,7 +203,8 @@ fn tq4_encode_decode_rotate_zero_ulp_all_head_dims_and_specials() {
                     enc.set_buffer(1, &meta_buf, 0);
                     enc.set_buffer(2, &dec_buf, 0);
                     enc.set_bytes(3, &pbytes);
-                    enc.dispatch_threads(MTLSize::new(d, tq, b * hkv), MTLSize::new(d.min(THREADGROUP), 1, 1));
+                    let (threads, group) = p.decode_launch(kernels::CUDA_BACKEND)?;
+                    enc.dispatch_threads(threads, group);
                     Ok(())
                 })
                 .unwrap();

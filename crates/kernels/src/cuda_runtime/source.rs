@@ -22,24 +22,36 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 
 pub(super) fn flattened(domain: &str, prefix: &str) -> Result<String> {
     let mut out = prefix.to_owned();
-    append(&format!("{domain}.cu"), FILES, &mut Vec::new(), &mut out)?;
+    append(
+        &format!("{domain}.cu"),
+        FILES,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &mut out,
+    )?;
     Ok(out)
 }
 
 pub(super) fn append<'a>(
     name: &str,
     files: &'a [(&'a str, &'a str)],
-    seen: &mut Vec<&'a str>,
+    active: &mut Vec<&'a str>,
+    complete: &mut Vec<&'a str>,
     out: &mut String,
 ) -> Result<()> {
     let &(name, contents) = files
         .iter()
         .find(|(file, _)| *file == name)
         .ok_or_else(|| Error::Internal(format!("CUDA source is missing: {name}")))?;
-    if seen.contains(&name) {
+    if active.contains(&name) {
+        return Err(Error::Internal(format!(
+            "CUDA source include cycle: {name}"
+        )));
+    }
+    if complete.contains(&name) {
         return Ok(());
     }
-    seen.push(name);
+    active.push(name);
     out.push_str(&format!("#line 1 \"{name}\"\n"));
     for (index, line) in contents.lines().enumerate() {
         let directive = line.trim();
@@ -57,7 +69,7 @@ pub(super) fn append<'a>(
                 .ok_or_else(|| {
                     Error::Internal(format!("unsupported CUDA include in {name}: {include}"))
                 })?;
-            append(header, files, seen, out)?;
+            append(header, files, active, complete, out)?;
             out.push_str(&format!("#line {} \"{name}\"\n", index + 2));
         } else {
             if directive != "#pragma once" {
@@ -66,6 +78,8 @@ pub(super) fn append<'a>(
             out.push('\n');
         }
     }
+    active.pop();
+    complete.push(name);
     Ok(())
 }
 

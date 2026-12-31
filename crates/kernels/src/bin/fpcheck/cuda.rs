@@ -147,6 +147,14 @@ pub(super) fn run(image: Image, full: bool, out_dir: Option<PathBuf>) -> Result<
     }
     let passed = checks.iter().all(kernels::probe::Check::ok);
     let env = kernels::probe::cuda_provenance(&ctx, image.name())?;
+    let evidence = Evidence {
+        image,
+        sm: &env.sm,
+        sha: env!("RUSTYMETAL_FPCHECK_SHA"),
+        tree: env!("RUSTYMETAL_FPCHECK_TREE"),
+        compiler: &env.compiler,
+        exact_sm_cubin: env.exact_sm_cubin,
+    };
     let mut report = String::new();
     let _ = writeln!(
         report,
@@ -164,8 +172,9 @@ pub(super) fn run(image: Image, full: bool, out_dir: Option<PathBuf>) -> Result<
     );
     let _ = writeln!(
         report,
-        "Harness SHA: {}\nRoute: {}\nCompiler: {}\nFlags: {}\nFlags SHA-256: {}\nImage SHA-256: {}\nSource SHA-256: {}",
-        env!("RUSTYMETAL_FPCHECK_SHA"),
+        "Harness SHA: {}\nBuild tree: {}\nRoute: {}\nCompiler: {}\nFlags: {}\nFlags SHA-256: {}\nImage SHA-256: {}\nSource SHA-256: {}",
+        evidence.sha,
+        evidence.tree,
         env.artifact,
         env.compiler,
         env.flags,
@@ -173,6 +182,13 @@ pub(super) fn run(image: Image, full: bool, out_dir: Option<PathBuf>) -> Result<
         env.image_digest,
         env.source_digest
     );
+    if image == Image::Embedded {
+        let _ = writeln!(
+            report,
+            "Exact-SM CUBIN in manifest: {}",
+            evidence.exact_sm_cubin
+        );
+    }
     for check in checks {
         let _ = writeln!(
             report,
@@ -186,7 +202,7 @@ pub(super) fn run(image: Image, full: bool, out_dir: Option<PathBuf>) -> Result<
     print!("{report}");
     let file = format!("CUDA-sm{}-{}-{}.txt", env.sm, env.artifact, env.driver);
     let dir = out_dir.unwrap_or_else(super::default_out_dir);
-    if let Some(path) = publish(full, passed, &dir, &file, &report).map_err(io_error)? {
+    if let Some(path) = publish(full && passed, evidence, &dir, &file, &report).map_err(io_error)? {
         println!("wrote {}", path.display());
     }
     Ok(if passed {
@@ -212,17 +228,67 @@ fn io_error(error: std::io::Error) -> Error {
     test,
     all(feature = "cuda", any(target_os = "linux", target_os = "windows"))
 ))]
+#[derive(Clone, Copy)]
+struct Evidence<'a> {
+    image: Image,
+    sm: &'a str,
+    sha: &'a str,
+    tree: &'a str,
+    compiler: &'a str,
+    exact_sm_cubin: bool,
+}
+
+#[cfg(any(
+    test,
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows"))
+))]
+impl Evidence<'_> {
+    fn require_verified(self) -> std::io::Result<()> {
+        let refuse = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+        if !matches!(self.sha.len(), 40 | 64) || !self.sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(refuse(
+                "CUDA baseline requires a known harness SHA. Rebuild fpcheck from a git checkout.",
+            ));
+        }
+        if self.tree != "clean" {
+            return Err(refuse(
+                "CUDA baseline requires a verified clean build tree. Commit or set aside changes and rebuild fpcheck.",
+            ));
+        }
+        if self.compiler.trim().is_empty() {
+            return Err(refuse(
+                "CUDA baseline requires a compiler version. Verify that nvcc --version or NVRTC reports a version and rebuild or rerun.",
+            ));
+        }
+        if self.image == Image::Embedded && !self.exact_sm_cubin {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "CUDA baseline requires an exact sm_{} CUBIN in the manifest. Rebuild with RUSTYMETAL_CUDA_ARCHS including sm_{}.",
+                    self.sm, self.sm
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(
+    test,
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows"))
+))]
 fn publish(
-    full: bool,
-    passed: bool,
+    certified_run: bool,
+    evidence: Evidence<'_>,
     dir: &Path,
     filename: &str,
     report: &str,
 ) -> std::io::Result<Option<PathBuf>> {
     use std::io::Write as _;
-    if !full || !passed {
+    if !certified_run {
         return Ok(None);
     }
+    evidence.require_verified()?;
     std::fs::create_dir_all(dir)?;
     let path = dir.join(filename);
     let tmp = dir.join(format!(".{filename}.{}.tmp", std::process::id()));
@@ -288,19 +354,88 @@ mod tests {
     fn cuda_baseline_publication() -> std::io::Result<()> {
         let dir = std::env::temp_dir().join(format!("rmx-fpcheck-test-{}", std::process::id()));
         std::fs::create_dir(&dir)?;
-        let name = "CUDA-sm80-nvrtc-12080.txt";
+        let name = "CUDA-sm100-embedded-12080.txt";
         let dst = dir.join(name);
-        std::fs::write(&dst, "previous evidence")?;
-        assert!(publish(false, true, &dir, name, "fast")?.is_none());
-        assert!(publish(true, false, &dir, name, "failed")?.is_none());
-        assert_eq!(std::fs::read_to_string(&dst)?, "previous evidence");
+        let previous = b"previous evidence\n";
+        std::fs::write(&dst, previous)?;
+        let evidence = Evidence {
+            image: Image::Embedded,
+            sm: "100",
+            sha: "0123456789abcdef0123456789abcdef01234567",
+            tree: "clean",
+            compiler: "CUDA compilation tools, release 12.8",
+            exact_sm_cubin: true,
+        };
+        assert!(publish(false, evidence, &dir, name, "diagnostic")?.is_none());
+        assert_eq!(std::fs::read(&dst)?, previous);
+        let missing_dir = dir.join("absent");
+        for (unverified, message) in [
+            (
+                Evidence {
+                    sha: "unknown",
+                    ..evidence
+                },
+                "known harness SHA",
+            ),
+            (
+                Evidence {
+                    sha: "",
+                    ..evidence
+                },
+                "known harness SHA",
+            ),
+            (
+                Evidence {
+                    tree: "dirty",
+                    ..evidence
+                },
+                "verified clean build tree",
+            ),
+            (
+                Evidence {
+                    tree: "unknown",
+                    ..evidence
+                },
+                "verified clean build tree",
+            ),
+            (
+                Evidence {
+                    compiler: " \t\n",
+                    ..evidence
+                },
+                "compiler version",
+            ),
+            (
+                Evidence {
+                    exact_sm_cubin: false,
+                    ..evidence
+                },
+                "exact sm_100 CUBIN",
+            ),
+        ] {
+            let err = publish(true, unverified, &dir, name, "refused").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains(message), "{err}");
+            assert!(publish(true, unverified, &missing_dir, name, "refused").is_err());
+            assert!(!missing_dir.try_exists()?);
+            assert_eq!(std::fs::read(&dst)?, previous);
+            assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        }
+        for image in [Image::PtxJit, Image::Nvrtc] {
+            Evidence {
+                image,
+                exact_sm_cubin: false,
+                ..evidence
+            }
+            .require_verified()?;
+        }
         let blocked = dir.join(format!(".{name}.{}.tmp", std::process::id()));
         std::fs::write(&blocked, "interrupted process")?;
-        assert!(publish(true, true, &dir, name, "next").is_err());
-        assert_eq!(std::fs::read_to_string(&dst)?, "previous evidence");
+        assert!(publish(true, evidence, &dir, name, "next").is_err());
+        assert_eq!(std::fs::read(&dst)?, previous);
         std::fs::remove_file(blocked)?;
         assert_eq!(
-            publish(true, true, &dir, name, "checked=4294967296")?,
+            publish(true, evidence, &dir, name, "checked=4294967296")?,
             Some(dst.clone())
         );
         assert_eq!(std::fs::read_to_string(&dst)?, "checked=4294967296");

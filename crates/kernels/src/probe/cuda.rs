@@ -13,6 +13,7 @@ pub struct CudaEnvironment {
     pub flags_digest: String,
     pub image_digest: String,
     pub source_digest: String,
+    pub exact_sm_cubin: bool,
 }
 
 pub fn cuda_context(image: &str) -> Result<Context> {
@@ -34,6 +35,7 @@ pub fn cuda_provenance(ctx: &Context, image: &str) -> Result<CudaEnvironment> {
     let (major, minor) = ctx.device.compute_capability();
     let probe = ctx.cuda.provenance(&ctx.device, "probe_add")?;
     let bitcopy = ctx.cuda.provenance(&ctx.device, "copy_strided_b32")?;
+    let native_sm = format!("sm_{major}{minor}");
     Ok(CudaEnvironment {
         sm: format!("{major}{minor}"),
         gpu: props.name.clone(),
@@ -50,6 +52,9 @@ pub fn cuda_provenance(ctx: &Context, image: &str) -> Result<CudaEnvironment> {
             "probe={} elementwise={}",
             probe.source_digest, bitcopy.source_digest
         ),
+        exact_sm_cubin: [probe, bitcopy]
+            .iter()
+            .all(|domain| domain.native_sms.contains(&native_sm.as_str())),
     })
 }
 

@@ -2,7 +2,8 @@ use kernels::metal::{MTLSize, Pod, Result};
 use kernels::{AttnParams, Context, THREADGROUP};
 use reference::attention::{AttnSpec, Mask, attention_row};
 use reference::dtype::Dtype;
-use reference::flash_attention::flash_attention_row;
+use reference::flash_attention::{self, flash_attention_row};
+use reference::{linalg, norm, ops};
 
 type Oracle = fn(&AttnSpec, &[f32], &[f32], &[f32], usize) -> Vec<f32>;
 
@@ -128,6 +129,98 @@ fn independent_attention_oracles() -> Result<()> {
     assert!(
         distinguished,
         "finite rows must distinguish the two exact oracles"
+    );
+    Ok(())
+}
+
+#[test]
+fn default_attention_requires_probability_roundtrip() -> Result<()> {
+    let ctx = Context::new()?;
+    let spec = AttnSpec {
+        dt: Dtype::F16,
+        tk: 3,
+        d: 1,
+        scale_t: 1.0,
+        mask: Mask::None,
+    };
+    let v = [5.0, 0.0, 0.0];
+    let exact = spec
+        .dt
+        .store(attention_row(&spec, &[0.0], &[0.0; 3], &v, 0)[0]);
+    let p = norm::softmax_row(&[0.0; 3]);
+    let unrounded = spec.dt.store(linalg::dot_chain(3, |j| p[j], |j| v[j]));
+    assert_ne!(exact, unrounded, "omit the F16 P roundtrip");
+    let params = AttnParams {
+        b: 1,
+        h: 1,
+        hkv: 1,
+        tq: 1,
+        tk: 3,
+        d: 1,
+        scale: 1.0,
+        kv_hs: 3,
+        ..AttnParams::default()
+    };
+    assert_eq!(
+        run(
+            &ctx,
+            "attention_f16",
+            params,
+            (&[0u16], &[0u16; 3], &v.map(|x| spec.dt.store(x) as u16))
+        )?,
+        [exact as u16],
+    );
+    Ok(())
+}
+
+#[test]
+fn flash_attention_requires_128_key_segments() -> Result<()> {
+    let ctx = Context::new()?;
+    const TK: usize = 257;
+    let spec = AttnSpec {
+        dt: Dtype::F32,
+        tk: TK,
+        d: 1,
+        scale_t: 1.0,
+        mask: Mask::None,
+    };
+    let k = [0.0; TK];
+    let mut v = [0.0f32; TK];
+    v[0] = 16_777_216.0;
+    v[96] = 1.0;
+    v[97] = -v[0];
+    let want = flash_attention_row(&spec, &[0.0], &k, &v, 0)[0].to_bits();
+    let mut shifted = flash_attention::Partial::empty(1);
+    for start in (0..TK).step_by(96) {
+        let scores = &k[start..(start + 96).min(TK)];
+        let part = flash_attention::segment_partial(scores, start, |j| &v[j..j + 1], 1, |_| true);
+        flash_attention::merge(&mut shifted, &part);
+    }
+    assert_eq!(want, 0);
+    assert_eq!(
+        ops::div(shifted.o[0], shifted.l).to_bits(),
+        ops::div(1.0, TK as f32).to_bits(),
+        "shift the segment boundary to key 96"
+    );
+    let params = AttnParams {
+        b: 1,
+        h: 1,
+        hkv: 1,
+        tq: 1,
+        tk: TK as u32,
+        d: 1,
+        scale: 1.0,
+        kv_hs: TK as u32,
+        ..AttnParams::default()
+    };
+    assert_eq!(
+        run(
+            &ctx,
+            "cuda_flash_f32",
+            params,
+            (&[0u32], &k.map(f32::to_bits), &v.map(f32::to_bits))
+        )?,
+        [want],
     );
     Ok(())
 }

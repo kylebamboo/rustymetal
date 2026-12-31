@@ -616,6 +616,23 @@ pub struct KvTq4Params {
 
 impl KvTq4Params {
     pub const MSL_SIZE: usize = 120;
+
+    /// Thread extent and threadgroup shape for the Exact TQ4 decode kernel.
+    pub fn decode_launch(&self, cuda: bool) -> metal::Result<(metal::MTLSize, metal::MTLSize)> {
+        let (d, tk) = (self.d as usize, self.tk as usize);
+        let heads = (self.b as usize)
+            .checked_mul(self.hkv as usize)
+            .ok_or_else(|| metal::Error::Unsupported("kv_tq4 decode extent overflow".into()))?;
+        let (threads, group) = if cuda {
+            let elements = d.checked_mul(tk).and_then(|row| row.checked_mul(heads))
+                .ok_or_else(|| metal::Error::Unsupported("kv_tq4 decode extent overflow".into()))?;
+            (metal::MTLSize::x(elements), metal::MTLSize::x(crate::THREADGROUP))
+        } else {
+            (metal::MTLSize::new(d, tk, heads), metal::MTLSize::x(d.min(crate::THREADGROUP)))
+        };
+        Ok((threads, group))
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = Bytes(Vec::with_capacity(Self::MSL_SIZE))
             .u64s(&[self.qs_hs, self.meta_hs, self.k_q8_hs, self.src_hs])

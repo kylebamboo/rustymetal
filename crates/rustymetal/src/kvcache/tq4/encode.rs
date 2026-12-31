@@ -95,7 +95,8 @@ pub(crate) fn encode_gpu(
             enc.set_buffer(1, ins[1].buffer(), meta.offset() * 2);
             enc.set_buffer(2, out.buffer(), 0);
             enc.set_bytes(3, &p.to_bytes());
-            enc.dispatch_threads(MTLSize::new(d, tk, b * hkv), MTLSize::new(d.min(THREADGROUP), 1, 1));
+            let (threads, group) = p.decode_launch(kernels::CUDA_BACKEND)?;
+            enc.dispatch_threads(threads, group);
             Ok(1)
         }
         Prim::KvTq4Rotate { kv_source_layer, hkv, is_v, inverse } => {
@@ -177,6 +178,7 @@ fn encode_t2_attention(
             "TQ4 KV attention over {tk} visible keys needs {row_bytes} score bytes per head row, past the {cap}-byte decode scratch cap"
         ))
     })?;
+    let n = limit_t2_pass_rows(n, kernels::CUDA_BACKEND);
     let sc_bytes = row_bytes.checked_mul(n).ok_or_else(|| Error::Unsupported("kv_tq4 scratch overflow".into()))?;
     check_buf_len(ctx, sc_bytes, "score scratch")?;
     let sc = Arc::new(Storage::alloc(sc_bytes)?);
@@ -282,6 +284,26 @@ fn encode_t2_attention(
     }
     scratch.push(sc);
     Ok(dispatches)
+}
+
+fn limit_t2_pass_rows(n: usize, cuda: bool) -> usize {
+    if cuda { n.min(u16::MAX as usize) } else { n }
+}
+
+#[cfg(test)]
+#[test]
+fn cuda_tq4_attention_caps_y_and_retains_the_tail_pass() {
+    for rows in [65_535usize, 65_536] {
+        let n = limit_t2_pass_rows(rows, true);
+        assert_eq!(n, 65_535);
+        assert_eq!(limit_t2_pass_rows(rows, false), rows);
+        let passes: Vec<_> = (0..rows).step_by(n).map(|r0| (r0, n.min(rows - r0))).collect();
+        if rows == 65_535 {
+            assert_eq!(passes, [(0, 65_535)]);
+        } else {
+            assert_eq!(passes, [(0, 65_535), (65_535, 1)]);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

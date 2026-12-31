@@ -42,6 +42,12 @@ fn exact_boundary_smoke() -> Result<()> {
         got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         [0, 0x8000_0000, 0, 0x8000_0000]
     );
+    let x_div = [0x00ff_ffff, 0x80ff_ffff].map(f32::from_bits);
+    let y_div = [f32::from_bits(0x4000_0000); 2];
+    let want = [0, 0x8000_0000];
+    assert_eq!(x_div.map(|v| ops::div(v, y_div[0]).to_bits()), want);
+    let quotients = ctx.map_f32("probe_div", &[&x_div, &y_div])?;
+    assert_eq!(quotients.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want);
     let got = ctx.map_f32("probe_rsqrt", &[&x, &b])?;
     assert_eq!(
         got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -283,18 +289,27 @@ fn row_tree(ctx: &Context) -> Result<()> {
     let mut x = vec![-0.0f32; 513];
     x[1] = 0.0;
     x[130] = f32::from_bits(1);
-    for (symbol, want) in [
-        ("max_rows_f32", reduce::max_row_f32(&x).to_bits()),
-        ("argmax_rows_f32", reduce::argmax_row_f32(&x)),
+    let mut cancellation = [0.0f32; 17];
+    cancellation[0] = 16_777_216.0;
+    cancellation[1] = 1.0;
+    cancellation[16] = -cancellation[0];
+    let tree = reduce::sum_row_f32(&cancellation).to_bits();
+    assert_eq!(tree, 1.0f32.to_bits());
+    let ascending = cancellation.iter().copied().fold(0.0, ops::add);
+    assert_ne!(tree, ascending.to_bits(), "linear sum must fail the XOR tree witness");
+    for (symbol, input, want) in [
+        ("max_rows_f32", &x[..], reduce::max_row_f32(&x).to_bits()),
+        ("argmax_rows_f32", &x, reduce::argmax_row_f32(&x)),
+        ("sum_rows_f32", &cancellation, tree),
     ] {
-        let a = ctx.buffer(&x)?;
+        let a = ctx.buffer(input)?;
         let out = ctx.empty::<u32>(1)?;
         let pso = ctx.pipeline(symbol)?;
         ctx.run(|enc| {
             enc.set_pipeline(&pso);
             enc.set_buffer(0, &a, 0);
             enc.set_buffer(1, &out, 0);
-            enc.set_value(2, x.len() as u32);
+            enc.set_value(2, input.len() as u32);
             enc.set_value(3, 0u32);
             enc.dispatch_threadgroups(MTLSize::x(1), MTLSize::x(THREADGROUP));
             Ok(())
@@ -305,8 +320,8 @@ fn row_tree(ctx: &Context) -> Result<()> {
 }
 
 fn strided_rope(ctx: &Context) -> Result<()> {
-    let input = [91.0f32, -0.3, 0.7, -0.9, 0.31, -0.0];
-    let (c, s) = ([91.0, 0.813, -0.75], [-42.0, 0.582, 0.65]);
+    let input = [91.0f32, f32::from_bits(0x3f80_0001), 1.0, 1.0, 0.31, -0.0];
+    let (c, s) = ([91.0, f32::from_bits(0x3f7f_ffff), -0.75], [-42.0, 1.0, 0.65]);
     let (x, cos, sin) = (ctx.buffer(&input)?, ctx.buffer(&c)?, ctx.buffer(&s)?);
     let y = ctx.empty::<u32>(5)?;
     let pso = ctx.pipeline("rope_f32")?;
@@ -332,6 +347,10 @@ fn strided_rope(ctx: &Context) -> Result<()> {
             Ok(())
         })?;
         let want = reference::rope::rotate(&input[1..], &c[1..], &s[1..], 4, traditional);
+        let partner = if traditional { 2 } else { 3 };
+        let contracted = ops::fma(input[1], c[1], -ops::mul(input[partner], s[1]));
+        assert_eq!(want[0].to_bits(), 0);
+        assert_ne!(want[0].to_bits(), contracted.to_bits());
         assert_eq!(
             y.to_vec::<u32>(0, 5)?,
             want.into_iter().map(f32::to_bits).collect::<Vec<_>>()

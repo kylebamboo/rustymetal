@@ -164,8 +164,12 @@ pub(super) fn build_with(
         .output()
         .ok()
         .filter(|output| output.status.success())
-        .map_or_else(String::new, |output| String::from_utf8_lossy(&output.stdout).trim().into());
+        .map_or_else(String::new, |output| normalize_compiler(&String::from_utf8_lossy(&output.stdout)));
     publish_manifest(out, &entries, false, &compiler, &archs)
+}
+
+pub(super) fn normalize_compiler(version: &str) -> String {
+    version.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub(super) fn find_nvcc(
@@ -330,6 +334,9 @@ fn publish_manifest(out: &Path, entries: &[(Source, String)], nvrtc_only: bool, 
         let mut file = fs::File::create(&temporary)?;
         writeln!(file, "pub const CUDA_NVRTC_ONLY: bool = {nvrtc_only};")?;
         writeln!(file, "pub const EMBEDDED_CUDA_COMPILER: &str = {compiler:?};")?;
+        // These -gencode targets were emitted for every successfully built domain.
+        let native_sms: Vec<_> = archs.iter().map(|arch| format!("sm_{arch}")).collect();
+        writeln!(file, "pub const EMBEDDED_CUDA_NATIVE_SMS: &[&str] = &{native_sms:?};")?;
         let flags = nvcc_args(Tier::ExactT2, archs, Path::new("source"), Path::new("image"));
         let flags = flags[..flags.len() - 3].iter().map(|flag| flag.to_string_lossy()).collect::<Vec<_>>().join(" ");
         writeln!(file, "pub const EMBEDDED_CUDA_EXACT_FLAGS: &str = {flags:?};")?;

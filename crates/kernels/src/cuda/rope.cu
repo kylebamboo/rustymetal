@@ -14,15 +14,15 @@
 template <typename T>
 RX_DEVICE void rope(const typename T::bits *x, typename T::bits *y, const float *cosb, const float *sinb, const u32 &tn,
                     const u32 &d, const u32 &dims, const u32 &trad, const u32 &n, const u32 &x_off, const u32 &c_off,
-                    const u32 &s_off, u32 i) {
+                    const u32 &s_off, u64 i) {
     if (i >= n) return;
-    u32 dd = i % d;
-    float xv = T::load(x[x_off + i]);
+    u32 dd = u32(i % d);
+    float xv = T::load(x[u64(x_off) + i]);
     if (dd >= dims) {
         y[i] = T::store(xv);
         return;
     }
-    u32 t = (i / d) % tn;
+    u32 t = u32((i / d) % tn);
     u32 half_ = dims / 2;
     u32 j, partner;
     bool first;
