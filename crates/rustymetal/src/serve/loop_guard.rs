@@ -35,7 +35,7 @@ mod tool_dedup;
 
 pub use cycle::{
     CYCLE_RING_CAP, CycleDetector, MAX_CYCLE_PERIOD, MIN_STD_CYCLE_PERIOD,
-    SHORT_CYCLE_MIN_REPEATS, SHORT_CYCLE_MIN_SPAN,
+    SHORT_CYCLE_MIN_REPEATS, SHORT_CYCLE_MIN_SPAN, ThoughtCycleObserver,
 };
 pub use tool_dedup::{
     CrossTurnCallKey, DEFAULT_MAX_CROSS_TURN_DUPS, DEFAULT_MAX_HISTORY_DUPS,
@@ -634,14 +634,13 @@ impl LoopGuardState {
         }
         if was_thought {
             self.thought_tokens += 1;
-        } else {
-            self.cycle.clear();
         }
+        let cycle = self.cycle.observe_sample(token_id, was_thought, in_thought_channel, self.max_new);
         if self.max_new < MIN_MAX_NEW_FOR_CLOSE {
             return None;
         }
 
-        let trigger = if was_thought && let Some((period, repeats)) = self.cycle.push(token_id) {
+        let trigger = if let Some((period, repeats)) = cycle {
             Some(LoopGuardTrigger::ThoughtCycle { period, repeats })
         } else if self.has_explicit_effort_ceiling
             && let Some(ceiling) = self.thought_ceiling

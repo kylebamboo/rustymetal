@@ -4,7 +4,7 @@ mod head_route;
 mod head_scores;
 
 pub use head_scores::target_log_probs;
-pub(crate) use head_scores::{exact_head_row, sample_shifted_row, score_online_row, selected_logit};
+pub(crate) use head_scores::{exact_head_row, sample_shifted_row, sample_shifted_row_with_key, score_online_row, selected_logit};
 
 use crate::array::train_trace::{self, Head, HeadOp, Phase, Role};
 use head_scores::{ScoreTail, replay_head_tail};
@@ -77,6 +77,14 @@ fn score_head_chunk(head: &Linear, hc: &Array, ids_slice: &[u32], post: crate::m
 /// evaluated in checkpointed target-row chunks when `n > chunk` (`docs/FP_CONTRACT_CHUNKED_LOSS.md`).
 pub(crate) fn target_nlls(model: &LlamaModel, x_tgt: &Array, ids: &[u32]) -> Result<Array> {
     Ok(target_scores(model, x_tgt, ids, ScoreTail::Nll)?.remove(0))
+}
+
+/// Temperature-aware shifted target NLL through the standard chunked head.
+pub(crate) fn tempered_target_nlls(
+    model: &LlamaModel, hidden: &Array, ids: &[u32], temperature: f32,
+) -> Result<Array> {
+    let tail = ScoreTail::TemperedNll { temperature_bits: temperature.to_bits() };
+    Ok(target_scores(model, hidden, ids, tail)?.remove(0))
 }
 
 fn target_scores(

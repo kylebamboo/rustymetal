@@ -41,6 +41,8 @@ mod lora_merge;
 mod lora_train;
 #[path = "../../examples/quantize.rs"]
 mod quantize;
+#[path = "../../examples/rl_train.rs"]
+mod rl_train;
 #[path = "../../examples/serve/main.rs"]
 mod serve;
 #[path = "../../examples/steer_poc/main.rs"]
@@ -73,6 +75,7 @@ Models & Setup:
 Fine-Tune & Steering:
   lora-train    (lora_train)     Train a LoRA, QLoRA, DoRA, QDoRA, LoRA+, or IA3 adapter
   dpo-train     (dpo_train, dpo) Preference optimization (DPO, SimPO, ORPO, APO-Down, token-weighted, cDPO, VfDPO) over LoRA / QLoRA / DoRA
+  rl-train      (rl_train, rl)  Cohort GS-CISPO with a local JSONL reward daemon
   lora-merge    (lora_merge)     Merge a LoRA / DoRA / IA3 adapter into a dense safetensors checkpoint
   draft-train   (draft_train)    Distill a speculative sidecar from a frozen target
   full-train    (full_train)     Full-parameter dense fine-tuning with f32 master weights
@@ -107,6 +110,7 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
         "serve" | "server" => serve::run_cli(rest),
         "lora-train" | "lora_train" | "lora" => lora_train::run_cli(rest),
         "dpo-train" | "dpo_train" | "dpo" => dpo_train::run_cli(rest),
+        "rl-train" | "rl_train" | "rl" => rl_train::run_cli(rest),
         "lora-merge" | "lora_merge" | "merge" => lora_merge::run_cli(rest),
         "draft-train" | "draft_train" => draft_train::run_cli(rest),
         "full-train" | "full_train" | "finetune" => full_train::run_cli(rest),

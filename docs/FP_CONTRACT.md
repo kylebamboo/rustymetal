@@ -562,7 +562,7 @@ Dense LoRA Riemannion updates and transport follow the [Riemannion contract](FP_
 
 Preference optimisation (DPO, SimPO, ORPO, APO-Down, token-weighted): [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md).
 
-cDPO and online VfDPO: [FP_CONTRACT_RL.md](FP_CONTRACT_RL.md).
+cDPO, online VfDPO and GS-CISPO are specified in [FP_CONTRACT_RL.md](FP_CONTRACT_RL.md).
 Full dense fine-tuning: [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md).
 Host `f64` learning-rate schedules (`constant` / `cosine` / `linear`): [FP_CONTRACT_LR_SCHEDULE.md](FP_CONTRACT_LR_SCHEDULE.md).
 The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md).

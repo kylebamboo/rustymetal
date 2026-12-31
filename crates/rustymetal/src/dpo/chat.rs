@@ -99,6 +99,11 @@ impl ChatDelimiters {
         ChatDelimiters { user_open: "", assistant_open: "", turn_close: "" }
     }
 
+    /// Encode the same causal prefix used by preference training.
+    pub fn encode_prompt(&self, tok: &Tokenizer, prompt: &str) -> Result<Vec<u32>> {
+        tok.encode(&format!("{}{prompt}{}", self.user_open, self.assistant_open), false)
+    }
+
     /// Encode `(prompt, chosen, rejected)` into a validated [`PreferencePair`].
     pub fn encode_pair(&self, tok: &Tokenizer, prompt: &str, chosen: &str, rejected: &str) -> Result<PreferencePair> {
         let p_str = format!("{}{prompt}{}", self.user_open, self.assistant_open);

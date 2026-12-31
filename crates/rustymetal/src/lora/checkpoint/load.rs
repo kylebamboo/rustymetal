@@ -43,7 +43,7 @@ pub fn load_trainer_checkpoint(
     model: &mut LlamaModel,
     expect: &ResumeExpectations,
 ) -> Result<LoadedTrainerCheckpoint> {
-    load_trainer_checkpoint_inner(dir, model, expect, None, None)
+    load_trainer_checkpoint_inner(dir, model, expect, None, None, None)
 }
 
 pub(crate) fn load_with_objective(
@@ -52,15 +52,25 @@ pub(crate) fn load_with_objective(
     expect: &ResumeExpectations,
     objective: Option<&PreferenceObjective>,
 ) -> Result<LoadedTrainerCheckpoint> {
-    load_trainer_checkpoint_inner(dir, model, expect, None, Some(objective))
+    load_trainer_checkpoint_inner(dir, model, expect, None, Some(objective), None)
 }
 
-pub(super) fn load_trainer_checkpoint_inner(
+pub(crate) fn load_with_rl_objective(
+    dir: &Path,
+    model: &mut LlamaModel,
+    expect: &ResumeExpectations,
+    objective: &super::RlObjective,
+) -> Result<LoadedTrainerCheckpoint> {
+    load_trainer_checkpoint_inner(dir, model, expect, None, None, Some(objective))
+}
+
+fn load_trainer_checkpoint_inner(
     dir: &Path,
     model: &mut LlamaModel,
     expect: &ResumeExpectations,
     basis: Option<&crate::lora::null_basis::NullBasisSpec>,
     preference: Option<Option<&PreferenceObjective>>,
+    rl: Option<&super::RlObjective>,
 ) -> Result<LoadedTrainerCheckpoint> {
     // Allow completed metadata through to the pinned generation/EMA checks so a completed
     // concurrent replacement cannot mask `<cmd>: --resume: invalid EMA state in <dir>` behind
@@ -74,6 +84,10 @@ pub(super) fn load_trainer_checkpoint_inner(
             }
         })?;
 
+    if state.rl_objective.as_ref() != rl {
+        let cmd = expect.cli_cmd.unwrap_or(if rl.is_some() { "rl-train" } else { "lora resume" });
+        return Err(Error::InvalidArgument(cli_msg(Some(cmd), super::ERR_RL_OBJECTIVE_MISMATCH)));
+    }
     if preference.is_some() && state.nb_lora.is_some() {
         return Err(Error::Unsupported(super::DPO_NB_RESUME.into()));
     }
@@ -115,7 +129,7 @@ pub(super) fn load_trainer_checkpoint_inner(
             ))
         });
     }
-    if state.preference_objective.is_some() {
+    if state.preference_objective.is_some() || rl.is_some() {
         super::identity::verify_checkpoint_id(&state)?;
     }
     super::check_trainer_state_not_completed(dir, &state, expect.allow_completed)?;
@@ -306,22 +320,8 @@ pub(super) fn load_trainer_checkpoint_inner(
             state.completed_steps, state.dropout_step
         )));
     }
-    let expected_next = (state.completed_steps as usize)
-        .checked_mul(state.batch)
-        .and_then(|v| v.checked_mul(state.accum))
-        .ok_or_else(|| Error::Format("trainer_state.json: next_example_idx overflows usize".into()))?;
-    if state.next_example_idx != expected_next {
-        return Err(Error::Format(format!(
-            "trainer_state.json: next_example_idx ({}) != completed_steps * batch * accum ({expected_next})",
-            state.next_example_idx
-        )));
-    }
-    let expected_epoch = state.next_example_idx / state.dataset_len;
-    if state.epoch != expected_epoch {
-        return Err(Error::Format(format!(
-            "trainer_state.json: epoch ({}) != next_example_idx / dataset_len ({expected_epoch})",
-            state.epoch
-        )));
+    if rl.is_none() {
+        check_legacy_cursor(&state)?;
     }
 
     // 2. Verify optional CLI-supplied hyperparameters bit-exact.
@@ -391,6 +391,9 @@ pub(super) fn load_trainer_checkpoint_inner(
         && !crate::dpo::vfdpo::plain_adapter(&adapter)
     {
         return Err(super::preference_objective::unsupported_rollout());
+    }
+    if rl.is_some() && !crate::dpo::rl::plain_adapter(&adapter) {
+        return Err(Error::InvalidArgument("rl-train: unsupported GS-CISPO training configuration".into()));
     }
     crate::lora::routed::check_training_mode(model, &adapter.config)?;
     if expect.reject_routed_experts && adapter.config.routed_experts.is_some() {
@@ -634,6 +637,28 @@ impl LoraTrainer {
         expect: &ResumeExpectations,
         basis: &crate::lora::null_basis::NullBasisSpec,
     ) -> Result<LoadedTrainerCheckpoint> {
-        load_trainer_checkpoint_inner(dir.as_ref(), model, expect, Some(basis), None)
+        load_trainer_checkpoint_inner(dir.as_ref(), model, expect, Some(basis), None, None)
     }
+}
+
+fn check_legacy_cursor(state: &super::TrainerState) -> Result<()> {
+    let expected_next = (state.completed_steps as usize)
+        .checked_mul(state.batch)
+        .and_then(|v| v.checked_mul(state.accum))
+        .ok_or_else(|| Error::Format("trainer_state.json: next_example_idx overflows usize".into()))?;
+    if state.next_example_idx != expected_next {
+        return Err(Error::Format(format!(
+            "trainer_state.json: next_example_idx ({}) != completed_steps * batch * accum ({expected_next})",
+            state.next_example_idx
+        )));
+    }
+    let expected_epoch = state.next_example_idx / state.dataset_len;
+    if state.epoch != expected_epoch {
+        return Err(Error::Format(format!(
+            "trainer_state.json: epoch ({}) != next_example_idx / dataset_len ({expected_epoch})",
+            state.epoch
+        )));
+    }
+
+    Ok(())
 }

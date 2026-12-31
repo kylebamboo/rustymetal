@@ -190,3 +190,49 @@ impl CycleDetector {
         POW[len]
     }
 }
+
+/// Independent thought-cycle observation without serving phase changes.
+pub struct ThoughtCycleObserver {
+    cycle: CycleDetector,
+    max_new: usize,
+    thought_tokens: usize,
+}
+
+impl ThoughtCycleObserver {
+    pub fn new(max_new: usize) -> Self {
+        Self { cycle: CycleDetector::new(), max_new, thought_tokens: 0 }
+    }
+
+    /// Observe a sampled action using the decoder state on each side of the action.
+    pub fn on_token(
+        &mut self, token: u32, was_thought: bool, in_thought: bool,
+    ) -> Option<super::LoopGuardTrigger> {
+        if in_thought && was_thought {
+            self.thought_tokens += 1;
+        }
+        self.cycle.observe_sample(token, was_thought, in_thought, self.max_new)
+            .map(|(period, repeats)| super::LoopGuardTrigger::ThoughtCycle { period, repeats })
+    }
+
+    pub fn thought_tokens(&self) -> usize {
+        self.thought_tokens
+    }
+}
+
+impl CycleDetector {
+    pub(super) fn observe_sample(
+        &mut self, token: u32, was_thought: bool, in_thought: bool, max_new: usize,
+    ) -> Option<(usize, usize)> {
+        if !in_thought {
+            return None;
+        }
+        if !was_thought {
+            self.clear();
+            return None;
+        }
+        if max_new < super::MIN_MAX_NEW_FOR_CLOSE {
+            return None;
+        }
+        self.push(token)
+    }
+}

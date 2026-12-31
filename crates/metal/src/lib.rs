@@ -67,6 +67,7 @@ mod neon;
 mod objc;
 #[cfg(unix)]
 mod posix_consts;
+mod sys_process;
 #[cfg(target_os = "macos")]
 mod power_thermal;
 #[cfg(target_os = "macos")]

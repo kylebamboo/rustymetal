@@ -48,9 +48,10 @@ pub fn log1mexp_neg_f32(a: &Array) -> Result<Array> {
 
 /// RAII guard suspending `model.adapter`, any installed `modules_to_save` weights, and the
 /// checkpoint schedule for a zero-extra-RAM `no_grad` reference forward pass (`docs/FP_CONTRACT_DPO.md` §1).
-pub(super) struct DetachedRefGuard<'a> {
-    pub(super) model: &'a mut LlamaModel,
+pub(crate) struct DetachedRefGuard<'a> {
+    pub(crate) model: &'a mut LlamaModel,
     state: Option<SuspendedRef>,
+    mode: Option<crate::ExecMode>,
     checkpoint_every: usize,
     checkpoint_mask: Option<Vec<bool>>,
     sac_enabled: bool,
@@ -58,11 +59,24 @@ pub(super) struct DetachedRefGuard<'a> {
 
 impl<'a> DetachedRefGuard<'a> {
     pub(super) fn enter(model: &'a mut LlamaModel) -> Result<Self> {
+        if model.install_in_progress {
+            return Err(Error::InvalidArgument("adapter install is in progress".into()));
+        }
         let state = LoraAdapter::suspend_for_ref(model)?;
         let checkpoint_every = std::mem::take(&mut model.checkpoint_every);
         let checkpoint_mask = model.checkpoint_mask.take();
         let sac_enabled = std::mem::take(&mut model.sac_enabled);
-        Ok(DetachedRefGuard { model, state, checkpoint_every, checkpoint_mask, sac_enabled })
+        Ok(DetachedRefGuard { model, state, mode: None, checkpoint_every, checkpoint_mask, sac_enabled })
+    }
+
+    /// Online reference evaluation requires an installed adapter and Exact execution.
+    pub(crate) fn enter_online(model: &'a mut LlamaModel) -> Result<Self> {
+        if model.adapter.is_none() {
+            return Err(Error::InvalidArgument("the model has no adapter to suspend".into()));
+        }
+        let mut guard = Self::enter(model)?;
+        guard.mode = Some(std::mem::replace(&mut guard.model.exec_mode, crate::ExecMode::Exact));
+        Ok(guard)
     }
 }
 
@@ -71,6 +85,9 @@ impl Drop for DetachedRefGuard<'_> {
         self.model.checkpoint_every = self.checkpoint_every;
         self.model.checkpoint_mask = self.checkpoint_mask.take();
         self.model.sac_enabled = self.sac_enabled;
+        if let Some(mode) = self.mode {
+            self.model.exec_mode = mode;
+        }
         let st = self.state.take();
         LoraAdapter::resume_from_ref(self.model, st);
     }

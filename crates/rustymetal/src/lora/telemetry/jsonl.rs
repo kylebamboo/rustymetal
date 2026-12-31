@@ -349,6 +349,27 @@ impl<W: Write> TelemetryJsonlWriter<W> {
         self.write_record(ev.to_json_value(), true)
     }
 
+    /// Flush one record after a complete GS-CISPO cohort commits.
+    pub fn write_rl_cohort(&mut self, step: &crate::dpo::rl::RlStepStats) -> Result<()> {
+        let floats = |values: &[f32]| Json::Array(values.iter().map(|&v| json_f64(f64::from(v))).collect());
+        let event = Json::Object(vec![
+            ("event".into(), Json::String("opt_step".into())),
+            ("schema".into(), Json::from_u64(TELEMETRY_SCHEMA_VERSION)),
+            ("opt_step".into(), Json::from_u64(u64::from(step.completed_steps))),
+            ("next_example_idx".into(), Json::from_u64(step.next_example_idx as u64)),
+            ("loss".into(), floats(&step.loss)),
+            ("grad_norm".into(), floats(&step.grad_norm)),
+            ("kl_t1_t2_est".into(), json_f64(f64::from(step.kl_t1_t2_est))),
+            ("p99_abs_logp_drift".into(), json_f64(f64::from(step.p99_abs_logp_drift))),
+            ("N".into(), Json::from_u64(step.n as u64)),
+            ("T".into(), json_f64(f64::from(step.temperature))),
+            ("schedule".into(), Json::String(step.schedule.as_str().into())),
+            ("group_attempts".into(), Json::from_u64(u64::from(step.attempts))),
+            ("group_discards".into(), Json::from_u64(u64::from(step.discards))),
+        ]);
+        self.write_record(event, true)
+    }
+
     pub fn write_checkpoint_write(&mut self, ev: &CheckpointWriteEvent) -> Result<()> {
         self.write_record(ev.to_json_value(), true)
     }

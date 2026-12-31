@@ -1,4 +1,4 @@
-# Floating-Point Contract for cDPO and VfDPO
+# Floating-Point Contract for cDPO, VfDPO and GS-CISPO
 
 The offline objectives and the VfDPO learner use Tier T2 arithmetic. Exact CPU
 and GPU results agree at 0 ULP. Operations use RNE, signed DAZ/FTZ and canonical
@@ -136,3 +136,117 @@ requires `--allow-base-ref`. `--vfdpo-alpha` defaults to 0.04,
 1.0 (positive normal F32), and `--rollout-seed` to 0. `--exact-rollouts`
 selects Exact on GPU. CPU uses Exact. See the
 [CLI reference](CLI_REFERENCE.md) for training and checkpoint options.
+
+## GS-CISPO rollout cohorts
+
+An accepted group owns all `U` learner updates in a cohort. Keep sampled IDs,
+behavior log probabilities, rewards and detached reference log probabilities
+fixed across those updates. Fresh CPU uses `exact-cacheless-prefix-v1`. Fresh
+GPU uses the qualified VfDPO Fast policy when available. Exact behavior,
+learner and reference use the same unpadded, cacheless batch-of-one prefixes.
+Divide post-HeadPost F32 logits by the same positive normal F32 temperature
+before forming the shifted partition for sampling and scoring. Sample from the entire distribution.
+Disable dropout for rollout and learner. Derive each emission key as follows.
+
+```text
+Key::new(rollout_seed).fold_in(0x47534349).fold_in(cohort_start_step)
+    .fold_in(attempt).fold_in(slot).fold_in(position)
+```
+
+Indices are checked zero-based u32 values. A transport retry reuses the sampled
+group. Retain emitted EOS and any sampled pad-valued IDs. A thought-cycle halt
+retains the triggering action and reports `loop_guard` without injecting tokens
+or changing sampling. Pack score rows in group, slot and position order, dropping
+masked and structural rows before gather while keeping causal input. Each
+sequence must have at least one packed action, and total `N` must be below
+`16_777_216`.
+
+## DAPO admission, GDPO and GSSPO
+
+Round reward literals directly to F32 with RNE, canonicalize zero (including
+DAZ) and reject non-finite values. In rollout order, return literal +0 for all
+entries when the inputs are equal. Otherwise use population variance.
+
+```text
+mu = div(tree_sum(x), G)
+c = sub(x, mu)
+v = div(tree_sum(mul(c, c)), G)
+sigma = sqrt(v)
+normalized = div(c, sigma)             # +0 when sigma == 0
+```
+
+Reject non-finite intermediates. DAPO discards scalar groups with zero variance
+or component groups without a positive-weight varying component before length
+or span shaping, reference scoring, or backward. Advance the dataset cursor for
+each attempted group. Exhausting the attempt limit aborts the cohort before any
+update. In GDPO component mode, normalize columns in slot order, fold weighted
+contributions from +0 by ascending UTF-8 key, then standardize the aggregate in
+accepted group and slot order using the same population formula.
+
+Apply length shaping after normalization. For sampled length `L_i`, horizon
+`H` and buffer `B` in `0..=H`, use checked integer
+`over = clamp(L_i - (H - B), 0, B)`. The ramp is literal +0 for `B == 0`
+or `over == 0`. Otherwise use `neg(mul(lambda_len, div(f32(over), f32(B))))`.
+The thought-cycle halt uses the same ramp. Start each action's advantage with
+`add(normalized_i, ramp_i)`, then add each covering GSSPO span's delta in its
+original array order. The half-open ranges index emitted actions before packing
+and must satisfy `start < end <= L_i`. Overlaps add.
+
+## GS-CISPO objective and k3 KL
+
+Use T2 RNE, signed DAZ/FTZ and canonical NaN, without contraction or
+reassociation. Each expression below denotes the stated reference or mirrored
+tensor operation. Include only the packed actions in the fixed-tree reduction.
+
+```text
+d_it = sub(lp_theta_it, lp_q_it)
+mean_i = div(tree_sum(d_i), f32(n_i))
+w_i = stopgrad(min(max(exp_f32(mean_i), sub(1, eps_low)), add(1, eps_high)))
+a_it = mul(w_i, A_it)
+p_it = neg(mul(a_it, lp_theta_it))
+inv_N = div(1, f32(N))
+loss = mul(tree_sum(terms), inv_N)
+```
+
+Require finite log probabilities, differences and means. Exponential overflow
+or underflow from a finite mean clips at the corresponding bound. Detach
+`A`, `w`, behavior and reference. With zero KL coefficient use `term = p`
+directly and bypass detached reference and KL. With positive KL coefficient,
+materialize finite same-temperature detached-base log probabilities once per
+cohort under the guarded Exact reference and use
+`term = add(p, mul(beta_kl, k3))`.
+
+```text
+x = sub(lp_ref, lp_theta)
+k3 = mul(mul(x, x), P(x))               # abs(x) <= 1/8
+k3 = sub(sub(exp_f32(x), 1), x)         # abs(x) > 1/8
+```
+
+Evaluate `P` by Horner from `div(1, 8!)` down to `div(1, 2!)` with
+separate multiply and add. Mask inactive polynomial and exponential inputs to
++0 before evaluating both branches in a tensor graph. Reject active overflow
+and non-finite intermediates. The unified head cotangent is
+`g_nll = neg(dL/dlp_theta)`, with `dL/dlp_theta = neg(mul(inv_N, a_it))` when
+KL is off. Differentiate the selected scalar graph and pass the cotangent once
+through the stock chunked head VJP with temperature division inside that VJP.
+Keep the original casts, chunking and leaf fold order.
+
+## GS-CISPO drift and replay
+
+Independently score the initial learner before update one. Use
+`d0 = sub(lp_q, lp_t2_init)`,
+`kl_t1_t2_est = mul(tree_sum(d0), div(1, N))` and
+`p99_abs_logp_drift = sort(abs(d0))[N - floor(N / 100) - 1]`. Exact requires
+matching sampled log-probability bits and literal `0x00000000` for both drift
+metrics even with telemetry disabled. GS-CISPO, k3, GDPO and GSSPO use 0 ULP
+CPU-to-GPU tolerance. Publish the drift values, `N`, temperature, schedule
+and attempt/discard counts once after a successful cohort commit.
+
+Checkpoints store only whole cohorts. The optional v1 RL objective binds the
+parameters, schedule, stop IDs, RNG version, reward weights and canonical reward
+argv digest. The dataset digest binds ordered effective judge-visible prompt IDs
+and encoded tokens. The committed cursor counts attempted groups including
+discards. Resume requires `completed_steps % U == 0` and a cursor from
+`completed_cohorts` through `completed_cohorts * max_group_attempts`. Resume
+also requires the same reward function. Legacy states omit the RL objective
+with zero manifest and hash bytes contributed by that field.

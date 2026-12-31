@@ -151,6 +151,16 @@ pub fn deterministic_mask_from_geometries(
     Ok(mask)
 }
 
+/// Peak native Fast KV bytes for the shared unpadded training rollout schedule.
+pub(crate) fn fast_rollout_kv_bytes(
+    layers: usize, heads: usize, kv_heads: usize, head_dim: usize, dt: crate::Dtype,
+    prompt: usize, context: usize,
+) -> usize {
+    use crate::kvcache::{KvCacheConfig, KvDims, KvUse, estimate};
+    let dims = KvDims { layers, heads, kv_heads, head_dim, dt, device: crate::Device::Gpu, attn: AttnImpl::Flash };
+    estimate(&dims, prompt, context, &KvCacheConfig::default(), KvUse::PromptThenDecode).peak_bytes
+}
+
 /// Temporarily run native Fast inference with the training checkpoint schedule suspended.
 pub(crate) struct FastRolloutGuard<'a> {
     pub(crate) model: &'a mut LlamaModel,

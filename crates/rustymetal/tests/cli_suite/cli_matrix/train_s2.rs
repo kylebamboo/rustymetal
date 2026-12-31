@@ -72,6 +72,7 @@ fn write_synth_resume_state(dir: &Path, completed_steps: u32, total_steps: usize
     let hex64 = "a".repeat(64);
     let mut state = TrainerState {
         preference_objective: None,
+        rl_objective: None,
         checkpoint_id: String::new(),
         adapter_model_sha256: hex64.clone(),
         adapter_config_sha256: hex64.clone(),

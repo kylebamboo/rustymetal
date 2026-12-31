@@ -56,7 +56,7 @@ fn dpo_prefixflow_qwen2_biased_asymmetric_completions() {
     );
 }
 
-fn build_pref_model(mlx4: bool, dev: Device) -> LlamaModel {
+pub(super) fn build_pref_model(mlx4: bool, dev: Device) -> LlamaModel {
     let q = if mlx4 { r#","quantization":{"group_size":32,"bits":4,"mode":"affine"}"# } else { "" };
     let cfg_json = format!(
         r#"{{

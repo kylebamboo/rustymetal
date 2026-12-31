@@ -82,6 +82,7 @@ impl DpoTrainer {
             meta,
             save_reason,
             objective,
+            None,
             None::<fn(&[&Path]) -> Result<()>>,
         )
     }

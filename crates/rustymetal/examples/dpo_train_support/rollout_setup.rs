@@ -4,129 +4,26 @@ use super::data::{PreferenceData, widths};
 use super::objective_args::cli_error;
 use super::rollout_args::{UNSUPPORTED, mismatch};
 use rustymetal::dpo::{RolloutSchedule, VfdpoRolloutSpec};
-use rustymetal::json::{self, Json};
-use rustymetal::kvcache::{KvCacheConfig, KvDims, KvUse};
 use rustymetal::lora::checkpoint::TrainerState;
 use rustymetal::lora::train_probe::detached_base_weight_bytes;
-use rustymetal::lora::train_probe::headers::{
-    gguf_train_head_vocab, inspect_hf_train_head_vocab, inspect_train_header,
-};
 use rustymetal::lora::train_probe::optimizer_cli::Selection;
 use rustymetal::lora::{
     DpoMemoryMode, EmaMemoryFootprint, LoraConfig, ScheduleTrainShape, TrainingMemorySpec,
     estimate_ema_footprint_from_headers_with_plan, estimate_exact_activations_and_logits,
-    estimate_vfdpo_online_bytes,
 };
-use rustymetal::nn::{Config, LlamaModel, TrainingCheckpointSchedule};
+use rustymetal::nn::{LlamaModel, TrainingCheckpointSchedule};
 use rustymetal::preflight::{self, Facts, Need};
-use rustymetal::{AttnImpl, Device, Dtype, Result};
+use rustymetal::{Device, Result};
 use std::path::Path;
 
-pub(super) struct RolloutHeader {
-    pub context: usize,
-    pub vocab: usize,
-    pub eos: Vec<u32>,
-    memory: TrainingMemorySpec,
-}
+use rustymetal::lora::train_probe::rollout_header::{self, RolloutHeader};
 
 fn unsupported() -> rustymetal::Error {
     cli_error(UNSUPPORTED)
 }
 
 pub(super) fn inspect(path: &Path) -> Result<RolloutHeader> {
-    let topo = inspect_train_header(path, false)?;
-    if !matches!(topo.model_arch.as_str(), "llama" | "qwen2" | "qwen3") {
-        return Err(unsupported());
-    }
-    let mut memory = topo
-        .memory_spec
-        .filter(|m| {
-            !m.layers.is_empty()
-                && m.layers.iter().all(|l| {
-                    !l.is_swa
-                        && l.dense_intermediate > 0
-                        && l.moe_intermediate == 0
-                        && l.moe_top_k == 0
-                })
-        })
-        .ok_or_else(unsupported)?;
-    let (context, vocab, eos) = if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-    {
-        let header = rustymetal::gguf::parse_header_from_file(path)?;
-        let arch = &topo.model_arch;
-        let rope = header
-            .get(&format!("{arch}.rope.scaling.type"))
-            .and_then(rustymetal::gguf::Value::as_str);
-        let factor = header
-            .get(&format!("{arch}.rope.scale_linear"))
-            .and_then(rustymetal::gguf::Value::as_f64);
-        if !matches!(rope, None | Some("none"))
-            || factor.is_some_and(|f| f != 1.0)
-            || header
-                .tensors
-                .iter()
-                .any(|t| t.name.ends_with("rope_freqs.weight"))
-        {
-            return Err(unsupported());
-        }
-        let eos = header
-            .get_usize("tokenizer.ggml.eos_token_id")?
-            .and_then(|id| u32::try_from(id).ok());
-        (
-            header.get_usize(&format!("{arch}.context_length"))?,
-            gguf_train_head_vocab(&header)?,
-            eos.into_iter().collect(),
-        )
-    } else {
-        let config_path = path.join("config.json");
-        let bytes = rustymetal::wsp::read_bounded_file(&config_path, 16 << 20)?;
-        let root = json::parse_bytes(&bytes)?;
-        let inner = root.get("text_config").unwrap_or(&root);
-        if root.get("vision_config").is_some()
-            || root.get("audio_config").is_some()
-            || inner.get("rope_scaling").is_some_and(|v| {
-                !matches!(v, Json::Null)
-                    && !matches!(
-                        v.get("rope_type")
-                            .or_else(|| v.get("type"))
-                            .and_then(Json::as_str),
-                        Some("default")
-                    )
-            })
-        {
-            return Err(unsupported());
-        }
-        let config = Config::from_json(inner)?;
-        if !matches!(config.rope_scaling, rustymetal::rope::Scaling::None)
-            || config.moe.is_some()
-            || config.sliding_window.is_some()
-        {
-            return Err(unsupported());
-        }
-        let eos = inner
-            .get("eos_token_id")
-            .or_else(|| root.get("eos_token_id"));
-        let ids = eos
-            .into_iter()
-            .flat_map(|v| v.as_array().unwrap_or(std::slice::from_ref(v)))
-            .filter_map(|v| v.as_u64().and_then(|id| u32::try_from(id).ok()))
-            .collect();
-        let context = inner
-            .get("max_position_embeddings")
-            .and_then(Json::as_u64)
-            .and_then(|n| usize::try_from(n).ok());
-        (context, inspect_hf_train_head_vocab(path)?, ids)
-    };
-    let context = context.filter(|&n| n > 0).ok_or_else(unsupported)?;
-    memory.vocab_size = vocab;
-    Ok(RolloutHeader {
-        context,
-        vocab,
-        eos,
-        memory,
-    })
+    rollout_header::inspect(path, unsupported, rustymetal::wsp::read_bounded_file)
 }
 
 pub(super) fn resolve_fast_identity(
@@ -177,40 +74,7 @@ pub(super) fn online_bytes(
     prompt: usize,
     trainable: u64,
 ) -> Result<u64> {
-    let prefix = prompt.saturating_add(spec.max_tokens as usize);
-    let fast_bytes = if spec.schedule == RolloutSchedule::Fast {
-        let layer = memory.layers.first().ok_or_else(unsupported)?;
-        let dims = KvDims {
-            layers: memory.layers.len(),
-            heads: layer.num_heads,
-            kv_heads: layer.num_kv_heads,
-            head_dim: layer.head_dim,
-            dt: if memory.activation_dtype_bytes == 4 {
-                Dtype::F32
-            } else {
-                Dtype::BF16
-            },
-            device: Device::Gpu,
-            attn: AttnImpl::Flash,
-        };
-        rustymetal::kvcache::estimate(
-            &dims,
-            prompt,
-            prefix,
-            &KvCacheConfig::default(),
-            KvUse::PromptThenDecode,
-        )
-        .peak_bytes
-    } else {
-        0
-    };
-    Ok(estimate_vfdpo_online_bytes(
-        memory,
-        schedule,
-        prefix,
-        trainable,
-        fast_bytes as u64,
-    ))
+    rollout_header::online_bytes(spec.schedule, spec.max_tokens, memory, schedule, prompt, trainable, unsupported)
 }
 
 pub(super) fn add_loaded_online_budget(

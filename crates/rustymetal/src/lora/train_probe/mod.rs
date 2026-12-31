@@ -9,6 +9,8 @@ pub mod profile;
 #[doc(hidden)]
 pub mod optimizer_cli;
 pub mod profile_key;
+#[doc(hidden)]
+pub mod rollout_header;
 mod sac_roots;
 pub mod selection;
 

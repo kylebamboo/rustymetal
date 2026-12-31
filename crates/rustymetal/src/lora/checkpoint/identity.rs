@@ -108,6 +108,9 @@ pub(super) fn compute_checkpoint_id(state: &TrainerState) -> String {
     let mut h = checkpoint_id_prefix(state);
     EmaCheckpointState::update_checkpoint_id(state.ema.as_ref(), &mut h);
     PreferenceObjective::update_checkpoint_id(state.preference_objective.as_ref(), &mut h);
+    if let Some(rl) = &state.rl_objective {
+        rl.bind(&mut h);
+    }
     if let Some(nb) = &state.nb_lora {
         h.update_len_prefixed(b"nb_lora_basis_sha256");
         h.update_len_prefixed(nb.basis_sha256.as_bytes());

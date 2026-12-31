@@ -61,6 +61,7 @@ fn headers_symlink_and_gemma4_topology_parity() {
     .unwrap();
     let dummy_state = TrainerState {
         preference_objective: None,
+        rl_objective: None,
         checkpoint_id: "0".repeat(64), base_model_sha256: "0".repeat(64),
         tokenizer_sha256: "0".repeat(64), model_arch_fingerprint: "v1".into(), peft_type: "LORA".into(),
         peft_experts: false, seed: 0, dropout_bits: 0, completed_steps: 0, dropout_step: 0,

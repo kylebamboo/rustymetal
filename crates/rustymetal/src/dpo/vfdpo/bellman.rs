@@ -56,7 +56,7 @@ fn learner(
 
 fn reference_logps(model: &mut LlamaModel, trajectories: &[Trajectory]) -> Result<Vec<f32>> {
     let _clear_override = crate::lora::clear_adapter_override();
-    let guard = DetachedRefGuard::enter(model)?;
+    let guard = DetachedRefGuard::enter_online(model)?;
     trajectories
         .iter()
         .flat_map(Trajectory::rows)

@@ -8,6 +8,7 @@
 #[path = "sys_windows_fs.rs"]
 mod win_fs;
 
+pub use crate::sys_process::ProcessGroupChild;
 pub use crate::fs_ops as fs;
 pub use crate::host_scatter as scatter;
 pub use crate::fs_ops::{is_nofollow_err, sync_dir, system_directory};

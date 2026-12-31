@@ -4,7 +4,8 @@
 use super::riemannion_schema::{RiemannionState, parse_bits_vec};
 use super::ema_schema::EmaCheckpointState;
 use super::preference_objective::PREFERENCE_OBJECTIVE;
-use super::PreferenceObjective;
+use super::{PreferenceObjective, RlObjective, TrainerCheckpointMeta};
+use super::rl_objective::RL_OBJECTIVE;
 use super::nb_state::NbCheckpointState;
 use super::train_plan::SavedTrainPlan;
 use crate::dpo::chat::ChatDelimiters;
@@ -132,6 +133,7 @@ pub struct TrainerState {
     pub train_plan: Option<SavedTrainPlan>,
     pub ema: Option<EmaCheckpointState>,
     pub preference_objective: Option<PreferenceObjective>,
+    pub rl_objective: Option<RlObjective>,
     pub nb_lora: Option<NbCheckpointState>,
     pub adamw: Option<AdamWState>,
     pub riemannion: Option<RiemannionState>,
@@ -298,3 +300,17 @@ pub fn in_memory_model_sha256(model: &LlamaModel) -> Result<(String, String)> {
 }
 
 mod codec;
+
+pub(super) fn check_save_cursor(steps: u32, meta: &TrainerCheckpointMeta) -> Result<()> {
+    let expected_next = (steps as usize)
+        .checked_mul(meta.batch)
+        .and_then(|v| v.checked_mul(meta.accum))
+        .ok_or_else(|| Error::InvalidArgument("lora checkpoint: next_example_idx overflows usize".into()))?;
+    if meta.next_example_idx != expected_next {
+        return Err(Error::InvalidArgument(format!(
+            "lora checkpoint: next_example_idx ({}) != completed_steps * batch * accum ({expected_next})",
+            meta.next_example_idx
+        )));
+    }
+    Ok(())
+}

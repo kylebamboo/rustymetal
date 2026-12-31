@@ -67,6 +67,7 @@ fn dummy_sac_state(batch: usize) -> TrainerState {
         train_plan: Some(SavedTrainPlan::Sac),
         ema: None,
         preference_objective: None,
+        rl_objective: None,
         nb_lora: None,
         params: vec![],
     }

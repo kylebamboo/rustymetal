@@ -396,6 +396,55 @@ aliases) before model mapping; `--null-basis` also refuses a bank file aliasing
 any training, merged, profile, or telemetry output path.
 [NB-LoRA floating-point and resume contract](FP_CONTRACT_LORA_RESUME.md#nb-lora-null-basis-reparameterization)
 
+
+#### GS-CISPO with a local reward daemon
+
+```bash
+rustymetal rl-train MODEL --data prompts.jsonl --reward-cmd 'python3 judge.py' --out rl-adapter
+```
+
+The aliases are `rl_train` and `rl`. The standalone `rl_train` example accepts
+the same flags. The model must be a resident standard dense HF or GGUF Llama,
+Qwen2 or Qwen3 with fixed RoPE and a frozen output head. GS-CISPO uses a plain
+LoRA adapter. The dataset contains one JSON object per line with a nonempty
+`prompt` and optional string `prompt_id`. A missing ID becomes
+`row_<1-based>`. The CLI encodes the chat prompt with the model's delimiters.
+Use `--raw` for unwrapped prompts.
+
+| Options | Behavior |
+| --- | --- |
+| `--loss gs-cispo`, `--gspo-eps-low 0.005`, `--gspo-eps-high 0.01` | Detached sequence ratio clipped to the asymmetric interval. The low epsilon is in `[0,1)` and the high epsilon is finite and nonnegative. |
+| `--kl-coef 0`, `--allow-base-ref` | A positive coefficient enables same-temperature detached-base k3. With `--init-adapter`, a positive coefficient requires explicit `--allow-base-ref`. |
+| `--group-size 4`, `--updates-per-cohort 2`, `--max-group-attempts 4` | DAPO resamples groups with no reward variance before updating. Each admitted group supplies all updates in a cohort. Group size is at least 2 and the two other counts are positive. |
+| `--rollout-max-tokens 32`, `--rollout-temp 1`, `--rollout-seed 0`, `--exact-rollouts`, `--cpu` | Use a positive horizon, positive normal F32 temperature and u64 rollout seed. Group size times horizon is below 16,777,216, and each prompt plus the horizon fits the model context. CPU and `--exact-rollouts` select matched Exact rollout and replay. Eligible fresh GPU runs default to Fast behavior with Exact learner replay. |
+| `--overlong-buffer 0`, `--overlong-penalty 1` | The buffer lies between zero and the horizon. Zero disables shaping. A positive buffer enables a linear penalty on the last buffer-width tokens. An explicit penalty requires a positive buffer. |
+| `--component-weight KEY=W` | Enables GDPO with up to 64 unique component keys and finite nonnegative weights. At least one weight is positive. Repeat to set additional weights. The judge can also return ordered token-span deltas. |
+| `--reward-cmd COMMAND`, `--reward-arg ARG`, `--reward-timeout-ms 30000` | Direct local argv, with optional repeatable literal arguments. The shared read/write deadline per attempt is 100 to 600,000 ms. |
+| `--steps 60`, `--save-every N`, `--max-steps-this-run N`, `--keep-last-checkpoints N` | Steps, save cadence and invocation cap must align with the updates per cohort. Retention requires a periodic save interval. |
+| `--resume DIR`, `--init-adapter DIR`, `--save-trainer-state`, `--yield-on-file PATH`, `--min-hold-secs 300` | Restore a whole cohort checkpoint or start a fresh optimizer from a plain PEFT adapter. Resume, capped runs, periodic saves and cooperative yield enable trainer state. The yield exit code is 75. |
+| `--out DIR`, `--preflight-only`, `--skip-preflight`, `--telemetry-jsonl FILE` | Preflight estimates memory before weights map or the judge starts. Output is optional for preflight-only. Skip overrides memory admission. Telemetry flushes one `opt_step` record per committed cohort, including `N`, `T`, schedule, drift and attempt counts. |
+| `--rank 8`, `--alpha 16`, `--seed 0`, `--targets SPEC`, `--layers SPEC`, `--rslora` | Fresh adapter options. |
+| `--lr 5e-5`, `--lr-schedule constant`, `--warmup-steps 0`, `--min-lr 0`, `--loraplus-lr-ratio 1` | Learning rate, shared schedule and LoRA+ validation. |
+
+Each request has `req_id`, `prompt_id`, and `group`. Group entries contain
+`idx`, `text`, emitted `token_ids`, `finish` and `thought_tokens`. A thought
+cycle ends the rollout at the sampled action with `finish="loop_guard"`.
+The response echoes the request ID and includes exactly one result for each
+index. Results contain either a finite `scalar` or the exact configured
+`components`, optional `token_spans` of `{start,end,delta}` and optional object
+`meta`. Spans use half-open indices into the emitted IDs. Each JSONL body is
+limited to 4 MiB before LF and UTF-8 decoding. Transport failures may retry twice
+with 250 ms and 1000 ms backoffs and new request IDs. Missing and inaccessible
+executables fail immediately. Invalid payloads and exhausted attempts abort the
+cohort before the optimizer commits.
+
+Resume requires the original model, prompt dataset and effective judge argv.
+Omitted bound objective settings inherit the saved values. A change to a
+judge-visible prompt ID changes dataset identity even when the encoded tokens
+are identical. Timeout is an invocation setting. See the
+[GS-CISPO floating-point contract](FP_CONTRACT_RL.md#gs-cispo-rollout-cohorts)
+for reduction order and Exact tolerances.
+
 ### 2.3 `rustymetal lora-merge` & Rust API
 
 Merge any saved `rustymetal`, HF PEFT, or Unsloth **LoRA, QLoRA, DoRA/QDoRA, or IA³** adapter into a dense (`bf16`/`f16`/`f32`) safetensors checkpoint (merge semantics above):

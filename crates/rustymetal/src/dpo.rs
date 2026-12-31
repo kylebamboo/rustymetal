@@ -21,6 +21,7 @@ mod loss;
 mod objective;
 pub mod ref_cache;
 mod ref_eligibility;
+pub mod rl;
 #[cfg(test)]
 mod tests;
 mod trainer;

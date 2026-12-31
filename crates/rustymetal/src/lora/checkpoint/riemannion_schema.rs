@@ -235,6 +235,9 @@ pub(crate) fn peek_trainer_state_for_cli(
             e
         }
     })?;
+    if matches!(cmd, "lora-train" | "dpo-train") && state.rl_objective.is_some() {
+        return Err(Error::InvalidArgument(format!("{cmd}: {}", super::ERR_RL_OBJECTIVE_MISMATCH)));
+    }
     if cmd == "dpo-train" && state.nb_lora.is_some() {
         return Err(Error::Unsupported(format!("{cmd}: {}", super::DPO_NB_RESUME)));
     }

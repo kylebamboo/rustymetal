@@ -12,6 +12,7 @@ use crate::{Array, BinaryOp, Dtype, Error, MatmulImpl, Result};
 pub(super) enum ScoreTail {
     Nll,
     Shifted { include_lse: bool },
+    TemperedNll { temperature_bits: u32 },
 }
 
 impl ScoreTail {
@@ -34,10 +35,18 @@ impl ScoreTail {
                     .try_neg()?,
             ]);
         }
+        let tempered_logits;
+        let logits = if let Self::TemperedNll { temperature_bits } = self {
+            tempered_logits = tempered(logits, f32::from_bits(temperature_bits))?;
+            &tempered_logits
+        } else {
+            logits
+        };
         let (m, y, l) = shifted_partition(logits)?;
         let mut out = Vec::with_capacity(usize::from(primary) + usize::from(lse));
         if primary {
-            out.push(y.try_binary(&l, BinaryOp::Sub)?.try_take_along_last(ids)?);
+            let logp = y.try_binary(&l, BinaryOp::Sub)?.try_take_along_last(ids)?;
+            out.push(if matches!(self, Self::TemperedNll { .. }) { logp.try_neg()? } else { logp });
         }
         if lse {
             out.push(
@@ -174,10 +183,18 @@ pub(crate) fn sample_shifted_row(
     slot: u32,
     emission: u32,
 ) -> Result<(u32, f32)> {
+    let key = Key::new(seed).fold_in(VFDPO_PHILOX_DOMAIN).fold_in(completed_steps).fold_in(slot).fold_in(emission);
+    sample_shifted_row_with_key(logits, temperature, key)
+}
+
+pub(crate) fn sample_shifted_row_with_key(
+    logits: &Array,
+    temperature: f32,
+    key: Key,
+) -> Result<(u32, f32)> {
     let logits = logits.try_astype(Dtype::F32)?;
     let scaled = tempered(&logits, temperature)?;
     let (_, shifted, log_mass) = shifted_partition(&scaled)?;
-    let key = Key::new(seed).fold_in(VFDPO_PHILOX_DOMAIN).fold_in(completed_steps).fold_in(slot).fold_in(emission);
     let ids = categorical(&shifted, key)?;
     let logp = shifted.try_binary(&log_mass, BinaryOp::Sub)?.try_take_along_last(&ids)?;
     let magnitude = max_abs_logit(&logits, &scaled, temperature)?;

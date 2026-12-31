@@ -2,6 +2,7 @@
 //! size) and private file mappings (zero-copy safetensors).
 
 use crate::{Error, Result};
+pub use crate::sys_process::ProcessGroupChild;
 pub use crate::clonefile::clone_file_exclusive;
 pub use crate::dir_ops::{
     create_dir_at_private, open_dir_at_nofollow, remove_empty_dir_at, rename_exclusive_at, unlink_at,

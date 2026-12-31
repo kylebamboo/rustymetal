@@ -113,7 +113,7 @@ impl PreferenceData {
 
     pub(super) fn read_with_rollout(
         model: &Path, file: Option<&str>, kind: PreferenceLossKind, raw: bool,
-        rollout_header: Option<&super::rollout_setup::RolloutHeader>,
+        rollout_header: Option<&rustymetal::lora::train_probe::rollout_header::RolloutHeader>,
     ) -> Result<Self> {
         let rows = read_rows(file, kind)?;
         let needs_vocab = kind == PreferenceLossKind::TokenWeighted;

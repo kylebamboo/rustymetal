@@ -89,10 +89,14 @@ pub fn resolve_vfdpo_stop_ids(
     ids
 }
 
-fn exact_logits(model: &LlamaModel, prefix: &[u32]) -> Result<Array> {
+pub(super) fn exact_logits(model: &LlamaModel, prefix: &[u32]) -> Result<Array> {
+    crate::lora::exact_head_row(model, &prefix_hidden_row(model, prefix)?)
+}
+
+pub(super) fn prefix_hidden_row(model: &LlamaModel, prefix: &[u32]) -> Result<Array> {
     let last = prefix.len().checked_sub(1).ok_or_else(invalid_rollout)?;
     let hidden = model
         .hidden_states(prefix)?
         .try_reshape(&[prefix.len(), model.config.hidden_size])?;
-    crate::lora::exact_head_row(model, &hidden.try_slice(0, last, prefix.len())?)
+    hidden.try_slice(0, last, prefix.len())
 }

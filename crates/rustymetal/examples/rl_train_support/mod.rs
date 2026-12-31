@@ -1,0 +1,143 @@
+mod args;
+mod observer;
+mod preflight;
+mod run;
+
+use args::Args;
+use rustymetal::dpo::RolloutSchedule;
+use rustymetal::dpo::rl::{JsonlDaemonRewardProvider, peek_rl_checkpoint, rollout_schedule};
+use rustymetal::lora::checkpoint::{
+    ERR_RL_OBJECTIVE_MISMATCH, PeriodicCheckpointConfig, RlObjective,
+};
+use rustymetal::lora::telemetry::TelemetryCliConfig;
+use rustymetal::lora::yield_ctl::YieldConfig;
+use rustymetal::{Device, Error, Result};
+use std::path::Path;
+
+const CMD: &str = "rl-train";
+
+pub(super) fn error(message: impl std::fmt::Display) -> Error {
+    Error::InvalidArgument(format!("{CMD}: {message}"))
+}
+
+pub(super) fn run(raw: Vec<String>) -> Result<i32> {
+    let args = Args::parse(raw)?;
+    if args.flag("--help") {
+        println!("{}", super::HELP);
+        return Ok(0);
+    }
+    args.check_adapter_flags()?;
+    let preflight_only = args.flag("--preflight-only");
+    let state = args
+        .path("--resume")
+        .map(|path| peek_rl_checkpoint(path, preflight_only))
+        .transpose()?;
+    if args.flag("--raw") && state.as_ref().is_some_and(|state| !state.raw_mode) {
+        return Err(error(ERR_RL_OBJECTIVE_MISMATCH));
+    }
+    let saved = state.as_ref().and_then(|state| state.rl_objective.as_ref());
+    let mut config = args.objective(saved.map(RlObjective::config))?;
+    let device = if args.flag("--cpu") {
+        Device::Cpu
+    } else {
+        Device::Gpu
+    };
+    if let Some(saved) = saved {
+        if saved.config() != &config {
+            return Err(error(ERR_RL_OBJECTIVE_MISMATCH));
+        }
+        if config.schedule == RolloutSchedule::Fast
+            && rollout_schedule(device, false).1 != config.fast_schedule_id
+        {
+            return Err(error(ERR_RL_OBJECTIVE_MISMATCH));
+        }
+    } else {
+        (config.schedule, config.fast_schedule_id) =
+            rollout_schedule(device, args.flag("--exact-rollouts"));
+    }
+    args.check_anchor(&config)?;
+    let (reward_command, timeout) = args.reward()?;
+    let argv_sha = reward_command.sha256();
+    if saved.is_some_and(|saved| saved.argv_sha256() != argv_sha) {
+        return Err(error(ERR_RL_OBJECTIVE_MISMATCH));
+    }
+
+    let periodic = args.periodic()?;
+    let (schedule, cap, ratio) =
+        args.schedule(state.as_ref(), config.updates_per_cohort, periodic)?;
+    if state
+        .as_ref()
+        .is_some_and(|saved| saved.completed_steps as usize == schedule.total_steps)
+        && !preflight_only
+    {
+        return Err(error("--resume: already completed (use --init-adapter)"));
+    }
+    let min_hold = args.u64("--min-hold-secs")?;
+    let yield_cfg = YieldConfig {
+        yield_on_file: args.path("--yield-on-file").map(Path::to_owned),
+        min_hold_secs: min_hold.unwrap_or(rustymetal::lora::yield_ctl::DEFAULT_MIN_HOLD_SECS),
+        min_hold_secs_set: min_hold.is_some(),
+    };
+    yield_cfg.validate_cli(CMD)?;
+    let telemetry = TelemetryCliConfig {
+        telemetry_jsonl: if args.flag("--telemetry-jsonl") {
+            Some(TelemetryCliConfig::parse_telemetry_path(
+                CMD,
+                args.value("--telemetry-jsonl").map(str::to_owned),
+            )?)
+        } else {
+            None
+        },
+        ..TelemetryCliConfig::default()
+    };
+    telemetry.validate_flags(CMD, preflight_only, device == Device::Cpu)?;
+    let model_path = args.model()?;
+    let input_data = args.require_path("--data")?;
+    let out = if preflight_only {
+        args.path("--out")
+    } else {
+        Some(args.require_path("--out")?)
+    };
+    let mut reserved = vec![model_path, input_data];
+    reserved.extend(out);
+    reserved.extend(args.path("--resume"));
+    reserved.extend(args.path("--init-adapter"));
+    reserved.extend(yield_cfg.yield_on_file.as_deref());
+    telemetry.validate_paths(CMD, &reserved)?;
+    if let Some(out) = out {
+        PeriodicCheckpointConfig::validate_destination_preload(out)?;
+    }
+
+    let mut lora = args.lora()?;
+    let data = preflight::admit(
+        &args,
+        model_path,
+        &mut config,
+        &mut lora,
+        state.as_ref(),
+        device,
+    )?;
+    if preflight_only {
+        return Ok(0);
+    }
+    let out = out.ok_or_else(|| error("--out is required"))?;
+    let objective = RlObjective::new(config, argv_sha)?;
+    let judge = JsonlDaemonRewardProvider::new(reward_command, timeout)?;
+    run::train(run::Invocation {
+        args: &args,
+        out,
+        model_path,
+        data,
+        device,
+        lora,
+        state,
+        objective,
+        judge,
+        schedule,
+        cap,
+        ratio,
+        periodic,
+        telemetry,
+        yield_cfg,
+    })
+}

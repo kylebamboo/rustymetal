@@ -140,6 +140,9 @@ impl TrainerState {
         if let Some(objective) = &self.preference_objective {
             fields.push((PREFERENCE_OBJECTIVE.into(), objective.to_json()));
         }
+        if let Some(objective) = &self.rl_objective {
+            fields.push((RL_OBJECTIVE.into(), objective.to_json()));
+        }
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = String::from("{\n");
         for (i, (k, v)) in fields.iter().enumerate() {
@@ -198,6 +201,7 @@ impl TrainerState {
             "optimizer_kind",
             PREFERENCE_OBJECTIVE,
             "riemannion",
+            RL_OBJECTIVE,
             "save_reason",
             "train_plan",
             "wsp_patch_digest",
@@ -492,6 +496,7 @@ impl TrainerState {
                 .get(PREFERENCE_OBJECTIVE)
                 .map(PreferenceObjective::from_json)
                 .transpose()?,
+            rl_objective: j.get(RL_OBJECTIVE).map(RlObjective::from_json).transpose()?,
             nb_lora: j
                 .get("nb_lora")
                 .map(NbCheckpointState::from_json)
@@ -501,6 +506,7 @@ impl TrainerState {
             params,
         };
         super::super::nb_state::check_extensions(&state)?;
+        super::super::rl_objective::check_state(&state)?;
         Ok((state, wsp_patch_digest_present))
     }
 }

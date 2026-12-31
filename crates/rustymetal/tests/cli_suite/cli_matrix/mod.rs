@@ -788,3 +788,9 @@ fn train_p2_4b_optimizer_contract() {
     train_p2_4b_optimizer::run_contract();
 }
 include!("vfdpo.rs");
+mod rl_train;
+#[test] fn rl_train_flags() { rl_train::rl_train_flags(); }
+#[cfg(unix)]
+#[test] fn rl_train_reward_protocol() { rl_train::rl_train_reward_protocol(); }
+#[cfg(unix)]
+#[test] fn rl_train_resume() { rl_train::rl_train_resume(); }

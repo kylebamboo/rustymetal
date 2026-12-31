@@ -282,6 +282,8 @@ fn cli_help_documents_every_parsed_long_flag() {
     let lora_train = read_rel("crates/rustymetal/examples/lora_train.rs");
     let draft_train = read_rel("crates/rustymetal/examples/draft_train.rs");
     let dpo_train = read_rel("crates/rustymetal/examples/dpo_train.rs");
+    let rl_train = read_rel("crates/rustymetal/examples/rl_train.rs");
+    let rl_flags = read_rel("crates/rustymetal/examples/rl_train_support/args.rs");
     let full_train = read_rel("crates/rustymetal/examples/full_train.rs");
     let wsp_help_src = read_rel("crates/rustymetal/examples/wsp/help.rs");
     let wsp_mods: Vec<String> = [
@@ -320,6 +322,7 @@ fn cli_help_documents_every_parsed_long_flag() {
         ("lora-train", &[&lora_train], extract_help_consts(&non_test_code(&lora_train), &["HELP"]), &[]),
         ("draft-train", &[&draft_train], extract_help_consts(&non_test_code(&draft_train), &["HELP"]), &[]),
         ("dpo-train", &[&dpo_train], extract_help_consts(&non_test_code(&dpo_train), &["HELP"]), &[]),
+        ("rl-train", &[&rl_flags], extract_help_consts(&non_test_code(&rl_train), &["HELP"]), &[]),
         ("full-train", &[&full_train], extract_help_consts(&non_test_code(&full_train), &["HELP"]), &[]),
         ("wsp", &wsp_refs, extract_help_consts(&non_test_code(&wsp_help_src), &["HELP"]),
          &["--no-span-only"]),

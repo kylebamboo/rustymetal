@@ -13,6 +13,7 @@ mod nb_state;
 mod optim_io;
 mod periodic;
 mod preference_objective;
+mod rl_objective;
 mod riemannion_schema;
 mod schema;
 pub use riemannion_schema::RiemannionState;
@@ -68,6 +69,9 @@ use fs::{
     read_capped_regular_file, rename_one_staged, sync_dir, verify_staged_files_ready,
 };
 pub(crate) use preference_objective::{APO_DOWN, TOKEN_WEIGHTED};
+pub use rl_objective::{ERR_RL_COHORT, ERR_RL_OBJECTIVE_MISMATCH, RlObjective};
+pub(crate) use load::load_with_rl_objective;
+use schema::check_save_cursor;
 use identity::{compute_checkpoint_id, verify_checkpoint_id};
 use schema::{dtype_str, model_wsp_patch_digest, short16};
 use std::path::Path;
@@ -325,6 +329,7 @@ pub fn save_trainer_checkpoint(
         meta,
         None,
         None,
+        None,
         None::<fn(&[&Path]) -> Result<()>>,
     )
 }
@@ -347,6 +352,7 @@ pub fn save_trainer_checkpoint_with_reason(
         trainer.ema(),
         meta,
         save_reason,
+        None,
         None,
         None::<fn(&[&Path]) -> Result<()>>,
     )
@@ -376,6 +382,7 @@ where
         meta,
         None,
         None,
+        None,
         Some(hook),
     )
 }
@@ -392,6 +399,7 @@ pub(crate) fn save_trainer_checkpoint_parts<F>(
     meta: &TrainerCheckpointMeta,
     save_reason: Option<SaveReason>,
     objective: Option<&PreferenceObjective>,
+    rl_objective: Option<&RlObjective>,
     precommit_hook: Option<F>,
 ) -> Result<()>
 where
@@ -421,15 +429,10 @@ where
     if completed_steps != dropout_step {
         return Err(Error::InvalidArgument(format!("lora checkpoint: {} steps ({completed_steps}) != dropout_step ({dropout_step})", if opt.kind() == OptimizerKind::AdamW { "AdamW" } else { "Riemannion" })));
     }
-    let expected_next = (completed_steps as usize)
-        .checked_mul(meta.batch)
-        .and_then(|v| v.checked_mul(meta.accum))
-        .ok_or_else(|| Error::InvalidArgument("lora checkpoint: next_example_idx overflows usize".into()))?;
-    if meta.next_example_idx != expected_next {
-        return Err(Error::InvalidArgument(format!(
-            "lora checkpoint: next_example_idx ({}) != completed_steps * batch * accum ({expected_next})",
-            meta.next_example_idx
-        )));
+    if let Some(rl) = rl_objective {
+        rl.check_cursor(completed_steps, meta.schedule.total_steps, meta.next_example_idx)?;
+    } else {
+        check_save_cursor(completed_steps, meta)?;
     }
     let LrSchedule { kind, max_lr, min_lr, warmup_steps, total_steps } = meta.schedule;
     LrSchedule::new(kind, max_lr, min_lr, warmup_steps, total_steps)?;
@@ -600,6 +603,7 @@ where
         train_plan: meta.train_plan.clone(),
         ema: ema_ckpt_state,
         preference_objective: objective.cloned(),
+        rl_objective: rl_objective.cloned(),
         nb_lora: ad.nb_basis_sha256().map(|basis| NbCheckpointState {
             basis_sha256: basis.to_owned(),
             // The sidecar stores checkpoint_id, which binds only the basis digest.
@@ -609,6 +613,7 @@ where
         riemannion: riemannion_state,
         params: manifest,
     };
+    rl_objective::check_state(&state)?;
     state.checkpoint_id = compute_checkpoint_id(&state);
 
     // Scope 2: Stage optimizer_state.safetensors.
