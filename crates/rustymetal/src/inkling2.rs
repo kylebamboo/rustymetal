@@ -11,7 +11,8 @@ use crate::kvcache::{KvCacheConfig, KvEstimate, KvUse};
 use crate::linear::{conv_of_rows, conv_taps, sigmoid_f32};
 use crate::moe::{Experts, combine};
 use crate::nn::{Config, Linear, Projections, RmsNorm};
-use crate::{Array, BinaryOp, CompareOp, Device, Dtype, Error, MatmulImpl, Result};
+pub use crate::nn::activations::{softcap_f32, tanh_f32};
+use crate::{Array, BinaryOp, Device, Dtype, Error, MatmulImpl, Result};
 
 pub(crate) mod depth_probe;
 mod forward;
@@ -36,12 +37,6 @@ pub use wsp_probe::{
 };
 pub(crate) use rel_attn::{encode_gpu as encode_rel_sink_gpu, run_cpu as run_rel_sink_cpu, rel_sink_ring};
 
-const TANH_SPLIT: f32 = 0.625;
-const TANH_P0: f32 = -3.333_328e-1;
-const TANH_P1: f32 = 1.333_144_2e-1;
-const TANH_P2: f32 = -5.373_971_6e-2;
-const TANH_P3: f32 = 2.063_909e-2;
-const TANH_P4: f32 = -5.704_988_7e-3;
 pub(crate) const MIX_RMS_EPS: f32 = 1e-6;
 pub(crate) const ROUTER_NORM_EPS: f32 = 1e-20;
 
@@ -309,37 +304,6 @@ where
     F: Fn(&crate::nn::LlamaModel, &[Array]) -> Result<Array> + 'static,
 {
     crate::checkpoint::register_inkling2_chunk(model, kind, ip, inputs, x_out, replay)
-}
-
-/// Owned `tanh(x)` on an `f32` [`Array`] (`docs/FP_CONTRACT_INKLING2.md` §1).
-pub fn tanh_f32(x: &Array) -> Result<Array> {
-    let dev = x.device();
-    let s = |v: f32| Array::scalar(v, dev);
-    let a = x.try_abs()?;
-    let small_cond = a.try_compare(&s(TANH_SPLIT)?, CompareOp::Lt)?;
-    let x_small = Array::try_where(&small_cond, x, &s(0.0)?)?;
-    let z = x_small.try_binary(&x_small, BinaryOp::Mul)?;
-    let mut p = z.try_binary(&s(TANH_P4)?, BinaryOp::Mul)?.try_binary(&s(TANH_P3)?, BinaryOp::Add)?;
-    for &c in &[TANH_P2, TANH_P1, TANH_P0] {
-        p = p.try_binary(&z, BinaryOp::Mul)?.try_binary(&s(c)?, BinaryOp::Add)?;
-    }
-    let poly = x_small.try_binary(&x_small.try_binary(&z.try_binary(&p, BinaryOp::Mul)?, BinaryOp::Mul)?, BinaryOp::Add)?;
-
-    let one = s(1.0)?;
-    let e = a.try_binary(&s(-2.0)?, BinaryOp::Mul)?.try_exp()?;
-    let mag = one.try_binary(&e, BinaryOp::Sub)?.try_binary(&one.try_binary(&e, BinaryOp::Add)?, BinaryOp::Div)?;
-    let neg_cond = x.try_compare(&s(0.0)?, CompareOp::Lt)?;
-    let rat = Array::try_where(&neg_cond, &mag.try_neg()?, &mag)?;
-
-    Array::try_where(&small_cond, &poly, &rat)
-}
-
-/// `tanh_f32(x * (1 / cap)) * cap` on an `f32` [`Array`] (`§1`).
-pub fn softcap_f32(x: &Array, cap: f32) -> Result<Array> {
-    let dev = x.device();
-    let inv = reference::ops::div(1.0, cap);
-    let scaled = x.try_binary(&Array::scalar(inv, dev)?, BinaryOp::Mul)?;
-    tanh_f32(&scaled)?.try_binary(&Array::scalar(cap, dev)?, BinaryOp::Mul)
 }
 
 /// `SiTU(gate, up)` on `f32` [`Array`]s (`§1`).

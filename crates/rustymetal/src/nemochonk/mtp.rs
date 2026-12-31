@@ -131,7 +131,7 @@ impl NemoChonkMtpHead {
         // 1-3. e = rms_norm(emb, enorm), h = rms_norm(h_in, hnorm), x = eh_proj(concat([e, h], -1)).
         let emb = model
             .embed
-            .forward(&crate::qwen4::mm::model_tokens(model, next_tokens)?, dev)?
+            .forward(&crate::vision::mm_splice::model_tokens(model, next_tokens)?, dev)?
             .try_reshape(&[b, t, d])?;
         let e_norm = self.enorm.forward(&emb)?.try_astype(act_dt)?;
         let h_norm = self.hnorm.forward(h_prev)?.try_astype(act_dt)?;

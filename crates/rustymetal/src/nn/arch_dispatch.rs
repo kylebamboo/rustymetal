@@ -421,30 +421,30 @@ impl LlamaModel {
 
     /// Differentiable post-`lm_head` logit transform (`logit_scale`, `final_logit_softcapping`,
     /// and unpadded vocabulary slice) shared by inference and training loss.
-    pub(crate) fn head_post(&self) -> crate::muse::HeadPost {
+    pub(crate) fn head_post(&self) -> super::activations::HeadPost {
         if let Some(ink) = &self.inkling2 {
             let v_unpad = ink.config.vocab_size_unpadded;
-            return crate::muse::HeadPost {
+            return super::activations::HeadPost {
                 logit_scale: None,
                 final_logit_softcap: ink.config.final_logit_softcapping,
                 vocab_slice: (v_unpad < self.config.vocab_size).then_some(v_unpad),
             };
         }
         if let Some(mu) = &self.muse {
-            return crate::muse::HeadPost {
+            return super::activations::HeadPost {
                 logit_scale: mu.config.logit_scale,
                 final_logit_softcap: mu.config.final_logit_softcapping,
                 vocab_slice: None,
             };
         }
         if let Some(g4) = &self.gemma4 {
-            return crate::muse::HeadPost {
+            return super::activations::HeadPost {
                 logit_scale: None,
                 final_logit_softcap: g4.config.final_logit_softcapping,
                 vocab_slice: None,
             };
         }
-        crate::muse::HeadPost::default()
+        super::activations::HeadPost::default()
     }
 
     /// Final norm and output projection of hidden rows [N, hidden]: logits [N, vocab]. Every

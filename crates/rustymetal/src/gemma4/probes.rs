@@ -83,7 +83,7 @@ fn prepare_gemma4_probe(model: &LlamaModel, g4: &Gemma4Extra, tokens: &[u32]) ->
         None
     };
 
-    let model_toks = crate::qwen4::mm::model_tokens(model, tokens)?;
+    let model_toks = crate::vision::mm_splice::model_tokens(model, tokens)?;
     let emb = model.embed.forward(&model_toks, dev)?.try_reshape(&[1, t, c.hidden_size])?;
     let dt = emb.dtype();
     let sqrt_d = reference::ops::sqrt(c.hidden_size as f32);

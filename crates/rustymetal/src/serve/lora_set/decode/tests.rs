@@ -355,3 +355,294 @@ fn paged_reclamation_regroups_wide_gguf_bank_survivors() -> Result<()> {
     }
     Ok(())
 }
+
+fn overflow_tokenizer() -> Result<crate::tokenizer::Tokenizer> {
+    crate::tokenizer::Tokenizer::from_json(&json::parse(r###"{
+        "pre_tokenizer":{"type":"WhitespaceSplit"},"model":{"type":"WordPiece",
+        "unk_token":"[UNK]","continuing_subword_prefix":"##","vocab":{"[UNK]":0,"a":1,"b":2,"c":3}}
+    }"###)?)
+}
+
+fn install_overflow_bank(bank: &LoraBank, model: &LlamaModel) -> Result<[AdapterSetKey; 3]> {
+    let proj = |val: f32| -> Result<LoraLayer> {
+        let weights = Array::from_slice(&[val; 32], &[1, 32], Device::Gpu)?;
+        Ok(LoraLayer::new(weights.clone(), weights.try_t()?, 1.0))
+    };
+    bank.install(
+        vec![
+            LoadedLora::new("head-q".into(), adapter(model, Module::Q, proj(0.125)?)),
+            LoadedLora::new("head-v".into(), adapter(model, Module::V, proj(-0.25)?)),
+        ],
+        vec![0.0, 0.0],
+    )?;
+    let key_q = bank.request_key(&json::parse(r#"{"lora":[{"id":0,"scale":1}]}"#)?)
+        .map_err(|(_, _, message)| Error::Internal(message))?;
+    let key_v = bank.request_key(&json::parse(r#"{"lora":[{"id":1,"scale":1}]}"#)?)
+        .map_err(|(_, _, message)| Error::Internal(message))?;
+    Ok([AdapterSetKey::default(), key_q, key_v])
+}
+
+type AdmittedJob = (crate::serve::engine::GenerationJob, std::time::Instant);
+type JobRx = std::sync::mpsc::Receiver<crate::serve::engine::JobEvent>;
+
+fn overflow_jobs(
+    count: usize,
+    prompt: &[u32],
+    keys: &[AdapterSetKey; 3],
+    started: std::time::Instant,
+) -> (Vec<AdmittedJob>, Vec<JobRx>) {
+    use crate::serve::radix::reuse::tests::dummy_job;
+    use std::sync::mpsc;
+    let mut receivers = Vec::with_capacity(count);
+    let jobs = (0..count).map(|idx| {
+        let mut job = dummy_job(prompt.to_vec());
+        job.req_id = (idx + 1) as u64;
+        job.cache_prompt = false;
+        job.lora = keys[idx % 3].clone();
+        let (tx, rx) = mpsc::channel();
+        job.tx = tx;
+        receivers.push(rx);
+        (job, started)
+    }).collect();
+    (jobs, receivers)
+}
+
+fn assert_no_job_errors(receivers: &[JobRx]) {
+    use crate::serve::engine::JobEvent;
+    for (idx, rx) in receivers.iter().enumerate() {
+        for event in rx.try_iter() {
+            if let JobEvent::Error { code, message } = event {
+                panic!("slot {idx} unexpectedly failed with HTTP {code}: {message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn contiguous_decode_falls_back_above_max_graph_slots() -> Result<()> {
+    use crate::kvcache::KvCacheConfig;
+    use crate::serve::batch_profile::BatchStepClock;
+    use crate::serve::batch_step::{ReadySlot, run_decode_chunk, step_ready_decode_batch};
+    use crate::serve::chat::ChatRenderConfig;
+    use crate::serve::engine::SharedScheduler;
+    use crate::serve::engine::tick::{EngineCtx, EngineState, run_admit_phase};
+    use crate::serve::profile::ServeProfile;
+    use std::time::Instant;
+
+    const N: usize = MAX_GRAPH_SLOTS + 1;
+    let model = model()?;
+    let tok = overflow_tokenizer()?;
+    let render = Arc::new(ChatRenderConfig::build(&tok, false, false, None, None)?);
+    let prompt = vec![1u32, 2u32];
+    let decode_toks: Vec<[u32; 1]> = (0..N).map(|i| [((i % 3) + 1) as u32]).collect();
+    let tok_slices: Vec<&[u32]> = decode_toks.iter().map(|t| t.as_slice()).collect();
+
+    // Fixture A: boundary/guard checks + direct 17-slot run_decode_chunk hitting batch_step.rs:269.
+    let sched_a = SharedScheduler::new("contig-17-chunk".into(), 64, N, N, false, None, false, ExecMode::Fast, render.clone());
+    let keys_a = install_overflow_bank(&sched_a.lora, &model)?;
+    let ctx_a = EngineCtx::new(&model, &tok, &sched_a, KvCacheConfig::default(), 64, ServeProfile::Auto, None, 0, 0.0, 0.0)?;
+    let mut state_a = EngineState::new(&ctx_a)?;
+    let started = Instant::now();
+    let (jobs_a, receivers_a) = overflow_jobs(N, &prompt, &keys_a, started);
+    run_admit_phase(&ctx_a, &mut state_a, Vec::new(), jobs_a);
+    for (idx, slot) in state_a.slots.iter_mut().enumerate() {
+        let _adapter = slot.lora.override_guard();
+        let cache = slot.cache.require_contiguous_mut()?;
+        model.forward(&prompt, cache, false)?;
+        slot.cached_tokens.extend_from_slice(&prompt);
+        let act = slot.active.as_mut().ok_or_else(|| Error::Internal("fixture requires active slot".into()))?;
+        act.prefill_pos = prompt.len();
+        act.pending_token = Some(decode_toks[idx][0]);
+    }
+    let slot_refs: Vec<_> = state_a.slots.iter().collect();
+    assert!(sched_a.lora.can_pack_decode(&model, &slot_refs[..MAX_GRAPH_SLOTS], &tok_slices[..MAX_GRAPH_SLOTS])?);
+    assert!(!sched_a.lora.can_pack_decode(&model, &slot_refs, &tok_slices)?);
+    assert!(sched_a.lora.packed.get().is_none());
+    match sched_a.lora.packed_decode_guard(&model, &slot_refs, &tok_slices, None) {
+        Err(Error::InvalidArgument(msg)) => assert_eq!(msg, "step control: batch size must be in 1..=16"),
+        other => panic!("expected 1..=16 InvalidArgument, got {:?}", other.err()),
+    }
+
+    let ready: Vec<ReadySlot> = (0..N)
+        .map(|idx| ReadySlot { idx, sampled: decode_toks[idx][0], forced_run: Vec::new() })
+        .collect();
+    let mut prof = BatchStepClock::start();
+    run_decode_chunk(
+        &ctx_a, state_a.vocab_trie.as_ref(), None, false, 0, N,
+        &mut state_a.radix, &mut state_a.clock, &mut state_a.slots, &mut state_a.graph_exec,
+        &ready, None, &mut prof,
+    )?;
+    assert!(sched_a.lora.packed.get().is_none(), "17-slot contiguous fallback must keep bank cold");
+    assert_no_job_errors(&receivers_a);
+    for group_id in 0..3 {
+        let members: Vec<usize> = (0..N).filter(|&i| i % 3 == group_id).collect();
+        let _adapter = state_a.slots[members[0]].lora.override_guard();
+        let mut caches: Vec<_> = (0..members.len()).map(|_| model.new_cache()).collect();
+        for c in &mut caches {
+            model.forward(&prompt, c, false)?;
+        }
+        let mut cache_refs: Vec<_> = caches.iter_mut().collect();
+        let group_toks: Vec<&[u32]> = members.iter().map(|&i| tok_slices[i]).collect();
+        let expected = model.forward_batch_tokens_selected(
+            &group_toks, &mut cache_refs, false, &vec![false; members.len()],
+        )?;
+        for (row, &idx) in members.iter().enumerate() {
+            let slot = &state_a.slots[idx];
+            assert_eq!(slot.cache.len(), prompt.len() + 1, "slot {idx}");
+            let got = slot.active.as_ref().and_then(|act| act.next_logits.as_ref())
+                .ok_or_else(|| Error::Internal("contiguous slot missing decode logits".into()))?;
+            let want = expected.try_slice(0, row, row + 1)?;
+            assert_eq!(got.to_bits()?, want.to_bits()?, "contiguous slot {idx}");
+        }
+    }
+
+    // Fixture B: end-to-end step_ready_decode_batch with 17 ready mixed slots (16+1 split).
+    let sched_b = SharedScheduler::new("contig-17-sched".into(), 64, N, N, false, None, false, ExecMode::Fast, render);
+    let keys_b = install_overflow_bank(&sched_b.lora, &model)?;
+    let ctx_b = EngineCtx::new(&model, &tok, &sched_b, KvCacheConfig::default(), 64, ServeProfile::Auto, None, 0, 0.0, 0.0)?;
+    let mut state_b = EngineState::new(&ctx_b)?;
+    let (jobs_b, receivers_b) = overflow_jobs(N, &prompt, &keys_b, started);
+    run_admit_phase(&ctx_b, &mut state_b, Vec::new(), jobs_b);
+    for (idx, slot) in state_b.slots.iter_mut().enumerate() {
+        let _adapter = slot.lora.override_guard();
+        let cache = slot.cache.require_contiguous_mut()?;
+        model.forward(&prompt, cache, false)?;
+        slot.cached_tokens.extend_from_slice(&prompt);
+        let act = slot.active.as_mut().ok_or_else(|| Error::Internal("fixture requires active slot".into()))?;
+        act.prefill_pos = prompt.len();
+        act.pending_token = Some(decode_toks[idx][0]);
+    }
+    let (fallback, prefill_stepped) = step_ready_decode_batch(
+        &ctx_b, state_b.vocab_trie.as_ref(), 0, false,
+        &mut state_b.radix, &mut state_b.clock, &mut state_b.slots, &mut state_b.graph_exec,
+    );
+    assert_eq!((fallback, prefill_stepped), (vec![MAX_GRAPH_SLOTS], false));
+    assert_no_job_errors(&receivers_b);
+    for idx in 0..MAX_GRAPH_SLOTS {
+        assert_eq!(state_b.slots[idx].cache.len(), prompt.len() + 1, "chunk slot {idx}");
+        assert!(state_b.slots[idx].active.as_ref().and_then(|a| a.next_logits.as_ref()).is_some());
+    }
+    assert_eq!(state_b.slots[MAX_GRAPH_SLOTS].cache.len(), prompt.len());
+    assert_eq!(
+        state_b.slots[MAX_GRAPH_SLOTS].active.as_ref().and_then(|a| a.pending_token),
+        Some(decode_toks[MAX_GRAPH_SLOTS][0]),
+    );
+    Ok(())
+}
+
+#[test]
+fn paged_decode_falls_back_to_partitioned_adapters_above_max_graph_slots() -> Result<()> {
+    use crate::kvcache::{KV_BLOCK_SIZE, KvCacheConfig};
+    use crate::serve::chat::ChatRenderConfig;
+    use crate::serve::engine::SharedScheduler;
+    use crate::serve::engine::tick::{EngineCtx, EngineState, run_admit_phase};
+    use crate::serve::paged::batch::{PagedReadySlot, run_paged_decode_chunk, step_ready_decode_batch_paged};
+    use crate::serve::profile::ServeProfile;
+    use std::time::Instant;
+
+    const N: usize = MAX_GRAPH_SLOTS + 1;
+    let model = model()?;
+    let tok = overflow_tokenizer()?;
+    let render = Arc::new(ChatRenderConfig::build(&tok, false, false, None, None)?);
+    let prompt = vec![1u32; KV_BLOCK_SIZE];
+    let decode_toks: Vec<[u32; 1]> = (0..N).map(|i| [((i % 3) + 1) as u32]).collect();
+    let tok_slices: Vec<&[u32]> = decode_toks.iter().map(|t| t.as_slice()).collect();
+    let started = Instant::now();
+
+    // Fixture A: direct 17-slot run_paged_decode_chunk hitting paged/batch.rs:293.
+    let sched_a = SharedScheduler::new("paged-17-chunk".into(), 2 * KV_BLOCK_SIZE, N, N, false, None, false, ExecMode::Fast, render.clone());
+    sched_a.set_paged_kv(true);
+    sched_a.set_paged_kv_test_blocks(Some(2 * N));
+    let keys_a = install_overflow_bank(&sched_a.lora, &model)?;
+    let ctx_a = EngineCtx::new(&model, &tok, &sched_a, KvCacheConfig::default(), KV_BLOCK_SIZE, ServeProfile::Auto, None, 0, 0.0, 0.0)?;
+    let mut state_a = EngineState::new(&ctx_a)?;
+    let (jobs_a, receivers_a) = overflow_jobs(N, &prompt, &keys_a, started);
+    run_admit_phase(&ctx_a, &mut state_a, Vec::new(), jobs_a);
+    {
+        let paged = state_a.paged.as_mut().ok_or_else(|| Error::Internal("fixture requires paged pool".into()))?;
+        for (idx, slot) in state_a.slots.iter_mut().enumerate() {
+            let _adapter = slot.lora.override_guard();
+            let seq = slot.cache.require_paged_mut()?;
+            model.forward_batch_tokens_paged(&mut paged.pool, &mut [seq], &[&prompt], &[false])?;
+            slot.cached_tokens.extend_from_slice(&prompt);
+            let act = slot.active.as_mut().ok_or_else(|| Error::Internal("fixture requires active slot".into()))?;
+            act.prefill_pos = prompt.len();
+            act.started_at = started;
+            act.pending_token = Some(decode_toks[idx][0]);
+            assert_eq!(slot.cache.len(), KV_BLOCK_SIZE);
+        }
+    }
+    let slot_refs: Vec<_> = state_a.slots.iter().collect();
+    assert!(sched_a.lora.can_pack_decode(&model, &slot_refs[..MAX_GRAPH_SLOTS], &tok_slices[..MAX_GRAPH_SLOTS])?);
+    assert!(!sched_a.lora.can_pack_decode(&model, &slot_refs, &tok_slices)?);
+    assert!(sched_a.lora.packed.get().is_none());
+
+    let ready: Vec<PagedReadySlot> = (0..N)
+        .map(|idx| PagedReadySlot { idx, sampled: decode_toks[idx][0], forced_run: Vec::new() })
+        .collect();
+    let paged = state_a.paged.as_mut().ok_or_else(|| Error::Internal("fixture requires paged pool".into()))?;
+    run_paged_decode_chunk(
+        &ctx_a, state_a.vocab_trie.as_ref(), paged, &mut state_a.clock,
+        &mut state_a.slots, &mut state_a.graph_exec, &ready, None,
+    );
+    assert!(sched_a.lora.packed.get().is_none(), "17-slot paged fallback must keep bank cold");
+    assert_no_job_errors(&receivers_a);
+
+    let mut oracle = crate::kvcache::PagedKvPool::for_model(&model, 2 * N, KV_BLOCK_SIZE, &ctx_a.kv_cfg)?;
+    for group_id in 0..3 {
+        let members: Vec<usize> = (0..N).filter(|&i| i % 3 == group_id).collect();
+        let _adapter = state_a.slots[members[0]].lora.override_guard();
+        let mut seqs: Vec<_> = (0..members.len()).map(|_| oracle.new_seq()).collect();
+        for seq in &mut seqs {
+            model.forward_batch_tokens_paged(&mut oracle, &mut [seq], &[&prompt], &[false])?;
+        }
+        let mut seq_refs: Vec<_> = seqs.iter_mut().collect();
+        let group_toks: Vec<&[u32]> = members.iter().map(|&i| tok_slices[i]).collect();
+        let expected = model.forward_batch_tokens_paged(
+            &mut oracle, &mut seq_refs, &group_toks, &vec![false; members.len()],
+        )?;
+        for (&idx, want) in members.iter().zip(expected) {
+            let slot = &state_a.slots[idx];
+            assert_eq!(slot.cache.len(), KV_BLOCK_SIZE + 1, "paged slot {idx}");
+            let got = slot.active.as_ref().and_then(|act| act.next_logits.as_ref())
+                .ok_or_else(|| Error::Internal("paged slot missing decode logits".into()))?;
+            assert_eq!(got.to_bits()?, want.to_bits()?, "paged slot {idx}");
+        }
+    }
+
+    // Fixture B: end-to-end step_ready_decode_batch_paged with 17 ready mixed slots (16+1 split).
+    let sched_b = SharedScheduler::new("paged-17-sched".into(), 2 * KV_BLOCK_SIZE, N, N, false, None, false, ExecMode::Fast, render);
+    sched_b.set_paged_kv(true);
+    sched_b.set_paged_kv_test_blocks(Some(2 * N));
+    let keys_b = install_overflow_bank(&sched_b.lora, &model)?;
+    let ctx_b = EngineCtx::new(&model, &tok, &sched_b, KvCacheConfig::default(), KV_BLOCK_SIZE, ServeProfile::Auto, None, 0, 0.0, 0.0)?;
+    let mut state_b = EngineState::new(&ctx_b)?;
+    let (jobs_b, receivers_b) = overflow_jobs(N, &prompt, &keys_b, started);
+    run_admit_phase(&ctx_b, &mut state_b, Vec::new(), jobs_b);
+    {
+        let paged = state_b.paged.as_mut().ok_or_else(|| Error::Internal("fixture requires paged pool".into()))?;
+        for (idx, slot) in state_b.slots.iter_mut().enumerate() {
+            let _adapter = slot.lora.override_guard();
+            let seq = slot.cache.require_paged_mut()?;
+            model.forward_batch_tokens_paged(&mut paged.pool, &mut [seq], &[&prompt], &[false])?;
+            slot.cached_tokens.extend_from_slice(&prompt);
+            let act = slot.active.as_mut().ok_or_else(|| Error::Internal("fixture requires active slot".into()))?;
+            act.prefill_pos = prompt.len();
+            act.started_at = started;
+            act.pending_token = Some(decode_toks[idx][0]);
+            assert_eq!(slot.cache.len(), KV_BLOCK_SIZE);
+        }
+    }
+    assert_eq!(step_ready_decode_batch_paged(&ctx_b, &mut state_b, false), (vec![MAX_GRAPH_SLOTS], false));
+    assert_no_job_errors(&receivers_b);
+    for idx in 0..MAX_GRAPH_SLOTS {
+        assert_eq!(state_b.slots[idx].cache.len(), KV_BLOCK_SIZE + 1, "paged chunk slot {idx}");
+        assert!(state_b.slots[idx].active.as_ref().and_then(|a| a.next_logits.as_ref()).is_some());
+    }
+    assert_eq!(state_b.slots[MAX_GRAPH_SLOTS].cache.len(), KV_BLOCK_SIZE);
+    assert_eq!(
+        state_b.slots[MAX_GRAPH_SLOTS].active.as_ref().and_then(|a| a.pending_token),
+        Some(decode_toks[MAX_GRAPH_SLOTS][0]),
+    );
+    Ok(())
+}

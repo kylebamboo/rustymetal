@@ -276,7 +276,7 @@ pub(crate) fn prepare_env(
     let causal_mask = AttnMask::Causal { offset: off32, window: 0 };
 
     let x = if has_media || model.media.is_some() {
-        crate::qwen4::mm::embed(model, tokens, dev)?
+        crate::vision::mm_splice::embed(model, tokens, dev)?
     } else {
         model.embed.forward(tokens, dev)?
     }.try_reshape(&[b, t, c.hidden_size])?;

@@ -23,10 +23,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-struct PagedReadySlot {
-    idx: usize,
-    sampled: u32,
-    forced_run: Vec<u32>,
+pub(in crate::serve) struct PagedReadySlot {
+    pub(in crate::serve) idx: usize,
+    pub(in crate::serve) sampled: u32,
+    pub(in crate::serve) forced_run: Vec<u32>,
 }
 
 struct PagedChunkPlan {
@@ -191,7 +191,7 @@ fn pick_offending_slot(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_paged_decode_chunk(
+pub(in crate::serve) fn run_paged_decode_chunk(
     ctx: &EngineCtx<'_>,
     vocab_trie: Option<&VocabByteTrie>,
     paged: &mut PagedEngineState,

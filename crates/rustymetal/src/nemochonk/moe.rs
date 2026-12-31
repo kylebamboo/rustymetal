@@ -18,7 +18,7 @@ pub fn clamped_relu2(x: &Array, clamp: f32) -> Result<Array> {
     }
     let dt = x.dtype();
     let x32 = x.try_astype(Dtype::F32)?;
-    let t = crate::inkling2::softcap_f32(&x32, clamp)?;
+    let t = crate::nn::activations::softcap_f32(&x32, clamp)?;
     let r = t.try_relu()?;
     r.try_binary(&r, BinaryOp::Mul)?.try_astype(dt)
 }

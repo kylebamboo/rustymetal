@@ -50,67 +50,7 @@ pub struct MuseExtra {
     pub layers: Vec<MuseLayerExtra>,
 }
 
-/// Differentiable post-`lm_head` logit transform shared by inference (`logits_from_hidden`) and
-/// chunked / unchunked training cross-entropy (`lora::train::target_nlls`).
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub(crate) struct HeadPost {
-    pub logit_scale: Option<f32>,
-    pub final_logit_softcap: f32,
-    pub vocab_slice: Option<usize>,
-}
-
-impl HeadPost {
-    pub fn is_identity(self) -> bool {
-        self.logit_scale.is_none() && self.final_logit_softcap <= 0.0 && self.vocab_slice.is_none()
-    }
-
-    pub fn apply(self, raw: &Array) -> Result<Array> {
-        if self.is_identity() {
-            return Ok(raw.clone());
-        }
-        let dt = raw.dtype();
-        let mut out = if self.logit_scale.is_some() || self.final_logit_softcap > 0.0 {
-            let mut z = raw.try_astype(Dtype::F32)?;
-            if let Some(s) = self.logit_scale {
-                z = z.try_binary(&Array::scalar(s, z.device())?, BinaryOp::Mul)?;
-            }
-            if self.final_logit_softcap > 0.0 {
-                z = crate::inkling2::softcap_f32(&z, self.final_logit_softcap)?;
-            }
-            z.try_astype(dt)?
-        } else {
-            raw.clone()
-        };
-        if let Some(v) = self.vocab_slice {
-            out = out.try_slice(-1, 0, v)?;
-        }
-        Ok(out)
-    }
-}
-
-/// Whether `norm_a`, the add of `x` and `norm_b` over the rows `yo` can be one `FastNormAddNorm` dispatch.
-pub(crate) fn can_fuse_norm_pair(model: &LlamaModel, yo: &Array, a: &RmsNorm, x: &Array, b: &RmsNorm) -> bool {
-    let (dt, n) = (yo.dtype(), yo.shape().last().copied().unwrap_or(0));
-    n > 0
-        && model.exec_mode == crate::ExecMode::Fast
-        && yo.device() == crate::Device::Gpu
-        && yo.size() / n <= crate::array::FAST_NORM_PAIR_MAX_ROWS
-        && x.shape() == yo.shape()
-        && x.dtype() == dt
-        && x.device() == yo.device()
-        && [a, b].iter().all(|w| w.weight.shape() == [n] && w.weight.device() == yo.device())
-        && a.weight.dtype() == b.weight.dtype()
-        && (a.weight.dtype() == dt || a.weight.dtype() == Dtype::F32)
-}
-
-/// `(R(x + R(norm_a(yo))), R(norm_b(that)))` as one fused dispatch (Tier T1, `ExecMode::Fast`; see
-/// [`can_fuse_norm_pair`]), or `None` for the separate ops.
-pub(crate) fn norm_pair(model: &LlamaModel, yo: &Array, a: &RmsNorm, x: &Array, b: &RmsNorm) -> Result<Option<(Array, Array)>> {
-    if !can_fuse_norm_pair(model, yo, a, x, b) {
-        return Ok(None);
-    }
-    yo.try_fast_norm_add_norm(&a.weight, x, &b.weight, a.eps, b.eps).map(Some)
-}
+pub(crate) use crate::nn::activations::{HeadPost, norm_pair};
 
 /// Muse-Glimmer decoder hidden forward returning pre-final-norm `[b * T, hidden_size]`.
 pub(crate) fn forward_hidden(
@@ -173,7 +113,7 @@ pub(crate) fn forward_hidden_tapped(
         if b != 1 {
             return Err(Error::Unsupported("image tokens in a batched Muse-Glimmer forward".into()));
         }
-        crate::qwen4::mm::embed(model, tokens, dev)?.try_reshape(&[1, t, c.hidden_size])?
+        crate::vision::mm_splice::embed(model, tokens, dev)?.try_reshape(&[1, t, c.hidden_size])?
     } else {
         model.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?
     };

@@ -128,7 +128,7 @@ pub(crate) fn forward_hidden(
     let (cos, sin) = crate::rope::scaled_tables(off32, t, dc.qk_rope_head_dim, c.rope_theta, &c.rope_scaling, end, dev)?;
 
     // image input (Mistral Small 4 `--mmproj`): media ids become the projector rows
-    let emb = if model.media.is_some() { crate::qwen4::mm::embed(model, tokens, dev)? } else { model.embed.forward(tokens, dev)? };
+    let emb = if model.media.is_some() { model.embed_with_media(tokens, dev)? } else { model.embed.forward(tokens, dev)? };
     let mut x = emb.try_reshape(&[b, t, c.hidden_size])?;
     let mm = model.effective_matmul();
     let add = |a: &Array, rhs: &Array| a.try_binary(rhs, BinaryOp::Add);

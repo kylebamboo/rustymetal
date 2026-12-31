@@ -402,7 +402,7 @@ pub(crate) fn post_attn_norms(
                 )?;
                 return Ok((u, h_mlp, Some((h2, r_in))));
             }
-        } else if let Some((u, h_mlp)) = crate::muse::norm_pair(model, yo, &gl.post_attn_norm, x, layer_post_attn_norm)? {
+        } else if let Some((u, h_mlp)) = crate::nn::activations::norm_pair(model, yo, &gl.post_attn_norm, x, layer_post_attn_norm)? {
             return Ok((u, h_mlp, None));
         }
     }

@@ -20,7 +20,7 @@ pub(crate) use kv_estimate::adjust_kv_estimate;
 pub(crate) use paged_forward::forward_batch_tokens_paged_gemma4;
 pub(crate) use probes::{probe_attention_o_inputs, probe_attention_weights, probe_mlp_activations};
 
-use crate::inkling2::tanh_f32;
+use crate::nn::activations::tanh_f32;
 use crate::kvcache::KvCache;
 use crate::llama4::scaled_tables_with_freqs;
 use crate::moe::{Experts, route};
@@ -352,7 +352,7 @@ pub(crate) fn forward_hidden_tapped(
 
     // Post-embedding sqrt(D) scaling (docs/FP_CONTRACT_GEMMA4.md §2.2)
     let tokens_in = tokens;
-    let model_toks = crate::qwen4::mm::model_tokens(model, tokens)?;
+    let model_toks = crate::vision::mm_splice::model_tokens(model, tokens)?;
     let tokens: &[u32] = &model_toks;
     let emb = model.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
     let dt = emb.dtype();
@@ -369,7 +369,7 @@ pub(crate) fn forward_hidden_tapped(
         if b != 1 {
             return Err(Error::Unsupported("image tokens in a padded multi-sequence Gemma 4 forward".into()));
         }
-        x = crate::qwen4::mm::splice_rows(model, tokens_in, &x.try_reshape(&[t, c.hidden_size])?)?.try_reshape(&[b, t, c.hidden_size])?;
+        x = crate::vision::mm_splice::splice_rows(model, tokens_in, &x.try_reshape(&[t, c.hidden_size])?)?.try_reshape(&[b, t, c.hidden_size])?;
     }
 
     let ple_all = match &g4.ple {

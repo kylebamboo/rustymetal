@@ -26,10 +26,10 @@ mod mtp_heads;
 /// `MAX_GDN_BATCH = 16` and `MAX_FLASH_DECODE_BATCH = 16` so `--slots 8..16` share one weight read).
 pub(super) const MAX_DECODE_BATCH: usize = 16;
 
-struct ReadySlot {
-    idx: usize,
-    sampled: u32,
-    forced_run: Vec<u32>,
+pub(in crate::serve) struct ReadySlot {
+    pub(in crate::serve) idx: usize,
+    pub(in crate::serve) sampled: u32,
+    pub(in crate::serve) forced_run: Vec<u32>,
 }
 
 struct ChunkSlotPlan {
@@ -69,7 +69,7 @@ fn route_to_fallback(slots: &mut [EngineSlot], items: &[ReadySlot], fallback: &m
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_decode_chunk(
+pub(in crate::serve) fn run_decode_chunk(
     ctx: &EngineCtx<'_>, vocab_trie: Option<&VocabByteTrie>, mtp_head: Option<MtpHeadRef<'_>>,
     allow_spec_lookup: bool, mtp_draft_k: usize, active_slots: usize,
     radix: &mut RadixPrefixCache, clock: &mut u64, slots: &mut [EngineSlot],

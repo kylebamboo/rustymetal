@@ -183,7 +183,7 @@ pub(crate) fn forward_hidden(
     let fast = model.exec_mode == crate::ExecMode::Fast;
 
     let emb = if model.media.is_some() || tokens.iter().copied().any(crate::vision::media::is_media) {
-        crate::qwen4::mm::embed(model, tokens, dev)?
+        crate::vision::mm_splice::embed(model, tokens, dev)?
     } else {
         model.embed.forward(tokens, dev)?
     }

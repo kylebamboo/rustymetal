@@ -1,6 +1,6 @@
 //! Cross-encoder classification head. Separate from SentenceTransformers `dense_head`.
 //!
-//! BERT (`BertArch::Bert`): `{prefix}pooler.dense` on `h[0]`, then `inkling2::tanh_f32`,
+//! BERT (`BertArch::Bert`): `{prefix}pooler.dense` on `h[0]`, then `nn::activations::tanh_f32`,
 //! then top-level `classifier` (`hidden → 1`). RoBERTa / XLM-R: `classifier.dense`,
 //! `tanh_f32`, `classifier.out_proj`. The public score is `linear::sigmoid_f32` of that
 //! one logit. No dropout. `num_labels != 1` is refused. Other encoder families have no head.
@@ -66,7 +66,7 @@ fn as_f32(x: &Array) -> Result<Array> {
 /// `sigmoid_f32(second(tanh_f32(first(h0))))` with both linears and `h0` in f32.
 pub(super) fn score_f32(h0: &Array, first: &Linear, second: &Linear) -> Result<f32> {
     let hidden = as_f32(&first.forward(&as_f32(h0)?)?)?;
-    let activated = crate::inkling2::tanh_f32(&hidden)?;
+    let activated = crate::nn::activations::tanh_f32(&hidden)?;
     let logit = as_f32(&second.forward(&activated)?)?;
     let score = crate::linear::sigmoid_f32(&logit)?;
     let values = score.to_vec()?;

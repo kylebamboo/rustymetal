@@ -15,6 +15,7 @@ mod llama4;
 mod pixtral;
 pub mod media;
 mod media_frames;
+pub(crate) mod mm_splice;
 pub mod preprocess;
 mod qwen;
 pub(crate) mod weights;
@@ -274,7 +275,7 @@ pub fn load_store_for_encoder(
 
 /// Load the mmproj at `path` and give `model` image input (`model.media`): checks that the
 /// projector fits the language model (kind and width) and that the tokenizer has its tokens.
-/// 3D M-RoPE (`qwen4::mm::check_sections`) is gated strictly on `model.qwen4.is_some()`;
+/// 3D M-RoPE (`vision::mm_splice::check_sections`) is gated strictly on `model.qwen4.is_some()`;
 /// standard `Qwen3`/`Llama` hosts use 1D sequential RoPE (`Gemma 4` uses `Gemma4V`).
 pub fn attach(
     model: &mut crate::nn::LlamaModel,
@@ -300,7 +301,7 @@ pub fn attach(
         return Err(Error::Unsupported(format!("--mmproj: a {:?} projector does not belong to this model architecture", c.kind)));
     }
     if c.kind == ProjectorKind::Qwen3Vl && model.qwen4.is_some() {
-        crate::qwen4::mm::check_sections(model).map_err(|e| Error::Unsupported(format!("--mmproj: {e}")))?;
+        mm_splice::check_sections(model).map_err(|e| Error::Unsupported(format!("--mmproj: {e}")))?;
     }
     let spec = lazy::LazyVisionSpec::new(path, model.device, exec, limits, c, weight_bytes);
     let store = finalize_attach_store(spec, Some(model), model.config.hidden_size, tok)?;

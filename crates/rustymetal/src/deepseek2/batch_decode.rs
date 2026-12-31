@@ -156,7 +156,7 @@ pub(crate) fn forward_batch_tokens_selected(
     let emb = if model.media.is_some() {
         let mut parts = Vec::with_capacity(slot_tokens.len());
         for toks in slot_tokens {
-            parts.push(crate::qwen4::mm::embed(model, toks, dev)?.try_reshape(&[1, toks.len(), c.hidden_size])?);
+            parts.push(model.embed_with_media(toks, dev)?.try_reshape(&[1, toks.len(), c.hidden_size])?);
         }
         concat(&parts, 1)?
     } else {

@@ -1,7 +1,7 @@
 # Architecture ratchet (managed by `cargo run -p policy --bin arch_graph -- --write --bless-ratchet`).
 # Hard rules (crate spine C0..C3, lib.rs <= M1 facade, M7/M8 isolation, 1:1 module registry) are never ratcheted.
 max_scc_size 55
-max_downward_dag_paths 11500
+max_downward_dag_paths 11350
 allow upward alloc -> eval
 allow upward array -> kvcache
 allow upward bert -> embed
@@ -112,17 +112,12 @@ allow upward qwen4 -> prune
 allow upward random -> tokenizer
 allow upward rope -> nn
 allow upward vision -> gemma4
-allow upward vision -> qwen4
 allow peer abliterate -> finetune
 allow peer abliterate -> steer
 allow peer bert -> gemma4
-allow peer bert -> inkling2
 allow peer deepseek2 -> qwen4
 allow peer gemma4 -> bert
-allow peer gemma4 -> inkling2
 allow peer gemma4 -> llama4
-allow peer gemma4 -> muse
-allow peer gemma4 -> qwen4
 allow peer gguf_quantize -> hf_to_gguf
 allow peer gguf_quantize -> imatrix
 allow peer glm5 -> deepseek2
@@ -131,10 +126,7 @@ allow peer gpt_oss -> inkling2
 allow peer hf_to_gguf -> prune
 allow peer inkling2 -> qwen4
 allow peer llama4 -> qwen4
-allow peer muse -> inkling2
-allow peer muse -> qwen4
 allow peer nemochonk -> bert
-allow peer nemochonk -> inkling2
 allow peer nemochonk -> qwen4
 allow peer nemotron_h -> lfm2
 allow peer prune -> hf_to_gguf

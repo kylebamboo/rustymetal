@@ -46,4 +46,10 @@ impl LlamaModel {
     ) -> Result<Array> {
         self.forward_in(tokens, cache, last_only, Call::Own, Some(schedule))
     }
+
+    /// Embedding rows `[tokens.len(), hidden]` for `tokens`, splicing attached vision/audio
+    /// projector rows for any media token IDs.
+    pub(crate) fn embed_with_media(&self, tokens: &[u32], dev: crate::Device) -> Result<Array> {
+        crate::vision::mm_splice::embed(self, tokens, dev)
+    }
 }

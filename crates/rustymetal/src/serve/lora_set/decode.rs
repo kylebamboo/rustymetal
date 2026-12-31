@@ -33,7 +33,7 @@ impl LoraBank {
     ) -> Result<bool> {
         use crate::nn::{ArchId, NativeBatchKind};
         if slots.len() > MAX_GRAPH_SLOTS {
-            return Err(Error::InvalidArgument("step control: batch size must be in 1..=16".into()));
+            return Ok(false);
         }
         let native = match model.arch_id() {
             ArchId::Standard => model.arch_caps().depth.native_batch_decode == NativeBatchKind::GenericGqa,
