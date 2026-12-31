@@ -6,15 +6,18 @@
 mod arch_cfg;
 mod atomic_io;
 mod planner;
+mod planner_helpers;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_guards;
 
 pub use arch_cfg::{synthesize_generation_config, synthesize_hf_quant_config};
 pub(crate) use atomic_io::write_atomic_batch_nofollow;
 pub use planner::{
-    HfTensorTransform, MOE_EXPERT_SLAB_BUDGET_BYTES, MoeExportLayout, Nvfp4ScaleSlice,
-    PlannedHfTensor, PlannedNvfp4Scale, SlabRange, plan_gguf_to_hf_tensors,
+    HfTensorTransform, MAX_MOE_SLAB_DESCRIPTORS, MOE_EXPERT_SLAB_BUDGET_BYTES, MoeExportLayout,
+    Nvfp4ScaleSlice, PlannedHfTensor, PlannedNvfp4Scale, SlabRange, plan_gguf_to_hf_tensors,
     plan_moe_expert_slabs, rope_unpermute_heads, slice_nvfp4_expert_scale, unpermute_f32_scale,
     unpermute_raw_rows_and_scale, unpermute_raw_rows_checked, validate_nvfp4_scales,
 };
@@ -31,6 +34,8 @@ use std::path::Path;
 
 pub(super) const YARN_DEFAULT_CONTEXT: u64 = 4096;
 pub(super) const MISTRAL4_YARN_ORIGINAL: u64 = 8192;
+/// Maximum decoder layer count accepted during metadata/layout synthesis (matches `gguf/nemotron_h.rs`).
+pub(super) const MAX_SYNTH_LAYERS: usize = 4096;
 
 /// MLX 4-bit floating-point quantization mode.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -229,6 +234,15 @@ pub(super) fn resolve_admitted_arch(header: &Header) -> Result<(&str, Arch)> {
     Ok((raw_arch, arch))
 }
 
+pub(super) fn validate_no_prism_hadamard(header: &Header) -> Result<()> {
+    if header.get("prism.hadamard.version").is_some() {
+        return Err(Error::Unsupported(
+            "gguf hf-synth: Prism Hadamard metadata is unsupported for HF/MLX synthesis".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_no_rope_freqs(header: &Header) -> Result<()> {
     for t in &header.tensors {
         let is_global = matches!(
@@ -304,6 +318,9 @@ fn infer_torch_dtype(header: &Header, override_dt: Option<TargetDtype>) -> &'sta
 }
 
 fn per_layer_usize(header: &Header, key: &str, layers: usize) -> Result<Option<Vec<usize>>> {
+    if layers > MAX_SYNTH_LAYERS {
+        return Err(md_err(format!("block_count {layers} exceeds maximum {MAX_SYNTH_LAYERS}")));
+    }
     match header.get(key) {
         None => Ok(None),
         Some(Value::Array(a)) => {
@@ -326,11 +343,7 @@ fn per_layer_usize(header: &Header, key: &str, layers: usize) -> Result<Option<V
 /// Synthesize canonical sorted `config.json` from a GGUF [`Header`] (zero `mmap`, zero GPU).
 pub fn synthesize_hf_config(header: &Header, opts: &HfSynthOptions) -> Result<String> {
     let (raw_arch, arch) = resolve_admitted_arch(header)?;
-    if header.get("prism.hadamard.version").is_some() {
-        return Err(Error::Unsupported(
-            "gguf hf-synth: Prism Hadamard metadata is unsupported for HF/MLX synthesis".into(),
-        ));
-    }
+    validate_no_prism_hadamard(header)?;
     validate_no_rope_freqs(header)?;
     validate_attention_temperature_scaling(header, raw_arch)?;
 
@@ -341,7 +354,13 @@ pub fn synthesize_hf_config(header: &Header, opts: &HfSynthOptions) -> Result<St
 
     let hidden_size = need_usize("embedding_length")?;
     let mtp_layers = header.get_usize(&k("nextn_predict_layers"))?.unwrap_or(0);
-    let num_layers = need_usize("block_count")?
+    let raw_block_count = need_usize("block_count")?;
+    if raw_block_count > MAX_SYNTH_LAYERS {
+        return Err(md_err(format!(
+            "block_count {raw_block_count} exceeds maximum {MAX_SYNTH_LAYERS}"
+        )));
+    }
+    let num_layers = raw_block_count
         .checked_sub(mtp_layers)
         .filter(|&l| l > 0)
         .ok_or_else(|| md_err("block_count must exceed nextn_predict_layers"))?;
@@ -402,6 +421,22 @@ pub fn synthesize_hf_config(header: &Header, opts: &HfSynthOptions) -> Result<St
             )));
         }
     };
+    if arch != Arch::DeepSeek2
+        && let Some(vl) = header.get_usize(&k("attention.value_length"))?
+        && vl != head_dim
+    {
+        return Err(Error::Unsupported(format!(
+            "gguf hf-synth: unsupported value head size {vl} != key head size {head_dim} on {raw_arch:?}"
+        )));
+    }
+    if arch != Arch::DeepSeek2
+        && let Some(rd) = header.get_usize(&k("rope.dimension_count"))?
+        && rd != head_dim
+    {
+        return Err(Error::Unsupported(format!(
+            "gguf hf-synth: unsupported partial RoPE ({rd} of {head_dim} dimensions) on {raw_arch:?}"
+        )));
+    }
 
     let vocab_size = match header.get_usize(&k("vocab_size"))? {
         Some(v) => v,
@@ -427,9 +462,37 @@ pub fn synthesize_hf_config(header: &Header, opts: &HfSynthOptions) -> Result<St
         || is_mixtral
         || (arch == Arch::Gemma4 && expert_count > 0);
 
-    let ff_opt = if arch == Arch::Gemma4 {
-        per_layer_usize(header, &k("feed_forward_length"), num_layers)?
-            .and_then(|v| v.first().copied())
+    let g4_ffn_list = if arch == Arch::Gemma4 {
+        let key = k("feed_forward_length");
+        let list = match header.get(&key) {
+            None => return Err(md_err(format!("missing {key}"))),
+            Some(Value::Array(a)) => {
+                let raw = a
+                    .to_u64s()
+                    .ok_or_else(|| md_err(format!("{key} must be a non-negative integer array")))?;
+                if raw.len() != num_layers {
+                    return Err(md_err(format!("{key} has {} entries, need {num_layers}", raw.len())));
+                }
+                raw.iter()
+                    .map(|&x| usize::try_from(x).map_err(|_| md_err(format!("{key} overflow"))))
+                    .collect::<Result<Vec<_>>>()?
+            }
+            Some(_) => {
+                let f = header.get_usize(&key)?.unwrap_or(0);
+                vec![f; num_layers]
+            }
+        };
+        for (i, &w) in list.iter().enumerate() {
+            if w == 0 {
+                return Err(md_err(format!("{key} entry {i} must be > 0")));
+            }
+        }
+        Some(list)
+    } else {
+        None
+    };
+    let ff_opt = if let Some(ref list) = g4_ffn_list {
+        list.first().copied()
     } else {
         header.get_usize(&k("feed_forward_length"))?
     };
@@ -459,6 +522,16 @@ pub fn synthesize_hf_config(header: &Header, opts: &HfSynthOptions) -> Result<St
         None
     };
 
+    let nanbeige_loops = if arch == Arch::Nanbeige {
+        match header.get_usize(&k("num_loops"))? {
+            Some(0) => return Err(md_err(format!("{} must be >= 1", k("num_loops")))),
+            Some(n) => n,
+            None => 1,
+        }
+    } else {
+        1
+    };
+
     let (arch_class, model_type): (&'static str, &'static str) = match arch {
         Arch::Llama if is_mixtral => ("MixtralForCausalLM", "mixtral"),
         Arch::Llama if active_swa.is_some() => ("MistralForCausalLM", "mistral"),
@@ -473,8 +546,7 @@ pub fn synthesize_hf_config(header: &Header, opts: &HfSynthOptions) -> Result<St
         Arch::Qwen3Moe => ("Qwen3MoeForCausalLM", "qwen3_moe"),
         Arch::Gemma4 => ("Gemma4ForCausalLM", "gemma4_text"),
         Arch::Nanbeige => {
-            let loops = header.get_usize(&k("num_loops"))?.unwrap_or(1);
-            if loops > 1 {
+            if nanbeige_loops > 1 {
                 ("NanbeigeForCausalLM", "nanbeige")
             } else {
                 ("LlamaForCausalLM", "nanbeige")
@@ -534,9 +606,8 @@ pub fn synthesize_hf_config(header: &Header, opts: &HfSynthOptions) -> Result<St
         entries.push(("rope_scaling".into(), rs));
     }
     if arch == Arch::Nanbeige {
-        let loops = header.get_usize(&k("num_loops"))?.unwrap_or(1);
-        if loops > 1 {
-            entries.push(("num_loops".into(), Json::from_u64(loops as u64)));
+        if nanbeige_loops > 1 {
+            entries.push(("num_loops".into(), Json::from_u64(nanbeige_loops as u64)));
         }
         if let Some(skip) = header_bool(header, &k("skip_loop_final_norm"))? {
             entries.push(("skip_loop_final_norm".into(), Json::Bool(skip)));
@@ -544,6 +615,9 @@ pub fn synthesize_hf_config(header: &Header, opts: &HfSynthOptions) -> Result<St
     }
     if arch.is_lfm2() {
         let l_cache = need_usize("shortconv.l_cache")?;
+        if l_cache < 2 {
+            return Err(md_err(format!("{} must be at least 2", k("shortconv.l_cache"))));
+        }
         entries.push(("conv_L_cache".into(), Json::from_u64(l_cache as u64)));
         let lt: Vec<Json> = lfm2_kv_list
             .as_deref()
@@ -563,6 +637,7 @@ pub fn synthesize_hf_config(header: &Header, opts: &HfSynthOptions) -> Result<St
             rope_theta,
             vocab_size,
             g4_kv_list.as_deref().unwrap_or(&[]),
+            g4_ffn_list.as_deref().unwrap_or(&[]),
         )?;
     }
     if arch == Arch::DeepSeek2 {
@@ -571,7 +646,7 @@ pub fn synthesize_hf_config(header: &Header, opts: &HfSynthOptions) -> Result<St
     if is_moe {
         push_moe_config_entries(&mut entries, header, raw_arch, arch, num_layers, ff_opt)?;
     }
-    push_quant_config_entries(&mut entries, &opts.quant, header, num_layers)?;
+    push_quant_config_entries(&mut entries, &opts.quant, header, arch, num_layers)?;
 
     Ok(Json::Object(entries).to_canonical_sorted_string())
 }

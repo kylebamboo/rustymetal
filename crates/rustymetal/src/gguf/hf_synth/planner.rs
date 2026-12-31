@@ -1,12 +1,21 @@
 //! Whole-row RoPE un-permutation, lockstep NVFP4 `.scale` reordering, and 3D MoE stack/split
 //! streaming planner (`<= 64 MiB` slabs) for reverse GGUF -> HF/MLX synthesis.
 
-use super::{resolve_admitted_arch, validate_no_rope_freqs};
-use crate::gguf::{Arch, GgmlType, Header, TensorInfo, Value, hf_name_for};
+use super::planner_helpers::{
+    is_nvfp4_companion_scale, map_extra_hf_name, mixtral_proj_name, parse_blk_tensor,
+    parse_legacy_split_expert, tensor_rows_and_row_bytes, validate_legacy_split_experts,
+    validate_nvfp4_scale_header, validate_tensor_row_layout,
+};
+use super::{
+    MAX_SYNTH_LAYERS, resolve_admitted_arch, validate_no_prism_hadamard, validate_no_rope_freqs,
+};
+use crate::gguf::{Arch, GgmlType, Header, Value, hf_name_for};
 use crate::{Error, Result};
 
 /// Streaming slab budget (`64 MiB`), matching `gguf_write::SLAB_BUDGET_BYTES`.
 pub const MOE_EXPERT_SLAB_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on planned slab descriptors per tensor (`65,536 * 64 MiB = 4 TiB`).
+pub const MAX_MOE_SLAB_DESCRIPTORS: usize = 65_536;
 
 /// Target MoE expert layout when exporting 3-D GGUF expert tensors to safetensors.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -73,13 +82,6 @@ pub struct PlannedHfTensor {
     pub nvfp4_scale: Option<PlannedNvfp4Scale>,
 }
 
-fn parse_blk_tensor(name: &str) -> Option<(usize, &str)> {
-    let rest = name.strip_prefix("blk.")?;
-    let (l_str, tail) = rest.split_once('.')?;
-    let layer = l_str.parse::<usize>().ok().filter(|&i| l_str == i.to_string())?;
-    Some((layer, tail))
-}
-
 /// Return `Some(heads)` ONLY when `arch` is `Arch::Llama | Arch::Nanbeige` AND `name` is
 /// `blk.{i}.attn_q.{weight,bias}` (`num_heads`) or `blk.{i}.attn_k.{weight,bias}` (`num_kv_heads`).
 pub fn rope_unpermute_heads(
@@ -105,7 +107,7 @@ fn rope_shape_err(name: &str, rows: usize, heads: usize, head_dim: usize) -> Err
     ))
 }
 
-fn scale_len_err(name: &str, n: usize, lead: usize, rows: usize) -> Error {
+pub(super) fn scale_len_err(name: &str, n: usize, lead: usize, rows: usize) -> Error {
     Error::Format(format!(
         "gguf hf-synth: invalid NVFP4 scale {name:?} (len={n}, expected 1, {lead}, or {rows})"
     ))
@@ -158,7 +160,7 @@ pub fn validate_nvfp4_scales(
     rows: usize,
 ) -> Result<()> {
     let n = scales.len();
-    if ty != GgmlType::F32 || !(n == 1 || n == lead || n == rows) {
+    if ty != GgmlType::F32 || n == 0 || !(n == 1 || n == lead || n == rows) {
         return Err(scale_len_err(name, n, lead, rows));
     }
     for &v in scales {
@@ -269,6 +271,11 @@ pub fn plan_moe_expert_slabs(
             "gguf hf-synth: tensor {name:?} row count {total_rows} is not a multiple of alignment {align}"
         )));
     }
+    let _total_bytes = total_rows.checked_mul(row_bytes).ok_or_else(|| {
+        Error::Format(format!(
+            "gguf hf-synth: total byte size overflow on {name:?} ({total_rows}x{row_bytes}B)"
+        ))
+    })?;
     let min_unit = align.checked_mul(row_bytes).ok_or_else(|| {
         Error::Unsupported(format!(
             "gguf hf-synth: tensor {name:?} slab unit overflows 64 MiB budget"
@@ -281,7 +288,18 @@ pub fn plan_moe_expert_slabs(
     }
     let fit_rows = (MOE_EXPERT_SLAB_BUDGET_BYTES / row_bytes) / align * align;
     let slab_rows = fit_rows.max(align).min(total_rows);
-    let mut slabs = Vec::with_capacity(total_rows.div_ceil(slab_rows));
+    let slab_count = total_rows.div_ceil(slab_rows);
+    if slab_count > MAX_MOE_SLAB_DESCRIPTORS {
+        return Err(Error::Unsupported(format!(
+            "gguf hf-synth: tensor {name:?} requires {slab_count} slabs (exceeds limit {MAX_MOE_SLAB_DESCRIPTORS})"
+        )));
+    }
+    let mut slabs = Vec::new();
+    slabs.try_reserve_exact(slab_count).map_err(|_| {
+        Error::Unsupported(format!(
+            "gguf hf-synth: failed to reserve {slab_count} slab descriptors for {name:?}"
+        ))
+    })?;
     let mut row = 0;
     while row < total_rows {
         let count = (total_rows - row).min(slab_rows);
@@ -297,140 +315,8 @@ pub fn plan_moe_expert_slabs(
     Ok(slabs)
 }
 
-fn header_info<'a>(header: &'a Header, name: &str) -> Option<&'a TensorInfo> {
-    header.tensors.iter().find(|t| t.name == name)
-}
-
-fn is_nvfp4_companion_scale(header: &Header, name: &str) -> bool {
-    let Some(base) = crate::gguf::nvfp4_scale_base(name) else {
-        return false;
-    };
-    header_info(header, &format!("{base}.weight")).is_some_and(|t| t.ty == GgmlType::NVFP4)
-}
-
-fn validate_nvfp4_scale_header(
-    header: &Header,
-    weight_name: &str,
-    lead: usize,
-    rows: usize,
-) -> Result<String> {
-    let base = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
-    let scale_name = format!("{base}.scale");
-    let Some(st) = header_info(header, &scale_name) else {
-        return Err(scale_len_err(&scale_name, 0, lead, rows));
-    };
-    let n: usize = st.dims.iter().product();
-    if st.ty != GgmlType::F32 || !(n == 1 || n == lead || n == rows) {
-        return Err(scale_len_err(&scale_name, n, lead, rows));
-    }
-    Ok(scale_name)
-}
-
 fn header_u64(header: &Header, key: &str) -> Result<Option<usize>> {
     header.get_usize(key)
-}
-
-fn tensor_rows_and_row_bytes(t: &TensorInfo) -> (usize, usize) {
-    let shape = t.shape();
-    if shape.len() <= 1 {
-        let elems = shape.first().copied().unwrap_or(0);
-        (elems, t.ty.type_size())
-    } else {
-        let rows: usize = shape[..shape.len() - 1].iter().product();
-        (rows, t.row_bytes())
-    }
-}
-
-fn parse_legacy_split_expert(name: &str, layers: usize) -> Option<(usize, &'static str, usize)> {
-    let (layer, tail) = parse_blk_tensor(name)?;
-    if layer >= layers {
-        return None;
-    }
-    let (part, rest) = tail.split_once('.')?;
-    let proj = match part {
-        "ffn_gate" => "gate_proj",
-        "ffn_up" => "up_proj",
-        "ffn_down" => "down_proj",
-        _ => return None,
-    };
-    let (e_str, suffix) = rest.split_once('.')?;
-    if suffix != "weight" {
-        return None;
-    }
-    let e = e_str.parse::<usize>().ok().filter(|&idx| e_str == idx.to_string())?;
-    Some((layer, proj, e))
-}
-
-fn mixtral_proj_name(proj: &str) -> &'static str {
-    match proj {
-        "gate_proj" => "w1",
-        "up_proj" => "w3",
-        _ => "w2",
-    }
-}
-
-fn map_extra_hf_name(arch: Arch, name: &str, layers: usize) -> Option<String> {
-    if arch.is_lfm2() {
-        if name == "token_embd_norm.weight" {
-            return Some("model.embedding_norm.weight".into());
-        }
-        if let Some((i, tail)) = parse_blk_tensor(name)
-            && i < layers
-        {
-            return match tail {
-                "shortconv.conv.weight" => Some(format!("model.layers.{i}.conv.conv.weight")),
-                "shortconv.in_proj.weight" => Some(format!("model.layers.{i}.conv.in_proj.weight")),
-                "shortconv.out_proj.weight" => Some(format!("model.layers.{i}.conv.out_proj.weight")),
-                "ffn_gate_inp.weight" => Some(format!("model.layers.{i}.feed_forward.gate.weight")),
-                "exp_probs_b.bias" => Some(format!("model.layers.{i}.feed_forward.expert_bias")),
-                _ => None,
-            };
-        }
-    }
-    if arch == Arch::DeepSeek2
-        && let Some((i, tail)) = parse_blk_tensor(name)
-        && i < layers
-    {
-        return match tail {
-            "attn_q_a.weight" => Some(format!("model.layers.{i}.self_attn.q_a_proj.weight")),
-            "attn_q_a_norm.weight" => Some(format!("model.layers.{i}.self_attn.q_a_layernorm.weight")),
-            "attn_q_b.weight" => Some(format!("model.layers.{i}.self_attn.q_b_proj.weight")),
-            "attn_kv_a_mqa.weight" => Some(format!("model.layers.{i}.self_attn.kv_a_proj_with_mqa.weight")),
-            "attn_kv_a_norm.weight" => Some(format!("model.layers.{i}.self_attn.kv_a_layernorm.weight")),
-            "attn_kv_b.weight" => Some(format!("model.layers.{i}.self_attn.kv_b_proj.weight")),
-            "attn_k_b.weight" => Some(format!("model.layers.{i}.self_attn.k_b_proj.weight")),
-            "attn_v_b.weight" => Some(format!("model.layers.{i}.self_attn.v_b_proj.weight")),
-            "ffn_gate_inp.weight" => Some(format!("model.layers.{i}.mlp.gate.weight")),
-            "exp_probs_b.bias" => Some(format!("model.layers.{i}.mlp.gate.e_score_correction_bias")),
-            "ffn_gate_shexp.weight" => Some(format!("model.layers.{i}.mlp.shared_experts.gate_proj.weight")),
-            "ffn_up_shexp.weight" => Some(format!("model.layers.{i}.mlp.shared_experts.up_proj.weight")),
-            "ffn_down_shexp.weight" => Some(format!("model.layers.{i}.mlp.shared_experts.down_proj.weight")),
-            _ => None,
-        };
-    }
-    if arch == Arch::Gemma4 {
-        match name {
-            "per_layer_token_embd.weight" => return Some("model.language_model.embed_tokens_per_layer.weight".into()),
-            "per_layer_model_proj.weight" => return Some("model.language_model.per_layer_model_projection.weight".into()),
-            "per_layer_proj_norm.weight" => return Some("model.language_model.per_layer_projection_norm.weight".into()),
-            _ => {}
-        }
-        if let Some((i, tail)) = parse_blk_tensor(name)
-            && i < layers
-        {
-            return match tail {
-                "post_attention_norm.weight" => Some(format!("model.layers.{i}.post_attention_layernorm.weight")),
-                "ffn_norm.weight" => Some(format!("model.layers.{i}.pre_feedforward_layernorm.weight")),
-                "post_ffw_norm.weight" => Some(format!("model.layers.{i}.post_feedforward_layernorm.weight")),
-                "layer_output_scale.weight" => Some(format!("model.layers.{i}.layer_scalar")),
-                "inp_gate.weight" => Some(format!("model.layers.{i}.per_layer_input_gate.weight")),
-                "proj.weight" => Some(format!("model.layers.{i}.per_layer_projection.weight")),
-                "post_norm.weight" => Some(format!("model.layers.{i}.post_per_layer_input_norm.weight")),
-                _ => None,
-            };
-        }
-    }
-    None
 }
 
 /// Plan every GGUF tensor's HF/MLX destination name, shape, transform, companion NVFP4 `.scale`
@@ -440,12 +326,18 @@ pub fn plan_gguf_to_hf_tensors(
     layout: MoeExportLayout,
 ) -> Result<Vec<PlannedHfTensor>> {
     let (raw_arch, arch) = resolve_admitted_arch(header)?;
+    validate_no_prism_hadamard(header)?;
     validate_no_rope_freqs(header)?;
 
     let k = |s: &str| format!("{raw_arch}.{s}");
     let mtp = header_u64(header, &k("nextn_predict_layers"))?.unwrap_or(0);
     let block_count = header_u64(header, &k("block_count"))?
         .ok_or_else(|| Error::Format(format!("GGUF metadata: missing {}", k("block_count"))))?;
+    if block_count > MAX_SYNTH_LAYERS {
+        return Err(Error::Format(format!(
+            "GGUF metadata: block_count {block_count} exceeds maximum {MAX_SYNTH_LAYERS}"
+        )));
+    }
     let layers = block_count
         .checked_sub(mtp)
         .filter(|&l| l > 0)
@@ -470,14 +362,23 @@ pub fn plan_gguf_to_hf_tensors(
             .unwrap_or(num_heads),
         Some(_) => header_u64(header, &k("attention.head_count_kv"))?.unwrap_or(num_heads),
     };
-    let head_dim = header_u64(header, &k("attention.key_length"))?
-        .unwrap_or(hidden / num_heads.max(1));
+    let head_dim = match header_u64(header, &k("attention.key_length"))? {
+        Some(0) => return Err(Error::Format("GGUF metadata: attention.key_length must be positive".into())),
+        Some(d) => d,
+        None if hidden.is_multiple_of(num_heads) => hidden / num_heads,
+        None => {
+            return Err(Error::Format(format!(
+                "GGUF metadata: no attention.key_length and embedding_length {hidden} is not a multiple of head_count {num_heads}"
+            )));
+        }
+    };
     let expert_count = header_u64(header, &k("expert_count"))?.unwrap_or(0);
     let is_mixtral = arch == Arch::Llama && expert_count > 0;
+    validate_legacy_split_experts(header, layers, expert_count, layout)?;
 
     let mut plan = Vec::with_capacity(header.tensors.len());
     for t in &header.tensors {
-        if is_nvfp4_companion_scale(header, &t.name) {
+        if is_nvfp4_companion_scale(arch, header, &t.name) {
             continue;
         }
         // Skip MTP layers beyond the decoder trunk.
@@ -497,6 +398,11 @@ pub fn plan_gguf_to_hf_tensors(
                 _ => None,
             }
         {
+            if arch == Arch::Gemma4 && tail == "ffn_down_exps.weight" && t.ty == GgmlType::NVFP4 {
+                return Err(Error::Unsupported(
+                    "gguf hf-synth: Gemma 4 ffn_down_exps in NVFP4 is unsupported (its .scale tensor is the model's own per-expert scale)".into(),
+                ));
+            }
             let &[e, out_dim, in_dim] = shape.as_slice() else {
                 return Err(Error::Format(format!(
                     "gguf hf-synth: expected 3-D expert tensor for {:?}, got {shape:?}",
@@ -507,14 +413,16 @@ pub fn plan_gguf_to_hf_tensors(
             let total_rows = e
                 .checked_mul(out_dim)
                 .ok_or_else(|| Error::Format(format!("gguf hf-synth: expert rows overflow on {:?}", t.name)))?;
+            validate_tensor_row_layout(t, total_rows, row_bytes)?;
             let scale_name = if t.ty == GgmlType::NVFP4 {
                 Some(validate_nvfp4_scale_header(header, &t.name, e, total_rows)?)
             } else {
                 None
             };
+            let moe_prefix = if arch == Arch::Lfm2Moe { "feed_forward" } else { "mlp" };
             match layout {
                 MoeExportLayout::StackedSwitchMlp => {
-                    let hf_name = format!("model.layers.{layer}.mlp.switch_mlp.{proj}.weight");
+                    let hf_name = format!("model.layers.{layer}.{moe_prefix}.switch_mlp.{proj}.weight");
                     let slabs = plan_moe_expert_slabs(&t.name, total_rows, row_bytes, 1)?;
                     plan.push(PlannedHfTensor {
                         gguf_name: t.name.clone(),
@@ -535,7 +443,7 @@ pub fn plan_gguf_to_hf_tensors(
                             let w = mixtral_proj_name(proj);
                             format!("model.layers.{layer}.block_sparse_moe.experts.{ex}.{w}.weight")
                         } else {
-                            format!("model.layers.{layer}.mlp.experts.{ex}.{proj}.weight")
+                            format!("model.layers.{layer}.{moe_prefix}.experts.{ex}.{proj}.weight")
                         };
                         let slabs = plan_moe_expert_slabs(&t.name, out_dim, row_bytes, 1)?;
                         let nvfp4_scale = scale_name.as_ref().map(|s| {
@@ -565,7 +473,7 @@ pub fn plan_gguf_to_hf_tensors(
         }
 
         // 2. Legacy split per-expert GGUF tensors (`blk.{i}.ffn_{gate,up,down}.{e}.weight`).
-        if let Some((layer, proj, ex)) = parse_legacy_split_expert(&t.name, layers) {
+        if let Some((layer, _gg_part, proj, ex)) = parse_legacy_split_expert(&t.name, layers) {
             let &[out_dim, in_dim] = shape.as_slice() else {
                 return Err(Error::Format(format!(
                     "gguf hf-synth: expected 2-D split expert tensor for {:?}, got {shape:?}",
@@ -573,23 +481,19 @@ pub fn plan_gguf_to_hf_tensors(
                 )));
             };
             let row_bytes = t.row_bytes();
+            validate_tensor_row_layout(t, out_dim, row_bytes)?;
             let slabs = plan_moe_expert_slabs(&t.name, out_dim, row_bytes, 1)?;
             let scale_name = if t.ty == GgmlType::NVFP4 {
                 Some(validate_nvfp4_scale_header(header, &t.name, out_dim, out_dim)?)
             } else {
                 None
             };
-            let hf_name = match layout {
-                MoeExportLayout::StackedSwitchMlp => {
-                    format!("model.layers.{layer}.mlp.switch_mlp.{proj}.weight")
-                }
-                MoeExportLayout::SplitPerExpert if is_mixtral => {
-                    let w = mixtral_proj_name(proj);
-                    format!("model.layers.{layer}.block_sparse_moe.experts.{ex}.{w}.weight")
-                }
-                MoeExportLayout::SplitPerExpert => {
-                    format!("model.layers.{layer}.mlp.experts.{ex}.{proj}.weight")
-                }
+            let moe_prefix = if arch == Arch::Lfm2Moe { "feed_forward" } else { "mlp" };
+            let hf_name = if is_mixtral {
+                let w = mixtral_proj_name(proj);
+                format!("model.layers.{layer}.block_sparse_moe.experts.{ex}.{w}.weight")
+            } else {
+                format!("model.layers.{layer}.{moe_prefix}.experts.{ex}.{proj}.weight")
             };
             plan.push(PlannedHfTensor {
                 gguf_name: t.name.clone(),
@@ -604,6 +508,15 @@ pub fn plan_gguf_to_hf_tensors(
                 nvfp4_scale: scale_name.map(|s| PlannedNvfp4Scale::Copy { scale_name: s }),
             });
             continue;
+        }
+
+        if arch == Arch::Gemma4
+            && t.ty == GgmlType::NVFP4
+            && parse_blk_tensor(&t.name).is_some_and(|(_, tail)| tail == "ffn_gate_inp.weight")
+        {
+            return Err(Error::Unsupported(
+                "gguf hf-synth: Gemma 4 ffn_gate_inp in NVFP4 is unsupported (its .scale tensor is the model's own router scale)".into(),
+            ));
         }
 
         // 3. Mixtral router name when exporting SplitPerExpert (`block_sparse_moe.gate.weight`).
@@ -623,7 +536,7 @@ pub fn plan_gguf_to_hf_tensors(
                 })?
         };
 
-        let (rows, row_bytes) = tensor_rows_and_row_bytes(t);
+        let (rows, row_bytes) = tensor_rows_and_row_bytes(t)?;
         let (hf_shape, transform, align_rows) = if t.name.ends_with(".ffn_gate_inp_shexp.weight")
             && shape.len() == 1
         {

@@ -10,6 +10,9 @@ use crate::json::Json;
 use crate::{Error, Result};
 use std::collections::BTreeSet;
 
+const GATING_SOFTMAX: usize = 1;
+const GATING_SIGMOID: usize = 2;
+
 pub(super) fn synthesize_rope_scaling_json(
     header: &Header,
     raw_arch: &str,
@@ -20,6 +23,19 @@ pub(super) fn synthesize_rope_scaling_json(
     let kind = header_str(header, &k("rope.scaling.type"))?;
     let factor = header_f64(header, &k("rope.scaling.factor"))?;
     let scale_linear = header_f64(header, &k("rope.scale_linear"))?;
+    if matches!(arch, Arch::Gemma4 | Arch::Lfm2 | Arch::Lfm2Moe) {
+        let kind_ok = match kind {
+            None | Some("none") => true,
+            Some("linear") => factor.is_none_or(|f| f == 1.0),
+            Some(_) => false,
+        };
+        if !kind_ok || scale_linear.is_some_and(|s| s != 1.0) {
+            return Err(Error::Unsupported(format!(
+                "gguf hf-synth: unsupported RoPE scaling on {raw_arch:?} (plain RoPE only)"
+            )));
+        }
+        return Ok(None);
+    }
     match kind {
         None | Some("none") => {
             if let Some(sl) = scale_linear
@@ -49,6 +65,19 @@ pub(super) fn synthesize_rope_scaling_json(
             ])))
         }
         Some("yarn") => {
+            if let Some(sl) = scale_linear
+                && sl != 1.0
+            {
+                return Err(Error::Unsupported(format!(
+                    "gguf hf-synth: unsupported combined YaRN and {} = {sl}",
+                    k("rope.scale_linear")
+                )));
+            }
+            if let Some(f) = factor
+                && f <= 0.0
+            {
+                return Err(md_err(format!("{} must be > 0, got {f}", k("rope.scaling.factor"))));
+            }
             let Some(f) = factor.filter(|&v| v > 1.0) else {
                 return Ok(None);
             };
@@ -101,23 +130,34 @@ pub(super) fn push_quant_config_entries(
     entries: &mut Vec<(String, Json)>,
     quant: &TargetQuantMeta,
     header: &Header,
+    arch: Arch,
     num_layers: usize,
 ) -> Result<()> {
-    let default_unquant = |extra: &[String]| -> BTreeSet<String> {
+    let default_unquant = |extra: &[String]| -> Result<BTreeSet<String>> {
         let mut set: BTreeSet<String> = BTreeSet::new();
         set.insert("lm_head".into());
         set.insert("model.embed_tokens".into());
         for i in 0..num_layers {
             if has_tensor(header, &format!("blk.{i}.ffn_gate_inp.weight")) {
-                set.insert(format!("model.layers.{i}.mlp.gate"));
+                let gate = match arch {
+                    Arch::Lfm2Moe => format!("model.layers.{i}.feed_forward.gate"),
+                    Arch::Gemma4 => format!("model.layers.{i}.router.proj"),
+                    _ => format!("model.layers.{i}.mlp.gate"),
+                };
+                set.insert(gate);
             }
         }
         for m in extra {
+            if matches!(m.as_str(), "bits" | "group_size" | "mode") {
+                return Err(Error::InvalidArgument(format!(
+                    "gguf hf-synth: unquantized_modules cannot contain reserved MLX quantization key {m:?}"
+                )));
+            }
             if !m.is_empty() {
                 set.insert(m.clone());
             }
         }
-        set
+        Ok(set)
     };
     match quant {
         TargetQuantMeta::Dense | TargetQuantMeta::ModelOptNvfp4 { .. } => {}
@@ -127,23 +167,25 @@ pub(super) fn push_quant_config_entries(
                     "gguf hf-synth: invalid MlxAffine params (group_size={group_size}, bits={bits})"
                 )));
             }
+            let unquant = default_unquant(unquantized_modules)?;
             let mut q = vec![
                 ("bits".into(), Json::from_u64(u64::from(*bits))),
                 ("group_size".into(), Json::from_u64(*group_size as u64)),
                 ("mode".into(), Json::String("affine".into())),
             ];
-            for m in default_unquant(unquantized_modules) {
+            for m in unquant {
                 q.push((m, Json::Bool(false)));
             }
             entries.push(("quantization".into(), Json::Object(q)));
         }
         TargetQuantMeta::MlxFp4 { mode, unquantized_modules } => {
+            let unquant = default_unquant(unquantized_modules)?;
             let mut q = vec![
                 ("bits".into(), Json::from_u64(4)),
                 ("group_size".into(), Json::from_u64(mode.group_size() as u64)),
                 ("mode".into(), Json::String(mode.as_str().into())),
             ];
-            for m in default_unquant(unquantized_modules) {
+            for m in unquant {
                 q.push((m, Json::Bool(false)));
             }
             entries.push(("quantization".into(), Json::Object(q)));
@@ -211,12 +253,30 @@ pub(super) fn push_gemma4_config_entries(
     rope_theta: f64,
     vocab_size: usize,
     kv_list: &[usize],
+    ffn_list: &[usize],
 ) -> Result<()> {
     let k = |s: &str| format!("{raw_arch}.{s}");
     let sw = header
         .get_usize(&k("attention.sliding_window"))?
         .ok_or_else(|| md_err(format!("missing {}", k("attention.sliding_window"))))?;
     let head_dim_swa = header.get_usize(&k("attention.key_length_swa"))?.unwrap_or(head_dim_global);
+    if head_dim_swa == 0 {
+        return Err(md_err("attention.key_length_swa must be positive"));
+    }
+    if let Some(vswa) = header.get_usize(&k("attention.value_length_swa"))?
+        && vswa != head_dim_swa
+    {
+        return Err(Error::Unsupported(format!(
+            "gguf hf-synth: unsupported Gemma 4 value_length_swa {vswa} != key_length_swa {head_dim_swa}"
+        )));
+    }
+    if let Some(rd_swa) = header.get_usize(&k("rope.dimension_count_swa"))?
+        && rd_swa != head_dim_swa
+    {
+        return Err(Error::Unsupported(format!(
+            "gguf hf-synth: unsupported Gemma 4 partial SWA RoPE ({rd_swa} of {head_dim_swa} dimensions)"
+        )));
+    }
     let is_swa: Vec<bool> = match header.get(&k("attention.sliding_window_pattern")) {
         Some(Value::Array(a)) => a
             .as_bools()
@@ -239,8 +299,31 @@ pub(super) fn push_gemma4_config_entries(
         .collect();
     let rope_swa = header_f64(header, &k("rope.freq_base_swa"))?.unwrap_or(10_000.0);
     let shared_kv = header.get_usize(&k("attention.shared_kv_layers"))?.unwrap_or(0);
+    if shared_kv >= num_layers {
+        return Err(md_err(format!(
+            "Gemma 4 topology: attention.shared_kv_layers ({shared_kv}) must be < block_count ({num_layers})"
+        )));
+    }
+    let first_kv_shared = num_layers - shared_kv;
+    let base_inter = ffn_list.first().copied().unwrap_or(0);
+    let use_double_wide_mlp = if ffn_list.is_empty() || ffn_list.iter().all(|&w| w == base_inter) {
+        false
+    } else {
+        let inter2 = base_inter.checked_mul(2).ok_or_else(|| {
+            md_err(format!("Gemma 4 double-wide intermediate_size {base_inter} * 2 overflows"))
+        })?;
+        if shared_kv == 0
+            || !ffn_list[..first_kv_shared].iter().all(|&w| w == base_inter)
+            || !ffn_list[first_kv_shared..].iter().all(|&w| w == inter2)
+        {
+            return Err(Error::Unsupported(format!(
+                "gguf hf-synth: Gemma 4 gemma4.feed_forward_length per-layer widths are not supported (expected uniform scalar or 2*{base_inter} on layers >= {first_kv_shared})"
+            )));
+        }
+        true
+    };
     let softcap = header_f64(header, &k("final_logit_softcapping"))?.unwrap_or(0.0);
-    let k_eq_v = (0..num_layers)
+    let k_eq_v = (0..first_kv_shared)
         .any(|i| !is_swa[i] && !has_tensor(header, &format!("blk.{i}.attn_v.weight")));
 
     entries.retain(|(name, _)| name != "head_dim");
@@ -249,6 +332,9 @@ pub(super) fn push_gemma4_config_entries(
     entries.push(("sliding_window".into(), Json::from_u64(sw as u64)));
     entries.push(("layer_types".into(), Json::Array(layer_types)));
     entries.push(("num_kv_shared_layers".into(), Json::from_u64(shared_kv as u64)));
+    if use_double_wide_mlp {
+        entries.push(("use_double_wide_mlp".into(), Json::Bool(true)));
+    }
     entries.push(("final_logit_softcapping".into(), json_f64("final_logit_softcapping", softcap)?));
     entries.push(("attention_k_eq_v".into(), Json::Bool(k_eq_v)));
     entries.push((
@@ -274,6 +360,7 @@ pub(super) fn push_gemma4_config_entries(
     if let Some(&global_kv) = is_swa
         .iter()
         .zip(kv_list.iter())
+        .take(first_kv_shared)
         .find(|&(&s, &h)| !s && h > 0)
         .map(|(_, h)| h)
         && kv_list.first().copied().unwrap_or(global_kv) != global_kv
@@ -408,10 +495,37 @@ pub(super) fn push_moe_config_entries(
     if arch == Arch::Llama {
         entries.push(("num_local_experts".into(), Json::from_u64(num_experts as u64)));
     }
+    if arch == Arch::Gemma4 {
+        entries.push(("enable_moe_block".into(), Json::Bool(true)));
+        entries.push(("top_k_experts".into(), Json::from_u64(used as u64)));
+    }
+    if arch == Arch::Lfm2Moe {
+        if header.get_usize(&k("expert_gating_func"))? != Some(GATING_SIGMOID) {
+            return Err(Error::Unsupported(format!(
+                "gguf hf-synth: {raw_arch}: only sigmoid expert gating (expert_gating_func = {GATING_SIGMOID}) is supported"
+            )));
+        }
+        entries.push(("scoring_func".into(), Json::String("sigmoid".into())));
+        let scale = match header_f64(header, &k("expert_weights_scale"))? {
+            Some(s) if s < 0.0 => {
+                return Err(md_err(format!("{} must be >= 0, got {s}", k("expert_weights_scale"))));
+            }
+            Some(s) if s > 0.0 => s,
+            _ => 1.0,
+        };
+        entries.push(("routed_scaling_factor".into(), json_f64("routed_scaling_factor", scale)?));
+    }
     if arch == Arch::DeepSeek2 {
         entries.push(("n_routed_experts".into(), Json::from_u64(num_experts as u64)));
-        let gating = header.get_usize(&k("expert_gating_func"))?;
-        let scoring = if gating == Some(2) { "sigmoid" } else { "softmax" };
+        let scoring = match header.get_usize(&k("expert_gating_func"))? {
+            None | Some(GATING_SOFTMAX) => "softmax",
+            Some(GATING_SIGMOID) => "sigmoid",
+            Some(other) => {
+                return Err(Error::Unsupported(format!(
+                    "gguf hf-synth: unsupported {raw_arch}.expert_gating_func {other} (expected softmax={GATING_SOFTMAX} or sigmoid={GATING_SIGMOID})"
+                )));
+            }
+        };
         entries.push(("scoring_func".into(), Json::String(scoring.into())));
         let scale = header_f64(header, &k("expert_weights_scale"))?
             .filter(|&s| s > 0.0)
@@ -421,6 +535,13 @@ pub(super) fn push_moe_config_entries(
         let topk_group = header.get_usize(&k("expert_group_used_count"))?.unwrap_or(1).max(1);
         entries.push(("n_group".into(), Json::from_u64(n_group as u64)));
         entries.push(("topk_group".into(), Json::from_u64(topk_group as u64)));
+    } else if matches!(arch, Arch::Llama | Arch::Qwen2Moe | Arch::Qwen3Moe)
+        && let Some(other) = header.get_usize(&k("expert_gating_func"))?
+        && other != GATING_SOFTMAX
+    {
+        return Err(Error::Unsupported(format!(
+            "gguf hf-synth: unsupported {raw_arch}.expert_gating_func {other} (expected softmax={GATING_SOFTMAX})"
+        )));
     }
     Ok(())
 }

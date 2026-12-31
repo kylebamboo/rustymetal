@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 64;
 
 /// Test-only deterministic failure injection points for [`write_atomic_batch_nofollow_hooked`].
 #[cfg(test)]
@@ -119,7 +120,7 @@ fn check_forbidden_sidecars(dir: &Path, forbidden_sidecars: &[&str]) -> Result<(
 
 fn create_exclusive_temp(dir: &Path, file_name: &str) -> Result<(CString, PathBuf, File)> {
     let pid = std::process::id();
-    for _ in 0..64 {
+    for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_str = format!(".{file_name}.tmp.{pid}.{seq}");
         let tmp_cstr = validate_single_component(&tmp_str)?;
@@ -187,6 +188,23 @@ fn temp_replaced_err(tmp_path: &Path, published: &[String]) -> Error {
             tmp_path.display(),
             published.join(", ")
         ))
+    }
+}
+
+fn with_published_context(err: Error, published: &[String]) -> Error {
+    if published.is_empty() {
+        return err;
+    }
+    let suffix = format!(
+        " (after publishing [{}]; remaining outputs unchanged)",
+        published.join(", ")
+    );
+    match err {
+        Error::InvalidArgument(m) => Error::InvalidArgument(format!("{m}{suffix}")),
+        Error::Io(m) => Error::Io(format!("{m}{suffix}")),
+        Error::Format(m) => Error::Format(format!("{m}{suffix}")),
+        Error::Unsupported(m) => Error::Unsupported(format!("{m}{suffix}")),
+        other => other,
     }
 }
 
@@ -382,20 +400,24 @@ pub(crate) fn write_atomic_batch_nofollow_hooked(
             entry.guard.armed = false;
             return Err(temp_replaced_err(&entry.guard.tmp_path, &published));
         }
-        check_target_path(&entry.dst_path, overwrite)?;
+        check_target_path(&entry.dst_path, overwrite)
+            .map_err(|e| with_published_context(e, &published))?;
 
         if overwrite {
-            fs::rename_replacing(&entry.guard.tmp_path, &entry.dst_path)?;
+            fs::rename_replacing(&entry.guard.tmp_path, &entry.dst_path)
+                .map_err(|e| with_published_context(e, &published))?;
         } else if let Err(e) =
             sys::rename_exclusive_at(&dir_fd, &entry.guard.tmp_name, &dir_fd, &entry.dst_cstr)
         {
-            if e.kind() == ErrorKind::AlreadyExists {
-                return Err(Error::InvalidArgument(format!(
+            let err = if e.kind() == ErrorKind::AlreadyExists {
+                Error::InvalidArgument(format!(
                     "gguf hf-synth: output file already exists: {}",
                     entry.dst_path.display()
-                )));
-            }
-            return Err(fs::format_replace_io_err(&entry.dst_path, e));
+                ))
+            } else {
+                fs::format_replace_io_err(&entry.dst_path, e)
+            };
+            return Err(with_published_context(err, &published));
         }
         entry.guard.armed = false;
         published.push(entry.file_name.clone());
