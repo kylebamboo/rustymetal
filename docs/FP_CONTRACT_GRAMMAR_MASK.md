@@ -152,6 +152,29 @@ drained one at a time and when emitted in a forced run. They still enter
 sampler history as committed tokens. Grammar singleton tokens continue to
 update `mu` with `add(mu, mul(eta, tau))` in the reference operation order.
 
+When homogeneous `[B, 1]` CUDA graph-capture decode is active
+(`graph_capture_decode_active()`, which requires both
+`cuda_graph_decode_enabled()` and `cuda_static_scb_decode_encoder_available()`;
+live capture remains disabled at this revision because
+`cuda_static_scb_decode_encoder_available()` returns `false`), an eligible short
+protocol close (`1..=8` tokens, `MAX_CAPTURE_FORCED_CLOSE_LEN = 8`,
+`!eager_close_latched`) causes `close_run_for_decode` to return empty so bulk
+`forced_run` appends are suppressed on the trigger step. Serving then selects
+the single queue head per step via `ActiveJob::select_token` →
+`forced_run(trie, 1)` → `close_run` (preserving remaining `max_new` hard-stop
+replacement with `hard_stop_id` or the front close token) and advances the queue
+in `emit_verified_token` via `accept_close` (calling `finish_on_eos` on hard
+stop). On `--paged-kv`, the paged schedulers cap any additional planned
+`forced_run_with_capture` length at `cap.saturating_sub(1)` when
+`max_swa_append_tokens()` is set, accounting for the token already selected on
+that step. A protocol close longer than 8 tokens latches
+`eager_close_latched = true` at trigger time, preventing capture until the close
+queue empties (including once the remaining tail shrinks to `<= 8` tokens); in
+`classify_decode_step`, `GraphBoundaryReason::LoopGuardLongClose` applies when
+earlier classifier branches (`DynamicNtkRope`, `H11RaggedOrUnsupported`) do not
+match first. The 8-token threshold never truncates the close sequence, while
+ordinary `max_new` hard-stop replacement still applies.
+
 After the close drains, thought-open token IDs defined by that protocol
 receive a negative-infinity logit before sampling via bit-preserving
 `Array::try_write_slice` (or direct slice assignment on host-masked/sparse

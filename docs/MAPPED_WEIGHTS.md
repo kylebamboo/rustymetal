@@ -263,9 +263,9 @@ edit session captures them. [WSP CLI](CLI_WSP.md#7-cli-rustymetal-wsp-cache-prel
 
 ## Weight transport substrate (`rustymetal::transport`)
 
-`rustymetal::transport` (`crates/rustymetal/src/transport.rs`, `transport/backends.rs`, zero `unsafe`, registered in
-`M0`) provides the backend-agnostic `WeightTransport` library substrate (not yet wired to CLI flags) across three tiers
-selected by `resolve_tier(policy, caps, shard_is_ram_backed)`:
+`rustymetal::transport` (`crates/rustymetal/src/transport.rs`, `transport/{backends,ring,staged,ticket,tmpfs,uma}.rs`,
+zero `unsafe`, registered in `M0`) provides the backend-agnostic `WeightTransport` library substrate (not yet wired to
+CLI flags) across three tiers selected by `resolve_tier(policy, caps, shard_is_ram_backed)`:
 
 - **Path 1 (`UmaCoherentTransport` / `TransportTier::UmaCoherent`):** Apple Silicon `16 KiB` no-copy UMA (`0 B` host
   staging).
@@ -273,9 +273,18 @@ selected by `resolve_tier(policy, caps, shard_is_ram_backed)`:
   (`TMPFS_MAGIC` / `RAMFS_MAGIC`) detection with `0 B` host staging and automatic fallback to
   `StagedPinnedRingTransport` on registration failure unless `TransportPolicy::TmpfsStrict` is selected.
 - **Path 3 (`StagedPinnedRingTransport` / `TransportTier::StagedPinnedRing`):** bounded `64–256 MiB` triple-buffered
-  host staging ring (`RING_SLOTS = 3`, default `192 MiB`, or `96 MiB` when host RAM `< 32 GiB`, capped by
-  `RLIMIT_MEMLOCK` and `25%` of host RAM) with outward `4 KiB` alignment slicing, `Condvar` slot backpressure, and RAII
-  `alloc::host_staging_bytes()` accounting.
+  registered-slab host staging ring (`RING_SLOTS = 3`, default `192 MiB`, or `96 MiB` when host RAM `< 32 GiB`, capped by
+  `RLIMIT_MEMLOCK` and `25%` of host RAM; `PinnedHostSlab` on CUDA or `AlignedBounceSlab` otherwise) bound into
+  `metal::sys::scatter` (`IoUringScatter::with_registered_slabs` with `MAX_REGISTERED_SQE_BYTES = 4 MiB` and
+  `MAX_REGISTERED_QD = 32`, downgrading cleanly to `IoUringRead` on `RLIMIT_MEMLOCK`/`ENOMEM` or ringless
+  `PreadFallback(RegisteredSlabSet)` with slot quarantine on unconfirmed DMA drain). Verbatim loads perform full-slab
+  outward-`4 KiB` chunking with `Condvar` backpressure, 2-deep (`RING_SLOTS - 1`) deadlock-free async H2D pipelining
+  (`RegisteredSlabTransfer` on CUDA via non-blocking `acquire_pipelined_slot`), RAII `alloc::host_staging_bytes()`
+  accounting, a separate `MAX_COMPAT_BATCH_BUDGET_BYTES = 64 MiB` cap for `PinnedBatchGuard::slices` compatibility
+  copies, and opt-in Linux CUDA `cuFile` GPUDirect Storage (`metal::cuda::gds`, lazy `libcufile.so.0`) for
+  `4 KiB`-aligned verbatim single-plane transfers (`GdsController` deregisters buffer before handle, quarantines on
+  deregister failure, emits one stderr warning and permanently disables GDS on any error or short read, replaying the
+  full range through `StagedPinnedRing`).
 
 `FutureTensor` (alias `FutureWeight`) and `TransferTicket` synchronously drain any pending transfer on drop before
 releasing destination `Storage` or ring slab leases. `CollectiveWeightBroadcaster` and `validate_world_topology` bound
@@ -284,7 +293,7 @@ local single-node collectives to `1..=8` GPUs and refuse multi-node RDMA/Mooncak
 memory (never Metal wired/VRAM), and `preflight::check_vram_and_staging_budget` enforces single-copy discrete VRAM and
 conditional host-staging limits.
 
-`TransportCapabilities::detect` probes `io_uring_available` live via `metal::sys::scatter::io_uring_available()`
+`TransportCapabilities::probe` probes `io_uring_available` live via `metal::sys::scatter::io_uring_available()`
 (`false` on macOS/Windows), and `transport::outward_align_direct_window` (re-exporting `DirectReadWindow`) preserves an
 unclamped block-multiple `direct_read_len` alongside EOF-clamped `valid_bytes` for `O_DIRECT` /
 `FILE_FLAG_NO_BUFFERING` reads at non-4 KiB file ends. Below `transport`, `crates/metal/src/host_scatter/`

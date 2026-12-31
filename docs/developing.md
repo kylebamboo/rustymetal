@@ -12,10 +12,12 @@
   `FileId`/`FileStamp`, `sync_dir`, `FileLock`), `metal::sys::scatter` (cross-OS zero-dep host
   scatter I/O: Linux `io_uring`, Windows IOCP, Darwin `F_NOCACHE`/`F_RDAHEAD` `preadv` pool, plus
   macOS `raise_nofile_soft_limit` clamped to `DARWIN_OPEN_MAX = 10_240`), and `metal::cuda` — the zero-dependency CUDA Driver
-  API (`libcuda.so.1` / `nvcuda.dll`) and NVRTC (`libnvrtc.so.{13,12}` / `nvrtc64_{130,120}_0.dll`) FFI/HAL scaffold,
-  `[SlotArg; 32]` parameter validator, and content-addressed `PtxCache` (`RXCU` v1) enabled on glibc
-  Linux (`x86_64` / `aarch64`) and Windows (`x86_64-pc-windows-msvc`) via `--features cuda`
-  (forwarded by `crates/kernels`, `crates/rustymetal`, and `crates/capi`).
+  API (`libcuda.so.1` / `nvcuda.dll`), NVRTC (`libnvrtc.so.{13,12}` / `nvrtc64_{130,120}_0.dll`), and optional lazy
+  Linux `libcufile.so.0` GPUDirect Storage (`metal::cuda::gds`) FFI/HAL layer, `CaptureMode::ThreadLocal` stream graph
+  capture/replay (`CaptureGuard`, `CudaGraph`, `CudaGraphExec`, `capture_state`, `PinnedHostSlab`,
+  `RegisteredSlabTransfer`, `pinned_host_live_bytes`), `[SlotArg; 32]` parameter validator, and content-addressed
+  `PtxCache` (`RXCU` v1) enabled on glibc Linux (`x86_64` / `aarch64`) and Windows (`x86_64-pc-windows-msvc`) via
+  `--features cuda` (forwarded by `crates/kernels`, `crates/rustymetal`, and `crates/capi`).
 - `crates/reference`: the spec. `ops` (GPU-semantics f32 primitives), owned transcendentals, fixed-tree
   reductions, quantisation formats, random numbers, sorting.
 - `crates/kernels`: MSL twins of the reference, a pipeline cache, build-time CUDA fatbin embedding
@@ -98,11 +100,19 @@ Windows, returning `None` to skip implicit disk caching when unresolved on Windo
 MSL kernel fusion is disabled in `rustymetal::eval` (`eval.rs`). Pure-Rust ABI layouts, `SlotTable`
 validation, `NvrtcCompileOptions`, `cuda::nvrtc` resolution, module-image validation, Win32 ABI
 layout assertions, `PtxCache` tests (and non-CUDA `crates/kernels` `cuda_embed` unit tests) compile
-and run with no CUDA SDK installed. Stream graph capture entry (`begin_capture` / `end_capture`) is
-disabled in Slice C2 (`Error::Unsupported`). CUDA T2 routes admitted kernels through those
-embedded modules on SM80 and newer. Use `fpcheck --cuda-image embedded|ptx-jit|nvrtc --full`
-to certify a route on native hardware. GPU certification is tracked in the
-[FP contract](FP_CONTRACT.md#cuda-exact-scope-and-certification).
+and run with no CUDA SDK installed. `CommandQueue::begin_capture(CaptureMode::ThreadLocal)` returns a
+`!Send + !Sync` RAII `CaptureGuard` (`CaptureMode::{Global, Relaxed}` fail closed with
+`Error::Unsupported`), and `CaptureGuard::end_capture` produces a `CudaGraph` sealing deduplicated
+`GraphRetained` owners (`CudaGraph::instantiate` → `CudaGraphExec`, draining `last_launch_event` on
+drop with `drain_or_leak` fallback); `metal::cuda::gds` adds optional lazy-loaded Linux
+`libcufile.so.0` GPUDirect Storage with a warning-once disable latch and fallback to
+`StagedPinnedRing`. Model-level `[B, 1]` CUDA graph decode replay (`rustymetal::eval::{cuda_graph,
+decode_arena, graph_exec}`, `rustymetal::serve::graph_decode`) stays on the eager fallback path
+until `cuda-s5a` lands its Fast T1 SCB CUDA kernels (`REQUIRED_CUDA_GRAPH_PIPELINES`) and static SCB
+decode encoder (`cuda_static_scb_decode_encoder_available() == false`). CUDA T2 routes admitted
+kernels through those embedded modules on SM80 and newer. Use
+`fpcheck --cuda-image embedded|ptx-jit|nvrtc --full` to certify a route on native hardware. GPU
+certification is tracked in the [FP contract](FP_CONTRACT.md#cuda-exact-scope-and-certification).
 
 ## Engineering rules
 

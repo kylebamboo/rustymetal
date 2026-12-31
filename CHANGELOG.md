@@ -7,6 +7,42 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- CUDA stream graph capture & replay, `DecodeArena`, `LoopGuard` capture drain, registered-slab
+  `io_uring`, 2-deep async H2D ring pipelining, and optional `cuFile` GPUDirect Storage
+  (CUDA Slice S5b; `crates/metal/src/cuda/{buffer/host,capture_state,command,command/encoder,gds,graph,slot}.rs`,
+  `crates/metal/src/host_scatter/{linux_uring,linux_uring_wave,slab_lease}.rs`,
+  `crates/rustymetal/src/eval/{cuda_graph,decode_arena,graph_capture_ops,graph_exec}.rs`,
+  `crates/rustymetal/src/serve/{graph_decode,loop_guard/capture}.rs`,
+  `crates/rustymetal/src/transport/{ring,staged,ticket,tmpfs,uma}.rs`):
+  - Enables `CommandQueue::begin_capture(CaptureMode::ThreadLocal)` → `!Send + !Sync` RAII
+    `CaptureGuard::end_capture` → `CudaGraph::instantiate` → `CudaGraphExec`
+    (`CaptureMode::{Global, Relaxed}` fail closed with `Error::Unsupported`), guarded by
+    `ContextAdmission` → `StreamGate` lock ordering, thread-local `CAPTURE_NO_ALLOC` checks across
+    buffer allocation/sync/I/O, shared `BufferFlags` (`non_recyclable` / `poisoned` latches),
+    deduplicated `GraphRetained` owner retention, isolated `CudaGraphExec` `last_launch_event` drop
+    teardown with `drain_or_leak` fallback, and `metal::cuda::pinned_host_live_bytes()` tracking for
+    `PinnedHostBuf` allocations.
+  - Adds fixed-address power-of-two (`1..=16`) `DecodeArena` (`1,152 B` 2-slot pinned
+    `StepControlBlock` staging), 8-entry LRU `DecodeGraphCache` / `DecodeGraphExecutor`, zero-alloc
+    Phase A/B `PreparedCaptureOp` graph capture (`eval_capture_graph`), `LoraBankStep::with_control_array`
+    fixed-bucket capture topology, live contiguous/paged `serve::graph_decode` planning
+    (`H5`/`H8`/`H10`/`H11`/dynamic-NTK/legacy-adapter/mixed-`loop_depth` boundaries, gating live
+    model-level `[B, 1]` graph replay on `cuda-s5a` `REQUIRED_CUDA_GRAPH_PIPELINES` and
+    `cuda_static_scb_decode_encoder_available`), and `[B, 1]` `LoopGuard` capture close draining
+    (`1..=8` tokens suppress bulk `forced_run` via `close_run_for_decode` and step 1-per-tick
+    through `select_token` / `forced_run(trie, 1)` + `accept_close`; `> 8` latches
+    `eager_close_latched` eager bypass).
+  - Wires `StagedPinnedRingTransport` registered slabs (`PinnedHostSlab` / `AlignedBounceSlab`) into
+    `IoUringScatter::with_registered_slabs` (`MAX_REGISTERED_SQE_BYTES = 4 MiB`,
+    `MAX_REGISTERED_QD = 32`, `IoUringRead` / `PreadFallback(RegisteredSlabSet)` downgrade, slot
+    quarantine, and `MAX_COMPAT_BATCH_BUDGET_BYTES = 64 MiB` compat cap), full-slab outward-`4 KiB`
+    verbatim chunking with 2-deep (`RING_SLOTS - 1`) deadlock-free async H2D `RegisteredSlabTransfer`
+    pipelining, and optional lazy-loaded Linux `libcufile.so.0` GPUDirect Storage
+    (`metal::cuda::gds::GdsController`, buffer-before-handle deregistration, warning-once permanent
+    disable latch, and full-range replay through `StagedPinnedRing`).
+    [Developer setup](docs/developing.md#linux-cpu-builds) ·
+    [Mapped weights & transport](docs/MAPPED_WEIGHTS.md#weight-transport-substrate-rustymetaltransport) ·
+    [Loop-guard contract](docs/FP_CONTRACT_GRAMMAR_MASK.md#serving-loop-guard)
 - Pure-Rust `C0` Sushi STQ reference decoder and stock Bento `0-ULP` fixtures (`convert-s3b`;
   `crates/reference/src/transcode.rs`,
   `crates/reference/src/transcode/stq{,.rs,/{tables{,.rs,/data.rs},unpack{,.rs,/names.rs},tests{,.rs,/{digest,layout}/tests.rs}}}`,
