@@ -248,8 +248,8 @@ pub fn parse_offload_flag(
     }
 }
 
-/// True if `name` is the shared `--mem-budget` flag (owned here for CLI hygiene).
-pub fn is_mem_budget_flag(name: &str) -> bool {
+/// True if `name` is the training `--mem-budget` flag (owned here for CLI hygiene).
+pub fn is_train_mem_budget_flag(name: &str) -> bool {
     name == "--mem-budget"
 }
 

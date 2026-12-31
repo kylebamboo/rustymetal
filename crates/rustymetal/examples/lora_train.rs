@@ -308,7 +308,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--autotune" => train_plan_cli.autotune = true,
             "--recalibrate" => train_plan_cli.recalibrate = true,
             "--no-autotune" | "--no-tune-profile" => train_plan_cli.no_autotune = true,
-            s if rustymetal::offload::cli::is_mem_budget_flag(s) => {
+            s if rustymetal::offload::cli::is_train_mem_budget_flag(s) => {
                 train_plan_cli.mem_budget_bytes = Some(TrainPlanCliConfig::parse_mem_budget(
                     "lora-train",
                     inline_val.take(),
