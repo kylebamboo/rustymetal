@@ -7,8 +7,8 @@ use super::{HfArch, PlannedTensor, ferr, read_json, tensor_type, unsup};
 use crate::bert::Pooling;
 use crate::gguf::GgmlType;
 use crate::json::Json;
-use crate::safetensors::{SafeTensors, TensorInfo};
-use crate::{Device, Result};
+use crate::safetensors::{DiskSafeTensors, TensorInfo};
+use crate::Result;
 use std::path::{Component, Path, PathBuf};
 
 fn validate_rel_subpath(rel: &str) -> Result<()> {
@@ -73,7 +73,7 @@ pub(super) fn discover_st_and_plan_dense(
     dir: &Path,
     hp: &mut EncParams,
     outtype: GgmlType,
-    shards: &mut Vec<SafeTensors>,
+    shards: &mut Vec<DiskSafeTensors>,
     tensors: &mut Vec<PlannedTensor>,
     sources: &mut Vec<TensorSource>,
 ) -> Result<()> {
@@ -184,7 +184,7 @@ pub(super) fn discover_st_and_plan_dense(
         if !st_path.is_file() {
             return Err(ferr(format!("missing SentenceTransformers Dense weights {}", st_path.display())));
         }
-        let st = SafeTensors::open(&st_path, Device::Cpu)?;
+        let st = DiskSafeTensors::open(&st_path)?;
         let si = shards.len();
         let mut infos: Vec<TensorInfo> = st.tensors().to_vec();
         infos.sort_by(|a, b| a.name.cmp(&b.name));

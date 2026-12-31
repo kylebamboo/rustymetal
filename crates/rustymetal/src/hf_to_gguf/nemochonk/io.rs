@@ -1,16 +1,14 @@
-//! Low-level `FileExt::read_exact_at` slab streaming (`<= 1.5 GiB`, 0 `mmap`, 0 `unsafe`),
-//! `0-ULP` BF16 finiteness checks, GDP `[H, 3, D] -> [3, H, D]` row reordering, and wide-residual /
-//! `ssm_a` precomputation for [`super`].
+//! Low-level `kernels::metal::sys::fs::read_exact_at` slab streaming (`<= 64 MiB`, 0 `mmap`,
+//! 0 `unsafe`), `0-ULP` BF16 finiteness checks, bounded GDP `[H, 3, D] -> [3, H, D]` row
+//! reordering, and wide-residual / `ssm_a` precomputation for [`super`].
 
 use super::super::{PlannedTensor, ferr, unsup};
 use crate::gguf::GgmlType;
-
+use crate::gguf_write::{SLAB_BUDGET_BYTES, check_interrupt, slab_rows_for_budget};
 use crate::nemochonk::WIDE_RESIDUAL_STREAMS;
 use crate::{Error, Result};
 use std::fs::File;
 
-/// Maximum peak slab buffer size (`<= 1.5 GiB`; capped at `128 MiB` per slab for tight RSS).
-const SLAB_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 pub(super) const HOUSEHOLDER_R: usize = 3;
 
 #[derive(Clone)]
@@ -140,6 +138,7 @@ fn same_dtype(src: &str, ty: GgmlType) -> bool {
 }
 
 /// Reorder `[H, R, D, cols] -> [R, H, D, cols]` on raw row bytes (`0-ULP`).
+#[cfg(test)]
 pub(super) fn reorder_gdp_bytes(raw: &[u8], rows: usize, heads: usize, r: usize, name: &str) -> Result<Vec<u8>> {
     let denom = r.saturating_mul(heads);
     if rows == 0 || denom == 0 || !rows.is_multiple_of(denom) || !raw.len().is_multiple_of(rows) {
@@ -167,6 +166,14 @@ fn sigmoid_scalar(x: f32) -> f32 {
     reference::ops::div(1.0, reference::ops::add(1.0, reference::math::exp_f32(-x)))
 }
 
+fn dst_elem_size(ty: GgmlType) -> Result<usize> {
+    match ty {
+        GgmlType::BF16 | GgmlType::F16 => Ok(2),
+        GgmlType::F32 => Ok(4),
+        other => Err(ferr(format!("non-float outtype {}", other.name()))),
+    }
+}
+
 fn visit_direct(
     files: &[File], pt: &PlannedTensor, e: &ShardEntry, chunk_elems: usize,
     visit: &mut dyn FnMut(&[u8]) -> Result<()>,
@@ -178,10 +185,12 @@ fn visit_direct(
             pt.hf_name, e.nbytes
         )));
     }
-    let chunk_bytes = chunk_elems.saturating_mul(src_elem);
+    let chunk_bytes = chunk_elems.saturating_mul(src_elem).max(src_elem);
+    let same = same_dtype(&e.dtype, pt.ty);
     let mut raw = vec![0u8; chunk_bytes.min(e.nbytes)];
     let mut off = 0usize;
     while off < e.nbytes {
+        check_interrupt()?;
         let n = (e.nbytes - off).min(chunk_bytes);
         let slice = &mut raw[..n];
         let file_pos = e
@@ -192,13 +201,136 @@ fn visit_direct(
             Error::Io(format!("HF conversion: reading {:?} at offset {file_pos}: {err}", pt.hf_name))
         })?;
         check_raw_finite_at(slice, &e.dtype, &pt.hf_name, off / src_elem)?;
-        if same_dtype(&e.dtype, pt.ty) {
+        if same {
             visit(slice)?;
         } else {
-            let enc = encode_f32(&decode_f32(slice, &e.dtype, &pt.hf_name)?, pt.ty, &pt.hf_name)?;
+            let vals = decode_f32(slice, &e.dtype, &pt.hf_name)?;
+            let enc = encode_f32(&vals, pt.ty, &pt.hf_name)?;
+            drop(vals);
+            drop(raw);
             visit(&enc)?;
+            drop(enc);
+            raw = if off + n < e.nbytes {
+                vec![0u8; (e.nbytes - off - n).min(chunk_bytes)]
+            } else {
+                Vec::new()
+            };
         }
         off += n;
+    }
+    Ok(())
+}
+
+/// Stream `[H, R, D, cols] -> [R, H, D, cols]` in ascending output-row slabs (`<= 64 MiB`),
+/// coalescing contiguous `D`-row source spans without whole-tensor buffering.
+#[allow(clippy::too_many_arguments)]
+fn visit_gdp_reorder(
+    files: &[File],
+    e: &ShardEntry,
+    name: &str,
+    out_name: &str,
+    rows: usize,
+    cols: usize,
+    heads: usize,
+    dst_ty: GgmlType,
+    slab_rows: usize,
+    visit: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let denom = HOUSEHOLDER_R.saturating_mul(heads);
+    let src_es = src_elem_size(&e.dtype, name)?;
+    let dst_es = dst_elem_size(dst_ty)?;
+    let src_row = cols.checked_mul(src_es).ok_or_else(|| ferr("GDP row overflow"))?;
+    let dst_row = cols.checked_mul(dst_es).ok_or_else(|| ferr("GDP row overflow"))?;
+    if rows == 0 || denom == 0 || !rows.is_multiple_of(denom) || e.nbytes != rows * src_row {
+        return Err(Error::Format(format!(
+            "nemochonk: GDP projection {name:?} dim {rows} is not divisible by {HOUSEHOLDER_R} * {heads}"
+        )));
+    }
+    let same = same_dtype(&e.dtype, dst_ty);
+    let row_budget = if same {
+        src_row as u128
+    } else {
+        (src_row as u128)
+            .saturating_add((cols as u128).saturating_mul(4))
+            .saturating_add(dst_row as u128)
+    };
+    let step = slab_rows_for_budget(out_name, row_budget, 1, rows)?.min(slab_rows);
+    let d = rows / denom;
+    let map_src_row = |dst_r: usize| -> usize {
+        let s = dst_r / (heads * d);
+        let rem = dst_r % (heads * d);
+        let h = rem / d;
+        let k = rem % d;
+        (h * HOUSEHOLDER_R + s) * d + k
+    };
+
+    for dst_r0 in (0..rows).step_by(step) {
+        check_interrupt()?;
+        let n = step.min(rows - dst_r0);
+        let mut raw = vec![0u8; n * src_row];
+        let mut i = 0usize;
+        while i < n {
+            let s0 = map_src_row(dst_r0 + i);
+            let mut run = 1usize;
+            while i + run < n && map_src_row(dst_r0 + i + run) == s0 + run {
+                run += 1;
+            }
+            let pos = e
+                .file_offset
+                .checked_add((s0 * src_row) as u64)
+                .ok_or_else(|| ferr("GDP offset overflow"))?;
+            let slice = &mut raw[i * src_row..(i + run) * src_row];
+            kernels::metal::sys::fs::read_exact_at(&files[e.shard], slice, pos).map_err(|err| {
+                Error::Io(format!("HF conversion: reading {name:?} at offset {pos}: {err}"))
+            })?;
+            check_raw_finite_at(slice, &e.dtype, name, s0 * cols)?;
+            i += run;
+        }
+        if same {
+            visit(&raw)?;
+        } else {
+            let vals = decode_f32(&raw, &e.dtype, name)?;
+            drop(raw);
+            let enc = encode_f32(&vals, dst_ty, out_name)?;
+            drop(vals);
+            visit(&enc)?;
+        }
+    }
+    Ok(())
+}
+
+fn visit_elementwise_f32(
+    files: &[File],
+    e: &ShardEntry,
+    hf_name: &str,
+    out_name: &str,
+    mut transform: impl FnMut(f32) -> Result<f32>,
+    visit: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let src_es = src_elem_size(&e.dtype, hf_name)?;
+    if !e.nbytes.is_multiple_of(src_es) {
+        return Err(ferr(format!("{hf_name}: byte length {} is not a multiple of {src_es}", e.nbytes)));
+    }
+    // raw (<= 4 B) + f32 (4 B) + encoded F32 (4 B) <= 12 B/elem => <= 64 MiB.
+    let chunk_elems = (SLAB_BUDGET_BYTES / (src_es + 8)).max(1);
+    let chunk_bytes = chunk_elems * src_es;
+    let mut off = 0usize;
+    while off < e.nbytes {
+        check_interrupt()?;
+        let take = (e.nbytes - off).min(chunk_bytes);
+        let mut raw = vec![0u8; take];
+        let pos = e.file_offset.checked_add(off as u64).ok_or_else(|| ferr("offset overflow"))?;
+        kernels::metal::sys::fs::read_exact_at(&files[e.shard], &mut raw, pos).map_err(|err| {
+            Error::Io(format!("HF conversion: reading {hf_name:?} at offset {pos}: {err}"))
+        })?;
+        check_raw_finite_at(&raw, &e.dtype, hf_name, off / src_es)?;
+        let vals = decode_f32(&raw, &e.dtype, hf_name)?;
+        drop(raw);
+        let out_vals: Vec<f32> = vals.into_iter().map(&mut transform).collect::<Result<_>>()?;
+        let enc = encode_f32(&out_vals, GgmlType::F32, out_name)?;
+        drop(out_vals);
+        visit(&enc)?;
+        off += take;
     }
     Ok(())
 }
@@ -208,21 +340,42 @@ pub(super) fn visit_source(
     visit: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     let cols = pt.dims[0].max(1);
-    // Both the source and requested output can use as much as four bytes per element.
-    let rows = slab_rows.clamp(1, (SLAB_BUDGET_BYTES / 4 / cols).max(1));
+    let slab_rows = slab_rows.max(1);
     match src {
-        NcSource::Direct(e) => visit_direct(files, pt, e, rows.saturating_mul(cols), visit),
-        NcSource::WideSigmoid { entry, scale2 } => {
-            let raw = read_exact_entry(files, entry, &pt.hf_name)?;
-            let vals: Vec<f32> = decode_f32(&raw, &entry.dtype, &pt.hf_name)?
-                .into_iter()
-                .map(|x| {
-                    let s = sigmoid_scalar(x);
-                    if *scale2 { reference::ops::mul(2.0, s) } else { s }
-                })
-                .collect();
-            visit(&encode_f32(&vals, GgmlType::F32, &pt.name)?)
+        NcSource::Direct(e) => {
+            let src_es = src_elem_size(&e.dtype, &pt.hf_name)?;
+            let dst_es = dst_elem_size(pt.ty)?;
+            let same = same_dtype(&e.dtype, pt.ty);
+            let chunk_elems = if pt.dims.len() >= 2 {
+                let total_rows: usize = pt.dims[1..].iter().copied().product();
+                let src_row = cols * src_es;
+                let dst_row = cols * dst_es;
+                let row_budget = if same {
+                    src_row as u128
+                } else {
+                    (src_row as u128)
+                        .saturating_add((cols as u128).saturating_mul(4))
+                        .saturating_add(dst_row as u128)
+                };
+                let rows = slab_rows_for_budget(&pt.name, row_budget, 1, total_rows)?.min(slab_rows);
+                rows.saturating_mul(cols)
+            } else {
+                let per_elem = if same { src_es } else { src_es + 4 + dst_es };
+                (SLAB_BUDGET_BYTES / per_elem).max(1)
+            };
+            visit_direct(files, pt, e, chunk_elems, visit)
         }
+        NcSource::WideSigmoid { entry, scale2 } => visit_elementwise_f32(
+            files,
+            entry,
+            &pt.hf_name,
+            &pt.name,
+            |x| {
+                let s = sigmoid_scalar(x);
+                Ok(if *scale2 { reference::ops::mul(2.0, s) } else { s })
+            },
+            visit,
+        ),
         NcSource::WideRetentionDiag { entry, max_forget } => {
             let raw = read_exact_entry(files, entry, &pt.hf_name)?;
             let v = decode_f32(&raw, &entry.dtype, &pt.hf_name)?;
@@ -240,47 +393,65 @@ pub(super) fn visit_source(
             }
             visit(&encode_f32(&mat, GgmlType::F32, &pt.name)?)
         }
-        NcSource::SsmNegExp(entry) => {
-            let raw = read_exact_entry(files, entry, &pt.hf_name)?;
-            let vals: Vec<f32> = decode_f32(&raw, &entry.dtype, &pt.hf_name)?
-                .into_iter()
-                .map(|v| {
-                    let r = -reference::math::exp_f32(v);
-                    if !r.is_finite() {
-                        return Err(unsup(format!("tensor {:?}: -exp(A_log) overflowed f32", pt.hf_name)));
-                    }
-                    Ok(r)
-                })
-                .collect::<Result<_>>()?;
-            visit(&encode_f32(&vals, GgmlType::F32, &pt.name)?)
-        }
+        NcSource::SsmNegExp(entry) => visit_elementwise_f32(
+            files,
+            entry,
+            &pt.hf_name,
+            &pt.name,
+            |v| {
+                let r = -reference::math::exp_f32(v);
+                if !r.is_finite() {
+                    return Err(unsup(format!("tensor {:?}: -exp(A_log) overflowed f32", pt.hf_name)));
+                }
+                Ok(r)
+            },
+            visit,
+        ),
         NcSource::GdpReorderRows { entry, heads } => {
-            let raw = read_exact_entry(files, entry, &pt.hf_name)?;
             let rows = entry.shape.first().copied().unwrap_or(0);
-            let reordered = reorder_gdp_bytes(&raw, rows, *heads, HOUSEHOLDER_R, &pt.hf_name)?;
-            let out = if same_dtype(&entry.dtype, pt.ty) {
-                reordered
-            } else {
-                encode_f32(&decode_f32(&reordered, &entry.dtype, &pt.hf_name)?, pt.ty, &pt.hf_name)?
-            };
-            visit(&out)
+            visit_gdp_reorder(files, entry, &pt.hf_name, &pt.name, rows, cols, *heads, pt.ty, slab_rows, visit)
         }
         NcSource::GdpConvCat { q, k, v, heads, k_rows, v_rows } => {
-            let rq = read_exact_entry(files, q, &pt.name)?;
-            let rk = reorder_gdp_bytes(&read_exact_entry(files, k, &pt.name)?, *k_rows, *heads, HOUSEHOLDER_R, &pt.name)?;
-            let rv = reorder_gdp_bytes(&read_exact_entry(files, v, &pt.name)?, *v_rows, *heads, HOUSEHOLDER_R, &pt.name)?;
-            let mut vals = decode_f32(&rq, &q.dtype, &pt.name)?;
-            vals.extend(decode_f32(&rk, &k.dtype, &pt.name)?);
-            vals.extend(decode_f32(&rv, &v.dtype, &pt.name)?);
-            visit(&encode_f32(&vals, GgmlType::F32, &pt.name)?)
+            let q_rows = q.shape.first().copied().unwrap_or(0);
+            let q_es = src_elem_size(&q.dtype, &pt.name)?;
+            let q_row_budget = if same_dtype(&q.dtype, GgmlType::F32) {
+                (cols * q_es) as u128
+            } else {
+                ((cols * q_es) as u128).saturating_add((cols as u128).saturating_mul(8))
+            };
+            let q_step = slab_rows_for_budget(&pt.name, q_row_budget, 1, q_rows)?.min(slab_rows);
+            let q_pt = PlannedTensor {
+                hf_name: pt.name.clone(),
+                name: pt.name.clone(),
+                dims: vec![cols, q_rows],
+                src_dtype: q.dtype.clone(),
+                ty: GgmlType::F32,
+            };
+            visit_direct(files, &q_pt, q, q_step.saturating_mul(cols), visit)?;
+            visit_gdp_reorder(files, k, &pt.name, &pt.name, *k_rows, cols, *heads, GgmlType::F32, slab_rows, visit)?;
+            visit_gdp_reorder(files, v, &pt.name, &pt.name, *v_rows, cols, *heads, GgmlType::F32, slab_rows, visit)
         }
         NcSource::ExpertSlabs { experts, rows: plane_rows } => {
             if experts.is_empty() {
                 return Err(ferr(format!("{}: empty expert list", pt.name)));
             }
-            let out_elem = pt.ty.dtype().ok_or_else(|| ferr("non-float outtype"))?.size();
+            let out_elem = dst_elem_size(pt.ty)?;
             let out_row = cols.checked_mul(out_elem).ok_or_else(|| ferr("expert row overflow"))?;
             let total_rows = experts.len().checked_mul(*plane_rows).ok_or_else(|| ferr("expert row count overflow"))?;
+            let mut max_row_budget = 1u128;
+            for entry in experts {
+                let src_es = src_elem_size(&entry.dtype, &pt.name)?;
+                let src_row = cols.checked_mul(src_es).ok_or_else(|| ferr("expert row overflow"))?;
+                let rb = if same_dtype(&entry.dtype, pt.ty) {
+                    (src_row as u128).saturating_add(out_row as u128)
+                } else {
+                    (src_row as u128)
+                        .saturating_add((cols as u128).saturating_mul(4))
+                        .saturating_add(out_row as u128)
+                };
+                max_row_budget = max_row_budget.max(rb);
+            }
+            let rows = slab_rows_for_budget(&pt.name, max_row_budget, 1, total_rows)?.min(slab_rows);
             let mut slab = vec![0; rows.min(total_rows) * out_row];
             let mut raw = Vec::new();
             for first in (0..total_rows).step_by(rows) {
@@ -298,7 +469,7 @@ pub(super) fn visit_source(
                 // Read in shard/offset order and place each span in logical expert order.
                 reads.sort_unstable();
                 for (shard, pos, expert, src_row, start, stop) in reads {
-                    crate::gguf_write::check_interrupt()?;
+                    check_interrupt()?;
                     let entry = &experts[expert];
                     raw.resize((stop - start) * src_row, 0);
                     kernels::metal::sys::fs::read_exact_at(&files[shard], &mut raw, pos)
@@ -371,6 +542,96 @@ mod tests {
                 .collect();
             assert_eq!(got, want);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn gdp_reorder_and_conv_cat_multi_slab_parity_and_oversize_refusal() -> Result<()> {
+        let (heads, d, cols) = (2usize, 4usize, 6usize);
+        let rows = heads * HOUSEHOLDER_R * d; // 24 rows
+        let mk_bf16 = |n: usize, seed: u32| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| {
+                    let v = (((i as u32 + seed) % 31) as f32 - 15.0) * 0.25;
+                    reference::fp::f32_to_bf16(v).to_le_bytes()
+                })
+                .collect()
+        };
+        let raw_q = mk_bf16(rows * cols, 1);
+        let raw_k = mk_bf16(rows * cols, 100);
+        let raw_v = mk_bf16(rows * cols, 200);
+        let mut blob = raw_q.clone();
+        let off_k = blob.len() as u64;
+        blob.extend_from_slice(&raw_k);
+        let off_v = blob.len() as u64;
+        blob.extend_from_slice(&raw_v);
+        let p = crate::tmp_path::TmpPath::new("nc-gdp-slab", "bin");
+        std::fs::write(&p, &blob).map_err(|e| Error::Io(e.to_string()))?;
+        let f = File::open(&p).map_err(|e| Error::Io(e.to_string()))?;
+
+        let entry = |off: u64, len: usize| ShardEntry {
+            shard: 0,
+            file_offset: off,
+            nbytes: len,
+            dtype: "BF16".into(),
+            shape: vec![rows, cols],
+        };
+        // 1. GdpReorderRows forced multi-slab (slab_rows = 5) vs whole-tensor reorder_gdp_bytes oracle.
+        let pt_re = PlannedTensor {
+            hf_name: "k_proj.weight".into(),
+            name: "blk.0.attn_k.weight".into(),
+            dims: vec![cols, rows],
+            src_dtype: "BF16".into(),
+            ty: GgmlType::BF16,
+        };
+        let mut got_re = Vec::new();
+        let mut slabs_re = 0usize;
+        visit_source(
+            std::slice::from_ref(&f),
+            &pt_re,
+            &NcSource::GdpReorderRows { entry: entry(off_k, raw_k.len()), heads },
+            5,
+            &mut |s| {
+                slabs_re += 1;
+                got_re.extend_from_slice(s);
+                Ok(())
+            },
+        )?;
+        assert!(slabs_re >= 5);
+        assert_eq!(got_re, reorder_gdp_bytes(&raw_k, rows, heads, HOUSEHOLDER_R, "k_proj.weight")?);
+
+        // 2. GdpConvCat forced multi-slab (slab_rows = 5) vs independent whole-tensor oracle.
+        let pt_cat = PlannedTensor {
+            hf_name: "conv1d.weight".into(),
+            name: "blk.0.ssm_conv1d.weight".into(),
+            dims: vec![cols, rows * 3],
+            src_dtype: "BF16".into(),
+            ty: GgmlType::F32,
+        };
+        let mut got_cat = Vec::new();
+        visit_source(
+            std::slice::from_ref(&f),
+            &pt_cat,
+            &NcSource::GdpConvCat {
+                q: entry(0, raw_q.len()),
+                k: entry(off_k, raw_k.len()),
+                v: entry(off_v, raw_v.len()),
+                heads,
+                k_rows: rows,
+                v_rows: rows,
+            },
+            5,
+            &mut |s| {
+                got_cat.extend_from_slice(s);
+                Ok(())
+            },
+        )?;
+        let rk = reorder_gdp_bytes(&raw_k, rows, heads, HOUSEHOLDER_R, "k")?;
+        let rv = reorder_gdp_bytes(&raw_v, rows, heads, HOUSEHOLDER_R, "v")?;
+        let mut oracle_f32 = decode_f32(&raw_q, "BF16", "q")?;
+        oracle_f32.extend(decode_f32(&rk, "BF16", "k")?);
+        oracle_f32.extend(decode_f32(&rv, "BF16", "v")?);
+        assert_eq!(got_cat, encode_f32(&oracle_f32, GgmlType::F32, "cat")?);
         Ok(())
     }
 }

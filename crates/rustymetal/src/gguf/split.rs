@@ -299,6 +299,64 @@ pub(crate) fn read_split_tensor_header(path: &Path) -> Result<Header> {
     read_split_headers(path, true)
 }
 
+/// Unmapped single- or multi-shard GGUF handle returned by [`open_split_files_unmapped`].
+pub(crate) struct UnmappedSplitGguf {
+    pub(crate) header: Header,
+    pub(crate) files: Vec<(PathBuf, std::fs::File)>,
+    pub(crate) locations: Vec<(usize, usize)>,
+}
+
+/// Open a single-file or multi-shard GGUF without creating any `FileImage` or `mmap` mapping.
+pub(crate) fn open_split_files_unmapped(path: &Path) -> Result<UnmappedSplitGguf> {
+    let open = |p: &Path| {
+        crate::filemap::open_file_nonblocking(p)
+            .map_err(|e| Error::Io(format!("{}: {e}", p.display())))
+    };
+    let mut file0 = open(path)?;
+    let (mut header, _) = super::parse_header_from_open_file(&mut file0, path)?;
+    let (split_count, mut split_total) = primary_split_meta(path, &header)?;
+
+    let mut files = vec![(path.to_path_buf(), file0)];
+    let mut locations = Vec::with_capacity(header.tensors.len());
+    let mut by_name = HashSet::with_capacity(header.tensors.len());
+    for t in &header.tensors {
+        let off = header.data_start.checked_add(t.offset).ok_or_else(|| {
+            Error::Format(format!("{}: tensor {:?} file offset overflows", path.display(), t.name))
+        })?;
+        locations.push((0usize, off));
+        by_name.insert(t.name.clone());
+    }
+
+    if let Some(count) = split_count.filter(|&c| c > 1) {
+        for (s, sib_path) in split_siblings(path, count)? {
+            if !sib_path.is_file() {
+                return Err(missing_shard(&sib_path, s, count));
+            }
+            let mut sib_file = open(&sib_path)?;
+            let (sib_hdr, _) = super::parse_header_from_open_file(&mut sib_file, &sib_path)?;
+            validate_sibling_split_meta(&sib_path, &sib_hdr, s, count, &mut split_total)?;
+            let shard_idx = files.len();
+            files.push((sib_path.clone(), sib_file));
+            for t in sib_hdr.tensors {
+                if !by_name.insert(t.name.clone()) {
+                    return Err(duplicate_tensor(&t.name));
+                }
+                let off = sib_hdr.data_start.checked_add(t.offset).ok_or_else(|| {
+                    Error::Format(format!(
+                        "{}: tensor {:?} file offset overflows",
+                        sib_path.display(),
+                        t.name
+                    ))
+                })?;
+                locations.push((shard_idx, off));
+                header.tensors.push(t);
+            }
+        }
+    }
+    check_split_total(split_total, header.tensors.len(), files.len())?;
+    Ok(UnmappedSplitGguf { header, files, locations })
+}
+
 fn read_split_headers(path: &Path, include_sibling_tensors: bool) -> Result<Header> {
     let mut header = parse_header_from_file(path)?;
     let (count, mut total) = primary_split_meta(path, &header)?;

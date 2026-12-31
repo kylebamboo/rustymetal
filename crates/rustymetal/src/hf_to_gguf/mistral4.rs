@@ -10,8 +10,8 @@ use super::{ConvertOptions, Conversion, HfArch, PlannedTensor, ferr, metadata, s
 use crate::gguf::{GgmlType, Value};
 use crate::json::Json;
 use crate::prune::strip_vision;
-use crate::safetensors::SafeTensors;
-use crate::{Device, Error, Result};
+use crate::safetensors::DiskSafeTensors;
+use crate::{Error, Result};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -98,7 +98,7 @@ pub(super) fn plan(dir: &Path, opts: &ConvertOptions, root: &Json) -> Result<Con
     let mscale_all = rf("mscale_all_dim").unwrap_or(0.0);
     let groups = cfg.get("n_group").and_then(Json::as_u64).unwrap_or(1) as u32;
     let q_lora = cfg.get("q_lora_rank").and_then(Json::as_u64).filter(|&r| r > 0);
-    let shards: Vec<SafeTensors> = shard_paths(dir)?.iter().map(|p| SafeTensors::open(p, Device::Cpu)).collect::<Result<_>>()?;
+    let shards: Vec<DiskSafeTensors> = shard_paths(dir)?.iter().map(DiskSafeTensors::open).collect::<Result<_>>()?;
     let mut tensors: Vec<PlannedTensor> = Vec::new();
     let mut sources: Vec<TensorSource> = Vec::new();
     let mut seen_norm: HashSet<String> = HashSet::new();

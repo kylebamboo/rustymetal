@@ -442,9 +442,27 @@ fn encode_rows(
         GgmlType::NVFP4 => GgufFormat::NVFP4,
         GgmlType::TQ1_0 => GgufFormat::TQ1_0,
         GgmlType::TQ2_0 => GgufFormat::TQ2_0,
-        GgmlType::F16 => return Ok(x.iter().flat_map(|&v| reference::fp::f32_to_f16(v).to_le_bytes()).collect()),
-        GgmlType::F32 => return Ok(x.iter().flat_map(|v| v.to_le_bytes()).collect()),
-        GgmlType::BF16 => return Ok(x.iter().flat_map(|&v| reference::fp::f32_to_bf16(v).to_le_bytes()).collect()),
+        GgmlType::F16 => {
+            let mut out = Vec::with_capacity(x.len() * 2);
+            for &v in x {
+                out.extend_from_slice(&reference::fp::f32_to_f16(v).to_le_bytes());
+            }
+            return Ok(out);
+        }
+        GgmlType::F32 => {
+            let mut out = Vec::with_capacity(x.len() * 4);
+            for &v in x {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            return Ok(out);
+        }
+        GgmlType::BF16 => {
+            let mut out = Vec::with_capacity(x.len() * 2);
+            for &v in x {
+                out.extend_from_slice(&reference::fp::f32_to_bf16(v).to_le_bytes());
+            }
+            return Ok(out);
+        }
         t => return Err(Error::Unsupported(format!("encoding to {} is not implemented", t.name()))),
     };
     if k == 0 || !x.len().is_multiple_of(k) {
@@ -464,29 +482,41 @@ fn encode_rows(
         return Err(Error::InvalidArgument(format!("encode: {total_rows} rows are not divisible by {n_mat} imatrix matrices")));
     }
     let rows_per_mat = total_rows / n_mat;
+    let out_len = fmt.raw_len(rows, k).map_err(Error::InvalidArgument)?;
+    if rows == 0 {
+        return Ok(Vec::new());
+    }
+    let out_row_bytes = out_len / rows;
+    let mut out = vec![0u8; out_len];
     let per = rows.div_ceil(threads.max(1)).max(1);
-    let chunk = move |slab_row: usize, c: &[f32]| -> std::result::Result<Vec<u8>, String> {
-        let Some(w) = weights else { return reference::gguf_quant::quantize(fmt, c, None) };
-        let mut out = Vec::new();
-        for (r, row) in c.chunks(k).enumerate() {
-            let m = (first_row + slab_row + r) / rows_per_mat;
-            out.extend(reference::gguf_quant::quantize(fmt, row, Some(&w[m * k..(m + 1) * k]))?);
-        }
-        Ok(out)
-    };
-    let parts: Vec<std::result::Result<Vec<u8>, String>> = std::thread::scope(|s| {
-        let hs: Vec<_> = x.chunks(per * k).enumerate().map(|(i, c)| s.spawn(move || chunk(i * per, c))).collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("encoder thread panicked".into()))).collect()
+    let results: Vec<std::result::Result<(), String>> = std::thread::scope(|s| {
+        let hs: Vec<_> = x
+            .chunks(per * k)
+            .zip(out.chunks_mut(per * out_row_bytes))
+            .enumerate()
+            .map(|(i, (c, dst))| {
+                let slab_row = i * per;
+                s.spawn(move || {
+                    for (r, (row, dst_row)) in c.chunks(k).zip(dst.chunks_mut(out_row_bytes)).enumerate() {
+                        let w_row = weights.map(|w| {
+                            let m = (first_row + slab_row + r) / rows_per_mat;
+                            &w[m * k..(m + 1) * k]
+                        });
+                        reference::gguf_quant::quantize_row_into(fmt, row, w_row, dst_row)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        hs.into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("encoder thread panicked".into())))
+            .collect()
     });
-    let mut out = Vec::with_capacity(fmt.raw_len(rows, k).map_err(Error::InvalidArgument)?);
-    for p in parts {
-        out.extend(p.map_err(Error::InvalidArgument)?);
+    for r in results {
+        r.map_err(Error::InvalidArgument)?;
     }
     Ok(out)
 }
-
-// Budget the encoded slab, input and f32 staging, including worker output copies.
-const SLAB_BUDGET: usize = 1536 * 1024 * 1024;
 
 fn uses_imatrix(ty: GgmlType) -> bool {
     matches!(
@@ -591,8 +621,37 @@ pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType,
             )));
         }
     }
+    let mut slab_plan = Vec::with_capacity(order.len());
+    for (&i, companion) in order.iter().zip(&companions) {
+        if companion.is_some() {
+            slab_plan.push(1usize);
+            continue;
+        }
+        let (t, ty) = (&src.tensors()[i], types[i]);
+        let row_bytes = t.row_bytes().max(1);
+        if !t.nbytes.is_multiple_of(row_bytes) {
+            return Err(Error::Format(format!("quantize: invalid row size for tensor {:?}", t.name)));
+        }
+        let total_rows = t.nbytes / row_bytes;
+        let k = t.dims[0];
+        let slab_rows = if t.dims.len() >= 2 {
+            let min_rows = src.min_slab_rows(i);
+            let in_row = row_bytes as u128;
+            let f32_row = if ty == t.ty { 0u128 } else { (k as u128) * 4 };
+            let out_row = if ty == t.ty {
+                0u128
+            } else {
+                ((k / ty.block_size()) as u128) * (ty.type_size() as u128)
+            };
+            let row_budget = in_row.saturating_add(f32_row).saturating_add(out_row);
+            crate::gguf_write::slab_rows_for_budget(&t.name, row_budget, min_rows, total_rows)?
+        } else {
+            total_rows.max(1)
+        };
+        slab_plan.push(slab_rows);
+    }
     let out = crate::gguf_write::ReplacingFile::create(output)?;
-    // never truncate an input (inputs are memory-mapped: a truncated mapping faults on read)
+    // never truncate an input (inputs may be open/mapped: a truncated file fails on read)
     if src.input_files().iter().any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == out.target())) {
         return Err(Error::InvalidArgument(format!("output {} is one of the input files", output.display())));
     }
@@ -602,7 +661,7 @@ pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType,
         // the header layout of the pinned reference quantiser (llama.cpp 1.2.0)
         let mut w = GgufWriter::new_padded(std::io::BufWriter::new(file), &md, specs)?;
         let mut report = Vec::with_capacity(types.len());
-        for (&i, companion) in order.iter().zip(&companions) {
+        for ((&i, companion), &slab_rows) in order.iter().zip(&companions).zip(&slab_plan) {
             crate::gguf_write::check_interrupt()?;
             if let Some(companion) = companion {
                 companion.write(src, i, opts.threads, &mut w, &mut report)?;
@@ -610,20 +669,8 @@ pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType,
             }
             let (t, ty) = (&src.tensors()[i], types[i]);
             let row_bytes = t.row_bytes().max(1);
-            if !t.nbytes.is_multiple_of(row_bytes) {
-                return Err(Error::Format(format!("quantize: invalid row size for tensor {:?}", t.name)));
-            }
             let total_rows = t.nbytes / row_bytes;
             let k = t.dims[0];
-            let slab_rows = if t.dims.len() == 3 {
-                let row_budget = k.saturating_mul(24).max(1);
-                if row_budget > SLAB_BUDGET {
-                    return Err(Error::Unsupported(format!("quantize: expert row exceeds slab budget for {:?}", t.name)));
-                }
-                (SLAB_BUDGET / row_budget).min(total_rows)
-            } else {
-                total_rows
-            };
             let weights = if ty == t.ty { None } else { tensor_weights(&values, t)? };
             let weighted = weights.is_some() && uses_imatrix(ty);
             let nbytes = w.begin_tensor()?;
@@ -643,6 +690,7 @@ pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType,
                             Error::InvalidArgument(m) => Error::InvalidArgument(format!("tensor {:?}: {m}", t.name)),
                             e => e,
                         })?;
+                    drop(x);
                     w.write_tensor_chunk(&data)?;
                 }
                 first_row += rows;

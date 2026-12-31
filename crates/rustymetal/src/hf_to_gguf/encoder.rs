@@ -10,8 +10,8 @@ use super::{
 use crate::bert::Pooling;
 use crate::gguf::{GgmlType, Value};
 use crate::json::Json;
-use crate::safetensors::SafeTensors;
-use crate::{Device, Result};
+use crate::safetensors::DiskSafeTensors;
+use crate::Result;
 use std::path::Path;
 
 /// Parsed encoder configuration and SentenceTransformers pooling/normalisation state.
@@ -452,7 +452,7 @@ pub(super) fn plan(
     let mut hp = parse_encoder_hparams(cfg, arch)?;
     let mut shards = Vec::new();
     for p in shard_paths(dir)? {
-        shards.push(SafeTensors::open(&p, Device::Cpu)?);
+        shards.push(DiskSafeTensors::open(&p)?);
     }
     let (mut tensors, mut sources) = plan_root_tensors(&shards, &hp, opts.outtype)?;
     discover_st_and_plan_dense(dir, &mut hp, opts.outtype, &mut shards, &mut tensors, &mut sources)?;

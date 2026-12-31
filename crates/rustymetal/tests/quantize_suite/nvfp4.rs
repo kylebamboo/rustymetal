@@ -135,9 +135,9 @@ fn nvfp4_refuses_loader_sites_collisions_and_invalid_shapes_before_reading() {
         ("llama", WEIGHT, vec![64, 2], true,
          format!("quantize NVFP4: tensor {WEIGHT:?} collides with existing \"blk.0.attn_q.scale\" (override with --tensor-type {WEIGHT}=q8_0)")),
         ("llama", WEIGHT, vec![67_108_928, 2], false,
-         format!("quantize: row exceeds slab budget for {WEIGHT:?}")),
+         format!("quantize: row of 574620196 bytes exceeds 64 MiB slab budget for \"{WEIGHT}\"")),
         ("llama", WEIGHT, vec![67_108_928, 2, 2], false,
-         format!("quantize: expert row exceeds slab budget for {WEIGHT:?}")),
+         format!("quantize: row of 574620196 bytes exceeds 64 MiB slab budget for \"{WEIGHT}\"")),
     ] {
         let mut src = Source::new(arch);
         src.add(name, &dims, vec![]);

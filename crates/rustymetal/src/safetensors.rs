@@ -18,8 +18,15 @@
 //! fields. A tensor of a dtype rustymetal cannot compute with (e.g. I64) is listed but
 //! [`SafeTensors::get`] refuses it.
 
+mod disk;
 pub(crate) mod hf_files;
 pub(crate) mod keys;
+mod sharded;
+mod writer;
+
+pub use disk::DiskSafeTensors;
+pub use sharded::{ShardedSafetensorsWriter, ShardedWriteOptions, ShardedWriteReport};
+pub use writer::{DEFAULT_MAX_SHARD_BYTES, MAX_SHARD_BYTES, MIN_SHARD_BYTES, RawTensorSpec};
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("safetensors data is little-endian; big-endian targets would need byte swapping");
@@ -82,7 +89,7 @@ pub(crate) fn dtype_name(dt: Dtype) -> &'static str {
 }
 
 /// Element size of every dtype the format defines.
-fn format_dtype_size(name: &str) -> Option<usize> {
+pub(super) fn format_dtype_size(name: &str) -> Option<usize> {
     Some(match name {
         "BOOL" | "U8" | "I8" | "F8_E5M2" | "F8_E4M3" | "F8_E8M0" => 1,
         "I16" | "U16" | "F16" | "BF16" => 2,

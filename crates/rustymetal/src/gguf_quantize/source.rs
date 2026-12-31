@@ -5,7 +5,7 @@
 //! same metadata, tensor directory and tensor bytes), including bounded expert slabs. Quantising
 //! it gives the same bytes as converting to GGUF first, without the intermediate file.
 
-use crate::gguf::{DEFAULT_ALIGNMENT, Gguf, Header, TensorInfo, Value, parse_header_from_open_file};
+use crate::gguf::{DEFAULT_ALIGNMENT, Gguf, Header, TensorInfo, Value, open_split_files_unmapped};
 use crate::gguf_write::TensorSpec;
 use crate::hf_to_gguf::nemochonk::{NemoChonkSource, is_nemochonk_dir};
 use crate::hf_to_gguf::{Conversion, ConvertOptions, input_files};
@@ -36,6 +36,12 @@ pub trait QuantSource {
         &self, i: usize, _slab_rows: usize, visit: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         visit(&self.tensor_bytes(i)?)
+    }
+
+    /// Minimum complete row alignment required per streaming slab (`1` normally; `head_dim` for
+    /// Llama 2-D Q/K weights).
+    fn min_slab_rows(&self, _i: usize) -> usize {
+        1
     }
 
     /// The files the source reads from: the output must not be one of them.
@@ -97,26 +103,8 @@ pub(super) struct DiskGguf {
 
 impl DiskGguf {
     pub(super) fn open(path: &Path) -> Result<Self> {
-        let open = |path: &Path| {
-            crate::filemap::open_file_nonblocking(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))
-        };
-        let mut file = open(path)?;
-        let (header, _) = parse_header_from_open_file(&mut file, path)?;
-        if header.tensors.is_empty() || header.metadata.iter().any(|(k, _)| k.starts_with("split.")) {
-            // Reuse the split-set validator. Only its headers are touched and no Metal views are created.
-            let split = Gguf::open_external_header(path)?;
-            let paths: Vec<_> = split.shard_paths().map(Path::to_path_buf).collect();
-            let locations = split.tensors().iter().map(|t| {
-                let (_, shard, start) = split.tensor_file_offset(&t.name)?;
-                let index = paths.iter().position(|p| p == shard)
-                    .ok_or_else(|| Error::Internal(format!("missing GGUF shard {}", shard.display())))?;
-                Ok((index, start))
-            }).collect::<Result<_>>()?;
-            let files = paths.into_iter().map(|path| Ok((path.clone(), open(&path)?))).collect::<Result<_>>()?;
-            return Ok(Self { header: split.header().clone(), files, locations });
-        }
-        let locations = header.tensors.iter().map(|t| (0, header.data_start + t.offset)).collect();
-        Ok(Self { header, files: vec![(path.to_path_buf(), file)], locations })
+        let u = open_split_files_unmapped(path)?;
+        Ok(Self { header: u.header, files: u.files, locations: u.locations })
     }
 }
 
@@ -235,6 +223,13 @@ impl QuantSource for HfSource {
         match &self.conversion {
             HfPlan::Standard(p) => p.visit_tensor_slabs(i, slab_rows, visit),
             HfPlan::NemoChonk(p) => p.visit_tensor_slabs(i, slab_rows, visit),
+        }
+    }
+
+    fn min_slab_rows(&self, i: usize) -> usize {
+        match &self.conversion {
+            HfPlan::Standard(p) => p.permute_head_dim(i),
+            HfPlan::NemoChonk(_) => 1,
         }
     }
 

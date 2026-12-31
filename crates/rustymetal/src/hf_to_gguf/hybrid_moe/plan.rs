@@ -7,13 +7,13 @@ use crate::gguf::keys::EMBED_NAME;
 use crate::hf_to_gguf::{HfArch, PlannedTensor, ferr, gguf_tensor_name, tensor_type, unsup};
 use crate::linear::LayerKind;
 use crate::prune::strip_vision;
-use crate::safetensors::{SafeTensors, TensorInfo};
+use crate::safetensors::{DiskSafeTensors, TensorInfo};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashSet};
 
 /// Plan all output GGUF tensors across `shards` for `arch`.
 pub(in crate::hf_to_gguf) fn plan_all_tensors(
-    shards: &[SafeTensors],
+    shards: &[DiskSafeTensors],
     arch: HfArch,
     layers: usize,
     extra: &ExtraConfig,
@@ -442,7 +442,7 @@ fn check_layer_completeness(
 }
 
 fn plan_dense_tensors(
-    shards: &[SafeTensors],
+    shards: &[DiskSafeTensors],
     arch: HfArch,
     layers: usize,
     outtype: GgmlType,

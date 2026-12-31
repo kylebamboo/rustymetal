@@ -129,6 +129,12 @@ pub fn context() -> Result<&'static kernels::Context> {
     CONTEXT.get_or_init(kernels::Context::new).as_ref().map_err(Clone::clone)
 }
 
+/// Test probe: whether the process-wide GPU context has been initialized.
+#[doc(hidden)]
+pub fn context_initialized() -> bool {
+    CONTEXT.get().is_some()
+}
+
 /// **Test-only** (mutation testing, docs/MUTATION.md): evaluate `roots` unfused with the
 /// kernels of a fold-mutant context (`kernels::Context::new_fold_mutant`) instead of the process
 /// context, so a test can check that the quantised matmul family's tests kill each mutant.

@@ -23,6 +23,39 @@ mod replace;
 pub use replace::{check_output, clear_interrupt, install_interrupt_handler, reraise_interrupt_signal, request_interrupt};
 pub(crate) use replace::{InterruptScope, ReplacingFile, check_interrupt};
 
+/// Universal `<= 64 MiB` streaming slab budget shared across GGUF/safetensors conversion
+/// and quantization paths.
+pub(crate) const SLAB_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Verbatim diagnostic for a tensor whose minimum streaming unit exceeds [`SLAB_BUDGET_BYTES`].
+pub(crate) fn slab_budget_exceeded(name: &str, bytes: u128) -> Error {
+    Error::Unsupported(format!(
+        "quantize: row of {bytes} bytes exceeds 64 MiB slab budget for \"{name}\""
+    ))
+}
+
+/// Compute aligned streaming slab row count within [`SLAB_BUDGET_BYTES`], refusing any tensor
+/// whose minimum streaming unit (`min_rows * row_budget`) exceeds the cap.
+pub(crate) fn slab_rows_for_budget(
+    name: &str,
+    row_budget: u128,
+    min_rows: usize,
+    total_rows: usize,
+) -> Result<usize> {
+    let min_rows = min_rows.max(1);
+    let row_budget = row_budget.max(1);
+    let min_unit = (min_rows as u128).saturating_mul(row_budget);
+    if min_unit > SLAB_BUDGET_BYTES as u128 {
+        return Err(slab_budget_exceeded(name, min_unit));
+    }
+    if total_rows == 0 {
+        return Ok(1);
+    }
+    let fit = (SLAB_BUDGET_BYTES as u128 / row_budget) as usize;
+    let aligned = (fit / min_rows) * min_rows;
+    Ok(aligned.max(min_rows).min(total_rows))
+}
+
 /// One tensor of the directory: name, ggml type and dims (innermost first, as in the file).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TensorSpec {

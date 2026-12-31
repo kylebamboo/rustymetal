@@ -11,8 +11,8 @@ use crate::gguf::{GgmlType, Value};
 use crate::gguf_write::{PleExportMode, is_ple_table_tensor};
 use crate::json::Json;
 use crate::linear::LinearAttnConfig;
-use crate::safetensors::SafeTensors;
-use crate::{Device, Error, Result};
+use crate::safetensors::DiskSafeTensors;
+use crate::{Error, Result};
 use std::path::Path;
 
 // ---- tensors -----------------------------------------------------------------------------
@@ -22,7 +22,7 @@ pub struct Conversion {
     pub arch: HfArch,
     pub metadata: Vec<(String, Value)>,
     pub tensors: Vec<PlannedTensor>,
-    shards: Vec<SafeTensors>,
+    shards: Vec<DiskSafeTensors>,
     sources: Vec<TensorSource>,
     heads: usize,
     kv_heads: usize,
@@ -72,7 +72,7 @@ impl Conversion {
         let hp = hparams(&cfg, arch, extra.moe.as_ref())?;
         let mut shards = Vec::new();
         for p in shard_paths(dir)? {
-            shards.push(SafeTensors::open(&p, Device::Cpu)?);
+            shards.push(DiskSafeTensors::open(&p)?);
         }
         let (mut tensors, mut sources, shared_ff) = plan_all_tensors(&shards, arch, hp.layers, &extra, opts.outtype)?;
         if let Some(p) = &hp.llama3 {
@@ -156,10 +156,35 @@ impl Conversion {
         arch: HfArch,
         metadata: Vec<(String, Value)>,
         tensors: Vec<PlannedTensor>,
-        shards: Vec<SafeTensors>,
+        shards: Vec<DiskSafeTensors>,
         sources: Vec<TensorSource>,
     ) -> Conversion {
         Conversion { arch, metadata, tensors, shards, sources, heads: 0, kv_heads: 0, linear: None }
+    }
+
+    /// Head-row alignment (`head_dim = rows / heads`) required for 2-D Llama Q/K row permutation;
+    /// `1` for every other tensor.
+    pub(crate) fn permute_head_dim(&self, i: usize) -> usize {
+        if self.arch != HfArch::Llama {
+            return 1;
+        }
+        let Some(pt) = self.tensors.get(i) else { return 1 };
+        if !matches!(self.sources.get(i), Some(TensorSource::Direct { .. })) || pt.dims.len() != 2 {
+            return 1;
+        }
+        let h = if pt.name.ends_with("attn_q.weight") {
+            self.heads
+        } else if pt.name.ends_with("attn_k.weight") {
+            self.kv_heads
+        } else {
+            return 1;
+        };
+        let rows = pt.dims[1];
+        if h > 0 && rows.is_multiple_of(2 * h) {
+            rows / h
+        } else {
+            1
+        }
     }
 
     /// The GGUF bytes of tensor `i`: converted to its type, transformed/permuted per architecture.
@@ -175,68 +200,29 @@ impl Conversion {
         )
     }
 
-    /// Stream the 3-D expert layouts without materializing their packed or stacked source tensor.
+    /// Stream tensor `i` in ascending row slabs bounded by `slab_rows` and `<= 64 MiB`.
     pub(crate) fn visit_tensor_slabs(
         &self, i: usize, slab_rows: usize, visit: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         let pt = self.tensors.get(i).ok_or_else(|| Error::InvalidArgument(format!("no tensor {i}")))?;
-        if slab_rows == 0 {
-            return Err(Error::InvalidArgument("quantize: empty tensor slab".into()));
-        }
-        let &[cols, rows, planes] = pt.dims.as_slice() else {
-            return visit(&self.tensor_bytes(i)?);
-        };
-        let read_rows = |shard: usize, name: &str, first_row: usize, row_count: usize, visit: &mut dyn FnMut(&[u8]) -> Result<()>| {
-            let st = &self.shards[shard];
-            let (info, _, image) = st.ple_location(name).ok_or_else(|| ferr(format!("missing tensor {name:?}")))?;
-            let elem_size = info.rustymetal_dtype().ok_or_else(|| unsup(format!("tensor {name:?} has dtype {}", info.dtype)))?.size();
-            for off in (0..row_count).step_by(slab_rows) {
-                crate::gguf_write::check_interrupt()?;
-                let n = slab_rows.min(row_count - off);
-                let start_elem = (first_row + off) * cols;
-                let begin = info.begin + start_elem * elem_size;
-                let end = begin + n * cols * elem_size;
-                if end > info.end {
-                    return Err(ferr(format!("tensor {name:?}: invalid expert row range")));
-                }
-                let raw = image.slice(begin, end)?;
-                let result = decode_finite_f32(raw, &info.dtype, name, start_elem).and_then(|values| {
-                    if same_dtype(&info.dtype, pt.ty) {
-                        visit(raw)
-                    } else {
-                        visit(&encode_dense(&values, pt.ty, name)?)
-                    }
-                });
-                image.release(begin, end);
-                result?;
-            }
-            Ok(())
-        };
-        match &self.sources[i] {
-            TensorSource::ExpertStack2D { experts, .. } => {
-                for (shard, name) in experts {
-                    read_rows(*shard, name, 0, rows, visit)?;
-                }
-                Ok(())
-            }
-            TensorSource::ExpertSlice3D { shard, hf_name, total_rows, row_start, row_end, .. } => {
-                for plane in 0..planes {
-                    read_rows(*shard, hf_name, plane * total_rows + row_start, row_end - row_start, visit)?;
-                }
-                Ok(())
-            }
-            TensorSource::Direct { shard, hf_name } if self.arch != HfArch::Llama => {
-                read_rows(*shard, hf_name, 0, rows * planes, visit)
-            }
-            _ => visit(&self.tensor_bytes(i)?),
-        }
+        super::stream::visit_tensor_slabs(
+            &self.shards,
+            self.arch,
+            self.heads,
+            self.kv_heads,
+            self.linear.as_ref(),
+            pt,
+            &self.sources[i],
+            slab_rows,
+            visit,
+        )
     }
 }
 
 fn plan_ple_only(dir: &Path, opts: &ConvertOptions, raw_cfg: &Json) -> Result<Conversion> {
     let mut shards = Vec::new();
     for p in shard_paths(dir)? {
-        shards.push(SafeTensors::open(&p, Device::Cpu)?);
+        shards.push(DiskSafeTensors::open(&p)?);
     }
     let (mut tensors, mut sources) = (Vec::new(), Vec::new());
     for (si, st) in shards.iter().enumerate() {
@@ -313,7 +299,7 @@ pub(super) fn permute_rows(raw: &[u8], rows: usize, heads: usize) -> Result<Vec<
     Ok(out)
 }
 
-fn tiled_of(h: usize, cfg: &LinearAttnConfig) -> usize {
+pub(super) fn tiled_of(h: usize, cfg: &LinearAttnConfig) -> usize {
     let r = cfg.num_v_heads / cfg.num_k_heads;
     (h % r) * cfg.num_k_heads + h / r
 }
@@ -350,23 +336,18 @@ fn tile_cols_f32(x: &[f32], rows: usize, cols: usize, hd: usize, cfg: &LinearAtt
     out
 }
 
-fn decode_checked_f32(shards: &[SafeTensors], shard: usize, hf_name: &str) -> Result<(Vec<f32>, String, Vec<u8>)> {
+fn decode_checked_f32(shards: &[DiskSafeTensors], shard: usize, hf_name: &str) -> Result<(Vec<f32>, String, Vec<u8>)> {
     let st = &shards[shard];
     let info = st
-        .tensors()
-        .iter()
-        .find(|e| e.name == hf_name)
+        .info(hf_name)
         .ok_or_else(|| ferr(format!("missing tensor {hf_name:?}")))?;
     let dtype = info.dtype.clone();
     let raw = st.raw_bytes(hf_name)?;
-    // one tensor at a time: the copy is all that is needed, so the resident set does not grow
-    // with the model
-    st.release_tensor_bytes(hf_name);
     let x = decode_finite_f32(&raw, &dtype, hf_name, 0)?;
     Ok((x, dtype, raw))
 }
 
-fn decode_finite_f32(raw: &[u8], dtype: &str, hf_name: &str, first: usize) -> Result<Vec<f32>> {
+pub(super) fn decode_finite_f32(raw: &[u8], dtype: &str, hf_name: &str, first: usize) -> Result<Vec<f32>> {
     let x: Vec<f32> = match dtype {
         "F32" => raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
         "F16" => raw.as_chunks::<2>().0.iter().map(|b| reference::fp::f16_to_f32(u16::from_le_bytes(*b))).collect(),
@@ -381,7 +362,7 @@ fn decode_finite_f32(raw: &[u8], dtype: &str, hf_name: &str, first: usize) -> Re
     Ok(x)
 }
 
-fn encode_dense(x: &[f32], ty: GgmlType, name: &str) -> Result<Vec<u8>> {
+pub(super) fn encode_dense(x: &[f32], ty: GgmlType, name: &str) -> Result<Vec<u8>> {
     Ok(match ty {
         GgmlType::F32 => x.iter().flat_map(|v| v.to_le_bytes()).collect(),
         GgmlType::F16 => {
@@ -399,15 +380,15 @@ fn encode_dense(x: &[f32], ty: GgmlType, name: &str) -> Result<Vec<u8>> {
     })
 }
 
-fn same_dtype(src_dtype: &str, ty: GgmlType) -> bool {
+pub(super) fn same_dtype(src_dtype: &str, ty: GgmlType) -> bool {
     (src_dtype == "F16" && ty == GgmlType::F16)
         || (src_dtype == "BF16" && ty == GgmlType::BF16)
         || (src_dtype == "F32" && ty == GgmlType::F32)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn materialize_tensor(
-    shards: &[SafeTensors],
+pub(super) fn materialize_tensor(
+    shards: &[DiskSafeTensors],
     arch: HfArch,
     heads: usize,
     kv_heads: usize,

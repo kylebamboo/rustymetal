@@ -16,14 +16,20 @@ pub fn quantize_q4_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
     let fmt = GgufFormat::Q4_0;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 32 * 18);
-    let sigma2 = qw.as_ref().map(|_| {
+    let mut out = vec![0u8; x.len() / 32 * 18];
+    quantize_q4_0_into(x, qw, &mut out)?;
+    Ok(out)
+}
+
+pub(super) fn quantize_q4_0_into(x: &[f32], qw: Option<&[f32]>, out: &mut [u8]) -> Result<(), String> {
+    let fmt = GgufFormat::Q4_0;
+    let sigma2 = qw.map(|_| {
         let sum_x2 = x.iter().fold(0.0f32, |s, &v| fma(v, v, s));
         div(sum_x2, x.len() as f32)
     });
-    for (b, blk) in x.as_chunks::<32>().0.iter().enumerate() {
+    for (b, (blk, dst)) in x.as_chunks::<32>().0.iter().zip(out.as_chunks_mut::<18>().0.iter_mut()).enumerate() {
         let mut q = [0u8; 32];
-        let d = match (&qw, sigma2) {
+        let d = match (qw, sigma2) {
             (Some(qw), Some(sigma2)) => {
                 let w: [f32; 32] = std::array::from_fn(|j| mul(qw[32 * b + j], sqrt(fma(blk[j], blk[j], sigma2))));
                 let d = make_qx(blk, 8, Some(&w), &mut q);
@@ -48,10 +54,12 @@ pub fn quantize_q4_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
                 d
             }
         };
-        out.extend(scale16(fmt, d, b, "d")?.to_le_bytes());
-        out.extend((0..16).map(|j| (q[j] & 15) | ((q[j + 16] & 15) << 4)));
+        dst[0..2].copy_from_slice(&scale16(fmt, d, b, "d")?.to_le_bytes());
+        for j in 0..16 {
+            dst[2 + j] = (q[j] & 15) | ((q[j + 16] & 15) << 4);
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 // ---- Q4_1 / Q5_1 ----------------------------------------------------------------------------
@@ -73,18 +81,29 @@ pub fn quantize_q5_1(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
 /// The shared Q4_1 (`nmax = 15`) / Q5_1 (`nmax = 31`) encoder: the two reference functions differ
 /// only in `nmax`, Q4_1's `MIN(15, (int8_t)(x + 0.5f))` clamp, and Q5_1's `qh` fifth bits.
 fn quantize_x_1(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, String> {
-    let five = fmt == GgufFormat::Q5_1;
-    let nmax: u8 = if five { 31 } else { 15 };
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 32 * fmt.block_bytes());
-    let sigma2 = qw.as_ref().map(|_| {
+    let mut out = vec![0u8; x.len() / 32 * fmt.block_bytes()];
+    quantize_x_1_into(fmt, x, qw, &mut out)?;
+    Ok(out)
+}
+
+pub(super) fn quantize_x_1_into(
+    fmt: GgufFormat,
+    x: &[f32],
+    qw: Option<&[f32]>,
+    out: &mut [u8],
+) -> Result<(), String> {
+    let five = fmt == GgufFormat::Q5_1;
+    let nmax: u8 = if five { 31 } else { 15 };
+    let bb = fmt.block_bytes();
+    let sigma2 = qw.map(|_| {
         let sum_x2 = x.iter().fold(0.0f32, |s, &v| fma(v, v, s));
         div(sum_x2, x.len() as f32)
     });
-    for (b, blk) in x.as_chunks::<32>().0.iter().enumerate() {
+    for (b, (blk, dst)) in x.as_chunks::<32>().0.iter().zip(out.chunks_exact_mut(bb)).enumerate() {
         let mut q = [0u8; 32];
-        let (d, min_val) = match (&qw, sigma2) {
+        let (d, min_val) = match (qw, sigma2) {
             (Some(qw), Some(sigma2)) => {
                 let w: [f32; 32] = std::array::from_fn(|j| mul(qw[32 * b + j], sqrt(fma(blk[j], blk[j], sigma2))));
                 let (d, the_min) = make_qkx3(blk, &w, nmax as i32, &mut q);
@@ -112,19 +131,24 @@ fn quantize_x_1(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result
                 (d, min)
             }
         };
-        out.extend(scale16(fmt, d, b, "d")?.to_le_bytes());
-        out.extend(scale16(fmt, min_val, b, "m")?.to_le_bytes());
-        if five {
+        dst[0..2].copy_from_slice(&scale16(fmt, d, b, "d")?.to_le_bytes());
+        dst[2..4].copy_from_slice(&scale16(fmt, min_val, b, "m")?.to_le_bytes());
+        let qs_off = if five {
             let mut qh = 0u32;
             for j in 0..16 {
                 qh |= u32::from((q[j] & 0x10) >> 4) << j;
                 qh |= u32::from((q[j + 16] & 0x10) >> 4) << (j + 16);
             }
-            out.extend(qh.to_le_bytes());
+            dst[4..8].copy_from_slice(&qh.to_le_bytes());
+            8
+        } else {
+            4
+        };
+        for j in 0..16 {
+            dst[qs_off + j] = (q[j] & 15) | ((q[j + 16] & 15) << 4);
         }
-        out.extend((0..16).map(|j| (q[j] & 15) | ((q[j + 16] & 15) << 4)));
     }
-    Ok(out)
+    Ok(())
 }
 
 // ---- Q3_K -----------------------------------------------------------------------------------

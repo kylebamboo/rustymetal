@@ -5,13 +5,13 @@ use super::encoder::EncParams;
 use super::hybrid_moe::TensorSource;
 use super::{HfArch, PlannedTensor, ferr, tensor_type, unsup};
 use crate::gguf::GgmlType;
-use crate::safetensors::{SafeTensors, TensorInfo};
+use crate::safetensors::{DiskSafeTensors, TensorInfo};
 use crate::Result;
 use std::collections::BTreeSet;
 
 /// Plan all root-shard encoder tensors for `hp`, returning `(tensors, sources)`.
 pub(super) fn plan_root_tensors(
-    shards: &[SafeTensors],
+    shards: &[DiskSafeTensors],
     hp: &EncParams,
     outtype: GgmlType,
 ) -> Result<(Vec<PlannedTensor>, Vec<TensorSource>)> {

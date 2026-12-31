@@ -1,8 +1,8 @@
 //! Plan companion scales and stream two passes over each NVFP4 tensor.
 
-use super::{QuantSource, SLAB_BUDGET, TensorReport, to_f32};
+use super::{QuantSource, TensorReport, to_f32};
 use crate::gguf::{GgmlType, TensorInfo, Value};
-use crate::gguf_write::{GgufWriter, TensorSpec, check_interrupt};
+use crate::gguf_write::{GgufWriter, TensorSpec, check_interrupt, slab_rows_for_budget};
 use crate::{Error, Result};
 use reference::gguf_quant::{encode_nvfp4_scaled, nvfp4_slice_scale};
 use std::collections::BTreeSet;
@@ -53,7 +53,7 @@ pub(super) fn validate_nvfp4_plan(
     for &i in order {
         let t = &tensors[i];
         let companion = if types[i] == GgmlType::NVFP4 && t.ty != GgmlType::NVFP4 {
-            Some(Companion::new(t, arch, &names)?)
+            Some(Companion::new(t, arch, &names, src.min_slab_rows(i))?)
         } else {
             None
         };
@@ -72,7 +72,7 @@ pub(super) fn validate_inner_dim(name: &str, k: usize) -> Result<()> {
 }
 
 impl Companion {
-    fn new(t: &TensorInfo, arch: &str, names: &BTreeSet<&str>) -> Result<Self> {
+    fn new(t: &TensorInfo, arch: &str, names: &BTreeSet<&str>, min_rows: usize) -> Result<Self> {
         let (name, dims) = (&t.name, &t.dims);
         let base = name.strip_suffix(".weight").ok_or_else(|| Error::Unsupported(format!(
             "quantize NVFP4: tensor {name:?} must end with \".weight\" to emit companion \".scale\""
@@ -95,13 +95,6 @@ impl Companion {
                 "quantize NVFP4: tensor {name:?} on arch {arch:?} is refused by loader (refuse_tensor_scale; override with --tensor-type {name}=q8_0)"
             )));
         }
-        let row_budget = k.saturating_mul(24);
-        if row_budget > SLAB_BUDGET {
-            let kind = if dims.len() == 3 { "expert row" } else { "row" };
-            return Err(Error::Unsupported(format!(
-                "quantize: {kind} exceeds slab budget for {name:?}"
-            )));
-        }
         let rows_per_scale = dims[1];
         let n_scales = dims.get(2).copied().unwrap_or(1);
         let total_rows = rows_per_scale
@@ -110,6 +103,11 @@ impl Companion {
             .ok_or_else(|| {
                 Error::Format(format!("quantize: invalid row size for tensor {name:?}"))
             })?;
+        let in_row = t.row_bytes().max(1) as u128;
+        let f32_row = (k as u128) * 4;
+        let out_row = ((k / 64) as u128) * 36;
+        let row_budget = in_row.saturating_add(f32_row).saturating_add(out_row);
+        let slab_rows = slab_rows_for_budget(name, row_budget, min_rows, total_rows)?;
         Ok(Self {
             spec: TensorSpec {
                 name: scale_name,
@@ -117,7 +115,7 @@ impl Companion {
                 dims: vec![n_scales],
             },
             rows_per_scale,
-            slab_rows: (SLAB_BUDGET / row_budget).min(total_rows),
+            slab_rows,
             total_rows,
         })
     }

@@ -93,9 +93,73 @@ pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result
     }
 }
 
+/// Quantise one tensor row `row` directly into pre-allocated `out`, preserving whole-row `sigma2`
+/// statistics for weighted `Q4_0`, `Q4_1`, `Q5_0`, and `Q5_1` while avoiding whole-row clones.
+pub fn quantize_row_into(
+    fmt: GgufFormat,
+    row: &[f32],
+    weights: Option<&[f32]>,
+    out: &mut [u8],
+) -> Result<(), String> {
+    let qk = fmt.block_elems();
+    let bb = fmt.block_bytes();
+    if !row.len().is_multiple_of(qk) {
+        return Err(format!("{}: row of {} values is not a multiple of {qk}", fmt.name(), row.len()));
+    }
+    let expected_out = (row.len() / qk) * bb;
+    if out.len() != expected_out {
+        return Err(format!(
+            "{}: output buffer length {} does not match expected {expected_out}",
+            fmt.name(),
+            out.len()
+        ));
+    }
+    let qw = if fmt == GgufFormat::Q8_0 {
+        if let Some(w) = weights.filter(|w| w.len() != row.len()) {
+            return Err(format!("q8_0: {} weights for {} values", w.len(), row.len()));
+        }
+        None
+    } else {
+        prepare_weights(fmt, row, weights)?
+    };
+    let x = prepare(fmt, row)?;
+    if x.is_empty() {
+        return Ok(());
+    }
+    match fmt {
+        GgufFormat::Q4_0 => q3_legacy::quantize_q4_0_into(x, qw, out),
+        GgufFormat::Q5_0 => quantize_q5_0_into(x, qw, out),
+        GgufFormat::Q4_1 | GgufFormat::Q5_1 => q3_legacy::quantize_x_1_into(fmt, x, qw, out),
+        _ => {
+            // Every remaining format is strictly per-block (`block_elems` divides 4096).
+            let chunk_elems = 4096usize.min(x.len());
+            let chunk_blocks = chunk_elems / qk;
+            let chunk_bytes = chunk_blocks * bb;
+            for (ci, (cx, dst)) in x.chunks(chunk_elems).zip(out.chunks_mut(chunk_bytes)).enumerate() {
+                let cw = qw.map(|w| &w[ci * chunk_elems..ci * chunk_elems + cx.len()]);
+                let enc = quantize(fmt, cx, cw).map_err(|e| rebase_block_err(e, ci * chunk_blocks))?;
+                dst.copy_from_slice(&enc);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn rebase_block_err(err: String, block_offset: usize) -> String {
+    if block_offset == 0 {
+        return err;
+    }
+    const MARK: &str = ": block ";
+    let Some(pos) = err.find(MARK) else { return err };
+    let rest = &err[pos + MARK.len()..];
+    let Some(colon) = rest.find(':') else { return err };
+    let Ok(local_b) = rest[..colon].parse::<usize>() else { return err };
+    format!("{}{MARK}{}{}", &err[..pos], block_offset + local_b, &rest[colon..])
+}
+
 /// Validate optional importance weights: one finite, non-negative value per input value
 /// (subnormals and `-0.0` are kept, IEEE, as in llama.cpp).
-fn prepare_weights(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result<Option<Vec<f32>>, String> {
+fn prepare_weights<'a>(fmt: GgufFormat, row: &[f32], weights: Option<&'a [f32]>) -> Result<Option<&'a [f32]>, String> {
     let Some(w) = weights else { return Ok(None) };
     if w.len() != row.len() {
         return Err(format!("{}: {} weights for {} values", fmt.name(), w.len(), row.len()));
@@ -106,11 +170,11 @@ fn prepare_weights(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Res
     if let Some(i) = w.iter().position(|&v| v < 0.0) {
         return Err(format!("{}: weight {} at index {i} is negative", fmt.name(), w[i]));
     }
-    Ok(Some(w.to_vec()))
+    Ok(Some(w))
 }
 
-/// Check the length and finiteness of `row`; return a copy (subnormals kept, IEEE).
-fn prepare(fmt: GgufFormat, row: &[f32]) -> Result<Vec<f32>, String> {
+/// Check the length and finiteness of `row` (subnormals kept, IEEE).
+fn prepare(fmt: GgufFormat, row: &[f32]) -> Result<&[f32], String> {
     let qk = fmt.block_elems();
     if !row.len().is_multiple_of(qk) {
         return Err(format!("{}: row of {} values is not a multiple of {qk}", fmt.name(), row.len()));
@@ -118,7 +182,7 @@ fn prepare(fmt: GgufFormat, row: &[f32]) -> Result<Vec<f32>, String> {
     if let Some(i) = row.iter().position(|v| !v.is_finite()) {
         return Err(format!("{}: value {} at index {i} is not finite", fmt.name(), row[i]));
     }
-    Ok(row.to_vec())
+    Ok(row)
 }
 
 /// f16 bits of a block scale; an error if it overflows to infinity (or is NaN).
@@ -190,14 +254,20 @@ pub fn quantize_q5_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
     let fmt = GgufFormat::Q5_0;
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 32 * 22);
-    let sigma2 = qw.as_ref().map(|_| {
+    let mut out = vec![0u8; x.len() / 32 * 22];
+    quantize_q5_0_into(x, qw, &mut out)?;
+    Ok(out)
+}
+
+fn quantize_q5_0_into(x: &[f32], qw: Option<&[f32]>, out: &mut [u8]) -> Result<(), String> {
+    let fmt = GgufFormat::Q5_0;
+    let sigma2 = qw.map(|_| {
         let sum_x2 = x.iter().fold(0.0f32, |s, &v| fma(v, v, s));
         div(sum_x2, x.len() as f32)
     });
-    for (b, blk) in x.as_chunks::<32>().0.iter().enumerate() {
+    for (b, (blk, dst)) in x.as_chunks::<32>().0.iter().zip(out.as_chunks_mut::<22>().0.iter_mut()).enumerate() {
         let mut q = [0u8; 32];
-        let d = match (&qw, sigma2) {
+        let d = match (qw, sigma2) {
             (Some(qw), Some(sigma2)) => {
                 let w: [f32; 32] = std::array::from_fn(|j| mul(qw[32 * b + j], sqrt(fma(blk[j], blk[j], sigma2))));
                 let d = make_qx(blk, 16, Some(&w), &mut q);
@@ -223,16 +293,18 @@ pub fn quantize_q5_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
                 d
             }
         };
-        out.extend(scale16(fmt, d, b, "d")?.to_le_bytes());
+        dst[0..2].copy_from_slice(&scale16(fmt, d, b, "d")?.to_le_bytes());
         let mut qh = 0u32;
         for j in 0..16 {
             qh |= u32::from((q[j] & 0x10) >> 4) << j;
             qh |= u32::from((q[j + 16] & 0x10) >> 4) << (j + 16);
         }
-        out.extend(qh.to_le_bytes());
-        out.extend((0..16).map(|j| (q[j] & 15) | ((q[j + 16] & 15) << 4)));
+        dst[2..6].copy_from_slice(&qh.to_le_bytes());
+        for j in 0..16 {
+            dst[6 + j] = (q[j] & 15) | ((q[j + 16] & 15) << 4);
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 // ---- Q4_K -----------------------------------------------------------------------------------
@@ -328,7 +400,7 @@ fn quantize_q45_k(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Resu
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
     if let Some(qw) = qw {
-        return quantize_q45_k_weighted(fmt, &x, &qw);
+        return quantize_q45_k_weighted(fmt, x, qw);
     }
     // make_qkx2's (nmax, rmin, nstep): Q4_K (15, -1, 20), Q5_K (31, -0.5, 15)
     let (nmax, rmin, nstep) = if fmt == GgufFormat::Q5K { (31, -0.5, 15) } else { (15, -1.0, 20) };

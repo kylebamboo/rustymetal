@@ -2,8 +2,8 @@
 //! - Parses `config.json` (unwrapping `text_config`), validates [`Glm5LoopConfig`] & `indexer_types`
 //! - Skips `model.visual.*` vision tower tensors in text-only Slice 2
 //! - Accepts all 6 loop gate aliases (`{ "", "model.language_model.", "model." } x { "loop_region_gate_1_{c}", "loop_damp_gates.{c}" }`)
-//! - Streams unstacked routed experts (float or `MXFP8` `F8_E4M3` + `U8`/`F8_E8M0`) expert-by-expert
-//!   with [`SafeTensors::release_tensor_bytes`] so peak RSS stays `O(1 expert)`.
+//! - Streams unstacked routed experts (float or `MXFP8` `F8_E4M3` + `U8`/`F8_E8M0`) in bounded
+//!   `<= 64 MiB` slabs via [`DiskSafeTensors`] (zero `mmap`, zero GPU init).
 
 mod io;
 
@@ -15,8 +15,8 @@ use crate::gguf::{ArrayValue, GgmlType, Value};
 use crate::gguf_write::{GgufWriter, TensorSpec};
 use crate::glm5::loop_core::{Glm5LoopConfig, parse_loop_gate_alias};
 use crate::json::Json;
-use crate::safetensors::SafeTensors;
-use crate::{Device, Error, Result};
+use crate::safetensors::DiskSafeTensors;
+use crate::{Error, Result};
 use io::{ExpertRef, GlmLoopSource, TensorRef, write_source};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -302,7 +302,7 @@ fn parse_unstacked_expert(part: &str) -> Option<(usize, &'static str, bool)> {
 }
 
 fn plan_tensors(
-    shards: &[SafeTensors],
+    shards: &[DiskSafeTensors],
     hp: &GlmLoopHparams,
     opts: &ConvertOptions,
 ) -> Result<(Vec<PlannedTensor>, Vec<GlmLoopSource>)> {
@@ -664,9 +664,9 @@ pub(super) fn convert_dir(dir: &Path, output: &Path, opts: &ConvertOptions) -> R
     }
     let raw_cfg = read_json(&dir.join("config.json"))?;
     let hp = parse_hparams(&raw_cfg)?;
-    let shards: Vec<SafeTensors> = paths
+    let shards: Vec<DiskSafeTensors> = paths
         .iter()
-        .map(|p| SafeTensors::open(p, Device::Cpu))
+        .map(DiskSafeTensors::open)
         .collect::<Result<_>>()?;
     let (planned, sources) = plan_tensors(&shards, &hp, opts)?;
     let md = build_metadata(dir, &raw_cfg, &hp, opts, &planned)?;

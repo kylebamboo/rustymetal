@@ -14,3 +14,5 @@ mod imatrix_collect;
 mod iq1_iq2;
 mod overrides;
 mod q2_iq4;
+mod slab_cap;
+mod slab_cap_parity;

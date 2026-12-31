@@ -55,6 +55,7 @@ mod metadata;
 mod mistral4;
 pub(crate) mod nemochonk;
 mod rope_freqs;
+mod stream;
 mod tensors;
 mod tokenizer;
 
@@ -556,7 +557,22 @@ pub fn convert_hf_dir(dir: &Path, output: &Path, opts: &ConvertOptions) -> Resul
                 (h.0)(i);
                 crate::gguf_write::check_interrupt()?;
             }
-            w.write_tensor(&c.tensor_bytes(i)?)?;
+            let pt = &c.tensors[i];
+            let k = pt.dims[0];
+            let total_rows: usize = pt.dims[1..].iter().copied().product::<usize>().max(1);
+            let out_row = (k / pt.ty.block_size()) * pt.ty.type_size();
+            let slab_rows = if pt.dims.len() >= 2 {
+                let min_rows = c.permute_head_dim(i);
+                crate::gguf_write::slab_rows_for_budget(&pt.name, out_row.max(1) as u128, min_rows, total_rows)?
+            } else {
+                1
+            };
+            w.begin_tensor()?;
+            c.visit_tensor_slabs(i, slab_rows, &mut |slab| {
+                crate::gguf_write::check_interrupt()?;
+                w.write_tensor_chunk(slab)
+            })?;
+            w.end_tensor()?;
         }
         w.finish()?;
         Ok(())
