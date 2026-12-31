@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-pub(super) const INDEX_FILE: &str = "model.safetensors.index.json";
+pub(super) use crate::safetensors::hf_files::INDEX_FILE;
 
 /// The `out_dir` states a save supports, each with a crash-safe transition to the new checkpoint
 /// (docs/FP_CONTRACT_FULL_FINETUNE.md, "Crash safety").

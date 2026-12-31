@@ -18,6 +18,7 @@
 //! fields. A tensor of a dtype rustymetal cannot compute with (e.g. I64) is listed but
 //! [`SafeTensors::get`] refuses it.
 
+pub(crate) mod hf_files;
 pub(crate) mod keys;
 
 #[cfg(not(target_endian = "little"))]

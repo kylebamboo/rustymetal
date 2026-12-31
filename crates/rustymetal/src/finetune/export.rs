@@ -23,6 +23,7 @@ pub(crate) use patched::{
 };
 
 use crate::nn::{LlamaModel, Weights};
+use crate::safetensors::hf_files::CONFIG_FILE;
 use crate::{Error, Result};
 use collect::{ExportTensor, append_src_passthrough, export_decoder_tensors};
 use std::path::{Path, PathBuf};
@@ -36,7 +37,7 @@ use writer::{
 pub const DEFAULT_SHARD_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 const METADATA_FILES: [&str; 14] = [
-    "config.json",
+    CONFIG_FILE,
     "tokenizer.json",
     "tokenizer_config.json",
     "generation_config.json",
@@ -77,7 +78,7 @@ pub(crate) fn precheck_merged_export(model: &LlamaModel, src_dir: Option<&Path>,
         if !src.is_dir() {
             return Err(Error::InvalidArgument(format!("{} is not a model directory", src.display())));
         }
-        let src_cfg = src.join("config.json");
+        let src_cfg = src.join(CONFIG_FILE);
         if !src_cfg.is_file() {
             return Err(Error::Io(format!("{}: missing config.json", src_cfg.display())));
         }
@@ -177,7 +178,7 @@ fn save_prepared(out_dir: &Path, max_shard_bytes: usize, tensors: &[ExportTensor
     }
     weight_map.sort_by(|a, b| a.0.cmp(&b.0));
     let idx_text = index_text(&weight_map, total_size);
-    let idx_path = out_dir.join("model.safetensors.index.json");
+    let idx_path = out_dir.join(INDEX_FILE);
     let idx_tmp = out_dir.join(format!(".model.safetensors.index.json.tmp-{pid}"));
     if let Err(e) = std::fs::write(&idx_tmp, idx_text) {
         let _ = std::fs::remove_file(&idx_tmp);
@@ -262,7 +263,7 @@ fn save_checkpoint_inner(model: &LlamaModel, src_dir: &Path, out_dir: &Path, all
     if !src_dir.is_dir() {
         return Err(Error::InvalidArgument(format!("{} is not a model directory", src_dir.display())));
     }
-    let src_cfg = src_dir.join("config.json");
+    let src_cfg = src_dir.join(CONFIG_FILE);
     if !src_cfg.is_file() {
         return Err(Error::Io(format!("{}: missing config.json", src_cfg.display())));
     }

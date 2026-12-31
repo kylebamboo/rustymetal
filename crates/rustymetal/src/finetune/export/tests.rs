@@ -24,6 +24,34 @@ fn refused(d: &Path) -> bool {
     matches!(dir_state(d), Err(Error::Unsupported(_)))
 }
 
+#[test]
+fn hf_bundle_filenames_match_sharded_export_and_discovery() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::safetensors::hf_files::{CONFIG_FILE, INDEX_FILE};
+
+    assert_eq!(INDEX_FILE, "model.safetensors.index.json");
+    assert_eq!(CONFIG_FILE, "config.json");
+    assert!(METADATA_FILES.contains(&CONFIG_FILE));
+
+    let d = tmp("hf-filenames");
+    let tensors = [
+        ExportTensor::Computed { name: "a".into(), array: arr(1.0) },
+        ExportTensor::Computed { name: "b".into(), array: arr(2.0) },
+    ];
+    let written = save_prepared(&d, 8, &tensors, &DirState::Empty)?;
+    assert_eq!(written.len(), 2);
+    assert!(d.join("model.safetensors.index.json").is_file());
+
+    let (index, discovered) = Weights::discover_shards(&d)?;
+    assert!(index.is_some());
+    assert_eq!(discovered, written);
+    assert_eq!(dir_state(&d)?, DirState::Indexed);
+
+    std::fs::write(d.join("config.json"), br#"{"num_hidden_layers":1,"hidden_size":2,"vocab_size":4}"#)?;
+    let identity = crate::wsp::W0Identity::from_safetensors_dir_header_only(&d)?;
+    assert_eq!((identity.num_layers, identity.hidden_size), (1, 2));
+    Ok(())
+}
+
 /// The supported states (docs/FP_CONTRACT_FULL_FINETUNE.md, "Crash safety")
 #[test]
 fn supported_dir_states() {

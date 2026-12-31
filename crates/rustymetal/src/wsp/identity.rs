@@ -5,6 +5,7 @@ use super::atomic_io::read_bounded_file;
 use crate::finetune::export::bad_weight_map_shard_name;
 use crate::json::{self, Json};
 use crate::nn::{FeedForward, LlamaModel};
+use crate::safetensors::hf_files::{CONFIG_FILE, INDEX_FILE};
 use crate::safetensors::parse_header_from_file;
 use crate::sha256::Sha256;
 use crate::{Error, Result};
@@ -35,7 +36,7 @@ pub struct W0Identity {
 }
 
 fn discover_shards_bounded(dir: &Path) -> Result<Vec<String>> {
-    let index_path = dir.join("model.safetensors.index.json");
+    let index_path = dir.join(INDEX_FILE);
     if index_path.exists() {
         let raw = read_bounded_file(&index_path, MAX_W0_INDEX_BYTES)?;
         let j = json::parse_bytes(&raw)?;
@@ -169,7 +170,7 @@ fn read_dir_headers(dir: &Path) -> Result<(Vec<u8>, Vec<HeaderTensorEntry>, Vec<
             dir.display()
         )));
     }
-    let cfg_bytes = read_bounded_file(&dir.join("config.json"), MAX_W0_CONFIG_BYTES)?;
+    let cfg_bytes = read_bounded_file(&dir.join(CONFIG_FILE), MAX_W0_CONFIG_BYTES)?;
     let shards = discover_shards_bounded(dir)?;
 
     let mut all_tensors: Vec<HeaderTensorEntry> = Vec::new();

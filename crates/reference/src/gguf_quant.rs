@@ -123,11 +123,26 @@ fn prepare(fmt: GgufFormat, row: &[f32]) -> Result<Vec<f32>, String> {
 
 /// f16 bits of a block scale; an error if it overflows to infinity (or is NaN).
 fn scale16(fmt: GgufFormat, v: f32, block: usize, what: &str) -> Result<u16, String> {
+    const F16_EXP_MASK: u16 = 0x7c00;
     let h = f32_to_f16(v);
-    if h & 0x7c00 == 0x7c00 {
+    if h & F16_EXP_MASK == F16_EXP_MASK {
         return Err(format!("{}: block {block}: {what} {v:e} is not representable in f16 (input too large)", fmt.name()));
     }
     Ok(h)
+}
+
+#[test]
+fn scale16_accepts_max_finite_and_rejects_infinity_and_nan() {
+    let fmt = GgufFormat::Q8_0;
+    assert_eq!(scale16(fmt, 65_504.0, 3, "d"), Ok(0x7bff));
+    assert_eq!(
+        scale16(fmt, 65_536.0, 3, "d"),
+        Err("q8_0: block 3: d 6.5536e4 is not representable in f16 (input too large)".into())
+    );
+    assert_eq!(
+        scale16(fmt, f32::NAN, 3, "d"),
+        Err("q8_0: block 3: d NaN is not representable in f16 (input too large)".into())
+    );
 }
 
 /// GGUF reference `nearest_int`: `fval + 1.5 * 2^23`, then the low mantissa bits. Round half to even

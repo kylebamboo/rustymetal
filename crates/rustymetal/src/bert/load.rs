@@ -4,6 +4,7 @@ use super::config::discover_sentence_transformers;
 use super::{BertArch, BertConfig, BertFfn, BertLayer, BertModel, EncoderNorm, LayerNorm};
 use crate::json;
 use crate::nn::{Embedding, Linear, Projections, Weights};
+use crate::safetensors::hf_files::CONFIG_FILE;
 use crate::{Array, Device, Error, MatmulImpl, Result};
 use std::path::Path;
 
@@ -11,7 +12,7 @@ impl BertModel {
     /// Load a Hugging Face / SentenceTransformers / MLX encoder directory.
     pub fn load(dir: impl AsRef<Path>, device: Device) -> Result<BertModel> {
         let dir = dir.as_ref();
-        let cfg_path = dir.join("config.json");
+        let cfg_path = dir.join(CONFIG_FILE);
         let text = std::fs::read(&cfg_path).map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
         let mut config = BertConfig::from_json(&json::parse_bytes(&text)?)?;
         let dense_head = discover_sentence_transformers(

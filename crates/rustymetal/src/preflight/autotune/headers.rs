@@ -13,6 +13,7 @@ use super::caps::{
 use crate::gguf::HeaderArch;
 use crate::json::Json;
 use crate::preflight::is_skipped_multimodal_safetensor;
+use crate::safetensors::hf_files::{CONFIG_FILE, INDEX_FILE};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read as _;
@@ -25,7 +26,7 @@ const MAX_META_JSON_BYTES: usize = 16 << 20;
 /// Detect the architecture string of `path` using header-only file reads (zero `mmap`).
 pub fn detect_model_arch(path: &Path) -> Option<String> {
     if path.is_dir() {
-        let cfg = path.join("config.json");
+        let cfg = path.join(CONFIG_FILE);
         let bytes = read_regular_bounded_optional(&cfg, MAX_META_JSON_BYTES).ok()??;
         let root = crate::json::parse_bytes(&bytes).ok()?;
         return extract_hf_model_type(&root);
@@ -42,7 +43,7 @@ pub fn detect_model_arch(path: &Path) -> Option<String> {
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
     {
-        let cfg = path.parent()?.join("config.json");
+        let cfg = path.parent()?.join(CONFIG_FILE);
         let bytes = read_regular_bounded_optional(&cfg, MAX_META_JSON_BYTES).ok()??;
         let root = crate::json::parse_bytes(&bytes).ok()?;
         return extract_hf_model_type(&root);
@@ -51,7 +52,7 @@ pub fn detect_model_arch(path: &Path) -> Option<String> {
 }
 
 pub(super) fn inventory_from_safetensors_dir(dir: &Path) -> Result<ModelByteInventory> {
-    let cfg_path = dir.join("config.json");
+    let cfg_path = dir.join(CONFIG_FILE);
     let cfg = read_required_hf_config(&cfg_path)?;
     let shard_paths = discover_safetensors_shards(dir)?;
     inventory_from_safetensors_files(&cfg, &shard_paths, dir)
@@ -59,7 +60,7 @@ pub(super) fn inventory_from_safetensors_dir(dir: &Path) -> Result<ModelByteInve
 
 pub(super) fn inventory_from_safetensors_file(path: &Path) -> Result<ModelByteInventory> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let cfg_path = parent.join("config.json");
+    let cfg_path = parent.join(CONFIG_FILE);
     let cfg = read_required_hf_config(&cfg_path)?;
     inventory_from_safetensors_files(&cfg, &[path.to_path_buf()], path)
 }
@@ -246,7 +247,7 @@ pub(crate) fn read_regular_bounded_optional(path: &Path, limit: usize) -> Result
 }
 
 pub(crate) fn discover_safetensors_shards(dir: &Path) -> Result<Vec<PathBuf>> {
-    let index_path = dir.join("model.safetensors.index.json");
+    let index_path = dir.join(INDEX_FILE);
     if let Some(bytes) = read_regular_bounded_optional(&index_path, MAX_META_JSON_BYTES)? {
         let json = crate::json::parse_bytes(&bytes)
             .map_err(|e| Error::Format(format!("{}: invalid JSON: {e:?}", index_path.display())))?;
@@ -676,7 +677,7 @@ fn extract_layer_index(name: &str) -> Option<usize> {
 /// Sidecar checkpoints may reuse the target token embedding table. Bill only draft tensors.
 pub(super) fn draft_head_header(path: &Path) -> Result<(usize, RegionWeightBytes, u64)> {
     let dir = if path.is_dir() { path } else { path.parent().unwrap_or_else(|| Path::new(".")) };
-    let cfg = read_required_hf_config(&dir.join("config.json"))?;
+    let cfg = read_required_hf_config(&dir.join(CONFIG_FILE))?;
     let required = |key: &str| {
         cfg.get(key).and_then(Json::as_u64).filter(|&n| n > 0)
             .ok_or_else(|| Error::Format(format!("draft_head/config.json: {key} must be a positive integer")))

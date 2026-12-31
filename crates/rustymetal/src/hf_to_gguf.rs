@@ -38,6 +38,7 @@
 use crate::gguf::{GgmlType, Value};
 use crate::gguf_write::{GgufWriter, PleExportMode, TensorSpec};
 use crate::json::{self, Json};
+use crate::safetensors::hf_files::{CONFIG_FILE, INDEX_FILE};
 use crate::{Error, Result};
 use std::path::{Path, PathBuf};
 
@@ -65,7 +66,7 @@ pub use tokenizer::{dir_pre_tokenizer_hash, pre_tokenizer_hash};
 /// WordPiece and Unigram follow the GGUF `"bert"`/`"wpm"` and `"t5"` loaders. Llama-only BPE
 /// checks (`HfArch::Llama`) are applied by [`convert_hf_dir`], not here.
 pub fn tokenizer_gguf_metadata(dir: &Path, vocab_size: usize) -> Result<Vec<(String, Value)>> {
-    let cfg = read_json_opt(&dir.join("config.json"))?.unwrap_or(Json::Null);
+    let cfg = read_json_opt(&dir.join(CONFIG_FILE))?.unwrap_or(Json::Null);
     tokenizer::tokenizer_metadata(dir, HfArch::Qwen2, vocab_size, &cfg, None)
 }
 
@@ -260,7 +261,7 @@ pub fn hf_arch(cfg: &Json) -> Result<HfArch> {
 /// named by `model.safetensors.index.json`'s `weight_map` (sorted, deduplicated) when they all
 /// exist, else `model.safetensors`, else every `model*.safetensors`, sorted.
 fn shard_paths(dir: &Path) -> Result<Vec<PathBuf>> {
-    let index = dir.join("model.safetensors.index.json");
+    let index = dir.join(INDEX_FILE);
     let from_index: Option<Vec<String>> = if index.is_file() {
         let j = read_json(&index)?;
         let map = j.get("weight_map").and_then(Json::as_object).ok_or_else(|| ferr("index without weight_map"))?;

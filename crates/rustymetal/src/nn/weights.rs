@@ -1,5 +1,6 @@
 use crate::json::{self, Json};
 use crate::safetensors::SafeTensors;
+use crate::safetensors::hf_files::INDEX_FILE;
 use crate::{Array, Device, Error, GgufWeight, Result};
 use std::collections::HashMap;
 use std::io::Read;
@@ -32,7 +33,7 @@ impl Weights {
     /// `model.safetensors`; else every `model*.safetensors` (as mlx-lm). Other files
     /// (adapters, consolidated copies) are never mixed in.
     pub(crate) fn discover_shards(dir: &Path) -> Result<(Option<Json>, Vec<PathBuf>)> {
-        let index_path = dir.join("model.safetensors.index.json");
+        let index_path = dir.join(INDEX_FILE);
         let mut from_index = None;
         if index_path.exists() {
             let text = std::fs::read(&index_path).map_err(|e| Error::Io(format!("{}: {e}", index_path.display())))?;
@@ -82,7 +83,7 @@ impl Weights {
         F: FnMut(&Path) -> std::io::Result<I>,
         I: IntoIterator<Item = std::io::Result<PathBuf>>,
     {
-        let index_path = dir.join("model.safetensors.index.json");
+        let index_path = dir.join(INDEX_FILE);
         match crate::filemap::open_file_nonblocking(&index_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
