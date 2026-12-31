@@ -352,6 +352,18 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   `16 KiB` (`PAGE_SIZE`) Metal no-copy contract and clean unmapped fallback on macOS.
   [Mapped weights](docs/MAPPED_WEIGHTS.md) · [Training preflight](docs/lora.md#training-memory-preflight)
 
+### Fixed
+
+- `rustymetal serve --paged-kv` now returns HTTP `503` (instead of `500`) when paged KV pool
+  exhaustion surfaces from `BlockAllocator::alloc`, `PagedKvPool::begin_append`, or
+  `PagedKvPool::begin_batch_append` (`crates/rustymetal/src/kvcache/{pool,pool/batch,pool_alloc}.rs`,
+  `crates/rustymetal/src/serve/paged/{batch,step}.rs`): `fail_paged_slot_error` classifies typed
+  `Error::Unsupported` payloads against shared `POOL_EXHAUSTED_PREFIX` (`"PagedKvPool exhausted"`)
+  via `is_pool_exhausted_error` before `Error::Display` formatting (`"unsupported: ..."`), keeping
+  other `Error::Unsupported` payloads and non-`Unsupported` variants on HTTP `500`.
+  Tests: `serve::paged::step::tests::fail_paged_slot_error_classifies_pool_exhaustion`.
+  [KV contract](docs/fp-contract/kvcache.md#paged-kv-pool)
+
 ## [0.5.4] - 2026-12-30
 
 ### Added

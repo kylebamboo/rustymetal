@@ -111,7 +111,7 @@ divided by `f64(rope_freqs[j])` before computing `tables_from_inv_freq`.
    raw bits (including signed zeros) even when sibling slots in the same batch are past the floor.
 6. **Chunk-seam radix reuse, rewind, & transactional rollback (`irope.rs`, `pool_alloc.rs`):**
    `truncate(target)` and `fork_prefix(target)` first reject `target > len` with `Error::InvalidArgument`
-   before checking iRoPE predicates (`pool_alloc.rs:322-339, 405-419`). For `target <= len`,
+   before checking iRoPE predicates (`pool_alloc.rs:328-345, 411-425`). For `target <= len`,
    `truncate(target)` admits `target == 0`, `target == len`, exact chunk seams `target % C_swa == 0`
    (clearing the open chunk to `0 B`), or targets inside the currently open chunk
    (`len % C_swa != 0 && target / C_swa == len / C_swa`), and otherwise fails closed with
@@ -121,7 +121,7 @@ divided by `f64(rope_freqs[j])` before computing `tables_from_inv_freq`.
    `"paged_kv: cannot fork Llama 4 chunked iRoPE PagedSeq to non-chunk-boundary intermediate prefix"`.
    `reusable_radix_prefix(target)` returns `target` for exact anchors (`target == len`) and exact
    chunk seams (`0 < target < len && target % C_swa == 0`), and `0` for inadmissible earlier targets
-   or `target > len` (`pool_alloc.rs:291-303`). Same-chunk same-shape GPU `Prim::WriteSlice` appends
+   or `target > len` (`pool_alloc.rs:297-309`). Same-chunk same-shape GPU `Prim::WriteSlice` appends
    donate in place when exclusively owned, and `eval_with_donation` restores pre-step handles on
    `eval()` failure (`[0..off % C_swa)` untouched for `0-ULP` retry).
 

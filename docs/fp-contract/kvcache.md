@@ -1187,8 +1187,16 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
   `PagedRadixCache` entries by `(last_used, entry_id)` first, then idle paged slots holding blocks by
   `(last_used, slot.id)` via `seq.release()`. Prompts exceeding total pool capacity
   (using the active pool's block geometry) return HTTP `400`; unrecoverable step exhaustion under
-  overcommit fails and resets only the offending slot with HTTP `503` (`"PagedKvPool exhausted ..."`),
-  preserving sibling slots. `POST /slots/{id}?action=erase` is enabled without `--slot-save-path`;
+  overcommit fails and resets only the offending slot with HTTP `503`, preserving sibling slots.
+  Serving prechecks (`serve/paged/batch.rs:332-343`, `serve/paged/step.rs:292-302, 500-510`) emit
+  `"{POOL_EXHAUSTED_PREFIX} (need {need} blocks, {free} free)"`, while `fail_paged_slot_error`
+  (`serve/paged/step.rs:41-52`) classifies typed `Error::Unsupported(msg)` failures from
+  `BlockAllocator::alloc` (`kvcache/pool_alloc.rs:80-85`), `PagedKvPool::begin_append`
+  (`kvcache/pool.rs:514-518`), and `PagedKvPool::begin_batch_append` (`kvcache/pool/batch.rs:629-633`)
+  via `is_pool_exhausted_error` (`kvcache/pool_alloc.rs:10, 17-19`, matching
+  `POOL_EXHAUSTED_PREFIX = "PagedKvPool exhausted"`) before formatting `err.to_string()`
+  (`"unsupported: PagedKvPool exhausted ..."`), mapping other `Error::Unsupported` payloads and
+  non-`Unsupported` variants to HTTP `500`. `POST /slots/{id}?action=erase` is enabled without `--slot-save-path`;
   `aux_lane` requests share idle foreground paged slots; `excise` reasoning rewind capture is skipped
   on paged slots; `/v1/rerank` answers HTTP `400` (`ERR_PAGED_RERANK`).
 
