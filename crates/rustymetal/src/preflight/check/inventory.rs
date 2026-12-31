@@ -284,25 +284,27 @@ enum HfQuantFamily {
     AffineOrPacked,
 }
 
-fn detect_hf_quant_family(cfg: &Json) -> HfQuantFamily {
-    let q = cfg
-        .get("quantization_config")
+fn find_quant_obj(obj: &Json) -> Option<&Json> {
+    obj.get("quantization_config")
         .filter(|v| !v.is_null())
-        .or_else(|| cfg.get("quantization").filter(|v| !v.is_null()));
-    let Some(q) = q else {
+        .or_else(|| obj.get("quantization").filter(|v| !v.is_null()))
+}
+
+fn detect_hf_quant_family(cfg: &Json) -> HfQuantFamily {
+    let Some(q) = find_quant_obj(cfg).or_else(|| cfg.get("text_config").and_then(find_quant_obj))
+    else {
         return HfQuantFamily::None;
     };
-    let method = q
-        .get("quant_method")
-        .or_else(|| q.get("quant_algo"))
-        .and_then(Json::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if method.contains("fp8") || method == "mxfp8" {
-        HfQuantFamily::Fp8
-    } else if method.contains("fp4") || method == "mxfp4" || method == "nvfp4" {
+    let tags: Vec<String> = ["quant_method", "quant_algo", "mode"]
+        .into_iter()
+        .filter_map(|k| q.get(k).and_then(Json::as_str))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if tags.iter().any(|t| t.contains("fp4") || t == "mxfp4" || t == "nvfp4") {
         HfQuantFamily::Fp4
-    } else if !method.is_empty() || q.get("bits").is_some() || q.get("group_size").is_some() {
+    } else if tags.iter().any(|t| t.contains("fp8") || t == "mxfp8") {
+        HfQuantFamily::Fp8
+    } else if !tags.is_empty() || q.get("bits").is_some() || q.get("group_size").is_some() {
         HfQuantFamily::AffineOrPacked
     } else {
         HfQuantFamily::None
@@ -341,54 +343,76 @@ fn is_companion_scale_name(name: &str) -> bool {
         || name.ends_with(".activation_scale")
 }
 
+fn is_valid_hf_scale_dtype(dtype: &str) -> bool {
+    matches!(dtype, "F32" | "F16" | "BF16" | "F8_E8M0" | "F8_E4M3" | "U8")
+}
+
 fn has_valid_hf_companion(
     weight: &StTensor,
     by_name: &HashMap<&str, &StTensor>,
     family: HfQuantFamily,
 ) -> bool {
-    let candidates: Vec<String> = if let Some(base) = weight.name.strip_suffix(".weight") {
+    let has_valid = |name: &str| {
+        by_name
+            .get(name)
+            .is_some_and(|sc| is_valid_hf_scale_dtype(sc.dtype.as_str()))
+    };
+    if let Some(base) = weight.name.strip_suffix(".weight") {
         match family {
-            HfQuantFamily::Fp8 => vec![
+            HfQuantFamily::Fp8 => [
                 format!("{base}.weight_scale"),
                 format!("{base}.weight_scale_inv"),
                 format!("{base}.scales"),
                 format!("{base}.weight_amax"),
                 format!("{base}.amax"),
                 format!("{base}.scale"),
-            ],
-            HfQuantFamily::Fp4 => vec![
-                format!("{base}.weight_scale"),
-                format!("{base}.weight_scale_2"),
-                format!("{base}.scales"),
-                format!("{base}.scale"),
-            ],
-            HfQuantFamily::AffineOrPacked => vec![
+            ]
+            .iter()
+            .any(|c| has_valid(c)),
+            HfQuantFamily::Fp4 => {
+                // Two-level NVFP4 requires BOTH `.weight_scale` (block scale, e.g. F8_E4M3) and
+                // `.weight_scale_2` (per-tensor scale, e.g. F32); MXFP4 uses `.scales` / `.scale`.
+                let two_level = has_valid(&format!("{base}.weight_scale"))
+                    && has_valid(&format!("{base}.weight_scale_2"));
+                two_level
+                    || has_valid(&format!("{base}.scales"))
+                    || has_valid(&format!("{base}.scale"))
+            }
+            HfQuantFamily::AffineOrPacked => [
                 format!("{base}.scales"),
                 format!("{base}.weight_scale"),
                 format!("{base}.weight_scale_inv"),
                 format!("{base}.scale"),
                 format!("{base}_amax"),
-            ],
-            HfQuantFamily::None => Vec::new(),
+            ]
+            .iter()
+            .any(|c| has_valid(c)),
+            HfQuantFamily::None => false,
         }
     } else if let Some(base) = weight.name.strip_suffix(".qweight") {
-        vec![format!("{base}.scales"), format!("{base}.weight_scale")]
+        has_valid(&format!("{base}.scales")) || has_valid(&format!("{base}.weight_scale"))
     } else {
         // Fused expert tensors without `.weight` suffix (e.g., `...experts.gate_up_proj`).
         let base = weight.name.as_str();
-        vec![
-            format!("{base}_scale"),
-            format!("{base}_scales"),
-            format!("{base}_scale_inv"),
-            format!("{base}.scales"),
-            format!("{base}_amax"),
-        ]
-    };
-    candidates.iter().any(|c| {
-        by_name.get(c.as_str()).is_some_and(|sc| {
-            matches!(sc.dtype.as_str(), "F32" | "F16" | "BF16" | "F8_E8M0" | "U8")
-        })
-    })
+        if family == HfQuantFamily::Fp4 {
+            let two_level = has_valid(&format!("{base}_weight_scale"))
+                && has_valid(&format!("{base}_weight_scale_2"));
+            two_level
+                || has_valid(&format!("{base}_scales"))
+                || has_valid(&format!("{base}_scale"))
+                || has_valid(&format!("{base}.scales"))
+        } else {
+            [
+                format!("{base}_scale"),
+                format!("{base}_scales"),
+                format!("{base}_scale_inv"),
+                format!("{base}.scales"),
+                format!("{base}_amax"),
+            ]
+            .iter()
+            .any(|c| has_valid(c))
+        }
+    }
 }
 
 /// Validate safetensors companion scales (excluding filtered Sushi `U8 __pad__` gap tensors),
@@ -498,10 +522,13 @@ pub(in crate::preflight) fn build_safetensors_inventory(
             checked_add_u64(&mut inv.host_only_ple_bytes, nbytes, "host_only_ple")?;
             continue;
         }
-        if matches!(t.dtype.as_str(), "F8_E4M3" | "F8_E5M2") {
+        if !is_companion_scale_name(&t.name) && matches!(t.dtype.as_str(), "F8_E4M3" | "F8_E5M2") {
             dtypes.has_fp8_weights = true;
             dtypes.is_unquantized_weights = false;
-        } else if is_quantized_st_weight_dtype(&t.dtype) && t.shape.len() >= 2 {
+        } else if !is_companion_scale_name(&t.name)
+            && is_quantized_st_weight_dtype(&t.dtype)
+            && t.shape.len() >= 2
+        {
             dtypes.is_unquantized_weights = false;
         }
 

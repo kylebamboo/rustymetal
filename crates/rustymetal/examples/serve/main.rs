@@ -17,7 +17,7 @@ use rustymetal::serve::profile::{ExplicitServeFlags, unified::apply_serve_unifie
 use rustymetal::serve::{
     LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile,
 };
-use rustymetal::{AttnImpl, Device, Error, MatmulImpl, Result};
+use rustymetal::{AttnImpl, Device, Error, ExecMode, MatmulImpl, Result};
 use std::net::TcpListener;
 use std::path::Path;
 use std::time::Instant;
@@ -490,8 +490,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             prefill_time_budget_ms,
         };
         let device = if cpu { Device::Cpu } else { Device::Gpu };
-        let exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
-        let attn_impl = attn.unwrap_or(if exec_mode == rustymetal::ExecMode::Fast {
+        let exec_mode = if cpu || exact_t2 { ExecMode::Exact } else { ExecMode::Fast };
+        let attn_impl = attn.unwrap_or(if exec_mode == ExecMode::Fast {
             AttnImpl::Flash
         } else {
             AttnImpl::Exact
@@ -526,9 +526,11 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
 
     let Some(model_str) = model_opt else { usage() };
     let path = Path::new(&model_str);
+    let device = if cpu { Device::Cpu } else { Device::Gpu };
+    let exec_mode = if cpu || exact_t2 { ExecMode::Exact } else { ExecMode::Fast };
     cli::resolve_sidecar_path(&mut cfg, &mut draft_path)?;
     cli::precheck_mtp_model_cli(path, cfg.mtp_model.as_deref())?;
-    args::precheck_fuse_adapter_cli(&cfg, path, f32_residual, offload.mode, wsp_patch.as_deref())?;
+    args::precheck_fuse_adapter_cli(&cfg, path, device, exec_mode, f32_residual, offload.mode, wsp_patch.as_deref())?;
     let wsp_patch_kind = cli::precheck_wsp_patch_cli(
         path,
         wsp_patch.as_deref(),
@@ -536,24 +538,15 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         allow_routed_experts,
         cfg.draft_head.is_none() && (!cfg.lora.is_empty() || cfg.lora_init_without_apply),
     )?;
-    if prefill_time_budget_ms.is_some() {
-        return Err(Error::InvalidArgument(
-            "--prefill-time-budget-ms requires multi-model router mode (-m ALIAS=PATH, multiple -m, or --models-config)".into(),
-        ));
-    }
-    if allow_routed_experts && wsp_patch.is_none() {
-        return Err(Error::InvalidArgument("--allow-routed-experts requires --wsp-patch".into()));
-    }
-    if cvec_range.is_some() && cvecs.is_empty() {
-        return Err(Error::InvalidArgument(
-            "--control-vector-layer-range needs --control-vector or --control-vector-scaled".into(),
-        ));
-    }
+    args::check_single_model_flags(
+        prefill_time_budget_ms.is_some(),
+        allow_routed_experts && wsp_patch.is_none(),
+        cvec_range.is_some() && cvecs.is_empty(),
+    )?;
     cfg.validate()?;
-    let header = args::read_gguf_startup(path, &offload)?;
+    let header = args::read_gguf_startup(path, device, exec_mode, &cfg, &offload)?;
     args::check_loop_passes_startup(path, &cfg);
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
-    let device = if cpu { Device::Cpu } else { Device::Gpu };
     let kv_res = args::precheck_paged_admission_cli(path, device, cpu || exact_t2, attn, f32_residual, &cfg, &offload, explicit.slots_auto)?;
     let (tune, placement) = args::prepare_single_gguf(
         header.as_ref(), path, device, !cpu && !exact_t2, f32_residual, &mut cfg, &offload, kv_res,
@@ -601,7 +594,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let est_core_fds = rustymetal::extent::estimate_core_fds(path, extra_fds);
     rustymetal::extent::precheck_extent_paths_and_fds(&extent_args, est_core_fds, None)?;
     let (tok, mut model, core_fds) = args::load_single_model(
-        path, device, f32_residual, header.as_ref().zip(placement), &offload, extra_fds, est_core_fds,
+        path, device, exec_mode, &cfg, f32_residual, header.as_ref().zip(placement), &offload, extra_fds, est_core_fds,
     )?;
     cli::apply_loop_passes_cli(&mut model, cfg.loop_passes);
     if let Some(ref mp) = cfg.mtp_model {
@@ -629,7 +622,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         args::apply_low_mem_defaults(&model, &mut cfg, &mut attn, explicit.prefill_chunk);
     }
     model.matmul_impl = matmul;
-    model.exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
+    model.exec_mode = exec_mode;
     model.attn_impl = rustymetal::serve::profile::resolve_attn_for_model(attn, model.exec_mode, &model, &cfg.kv_config);
     if let Some(msg) = apply_serve_unified_or_legacy(tune, path, &mut model, Some(&tok), &mut cfg, explicit)? {
         eprintln!("{msg}");
@@ -638,7 +631,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
     let sparse_kv = cfg.kv_config.dyadic_sparse.is_some();
     if !sparse_kv && !cfg.paged_kv {
-        cfg.kv_config = rustymetal::kvcache::resolve_kv_config_with_notice(&model, cfg.kv_config);
+        cfg.kv_config = rustymetal::offload::cli::resolve_mla_bypass_with_hook(&model, cfg.kv_config);
     }
 
     let (mmproj_weight_bytes, mmproj_modalities) = encoder::attach_causal_mmproj(

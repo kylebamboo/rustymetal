@@ -93,14 +93,29 @@ pub fn resolve_kv_config(
     (cfg, None)
 }
 
-/// [`resolve_kv_config`] that prints the MLA bypass notice once to `stderr` when triggered.
+/// [`resolve_kv_config`] that prints the MLA bypass downgrade notice once to `stderr` via a
+/// best-effort fallible single-line `check[SUBOPTIMAL_FALLBACK]: W_KV_MLA_BYPASS` write.
 pub fn resolve_kv_config_with_notice(
     model: &crate::nn::LlamaModel,
     cfg: KvCacheConfig,
 ) -> KvCacheConfig {
     let (resolved, notice) = resolve_kv_config(model, cfg);
     if let Some(msg) = notice {
-        eprintln!("{msg}");
+        let body = msg.strip_prefix("preflight: note: ").unwrap_or(msg.as_str());
+        let clean: String = body
+            .chars()
+            .flat_map(|c| match c {
+                '\r' => ['\\', 'r'].into_iter().take(2),
+                '\n' => ['\\', 'n'].into_iter().take(2),
+                other => [other, '\0'].into_iter().take(1),
+            })
+            .collect();
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "check[SUBOPTIMAL_FALLBACK]: W_KV_MLA_BYPASS: {clean} | fix: omit --kv-quant on MLA checkpoints or use dense bf16/f16\n"
+            ),
+        );
     }
     resolved
 }

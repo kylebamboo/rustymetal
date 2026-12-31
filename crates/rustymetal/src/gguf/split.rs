@@ -291,21 +291,20 @@ pub(super) fn open_gguf_inner(
 /// Read the primary header and validate the split set without mapping any tensor files.
 /// Keep only the names of sibling tensors across reads, with a fixed budget for that index.
 pub(crate) fn validate_split_headers(path: &Path) -> Result<Header> {
-    let mut open_legacy = |_name: &str, full: &Path| {
-        crate::filemap::open_file_nonblocking(full)
-            .map_err(|e| Error::Io(format!("{}: {e}", full.display())))
-    };
+    let mut open_legacy = |_name: &str, full: &Path| crate::filemap::open_file_nonblocking(full);
     read_split_headers_with_opener(path, false, &mut open_legacy, None)
 }
 
-/// Read and validate the tensor directory of every shard without mapping the file, using one
-/// pinned parent directory handle (`CheckpointDir`) and no-follow regular-file opens throughout.
+/// Read and validate the tensor directory of every shard without mapping the file.
+/// Preserves legacy symlink compatibility for existing callers (`vision`, `audio`, `preflight::mod`).
 pub(crate) fn read_split_tensor_header(path: &Path) -> Result<Header> {
-    read_split_tensor_header_strict_hooked(path, None)
+    let mut open_legacy = |_name: &str, full: &Path| crate::filemap::open_file_nonblocking(full);
+    read_split_headers_with_opener(path, true, &mut open_legacy, None)
 }
 
-/// Strict pinned-parent [`read_split_tensor_header`] with an optional deterministic callback invoked
-/// immediately after reading the primary shard (used by confinement replacement tests).
+/// Strict pinned-parent [`read_split_tensor_header`] (`CheckpointDir` + `O_NOFOLLOW` regular-file
+/// opens throughout) with an optional deterministic callback invoked immediately after reading the
+/// primary shard (used by `preflight::check` and confinement replacement tests).
 pub(crate) fn read_split_tensor_header_strict_hooked(
     path: &Path,
     after_primary: Option<&mut dyn FnMut()>,
@@ -316,11 +315,7 @@ pub(crate) fn read_split_tensor_header_strict_hooked(
         .unwrap_or_else(|| Path::new("."));
     let pinned = kernels::metal::sys::fs::CheckpointDir::open(parent)
         .map_err(|e| Error::Io(format!("{}: {e}", parent.display())))?;
-    let mut open_pinned = |name: &str, full: &Path| {
-        pinned
-            .open_regular(name)
-            .map_err(|e| Error::Io(format!("{}: {e}", full.display())))
-    };
+    let mut open_pinned = |name: &str, _full: &Path| pinned.open_regular(name);
     read_split_headers_with_opener(path, true, &mut open_pinned, after_primary)
 }
 
@@ -384,7 +379,7 @@ pub(crate) fn open_split_files_unmapped(path: &Path) -> Result<UnmappedSplitGguf
 
 fn infer_zero_tensor_split_count_with_opener(
     path: &Path,
-    open_shard: &mut dyn FnMut(&str, &Path) -> Result<std::fs::File>,
+    open_shard: &mut dyn FnMut(&str, &Path) -> std::io::Result<std::fs::File>,
 ) -> Option<usize> {
     let fname = path.file_name()?.to_str()?;
     let (base, ext) = fname.rsplit_once('.')?;
@@ -409,14 +404,15 @@ fn infer_zero_tensor_split_count_with_opener(
 fn read_split_headers_with_opener(
     path: &Path,
     include_sibling_tensors: bool,
-    open_shard: &mut dyn FnMut(&str, &Path) -> Result<std::fs::File>,
+    open_shard: &mut dyn FnMut(&str, &Path) -> std::io::Result<std::fs::File>,
     after_primary: Option<&mut dyn FnMut()>,
 ) -> Result<Header> {
     let primary_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| Error::Format(format!("non-UTF-8 GGUF filename: {}", path.display())))?;
-    let mut primary_file = open_shard(primary_name, path)?;
+    let mut primary_file = open_shard(primary_name, path)
+        .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     let (mut header, _) =
         parse_header_from_open_file_bounded(&mut primary_file, path, MAX_GGUF_HEADER_BYTES)?;
     if let Some(cb) = after_primary {
@@ -466,11 +462,12 @@ fn read_split_headers_with_opener(
     for s in 1..count {
         let sib_name = format!("{stem}-{:05}-of-{count:05}.{ext}", s + 1);
         let sib_path = dir.join(&sib_name);
-        let mut sib_file = open_shard(&sib_name, &sib_path).map_err(|e| match e {
-            Error::Io(ref msg) if msg.contains("No such file") || msg.contains("not found") => {
+        let mut sib_file = open_shard(&sib_name, &sib_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
                 missing_shard(&sib_path, s, count)
+            } else {
+                Error::Io(format!("{}: {e}", sib_path.display()))
             }
-            other => other,
         })?;
         let (sibling, _) = parse_header_from_open_file_bounded(
             &mut sib_file,

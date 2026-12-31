@@ -196,6 +196,20 @@ pub fn parse_args(args: &[String]) -> Result<CheckCommand, String> {
     }))
 }
 
+fn is_negative_integer_token(s: &str) -> bool {
+    s.len() >= 2 && s.starts_with('-') && s.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn is_flag_like_operand(canonical_flag: &'static str, token: &str) -> bool {
+    if token == "--" {
+        return true;
+    }
+    if canonical_flag == "--ctx-size" && is_negative_integer_token(token) {
+        return false;
+    }
+    token.starts_with('-') && token.len() > 1
+}
+
 fn take_value<'a>(
     canonical_flag: &'static str,
     inline_val: Option<&'a str>,
@@ -211,10 +225,10 @@ fn take_value<'a>(
     let Some(next) = args.get(*idx) else {
         return Err(format!("check: missing value for {canonical_flag}"));
     };
-    *idx += 1;
-    if next.is_empty() {
+    if next.is_empty() || is_flag_like_operand(canonical_flag, next.as_str()) {
         return Err(format!("check: missing value for {canonical_flag}"));
     }
+    *idx += 1;
     Ok(next.as_str())
 }
 

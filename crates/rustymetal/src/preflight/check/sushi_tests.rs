@@ -230,7 +230,7 @@ fn preflight_check_header_safety_sushi_loop_pins_both_directories() {
         std::fs::rename(&*orig, &*moved).unwrap();
         std::fs::rename(&*alt, &*orig).unwrap();
     };
-    let mut hooks = HeaderTestHooks { after_primary_or_config: Some(&mut swap_root), after_loop_pin: None };
+    let mut hooks = HeaderTestHooks { after_primary_or_config: Some(&mut swap_root), ..Default::default() };
     let insp = inspect_model_headers(&orig, Some(&mut hooks)).unwrap();
     assert!(insp.tensor_names.iter().any(|n| n == "orig_loop_m.weight"));
     assert!(insp.tensor_names.iter().all(|n| n != "evil_loop_m.weight"));
@@ -252,7 +252,7 @@ fn preflight_check_header_safety_sushi_loop_pins_both_directories() {
         std::fs::rename(&loop_path, &moved_loop).unwrap();
         std::fs::rename(&alt_loop, &loop_path).unwrap();
     };
-    let mut hooks2 = HeaderTestHooks { after_primary_or_config: None, after_loop_pin: Some(&mut swap_child) };
+    let mut hooks2 = HeaderTestHooks { after_loop_pin: Some(&mut swap_child), ..Default::default() };
     let insp2 = inspect_model_headers(&d2, Some(&mut hooks2)).unwrap();
     assert!(insp2.tensor_names.iter().any(|n| n == "orig_child.weight"));
     assert!(insp2.tensor_names.iter().all(|n| n != "evil_child.weight"));
@@ -335,7 +335,8 @@ fn preflight_check_header_safety_sushi_host_only_wddm() {
         },
         dtypes: WeightDtypeFacts::default(),
         has_dsa: false,
-        inline_mtp_aux_bytes: 0,
+        inline_mtp_aux: super::mtp_aux::InlineMtpAuxSpec::Zero,
+        inline_mtp_aux_override: None,
         tensor_names: Vec::new(),
     };
     let req = CheckRequest {

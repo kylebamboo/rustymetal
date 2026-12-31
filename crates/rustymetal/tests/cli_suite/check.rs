@@ -130,11 +130,17 @@ fn cli_matrix_check_parse_and_help() {
         (&["-m=a.gguf", "--model=b.gguf"], "check: duplicate model path (pass <path> or -m/--model PATH once)\n"),
         (&["-m"], "check: missing value for --model\n"),
         (&["--model="], "check: missing value for --model\n"),
+        (&["--device", "metal", "-m", "--json"], "check: missing value for --model\n"),
+        (&["-m", "--device", "metal"], "check: missing value for --model\n"),
+        (&["-m", "--"], "check: missing value for --model\n"),
         (&["a.gguf", "--device"], "check: missing value for --device\n"),
         (&["a.gguf", "--device="], "check: missing value for --device\n"),
+        (&["a.gguf", "--device", "--json"], "check: missing value for --device\n"),
         (&["a.gguf", "-c"], "check: missing value for --ctx-size\n"),
         (&["a.gguf", "--ctx="], "check: missing value for --ctx-size\n"),
+        (&["a.gguf", "-c", "--json"], "check: missing value for --ctx-size\n"),
         (&["a.gguf", "--kv-quant"], "check: missing value for --kv-quant\n"),
+        (&["a.gguf", "--kv-quant", "--json"], "check: missing value for --kv-quant\n"),
         (&["a.gguf", "--device", "metal", "--device=sm_90"], "check: duplicate option --device\n"),
         (&["a.gguf", "-c", "1024", "--ctx", "2048"], "check: duplicate option --ctx-size\n"),
         (&["a.gguf", "--kv-quant", "none", "--kv-quant=q8"], "check: duplicate option --kv-quant\n"),
@@ -161,10 +167,13 @@ fn cli_matrix_check_parse_and_help() {
         assert_eq!(err, want_err, "args={args:?}");
     }
 
-    // `--` permits a dash-leading positional path (fails at header open exit 1, not usage exit 2).
+    // `--` and `./-weird.gguf` permit dash-leading paths (fail at header open exit 1, not usage exit 2).
     let (code, _, err) = run_check(&["--device", "sm_120", "--", "-weird-model.gguf"]);
     assert_eq!(code, 1, "dash-leading path after -- must pass CLI parser: {err}");
     assert!(err.contains("E_MODEL_HEADER"));
+    let (code2, _, err2) = run_check(&["--device", "sm_120", "-m", "./-weird-model.gguf"]);
+    assert_eq!(code2, 1, "./-leading path must pass CLI parser: {err2}");
+    assert!(err2.contains("E_MODEL_HEADER"));
 }
 
 #[test]
@@ -265,6 +274,36 @@ fn cli_matrix_check_json_inline_mtp_headers() {
     assert!(e3.is_empty());
     let d3 = json::parse(o3.trim()).unwrap();
     assert_eq!(d3.get("memory").unwrap().get("mtp_weight_bytes").and_then(Json::as_u64), Some(0));
+
+    // Relative `loop/<shard>.safetensors` resolves parent Sushi pack root `.` cleanly.
+    let rel_sushi = dir.join("rel-sushi");
+    std::fs::create_dir_all(rel_sushi.join("loop")).unwrap();
+    std::fs::write(
+        rel_sushi.join("config.json"),
+        r#"{"model_type":"llama","hidden_size":128,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":64}"#,
+    )
+    .unwrap();
+    let rs0 = encode_raw_safetensors(&[("model.embed_tokens.weight", "BF16", &[8, 4], &[0u8; 64])], &[]).unwrap();
+    let rsl = encode_raw_safetensors(&[("model.layers.0.attn.weight", "BF16", &[6, 4], &[0u8; 48])], &[]).unwrap();
+    std::fs::write(rel_sushi.join("layer-0.safetensors"), &rs0).unwrap();
+    std::fs::write(rel_sushi.join("loop/l0.safetensors"), &rsl).unwrap();
+    std::fs::write(
+        rel_sushi.join(".sushi-pull.json"),
+        format!(
+            r#"{{"version":2,"files":[{{"path":"layer-0.safetensors","size":{}}},{{"path":"loop/l0.safetensors","size":{}}}]}}"#,
+            rs0.len(),
+            rsl.len()
+        ),
+    )
+    .unwrap();
+    let rel_out = Command::new(bin())
+        .current_dir(&rel_sushi)
+        .args(["check", "loop/l0.safetensors", "--device", "sm_120", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(rel_out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&rel_out.stderr));
+    let rd = json::parse(String::from_utf8_lossy(&rel_out.stdout).trim()).unwrap();
+    assert_eq!(rd.get("memory").unwrap().get("weight_bytes").and_then(Json::as_u64), Some(112));
 }
 
 #[test]
@@ -292,7 +331,34 @@ fn cli_matrix_check_hook_preserves_refusal() {
     assert_eq!(fcode, 2);
     assert!(ferr.lines().all(|l| !l.starts_with("check[")), "flag error must not trigger hook: {ferr}");
 
-    // 4. Routed in-process CPU admission failure preserves exact HTTP status/code/body.
+    // 4. Direct `serve --cpu` late safetensors load refusal (valid config + valid tokenizer, truncated weights):
+    //    MUST preserve original safetensors format error + exit 1 AND emit 1 `check[BLOCKED]: E_MODEL_HEADER:` line.
+    let bad_st_dir = dir.join("bad-safetensors");
+    std::fs::create_dir(&bad_st_dir).unwrap();
+    crate::tiny_model::write_tiny_model(&bad_st_dir);
+    std::fs::write(bad_st_dir.join("model.safetensors"), b"BAD").unwrap();
+    let (st_code, _, st_err) = run_exit(&["serve", "--cpu", "--port", "0", bad_st_dir.to_str().unwrap()]);
+    assert_eq!(st_code, 1, "expected exit 1 on truncated safetensors serve: {st_err}");
+    let st_hooks: Vec<&str> = st_err.lines().filter(|l| l.starts_with("check[")).collect();
+    assert_eq!(st_hooks.len(), 1, "expected 1 hook line on direct serve safetensors refusal: {st_err}");
+    assert!(st_hooks[0].contains("E_MODEL_HEADER"), "got {st_hooks:?}");
+    assert!(
+        st_err.lines().any(|l| !l.starts_with("check[") && l.contains("safetensors")),
+        "original safetensors error must be preserved: {st_err}"
+    );
+
+    // 5. Direct `serve --cpu` missing tokenizer on a VALID checkpoint: preserves original error,
+    //    and emits ZERO bogus `"explicit target \"metal\""` GPU advisories.
+    let no_tok_dir = dir.join("valid-no-tok");
+    std::fs::create_dir(&no_tok_dir).unwrap();
+    crate::tiny_model::write_tiny_model(&no_tok_dir);
+    std::fs::remove_file(no_tok_dir.join("tokenizer.json")).unwrap();
+    let (nt_code, _, nt_err) = run_exit(&["serve", "--cpu", "--port", "0", no_tok_dir.to_str().unwrap()]);
+    assert_eq!(nt_code, 1, "expected exit 1 on missing tokenizer: {nt_err}");
+    assert!(nt_err.contains("tokenizer.json"), "original tokenizer error must be preserved: {nt_err}");
+    assert!(!nt_err.contains("explicit target"), "CPU hook must never fabricate Metal advisory: {nt_err}");
+
+    // 6. Routed in-process CPU admission failures preserve exact `(status, code, body)` HTTP tuples.
     let mut entry = rustymetal::serve::ModelEntryConfig::from_serve(
         "broken",
         Some(bad.clone()),
@@ -303,7 +369,99 @@ fn cli_matrix_check_hook_preserves_refusal() {
         rustymetal::serve::RouterConfig::default(),
         vec![entry],
     );
-    let err = router.load_model("broken").unwrap_err();
-    assert!(err.0 >= 400, "expected HTTP error status on broken model load: {err:?}");
-    assert!(!err.2.is_empty());
+    let (status, code, body) = router.load_model("broken").unwrap_err();
+    assert_eq!(status, 400, "unexpected status: ({status}, {code}, {body})");
+    assert_eq!(code, "invalid_request_error");
+    assert!(body.contains("not a GGUF file (bad magic)"), "unexpected body: {body}");
+
+    let tiny_gguf = dir.join("tiny-valid.gguf");
+    write_tiny_gguf(&tiny_gguf, false);
+    let mut tight_entry = rustymetal::serve::ModelEntryConfig::from_serve(
+        "tight",
+        Some(tiny_gguf),
+        rustymetal::serve::ServeConfig::default(),
+    );
+    tight_entry.device = rustymetal::Device::Cpu;
+    let tight_router = rustymetal::serve::Router::new(
+        rustymetal::serve::RouterConfig { memory_budget_bytes: Some(1), ..Default::default() },
+        vec![tight_entry],
+    );
+    let (st507, code507, body507) = tight_router.load_model("tight").unwrap_err();
+    assert_eq!(st507, 507);
+    assert_eq!(code507, "insufficient_memory");
+    assert!(body507.contains("exceeding router memory budget"), "unexpected 507 body: {body507}");
+
+    // 7. Real MLA TQ4 bypass emits exactly 1 escaped `check[SUBOPTIMAL_FALLBACK]: W_KV_MLA_BYPASS:` line
+    //    (and zero bypass hook lines on ordinary `--kv-quant auto`).
+    let mla_gguf = dir.join("mla-bypass.gguf");
+    let mut tokens: Vec<String> = (0..16).map(|i| format!("t{i}")).collect();
+    tokens[0] = "a".into();
+    let mla_meta: Vec<(String, Value)> = vec![
+        ("general.architecture".into(), Value::String("deepseek2".into())),
+        ("deepseek2.block_count".into(), Value::U32(1)),
+        ("deepseek2.embedding_length".into(), Value::U32(64)),
+        ("deepseek2.feed_forward_length".into(), Value::U32(64)),
+        ("deepseek2.expert_count".into(), Value::U32(2)),
+        ("deepseek2.expert_used_count".into(), Value::U32(1)),
+        ("deepseek2.attention.head_count".into(), Value::U32(1)),
+        ("deepseek2.attention.head_count_kv".into(), Value::U32(1)),
+        ("deepseek2.attention.key_length".into(), Value::U32(64)),
+        ("deepseek2.attention.value_length".into(), Value::U32(32)),
+        ("deepseek2.attention.kv_lora_rank".into(), Value::U32(16)),
+        ("deepseek2.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6)),
+        ("deepseek2.rope.dimension_count".into(), Value::U32(32)),
+        ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+        ("tokenizer.ggml.pre".into(), Value::String("llama-bpe".into())),
+        ("tokenizer.ggml.tokens".into(), Value::Array(rustymetal::gguf::ArrayValue::String(tokens))),
+        ("tokenizer.ggml.merges".into(), Value::Array(rustymetal::gguf::ArrayValue::String(vec![]))),
+    ];
+    let mla_specs = [
+        ("token_embd.weight", &[64usize, 16][..]),
+        ("output_norm.weight", &[64]),
+        ("blk.0.attn_norm.weight", &[64]),
+        ("blk.0.attn_q.weight", &[64, 64]),
+        ("blk.0.attn_kv_a_mqa.weight", &[64, 48]),
+        ("blk.0.attn_kv_a_norm.weight", &[16]),
+        ("blk.0.attn_kv_b.weight", &[16, 64]),
+        ("blk.0.attn_output.weight", &[32, 64]),
+        ("blk.0.ffn_norm.weight", &[64]),
+        ("blk.0.ffn_gate.weight", &[64, 64]),
+        ("blk.0.ffn_up.weight", &[64, 64]),
+        ("blk.0.ffn_down.weight", &[64, 64]),
+    ];
+    let mut mla_buf = Vec::new();
+    let specs: Vec<TensorSpec> = mla_specs
+        .iter()
+        .map(|&(name, dims)| TensorSpec { name: name.into(), ty: GgmlType::F32, dims: dims.to_vec() })
+        .collect();
+    let mut mw = GgufWriter::new(&mut mla_buf, &mla_meta, specs).unwrap();
+    for &(_, dims) in &mla_specs {
+        let bytes = dims.iter().product::<usize>() * 4;
+        mw.write_tensor(&vec![0u8; bytes]).unwrap();
+    }
+    mw.finish().unwrap();
+    std::fs::write(&mla_gguf, mla_buf).unwrap();
+
+    // Pure CPU-only end-to-end MLA bypass via `generate --cpu` (`resolve_kv_at_load` -> `hook::emit_on_downgrade`).
+    let (mc, _, merr) = run_exit(&[
+        "generate", "--cpu", "--raw", "--no-tune-profile", "--kv-quant", "tq4",
+        mla_gguf.to_str().unwrap(), "a", "1",
+    ]);
+    assert_eq!(mc, 0, "mla generate --cpu --kv-quant tq4 should succeed via MLA bypass: {merr}");
+    let bypass_lines: Vec<&str> = merr
+        .lines()
+        .filter(|l| l.starts_with("check[SUBOPTIMAL_FALLBACK]: W_KV_MLA_BYPASS:"))
+        .collect();
+    assert_eq!(bypass_lines.len(), 1, "expected exactly 1 MLA bypass hook line: {merr}");
+    assert!(bypass_lines[0].contains("bypassed on compressed MLA latent cache"));
+
+    let (ac, _, aerr) = run_exit(&[
+        "generate", "--cpu", "--raw", "--no-tune-profile", "--kv-quant", "auto",
+        mla_gguf.to_str().unwrap(), "a", "1",
+    ]);
+    assert_eq!(ac, 0, "mla generate --cpu --kv-quant auto should succeed: {aerr}");
+    assert!(
+        aerr.lines().all(|l| !l.starts_with("check[")),
+        "ordinary auto KV selection must not emit any check[...] downgrade line: {aerr}"
+    );
 }

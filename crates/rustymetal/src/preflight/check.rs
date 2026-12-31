@@ -7,6 +7,7 @@ pub mod hook;
 pub(crate) mod inventory;
 pub(crate) mod kv;
 pub(crate) mod kv_topology;
+pub(crate) mod mtp_aux;
 mod render;
 pub(crate) mod sushi;
 
@@ -18,6 +19,9 @@ mod tests;
 #[cfg(test)]
 #[path = "check/sushi_tests.rs"]
 mod sushi_tests;
+#[cfg(test)]
+#[path = "check/rework_tests.rs"]
+mod rework_tests;
 
 use self::device::resolve_device;
 use self::headers::{HeaderRefusal, HeaderTestHooks, InspectedModel, inspect_model_headers};
@@ -260,7 +264,7 @@ pub fn inspect_with_probe_and_overrides(
                     },
                 );
             }
-            inspected.inline_mtp_aux_bytes = inline_mtp_aux_bytes;
+            inspected.inline_mtp_aux_override = Some(inline_mtp_aux_bytes);
             assemble_report(req, &inspected, probe)
         }
         Err(_) => inspect_and_diagnose_with(req, probe, None),
@@ -479,12 +483,15 @@ where
                 recommendation: "reduce --ctx-size, quantise KV (--kv-quant q8/tq4), or use a smaller quantisation".into(),
             });
         }
-        if let Some(non_weight) = kv.checked_add(SCRATCH_BYTES)
+        let aux_bytes = model
+            .inline_mtp_aux_override
+            .or_else(|| model.inline_mtp_aux.checked_bytes(req.ctx_tokens, req.slots.max(1)));
+        if let (Some(non_weight), Some(aux)) = (kv.checked_add(SCRATCH_BYTES), aux_bytes)
             && let Some(advice) = check_vram_squeeze(
                 &model.inventory,
                 non_weight,
                 usable,
-                model.inline_mtp_aux_bytes,
+                aux,
             )
         {
             let target = DrafterTargetKind::from_arch(model.arch.as_deref(), model.has_dsa);

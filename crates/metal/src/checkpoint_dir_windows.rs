@@ -6,7 +6,7 @@ use super::{DirEntryInfo, DirEntryKind};
 use crate::win32_abi::{
     ByHandleFileInformation, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TYPE_DISK, NOFOLLOW_REFUSAL_MSG, SYNCHRONIZE,
+    FILE_TYPE_DISK, INVALID_HANDLE_VALUE, NOFOLLOW_REFUSAL_MSG, SYNCHRONIZE,
 };
 use crate::win32_dir_abi::{
     FILE_DIRECTORY_FILE, FILE_ID_BOTH_DIRECTORY_INFO, FILE_ID_BOTH_DIRECTORY_RESTART_INFO,
@@ -56,6 +56,12 @@ unsafe extern "system" {
         lp_file_information: *mut c_void,
         dw_buffer_size: u32,
     ) -> i32;
+    fn ReOpenFile(
+        h_original_file: *mut c_void,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        dw_flags_and_attributes: u32,
+    ) -> *mut c_void;
     fn GetLastError() -> u32;
 }
 
@@ -161,6 +167,26 @@ pub(super) fn open_child_dir_at(dir: &File, name: &str) -> io::Result<File> {
 }
 
 pub(super) fn read_entries_at(dir: &File, max_entries: usize) -> io::Result<Vec<DirEntryInfo>> {
+    // Reopen an independent directory handle on the SAME pinned kernel object via `ReOpenFile`
+    // (zero path TOCTOU) so concurrent `Sync` `read_entries(&self)` calls never race on a shared
+    // directory enumeration cursor.
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    // SAFETY: `dir.as_raw_handle()` is a live directory handle opened with full sharing;
+    // `ReOpenFile` returns either `INVALID_HANDLE_VALUE` or a fresh owned handle.
+    let raw_enum = unsafe {
+        ReOpenFile(
+            dir.as_raw_handle(),
+            FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            share,
+            0,
+        )
+    };
+    if raw_enum == INVALID_HANDLE_VALUE || raw_enum.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_enum` is a fresh owned Win32 handle returned by `ReOpenFile`.
+    let enum_handle = unsafe { OwnedHandle::from_raw_handle(raw_enum) };
+
     // 64 KiB aligned buffer for `FILE_ID_BOTH_DIR_INFO` batches.
     let mut buf = vec![0u64; 8192];
     let byte_cap = buf.len() * size_of::<u64>();
@@ -173,11 +199,11 @@ pub(super) fn read_entries_at(dir: &File, max_entries: usize) -> io::Result<Vec<
             FILE_ID_BOTH_DIRECTORY_INFO
         };
         first = false;
-        // SAFETY: `dir.as_raw_handle()` is a live directory handle and `buf` is 8-byte aligned
-        // with capacity `byte_cap`.
+        // SAFETY: `enum_handle.as_raw_handle()` is a live per-call directory handle and `buf` is
+        // 8-byte aligned with capacity `byte_cap`.
         let ok = unsafe {
             GetFileInformationByHandleEx(
-                dir.as_raw_handle(),
+                enum_handle.as_raw_handle(),
                 class,
                 buf.as_mut_ptr().cast::<c_void>(),
                 byte_cap as u32,

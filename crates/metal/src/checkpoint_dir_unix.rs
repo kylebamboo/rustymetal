@@ -3,7 +3,10 @@
 
 use super::{DirEntryInfo, DirEntryKind};
 use crate::posix_consts::{O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
+#[cfg(target_os = "linux")]
+use core::ffi::c_long;
 use core::ffi::{CStr, c_char, c_int, c_void};
+use core::mem::offset_of;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, ErrorKind};
@@ -123,33 +126,66 @@ struct StatBuf {
 }
 
 #[cfg(target_os = "macos")]
-const _: () = assert!(size_of::<StatBuf>() == 144);
+const _: () = {
+    assert!(size_of::<StatBuf>() == 144);
+    assert!(offset_of!(StatBuf, st_mode) == 4);
+    assert!(offset_of!(Dirent, d_name) == 21);
+};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const _: () = assert!(size_of::<StatBuf>() == 144);
+const _: () = {
+    assert!(size_of::<StatBuf>() == 144);
+    assert!(offset_of!(StatBuf, st_mode) == 24);
+};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const _: () = assert!(size_of::<StatBuf>() == 128);
+const _: () = {
+    assert!(size_of::<StatBuf>() == 128);
+    assert!(offset_of!(StatBuf, st_mode) == 16);
+};
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SYS_NEWFSTATAT: c_long = 262;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const SYS_NEWFSTATAT: c_long = 79;
 
 #[cfg_attr(target_os = "macos", link(name = "System"))]
 unsafe extern "C" {
     fn openat(dirfd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[link_name = "fdopendir$INODE64"]
+    fn fdopendir(fd: c_int) -> *mut DirStream;
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
     fn fdopendir(fd: c_int) -> *mut DirStream;
     fn closedir(dirp: *mut DirStream) -> c_int;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[link_name = "readdir$INODE64"]
+    fn readdir_raw(dirp: *mut DirStream) -> *mut Dirent;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[link_name = "readdir"]
     fn readdir_raw(dirp: *mut DirStream) -> *mut Dirent;
     #[cfg(target_os = "linux")]
     #[link_name = "readdir"]
     fn readdir_raw(dirp: *mut DirStream) -> *mut Dirent;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[link_name = "fstatat$INODE64"]
+    fn fstatat_raw(dirfd: c_int, path: *const c_char, buf: *mut StatBuf, flag: c_int) -> c_int;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[link_name = "fstatat"]
     fn fstatat_raw(dirfd: c_int, path: *const c_char, buf: *mut StatBuf, flag: c_int) -> c_int;
     #[cfg(target_os = "linux")]
-    #[link_name = "fstatat"]
-    fn fstatat_raw(dirfd: c_int, path: *const c_char, buf: *mut StatBuf, flag: c_int) -> c_int;
+    fn syscall(num: c_long, ...) -> c_long;
     #[cfg(target_os = "macos")]
     fn __error() -> *mut c_int;
     #[cfg(target_os = "linux")]
     fn __errno_location() -> *mut c_int;
+}
+
+/// Invoke `SYS_newfstatat` directly through libc `syscall()` on Linux so wheels stay compatible
+/// with `manylinux_2_28` (glibc 2.28, which does not export bare `fstatat`).
+#[cfg(target_os = "linux")]
+unsafe fn fstatat_raw(dirfd: c_int, path: *const c_char, buf: *mut StatBuf, flag: c_int) -> c_int {
+    // SAFETY: Caller upholds valid live `dirfd`, NUL-terminated `path`, and writable `StatBuf`.
+    let rc = unsafe { syscall(SYS_NEWFSTATAT, c_long::from(dirfd), path, buf, c_long::from(flag)) };
+    rc as c_int
 }
 
 fn reset_errno() {

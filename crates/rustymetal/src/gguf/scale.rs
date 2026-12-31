@@ -97,12 +97,17 @@ pub(crate) fn check_nvfp4_scale_header(
     })?;
     let scale_elems = sc.dims.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d));
     if sc.ty != GgmlType::F32
-        || !scale_elems.is_some_and(|n| n == 1 || n == rows || n == lead || n == total_rows)
+        || !scale_elems.is_some_and(|n| n == 1 || n == total_rows || n == lead)
     {
+        let expected_desc = if weight.dims.len() == 2 {
+            format!("1 or {total_rows}")
+        } else {
+            format!("1, {total_rows}, or {lead}")
+        };
         return Err(Nvfp4ScaleError::InvalidScale {
             tensor: weight.name.clone(),
             detail: format!(
-                "companion scale {:?} has type {} and shape {:?} (expected F32 length 1, {rows}, or {lead})",
+                "companion scale {:?} has type {} and shape {:?} (expected F32 length {expected_desc})",
                 sc.name,
                 sc.ty.name(),
                 sc.dims

@@ -474,7 +474,7 @@ impl Router {
             return Err((404, "model_not_found", format!("unknown model {alias:?}")));
         };
         let res = self.load_model_attempt(&target, alias);
-        if res.is_err() {
+        if matches!(res, Err((400 | 500 | 507, _, _))) && !self.is_shutdown() {
             super::loader::emit_router_load_refusal(&target.cfg);
         }
         res

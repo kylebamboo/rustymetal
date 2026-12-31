@@ -282,7 +282,8 @@ fn preflight_check_header_safety_wddm_linux_metal_budget_and_codes() {
         },
         dtypes: WeightDtypeFacts { has_fp4_weights: true, has_fp8_weights: false, is_unquantized_weights: false },
         has_dsa: false,
-        inline_mtp_aux_bytes: 0,
+        inline_mtp_aux: super::mtp_aux::InlineMtpAuxSpec::Zero,
+        inline_mtp_aux_override: None,
         tensor_names: Vec::new(),
     };
     let base_req = CheckRequest::for_cli(PathBuf::from("m.gguf"));
@@ -455,7 +456,7 @@ fn preflight_check_header_safety_pinned_root_replacement() {
         std::fs::rename(&*root, &*moved).unwrap();
         std::fs::rename(&*alt, &*root).unwrap();
     };
-    let mut hooks = HeaderTestHooks { after_primary_or_config: Some(&mut swapped), after_loop_pin: None };
+    let mut hooks = HeaderTestHooks { after_primary_or_config: Some(&mut swapped), ..Default::default() };
     let inspected = headers::inspect_model_headers(&s1, Some(&mut hooks)).unwrap();
     assert!(inspected.tensor_names.iter().any(|n| n == "orig_marker.weight"));
     assert!(inspected.tensor_names.iter().all(|n| n != "replacement_marker.weight"));
@@ -477,7 +478,7 @@ fn preflight_check_header_safety_pinned_root_replacement() {
         #[cfg(not(unix))]
         std::fs::rename(&*hf_alt, &*hf_root).unwrap();
     };
-    let mut hf_hooks = HeaderTestHooks { after_primary_or_config: Some(&mut swap_hf), after_loop_pin: None };
+    let mut hf_hooks = HeaderTestHooks { after_primary_or_config: Some(&mut swap_hf), ..Default::default() };
     let hf_insp = headers::inspect_model_headers(&hf_root, Some(&mut hf_hooks)).unwrap();
     assert!(hf_insp.tensor_names.iter().any(|n| n == "orig_hf_marker.weight"));
     assert!(hf_insp.tensor_names.iter().all(|n| n != "evil_hf_marker.weight"));

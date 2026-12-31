@@ -11,7 +11,7 @@ pub use bench_guards::{
 pub(crate) use kv_load::auto_kv_notice;
 pub use kv_load::{
     resolve_kv_at_load, resolve_kv_at_load_for_paged, resolve_kv_at_load_with_notice,
-    tq4_mode_for_model,
+    resolve_mla_bypass_with_hook, tq4_mode_for_model,
 };
 
 use super::{OffloadMode, OffloadOptions};

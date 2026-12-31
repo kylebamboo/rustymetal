@@ -9,6 +9,7 @@ use super::inventory::{
 };
 use super::kv::CheckKvTopology;
 use super::kv_topology::{build_gguf_kv_topology, build_hf_kv_topology};
+use super::mtp_aux::{InlineMtpAuxSpec, build_gguf_inline_mtp_aux, build_hf_inline_mtp_aux};
 use super::sushi::{
     MAX_PACK_DIR_ENTRIES, PackPinHooks, ShardLocation, SushiShardKind, discover_pack,
     looks_like_sushi_pack, read_pinned_regular_bounded,
@@ -20,7 +21,7 @@ use crate::preflight::autotune::gguf_headers::parse_gguf_meta;
 use crate::preflight::autotune::headers::{extract_hf_model_type, parse_hf_config};
 use crate::safetensors::hf_files::{CONFIG_FILE, INDEX_FILE};
 use crate::safetensors::parse_header_from_fd_with_len;
-use kernels::metal::sys::fs::{CheckpointDir, DirEntryKind, validate_single_component};
+use kernels::metal::sys::fs::{CheckpointDir, DirEntryInfo, DirEntryKind, validate_single_component};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -30,7 +31,9 @@ pub(crate) const MAX_CONFIG_JSON_BYTES: usize = 4 << 20;
 pub(crate) const MAX_INDEX_JSON_BYTES: usize = 64 << 20;
 
 /// Optional deterministic test callbacks fired mid-inspection for root/child replacement tests.
+#[derive(Default)]
 pub(crate) struct HeaderTestHooks<'a> {
+    pub(crate) after_marker_detect: Option<&'a mut dyn FnMut()>,
     pub(crate) after_primary_or_config: Option<&'a mut dyn FnMut()>,
     pub(crate) after_loop_pin: Option<&'a mut dyn FnMut()>,
 }
@@ -65,7 +68,9 @@ pub(crate) struct InspectedModel {
     pub(crate) kv_topology: CheckKvTopology,
     pub(crate) dtypes: WeightDtypeFacts,
     pub(crate) has_dsa: bool,
-    pub(crate) inline_mtp_aux_bytes: u64,
+    pub(crate) inline_mtp_aux: InlineMtpAuxSpec,
+    /// Optional explicit override used exclusively by the M8 CLI test seam.
+    pub(crate) inline_mtp_aux_override: Option<u64>,
     /// All validated tensor names (used by confinement replacement tests to assert original markers).
     #[cfg(test)]
     pub(crate) tensor_names: Vec<String>,
@@ -162,7 +167,7 @@ pub(crate) fn inspect_model_headers(
         ));
     }
     if sm.is_dir() {
-        return inspect_safetensors_dir(path, None, hooks);
+        return inspect_safetensors_dir(path, hooks);
     }
     if !sm.is_file() {
         return Err(header_err(
@@ -231,6 +236,13 @@ fn inspect_gguf_file(
         },
     })?;
     let kv_topology = build_gguf_kv_topology(&header, &meta, &arch);
+    let inline_mtp_aux = build_gguf_inline_mtp_aux(
+        &header,
+        &meta,
+        &kv_topology,
+        &arch,
+        inventory.mtp_weight_bytes(),
+    );
     let has_dsa = inventory.dsa_index_bpt > 0 || inventory.dsa_top_k.is_some();
     #[cfg(test)]
     let tensor_names = header.tensors.iter().map(|t| t.name.clone()).collect();
@@ -242,15 +254,31 @@ fn inspect_gguf_file(
         kv_topology,
         dtypes,
         has_dsa,
-        inline_mtp_aux_bytes: 0,
+        inline_mtp_aux,
+        inline_mtp_aux_override: None,
         #[cfg(test)]
         tensor_names,
     })
 }
 
+/// Derive the candidate Sushi pack root for an explicit `loop/<shard>.safetensors` path,
+/// normalizing an empty grandparent (`loop/<shard>.safetensors`) to `Path::new(".")`.
+pub(crate) fn derive_loop_pack_root(path: &Path) -> Option<&Path> {
+    let parent = path.parent()?;
+    if parent.file_name().and_then(|s| s.to_str()) != Some("loop") {
+        return None;
+    }
+    let grand = parent.parent()?;
+    Some(if grand.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        grand
+    })
+}
+
 fn inspect_safetensors_file(
     path: &Path,
-    hooks: Option<&mut HeaderTestHooks<'_>>,
+    mut hooks: Option<&mut HeaderTestHooks<'_>>,
 ) -> core::result::Result<InspectedModel, HeaderRefusal> {
     let fname = path
         .file_name()
@@ -264,30 +292,49 @@ fn inspect_safetensors_file(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    // Handle explicit `loop/<shard>.safetensors` inside a Sushi pack by deriving the parent pack root.
-    if parent.file_name().and_then(|s| s.to_str()) == Some("loop")
-        && let Some(pack_root) = parent.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Ok(root_dir) = CheckpointDir::open(pack_root)
-        && let Ok(entries) = root_dir.read_entries(MAX_PACK_DIR_ENTRIES)
-        && looks_like_sushi_pack(&entries)
-    {
-        return inspect_safetensors_dir(
-            pack_root,
-            Some(ShardLocation::Loop(fname.to_string())),
-            hooks,
-        );
+    // Handle explicit `loop/<shard>.safetensors` inside a Sushi pack by pinning and retaining
+    // the parent pack root handle without reopening its pathname.
+    if let Some(pack_root) = derive_loop_pack_root(path) {
+        let root_dir = CheckpointDir::open(pack_root)
+            .map_err(|e| header_err(Some("safetensors"), None, format!("{}: {e}", pack_root.display())))?;
+        let root_entries = root_dir
+            .read_entries(MAX_PACK_DIR_ENTRIES)
+            .map_err(|e| header_err(Some("safetensors"), None, format!("{}: {e}", pack_root.display())))?;
+        if looks_like_sushi_pack(&root_entries) {
+            if let Some(h) = hooks.as_mut()
+                && let Some(cb) = h.after_marker_detect.as_mut()
+            {
+                cb();
+            }
+            return inspect_pinned_safetensors_dir(
+                pack_root,
+                root_dir,
+                root_entries,
+                Some(ShardLocation::Loop(fname.to_string())),
+                true,
+                hooks,
+            );
+        }
     }
 
-    // Check if parent directory is a Sushi pack; if so, validate full pack + requested shard membership.
+    // Pin parent directory once; if it is a Sushi pack, retain the pinned handle and entries.
     let parent_dir = CheckpointDir::open(parent)
         .map_err(|e| header_err(Some("safetensors"), None, format!("{}: {e}", parent.display())))?;
     let parent_entries = parent_dir
         .read_entries(MAX_PACK_DIR_ENTRIES)
         .map_err(|e| header_err(Some("safetensors"), None, format!("{}: {e}", parent.display())))?;
     if looks_like_sushi_pack(&parent_entries) {
-        return inspect_safetensors_dir(
+        if let Some(h) = hooks.as_mut()
+            && let Some(cb) = h.after_marker_detect.as_mut()
+        {
+            cb();
+        }
+        return inspect_pinned_safetensors_dir(
             parent,
+            parent_dir,
+            parent_entries,
             Some(ShardLocation::Root(fname.to_string())),
+            true,
             hooks,
         );
     }
@@ -324,15 +371,24 @@ fn inspect_safetensors_file(
 
 fn inspect_safetensors_dir(
     dir_path: &Path,
-    requested_shard: Option<ShardLocation>,
-    mut hooks: Option<&mut HeaderTestHooks<'_>>,
+    hooks: Option<&mut HeaderTestHooks<'_>>,
 ) -> core::result::Result<InspectedModel, HeaderRefusal> {
     let root_dir = CheckpointDir::open(dir_path)
         .map_err(|e| header_err(Some("safetensors"), None, format!("{}: {e}", dir_path.display())))?;
     let root_entries = root_dir
         .read_entries(MAX_PACK_DIR_ENTRIES)
         .map_err(|e| header_err(Some("safetensors"), None, format!("{}: {e}", dir_path.display())))?;
+    inspect_pinned_safetensors_dir(dir_path, root_dir, root_entries, None, false, hooks)
+}
 
+fn inspect_pinned_safetensors_dir(
+    dir_path: &Path,
+    root_dir: CheckpointDir,
+    root_entries: Vec<DirEntryInfo>,
+    requested_shard: Option<ShardLocation>,
+    require_sushi_pack: bool,
+    mut hooks: Option<&mut HeaderTestHooks<'_>>,
+) -> core::result::Result<InspectedModel, HeaderRefusal> {
     let cfg_label = dir_path.join(CONFIG_FILE);
     let cfg_bytes = read_pinned_regular_bounded(&root_dir, CONFIG_FILE, &cfg_label, MAX_CONFIG_JSON_BYTES)
         .map_err(|e| header_err(Some("safetensors"), None, e.to_string()))?
@@ -352,7 +408,7 @@ fn inspect_safetensors_dir(
     let mut raw_tensors = Vec::new();
     let mut shard_tensor_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-    if looks_like_sushi_pack(&root_entries) {
+    if require_sushi_pack || looks_like_sushi_pack(&root_entries) {
         let mut pack_hooks = hooks.as_mut().map(|h| PackPinHooks {
             after_manifest: h.after_primary_or_config.take(),
             after_loop_pin: h.after_loop_pin.take(),
@@ -583,6 +639,13 @@ fn finish_safetensors_model(
         },
     })?;
     let kv_topology = build_hf_kv_topology(cfg, &meta, arch.as_deref());
+    let inline_mtp_aux = build_hf_inline_mtp_aux(
+        cfg,
+        &meta,
+        &kv_topology,
+        arch.as_deref(),
+        inventory.mtp_weight_bytes(),
+    );
     let has_dsa = inventory.dsa_index_bpt > 0 || inventory.dsa_top_k.is_some();
     #[cfg(test)]
     let tensor_names = raw_tensors.iter().map(|t| t.info.name.clone()).collect();
@@ -594,7 +657,8 @@ fn finish_safetensors_model(
         kv_topology,
         dtypes,
         has_dsa,
-        inline_mtp_aux_bytes: 0,
+        inline_mtp_aux,
+        inline_mtp_aux_override: None,
         #[cfg(test)]
         tensor_names,
     })

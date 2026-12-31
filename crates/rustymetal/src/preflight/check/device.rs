@@ -6,8 +6,8 @@ use super::{
 use crate::ExecMode;
 use crate::preflight::BackendKind;
 use kernels::metal::host::probe::{
-    CudaArchCaps, CudaDriverModel, CudaFloorStatus, CudaProbeProps, CudaRouteKind,
-    DeviceProbeProps, MetalProbeProps,
+    CudaArchCaps, CudaDriverModel, CudaFloorStatus, CudaProbeProps, DeviceProbeProps,
+    MetalProbeProps,
 };
 
 pub(crate) struct ResolvedDeviceState {
@@ -180,9 +180,17 @@ fn resolve_detected_cuda(
                 message: "detected CUDA device has unknown or unsupported compute capability metadata".into(),
                 recommendation: "verify CUDA driver/device compute capability or select a supported GPU".into(),
             }),
-            Some(row) => {
-                let route = c.route_kind.unwrap_or(CudaRouteKind::JitPtx);
-                match row.check_fast_floor(
+            Some(row) => match c.route_kind {
+                None => diagnostics.push(Diagnostic {
+                    severity: Severity::SuboptimalFallback,
+                    code: "W_TARGET_UNVERIFIED",
+                    message: format!(
+                        "detected {} lacks verified CUDA launch route evidence (embedded native image vs JIT PTX)",
+                        row.sm_label()
+                    ),
+                    recommendation: "provide verified embedded native binary or complete CUDA/PTX toolchain evidence".into(),
+                }),
+                Some(route) => match row.check_fast_floor(
                     route,
                     c.driver_version,
                     c.ptx_version,
@@ -214,8 +222,8 @@ fn resolve_detected_cuda(
                         ),
                         recommendation: "provide verified embedded native binary or complete CUDA/PTX toolchain evidence".into(),
                     }),
-                }
-            }
+                },
+            },
         }
     }
     ResolvedDeviceState {

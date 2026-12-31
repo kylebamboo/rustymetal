@@ -80,6 +80,7 @@ pub(super) fn positional(model: &mut Option<String>, arg: String) {
 pub(super) fn precheck_resident_nemochonk(
     path: &std::path::Path,
     device: rustymetal::Device,
+    exec_mode: rustymetal::ExecMode,
     cfg: &rustymetal::serve::ServeConfig,
     load: rustymetal::gguf::GgufLoadOptions,
     offload: &rustymetal::offload::OffloadOptions,
@@ -113,7 +114,7 @@ pub(super) fn precheck_resident_nemochonk(
                 &rustymetal::preflight::check::hook::ModelLoadHookContext {
                     path,
                     device,
-                    exec_mode: rustymetal::ExecMode::Fast,
+                    exec_mode,
                     ctx_tokens: Some(cfg.ctx_size),
                     kv_quant: cfg.kv_config.quant,
                     slots: slots.max(1),
@@ -293,9 +294,12 @@ pub(super) fn set_fuse_adapter(slot: &mut Option<std::path::PathBuf>, val: Strin
     *slot = Some(val.into());
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn precheck_fuse_adapter_cli(
     cfg: &rustymetal::serve::ServeConfig,
     path: &std::path::Path,
+    device: rustymetal::Device,
+    exec_mode: rustymetal::ExecMode,
     f32_residual: bool,
     offload_mode: rustymetal::offload::OffloadMode,
     wsp_patch: Option<&str>,
@@ -316,11 +320,11 @@ pub(super) fn precheck_fuse_adapter_cli(
             rustymetal::preflight::check::hook::emit_on_load_refusal(
                 &rustymetal::preflight::check::hook::ModelLoadHookContext {
                     path,
-                    device: rustymetal::Device::Gpu,
-                    exec_mode: rustymetal::ExecMode::Fast,
-                    ctx_tokens: None,
-                    kv_quant: None,
-                    slots: 1,
+                    device,
+                    exec_mode,
+                    ctx_tokens: Some(cfg.ctx_size),
+                    kv_quant: cfg.kv_config.quant,
+                    slots: cfg.slots.max(1),
                 },
             );
             Err(e)
@@ -329,7 +333,11 @@ pub(super) fn precheck_fuse_adapter_cli(
 }
 
 pub(super) fn read_gguf_startup(
-    path: &std::path::Path, offload: &rustymetal::offload::OffloadOptions,
+    path: &std::path::Path,
+    device: rustymetal::Device,
+    exec_mode: rustymetal::ExecMode,
+    cfg: &rustymetal::serve::ServeConfig,
+    offload: &rustymetal::offload::OffloadOptions,
 ) -> rustymetal::Result<Option<rustymetal::gguf::GgufHeaderPlan>> {
     let gguf = path.extension().is_some_and(|s| s.eq_ignore_ascii_case("gguf"));
     if !gguf && !offload.offload_embed { return Ok(None); }
@@ -343,11 +351,11 @@ pub(super) fn read_gguf_startup(
             rustymetal::preflight::check::hook::emit_on_load_refusal(
                 &rustymetal::preflight::check::hook::ModelLoadHookContext {
                     path,
-                    device: rustymetal::Device::Gpu,
-                    exec_mode: rustymetal::ExecMode::Fast,
-                    ctx_tokens: None,
-                    kv_quant: None,
-                    slots: 1,
+                    device,
+                    exec_mode,
+                    ctx_tokens: Some(cfg.ctx_size),
+                    kv_quant: cfg.kv_config.quant,
+                    slots: cfg.slots.max(1),
                 },
             );
             Err(e)
@@ -395,7 +403,7 @@ pub(super) fn prepare_single_gguf(
             cfg.explicit_tune_overrides.insert(rustymetal::serve::config::ExplicitServeOverrides::SPEC_K);
         }
     }
-    precheck_resident_nemochonk(path, device, cfg, placement.load, offload, explicit)?;
+    precheck_resident_nemochonk(path, device, mode, cfg, placement.load, offload, explicit)?;
     Ok((tune, Some(placement)))
 }
 
@@ -403,43 +411,49 @@ pub(super) fn prepare_single_gguf(
 pub(super) fn load_single_model(
     path: &std::path::Path,
     device: rustymetal::Device,
+    exec_mode: rustymetal::ExecMode,
+    cfg: &rustymetal::serve::ServeConfig,
     f32_residual: bool,
     planned: Option<(&rustymetal::gguf::GgufHeaderPlan, rustymetal::gguf::GgufPlacement)>,
     offload: &rustymetal::offload::OffloadOptions,
     extra_fds: u64,
     est_core_fds: u64,
 ) -> rustymetal::Result<(rustymetal::tokenizer::Tokenizer, rustymetal::nn::LlamaModel, u64)> {
-    let res = if let Some((header, placement)) = planned {
-        let g = rustymetal::gguf::Gguf::open_planned(header, device, &placement)?;
-        g.check_arch()?;
-        let gguf_fds = (g.shard_paths().count() as u64).max(1).saturating_add(extra_fds);
-        Ok((
-            rustymetal::tokenizer::Tokenizer::from_gguf(&g)?,
-            g.load_planned_model(&placement, offload)?,
-            gguf_fds,
-        ))
-    } else {
+    if planned.is_none() {
         if f32_residual {
             return Err(rustymetal::Error::Unsupported("--f32-residual applies to .gguf files only".into()));
         }
         if !offload.is_default() {
             return Err(rustymetal::Error::Unsupported("offload flags apply to .gguf files only".into()));
         }
-        Ok((
-            rustymetal::tokenizer::Tokenizer::from_file(path.join("tokenizer.json"))?,
-            rustymetal::nn::LlamaModel::load(path, device)?,
-            est_core_fds,
-        ))
-    };
+    }
+    let res = (|| -> rustymetal::Result<_> {
+        if let Some((header, placement)) = planned {
+            let g = rustymetal::gguf::Gguf::open_planned(header, device, &placement)?;
+            g.check_arch()?;
+            let gguf_fds = (g.shard_paths().count() as u64).max(1).saturating_add(extra_fds);
+            Ok((
+                rustymetal::tokenizer::Tokenizer::from_gguf(&g)?,
+                g.load_planned_model(&placement, offload)?,
+                gguf_fds,
+            ))
+        } else {
+            Ok((
+                rustymetal::tokenizer::Tokenizer::from_file(path.join("tokenizer.json"))?,
+                rustymetal::nn::LlamaModel::load(path, device)?,
+                est_core_fds,
+            ))
+        }
+    })();
     if res.is_err() {
         rustymetal::preflight::check::hook::emit_on_load_refusal(
             &rustymetal::preflight::check::hook::ModelLoadHookContext {
                 path,
                 device,
-                exec_mode: rustymetal::ExecMode::Fast,
-                ctx_tokens: None,
-                kv_quant: None,
-                slots: 1,
+                exec_mode,
+                ctx_tokens: Some(cfg.ctx_size),
+                kv_quant: cfg.kv_config.quant,
+                slots: cfg.slots.max(1),
             },
         );
     }
@@ -558,19 +572,7 @@ pub(super) fn load_router_config_cli(path: &std::path::Path) -> rustymetal::Resu
             eprintln!("{m}");
             std::process::exit(2);
         }
-        Err(e) => {
-            rustymetal::preflight::check::hook::emit_on_load_refusal(
-                &rustymetal::preflight::check::hook::ModelLoadHookContext {
-                    path,
-                    device: rustymetal::Device::Gpu,
-                    exec_mode: rustymetal::ExecMode::Fast,
-                    ctx_tokens: None,
-                    kv_quant: None,
-                    slots: 1,
-                },
-            );
-            Err(e)
-        }
+        Err(e) => Err(e),
     }
 }
 
@@ -644,6 +646,27 @@ pub(super) fn check_loop_passes_startup(path: &std::path::Path, cfg: &rustymetal
     }
 }
 
+
+pub(super) fn check_single_model_flags(
+    has_prefill_budget: bool,
+    routed_without_wsp: bool,
+    cvec_range_without_cvecs: bool,
+) -> Result<()> {
+    if has_prefill_budget {
+        return Err(Error::InvalidArgument(
+            "--prefill-time-budget-ms requires multi-model router mode (-m ALIAS=PATH, multiple -m, or --models-config)".into(),
+        ));
+    }
+    if routed_without_wsp {
+        return Err(Error::InvalidArgument("--allow-routed-experts requires --wsp-patch".into()));
+    }
+    if cvec_range_without_cvecs {
+        return Err(Error::InvalidArgument(
+            "--control-vector-layer-range needs --control-vector or --control-vector-scaled".into(),
+        ));
+    }
+    Ok(())
+}
 
 pub(super) fn check_models_config_flags(seen_flags: &[String]) {
     if let Err(rustymetal::Error::InvalidArgument(message)) =
