@@ -72,15 +72,12 @@ impl OpenBatch {
         Ok(NodeEncoder::new(self.encoder()?))
     }
 
-    /// Capture-mode node encoder (skips debug `bound: Vec<usize>` pushes under `CAPTURE_NO_ALLOC`).
-    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    /// Capture-mode node encoder (skips debug `bound` pushes under `CAPTURE_NO_ALLOC`).
+    #[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
     pub(super) fn node_encoder_for_capture(&self) -> Result<NodeEncoder<'_>> {
-        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
         let mut enc = NodeEncoder::new(self.encoder()?);
-        #[cfg(debug_assertions)]
-        {
-            enc.bound = None;
-        }
+        #[cfg(debug_assertions)] { enc.bound = None; }
+        #[cfg(not(debug_assertions))] let _ = &mut enc;
         Ok(enc)
     }
 
@@ -90,7 +87,6 @@ impl OpenBatch {
         Ok(())
     }
 
-    /// Declare an arena or indirect-KV backing resident on this capture command buffer.
     #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
     pub(super) fn pin_capture_resource(&self, buf: &Buffer) -> Result<()> {
         self.encoder()?.use_resource(buf, true);
@@ -100,20 +96,19 @@ impl OpenBatch {
         Ok(())
     }
 
-    /// Open a capture-mode `OpenBatch` (zero `Registration` / profiling overhead) on `ctx.queue`.
-    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    #[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
     pub(super) fn new_for_capture(ctx: &kernels::Context) -> Result<OpenBatch> {
         let cb = ctx.queue.command_buffer()?;
+        #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
         let enc = cb.compute_encoder_concurrent()?;
+        #[cfg(not(all(not(target_os = "macos"), feature = "cuda")))]
+        let enc = cb.compute_encoder()?;
         Ok(OpenBatch { enc: Some(enc), cb: Some(cb), registration: None, read: HashSet::default(), written: HashSet::default() })
     }
 
-    /// End encoding and commit a capture-mode `OpenBatch`, failing closed on any latched error.
     #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
     pub(super) fn finish_capture(mut self) -> Result<()> {
-        if let Some(enc) = self.enc.take() {
-            enc.end_encoding();
-        }
+        if let Some(enc) = self.enc.take() { enc.end_encoding(); }
         if let Some(cb) = self.cb.take() {
             if cb.status() == kernels::metal::CommandBufferStatus::Error {
                 return Err(Error::Internal("cuda_graph: capture command buffer latched an encoder error".into()));
@@ -123,6 +118,13 @@ impl OpenBatch {
                 return Err(Error::Internal("cuda_graph: capture command buffer failed during commit".into()));
             }
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn finish_capture_and_wait_for_test(mut self) -> Result<()> {
+        if let Some(enc) = self.enc.take() { enc.end_encoding(); }
+        if let Some(cb) = self.cb.take() { cb.commit(); cb.wait()?; }
         Ok(())
     }
 

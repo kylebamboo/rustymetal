@@ -437,6 +437,59 @@ impl CommandState {
     }
 }
 
+/// Shared production capture-end teardown used by `CaptureGuard::end_capture` and tested directly
+/// on CPU/macOS builds without requiring a live CUDA driver.
+///
+/// Always invokes `end_capture_raw`, destroys any partial `G` when `capture_failed` or
+/// `!verified_clean`, releases or poisons `reservation` accordingly, and leaks `retained` if
+/// teardown leaves unconfirmed stream state.
+#[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
+pub(crate) fn finish_capture_reservation<G, R>(
+    reservation: super::capture_state::StreamCaptureReservation,
+    capture_failed: bool,
+    retained: R,
+    end_capture_raw: impl FnOnce() -> core::result::Result<(G, bool), (Error, bool)>,
+    destroy_graph: impl FnOnce(G),
+) -> Result<(G, R)> {
+    match end_capture_raw() {
+        Ok((graph, verified_clean)) => {
+            if capture_failed {
+                destroy_graph(graph);
+                if verified_clean {
+                    reservation.release_verified();
+                } else {
+                    reservation.mark_unusable();
+                    core::mem::forget(retained);
+                }
+                return Err(Error::Internal(
+                    "cuda_graph: stream capture failed due to a latched encoder or retention error"
+                        .into(),
+                ));
+            }
+            if verified_clean {
+                reservation.release_verified();
+                Ok((graph, retained))
+            } else {
+                destroy_graph(graph);
+                reservation.mark_unusable();
+                core::mem::forget(retained);
+                Err(Error::Internal(
+                    "CUDA stream capture teardown left unconfirmed stream state".into(),
+                ))
+            }
+        }
+        Err((err, verified_clean)) => {
+            if verified_clean {
+                reservation.release_verified();
+            } else {
+                reservation.mark_unusable();
+                core::mem::forget(retained);
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Release retained GPU resource owners ONLY when `confirm_drain()` confirms GPU completion;
 /// otherwise intentionally leak them via `core::mem::forget` rather than unloading/unmapping
 /// live GPU memory. Returns `true` when owners were dropped (or already empty), `false` if leaked.

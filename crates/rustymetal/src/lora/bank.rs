@@ -378,7 +378,7 @@ impl LoraBankStep {
         self.projection(layer, module).is_some()
     }
 
-    pub(crate) fn adapt(&self, layer: usize, module: Module, x: &Array, base: Array) -> Result<Array> {
+    pub fn adapt(&self, layer: usize, module: Module, x: &Array, base: Array) -> Result<Array> {
         let Some(p) = self.projection(layer, module) else { return Ok(base) };
         let expected_rows = if self.capture_fixed_topology {
             self.block.bucket_slots as usize

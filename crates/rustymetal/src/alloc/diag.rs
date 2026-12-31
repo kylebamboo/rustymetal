@@ -134,12 +134,25 @@ pub fn in_place_writes() -> usize {
 
 static ALLOC_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    static LOCAL_ALLOC_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 #[inline]
 pub(super) fn record_alloc_call() {
     ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    LOCAL_ALLOC_CALLS.with(|c| c.set(c.get() + 1));
 }
 
 /// Monotonic count of `Storage::alloc*` / `Storage::from_*` allocations since process start.
 pub fn total_alloc_calls() -> u64 {
     ALLOC_CALLS.load(Ordering::Relaxed)
+}
+
+/// Per-thread twin of [`total_alloc_calls`] for parallel unit tests.
+#[cfg(test)]
+pub(crate) fn local_alloc_calls() -> u64 {
+    LOCAL_ALLOC_CALLS.with(std::cell::Cell::get)
 }

@@ -17,6 +17,7 @@ use crate::Error;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
+#[derive(Debug)]
 struct DropSentinel {
     drops: Arc<AtomicUsize>,
 }
@@ -555,10 +556,43 @@ fn capture_latched_error_skips_subsequent_dispatch_and_fails_end_capture() {
     );
 
     // 3. Even if the preallocated CommandState is reset, stream-level `capture_failed` stays set
-    //    so `end_capture` destroys any partial graph and fails closed.
+    //    so `CaptureGuard::end_capture` (via `finish_capture_reservation`) ends capture, destroys
+    //    the partial `CUgraph`, returns `Err`, and NEVER calls `cuGraphInstantiate`.
     state.reset_for_capture();
     assert!(gate.is_capture_failed());
-    reservation.release_verified();
+    let end_calls = AtomicUsize::new(0);
+    let destroy_calls = AtomicUsize::new(0);
+    let destroyed_handle = AtomicUsize::new(0);
+    let instantiate_calls = AtomicUsize::new(0);
+    let partial_graph: usize = 0xDEAD_BEEF;
+    let end_res = super::slot::finish_capture_reservation(
+        reservation,
+        gate.is_capture_failed(),
+        ret,
+        || {
+            end_calls.fetch_add(1, Ordering::SeqCst);
+            Ok((partial_graph, true))
+        },
+        |g| {
+            destroy_calls.fetch_add(1, Ordering::SeqCst);
+            destroyed_handle.store(g, Ordering::SeqCst);
+        },
+    );
+    if end_res.is_ok() {
+        instantiate_calls.fetch_add(1, Ordering::SeqCst);
+    }
+    assert_eq!(
+        end_res.unwrap_err(),
+        Error::Internal(
+            "cuda_graph: stream capture failed due to a latched encoder or retention error".into()
+        )
+    );
+    assert_eq!(end_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(destroyed_handle.load(Ordering::SeqCst), partial_graph);
+    assert_eq!(instantiate_calls.load(Ordering::SeqCst), 0);
+    assert!(!gate.is_unusable(), "verified clean end_capture must leave stream reusable");
+    assert_eq!(drops.load(Ordering::SeqCst), 2, "clean teardown drops retained owners");
 
     // 4. InlineSlot <= 256 B and build_kernel_params_checked_into run with zero heap fallback
     //    under CAPTURE_NO_ALLOC, while > 256 B heap fallback is refused.

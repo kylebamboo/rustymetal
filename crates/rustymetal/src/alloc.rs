@@ -375,6 +375,7 @@ impl Storage {
     /// Zero-copy wrap of host memory (ownership moves to Metal).
     pub(crate) fn from_host_mem(mem: HostMem) -> Result<Storage> {
         kernels::metal::check_capture_no_alloc()?;
+        diag::record_alloc_call();
         // HostMem is page-aligned by construction (its only constructors guarantee it), so
         // the size is the one thing Metal could still refuse
         check_buffer_bytes(mem.len())?; // HostMem lengths are whole pages
@@ -389,6 +390,7 @@ impl Storage {
     /// immutable (`is_immutable_backing() == true`).
     pub(crate) fn from_shared_host_mem(mem: std::sync::Arc<HostMem>) -> Result<Storage> {
         kernels::metal::check_capture_no_alloc()?;
+        diag::record_alloc_call();
         check_buffer_bytes(mem.len())?;
         let buf = context()?.device.new_buffer_no_copy_shared(mem)?;
         LIVE.fetch_add(1, Ordering::Relaxed);
@@ -405,6 +407,7 @@ impl Storage {
     /// [`owned_bytes`].
     pub(crate) fn from_mapped_file(mem: HostMem) -> Result<Storage> {
         kernels::metal::check_capture_no_alloc()?;
+        diag::record_alloc_call();
         check_buffer_bytes(mem.len())?;
         let buf = context()?.device.new_buffer_no_copy(mem)?;
         LIVE.fetch_add(1, Ordering::Relaxed);

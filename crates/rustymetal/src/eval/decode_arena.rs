@@ -585,6 +585,29 @@ impl DecodeArena {
         Ok((idx, wire))
     }
 
+    /// View persistent ping-pong activation buffer `act_a` as a `[bucket, hidden_size]` `F32` `Array`.
+    pub fn act_a_array(&self) -> Result<Array> {
+        Array::from_storage(
+            Arc::clone(&self.act_a),
+            Dtype::F32,
+            &[self.config.bucket, self.config.hidden_size],
+            0,
+            self.device,
+        )
+    }
+
+    /// Stage `byte_len` bytes from a caller-owned `PinnedHostBuf` into `act_a` asynchronously on
+    /// `queue` (zero `Storage` / `Array` allocations).
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    pub fn stage_act_a_from_pinned(
+        &self,
+        src: &kernels::metal::cuda::PinnedHostBuf,
+        byte_len: usize,
+        queue: &kernels::metal::CommandQueue,
+    ) -> Result<()> {
+        self.act_a.buffer().copy_from_pinned_async_shared(0, src, 0, byte_len, queue)
+    }
+
     /// Inspect current 2-slot SCB staging state (for unit tests and diagnostics).
     pub fn scb_two_slot_state(&self) -> ScbTwoSlotState {
         self.scb_staging.state

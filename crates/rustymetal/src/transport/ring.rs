@@ -5,10 +5,7 @@ use super::backends::TransportCounters;
 use super::{RING_SLOTS, WeightShard};
 use crate::alloc::HostStagingGuard;
 use crate::{Error, Result};
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))
-))]
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 use kernels::metal::sys::scatter::{
     AlignedDiskRead, DIRECT_ALIGN, MAX_REGISTERED_SQE_BYTES, is_io_uring_availability_error,
 };
@@ -24,10 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 pub const MAX_COMPAT_BATCH_BUDGET_BYTES: usize = 64 << 20;
 
 /// Format the pinned stderr diagnostic emitted once when `io_uring` falls back to bounded `pread`.
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))
-))]
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub(crate) fn format_io_uring_unavailable_info(errno: i32) -> String {
     format!("weight_transport: info: io_uring unavailable ({errno}); using bounded pread fallback")
 }
@@ -35,10 +29,7 @@ pub(crate) fn format_io_uring_unavailable_info(errno: i32) -> String {
 /// Split an outward-aligned `[aligned_off, aligned_off + direct_read_len)` window into one wave of
 /// `<= MAX_REGISTERED_SQE_BYTES` (`4 MiB`), `4 KiB`-aligned [`AlignedDiskRead`] SQEs with
 /// sequential destination offsets (`0, 4 MiB, ...`) and `flags_reserved: 0`.
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))
-))]
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub(super) fn plan_registered_slab_wave(
     file_idx: u16,
     aligned_off: u64,
@@ -75,11 +66,7 @@ pub(super) fn plan_registered_slab_wave(
 /// Unified slab backend retaining `[base, base + len)` interval ownership across attached
 /// `IoUringScatter` and ringless `PreadFallback`.
 enum PinnedSlabBackend {
-    #[cfg(all(
-        target_os = "linux",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
     IoUring {
         uring: kernels::metal::sys::scatter::IoUringScatter,
         shard_ids: std::collections::HashMap<kernels::metal::sys::fs::FileId, u16>,
@@ -94,18 +81,11 @@ enum PinnedSlabBackend {
     },
 }
 
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))
-))]
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 impl PinnedSlabBackend {
     fn can_cleanly_downgrade(&self) -> bool {
         match self {
-            #[cfg(all(
-                target_os = "linux",
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
             Self::IoUring { uring, .. } => uring.can_cleanly_downgrade(),
             #[cfg(test)]
             Self::TestFaultingUring { set, .. } => set.is_some(),
@@ -115,11 +95,7 @@ impl PinnedSlabBackend {
 
     fn downgrade_to_slab_set(self) -> std::io::Result<RegisteredSlabSet> {
         match self {
-            #[cfg(all(
-                target_os = "linux",
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
             Self::IoUring { uring, .. } => uring.downgrade_to_slab_set(),
             #[cfg(test)]
             Self::TestFaultingUring { set, .. } => set.ok_or_else(|| {
@@ -153,21 +129,9 @@ pub(super) struct PinnedRing {
     slot_pool: Mutex<RingSlotPool>,
     cvar: Condvar,
     handles: Vec<RegisteredSlabHandle>,
-    #[cfg_attr(
-        not(any(
-            test,
-            all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))
-        )),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(test, all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))), allow(dead_code))]
     backend: Mutex<Option<PinnedSlabBackend>>,
-    #[cfg_attr(
-        not(any(
-            test,
-            all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))
-        )),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(test, all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))), allow(dead_code))]
     fallback_logged: AtomicBool,
     pub(super) slab_bytes: usize,
     counters: Arc<TransportCounters>,
@@ -203,11 +167,7 @@ impl RingSlotLease {
         if self.try_test_faulting_uring(aligned_off, valid_bytes)? {
             return Ok(());
         }
-        #[cfg(all(
-            target_os = "linux",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
         if let Some(file) = shard.file()
             && self.try_read_via_io_uring(shard, file, aligned_off, direct_read_len, valid_bytes)?
         {
@@ -245,10 +205,7 @@ impl RingSlotLease {
     /// preserves slab quarantine on poisoned handles, cleanly downgrades to `PreadFallback` on
     /// runtime availability errors (returning `Ok(false)` to retry once via bounded `pread`), and
     /// fails closed on data/short-read errors without retrying.
-    #[cfg(any(
-        test,
-        all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
+    #[cfg(any(test, all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     fn handle_uring_read_outcome(
         &mut self,
         aligned_off: u64,
@@ -333,11 +290,7 @@ impl RingSlotLease {
         self.handle_uring_read_outcome(aligned_off, valid_bytes, res, guard)
     }
 
-    #[cfg(all(
-        target_os = "linux",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
     fn try_read_via_io_uring(
         &mut self,
         shard: &dyn WeightShard,
@@ -483,10 +436,7 @@ impl PinnedRing {
         ))
     }
 
-    #[cfg(any(
-        test,
-        all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
+    #[cfg(any(test, all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     fn log_io_uring_unavailable_once(&self, errno: i32) {
         if !self.fallback_logged.swap(true, Ordering::AcqRel) {
             eprintln!("{}", format_io_uring_unavailable_info(errno));
@@ -517,11 +467,7 @@ impl PinnedRing {
         let set = match prev {
             Some(PinnedSlabBackend::PreadFallback { _set }) => Some(_set),
             Some(PinnedSlabBackend::TestFaultingUring { set, .. }) => set,
-            #[cfg(all(
-                target_os = "linux",
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
             Some(PinnedSlabBackend::IoUring { uring, .. }) => uring.downgrade_to_slab_set().ok(),
             None => None,
         };
@@ -560,11 +506,7 @@ impl PinnedRing {
         try_io_uring: bool,
         fallback_logged: &AtomicBool,
     ) -> Result<(PinnedSlabBackend, bool)> {
-        #[cfg(all(
-            target_os = "linux",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
         if try_io_uring {
             use kernels::metal::sys::scatter::{IoUringScatter, MAX_REGISTERED_QD};
             match IoUringScatter::with_registered_slabs(&[], handles.clone(), Some(MAX_REGISTERED_QD))
@@ -591,37 +533,52 @@ impl PinnedRing {
         Ok((PinnedSlabBackend::PreadFallback { _set: set }, false))
     }
 
-    /// Blocking single-slot acquisition with `Condvar` backpressure across the 3 ring slabs.
-    ///
-    /// Fails closed immediately (waking all blocked waiters) if all slabs become quarantined.
-    pub(super) fn acquire(self: &Arc<Self>) -> Result<RingSlotLease> {
-        let mut pool = self.slot_pool.lock().unwrap_or_else(PoisonError::into_inner);
+    fn try_acquire_locked(self: &Arc<Self>, pool: &mut RingSlotPool) -> Result<Option<RingSlotLease>> {
         loop {
             if pool.usable_slots == 0 {
                 return Err(Error::ResourceExhausted(
                     "weight_transport: all pinned staging slabs are quarantined".into(),
                 ));
             }
-            if let Some(slot_idx) = pool.free.pop() {
-                if let Ok(lease) = self.handles[slot_idx].try_acquire_consumer_lease() {
-                    self.counters
-                        .pinned_ring_inflight_bytes
-                        .fetch_add(self.slab_bytes, Ordering::AcqRel);
-                    return Ok(RingSlotLease {
-                        ring: Arc::clone(self),
-                        slot_idx,
-                        lease: Some(lease),
-                        quarantined: false,
-                    });
-                }
-                pool.usable_slots = pool.usable_slots.saturating_sub(1);
-                if pool.usable_slots == 0 {
-                    self.cvar.notify_all();
-                    return Err(Error::ResourceExhausted(
-                        "weight_transport: all pinned staging slabs are quarantined".into(),
-                    ));
-                }
-                continue;
+            let Some(slot_idx) = pool.free.pop() else {
+                return Ok(None);
+            };
+            if let Ok(lease) = self.handles[slot_idx].try_acquire_consumer_lease() {
+                self.counters
+                    .pinned_ring_inflight_bytes
+                    .fetch_add(self.slab_bytes, Ordering::AcqRel);
+                return Ok(Some(RingSlotLease {
+                    ring: Arc::clone(self),
+                    slot_idx,
+                    lease: Some(lease),
+                    quarantined: false,
+                }));
+            }
+            pool.usable_slots = pool.usable_slots.saturating_sub(1);
+            if pool.usable_slots == 0 {
+                self.cvar.notify_all();
+                return Err(Error::ResourceExhausted(
+                    "weight_transport: all pinned staging slabs are quarantined".into(),
+                ));
+            }
+        }
+    }
+
+    /// Non-blocking single-slot acquisition: returns `Err(ResourceExhausted)` when all slabs are
+    /// quarantined, `Ok(None)` when every usable slab is currently checked out, or `Ok(Some(lease))`.
+    pub(super) fn try_acquire(self: &Arc<Self>) -> Result<Option<RingSlotLease>> {
+        let mut pool = self.slot_pool.lock().unwrap_or_else(PoisonError::into_inner);
+        self.try_acquire_locked(&mut pool)
+    }
+
+    /// Blocking single-slot acquisition with `Condvar` backpressure across the 3 ring slabs.
+    ///
+    /// Fails closed immediately (waking all blocked waiters) if all slabs become quarantined.
+    pub(super) fn acquire(self: &Arc<Self>) -> Result<RingSlotLease> {
+        let mut pool = self.slot_pool.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(lease) = self.try_acquire_locked(&mut pool)? {
+                return Ok(lease);
             }
             pool = self.cvar.wait(pool).unwrap_or_else(PoisonError::into_inner);
         }

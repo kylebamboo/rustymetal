@@ -81,6 +81,37 @@ impl StagedPinnedRingTransport {
         &self.gds
     }
 
+    /// Acquire the next ring slab for a pipelined transfer without hold-and-wait deadlock:
+    /// drains oldest in-flight work if `in_flight.len() >= max_depth`, then uses non-blocking
+    /// [`PinnedRing::try_acquire`] while `!in_flight.is_empty()` (draining oldest on contention)
+    /// and blocks in [`PinnedRing::acquire`] ONLY once `in_flight` is empty.
+    #[cfg_attr(not(any(test, all(not(target_os = "macos"), feature = "cuda"))), allow(dead_code))]
+    pub(super) fn acquire_pipelined_slot<T>(
+        &self,
+        in_flight: &mut std::collections::VecDeque<T>,
+        max_depth: usize,
+        mut drain_one: impl FnMut(T) -> Result<()>,
+    ) -> Result<RingSlotLease> {
+        while in_flight.len() >= max_depth
+            && let Some(oldest) = in_flight.pop_front()
+        {
+            drain_one(oldest)?;
+        }
+        loop {
+            if in_flight.is_empty() {
+                return self.ring.acquire();
+            }
+            match self.ring.try_acquire()? {
+                Some(lease) => return Ok(lease),
+                None => {
+                    if let Some(oldest) = in_flight.pop_front() {
+                        drain_one(oldest)?;
+                    }
+                }
+            }
+        }
+    }
+
     fn stream_verbatim_chunked(
         &self,
         dst: &mut Storage,
@@ -150,15 +181,15 @@ impl StagedPinnedRingTransport {
                         win.direct_read_len, self.ring.slab_bytes
                     )));
                 }
-                // Pipeline up to `RING_SLOTS - 1` (2) async H2D transfers so NVMe read on slot k
-                // overlaps with async H2D DMA on slot k - 1 without exhausting the 3-slot ring.
+                // Pipeline up to `RING_SLOTS - 1` (2) async H2D transfers without hold-and-wait
+                // deadlock: never block in `acquire()` while this caller holds any `in_flight` slab.
                 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-                if in_flight.len() >= RING_SLOTS.saturating_sub(1)
-                    && let Some((transfer, lease)) = in_flight.pop_front()
-                {
-                    Self::drain_one_cuda_transfer(dst, transfer, lease)?;
-                }
-
+                let mut lease = self.acquire_pipelined_slot(
+                    &mut in_flight,
+                    RING_SLOTS.saturating_sub(1),
+                    |(transfer, old_lease)| Self::drain_one_cuda_transfer(dst, transfer, old_lease),
+                )?;
+                #[cfg(not(all(not(target_os = "macos"), feature = "cuda")))]
                 let mut lease = self.ring.acquire()?;
                 lease.read_exact_window_into_slab(
                     shard,

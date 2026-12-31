@@ -36,6 +36,8 @@ mod attention;
 pub(crate) mod cuda_exact;
 pub mod cuda_graph;
 pub mod decode_arena;
+#[cfg(any(all(not(target_os = "macos"), feature = "cuda"), test))]
+pub(crate) mod graph_capture_ops;
 pub(crate) mod graph_exec;
 pub(crate) mod fast_attn_batch;
 pub(crate) mod fast_radix_trunk;

@@ -142,6 +142,18 @@ pub(crate) fn or_panic<T>(r: Result<T>) -> T {
     r.unwrap_or_else(|e| panic!("{e}"))
 }
 
+#[cfg(test)]
+thread_local! {
+    static LOCAL_ARRAY_FROM_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn record_from_call() {
+    ARRAY_FROM_CALLS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    LOCAL_ARRAY_FROM_CALLS.with(|c| c.set(c.get() + 1));
+}
+
 impl Array {
     fn new(dtype: Dtype, shape: Vec<usize>, strides: Vec<isize>, offset: usize, device: Device, state: State) -> Result<Array> {
         if shape.len() > kernels::MAX_DIMS {
@@ -221,7 +233,7 @@ impl Array {
     /// Copy f32 `data` into a new row-major f32 array of `shape` on `device`.
     pub fn from_slice(data: &[f32], shape: &[usize], device: Device) -> Result<Array> {
         kernels::metal::check_capture_no_alloc()?;
-        ARRAY_FROM_CALLS.fetch_add(1, Ordering::Relaxed);
+        record_from_call();
         if data.len() != validate_shape(shape)? {
             return Err(invalid(format!("data length {} != element count of {shape:?}", data.len())));
         }
@@ -233,7 +245,7 @@ impl Array {
     /// Copy raw 16-bit element bits into a new row-major f16 or bf16 array.
     pub fn from_bits16(data: &[u16], shape: &[usize], dtype: Dtype, device: Device) -> Result<Array> {
         kernels::metal::check_capture_no_alloc()?;
-        ARRAY_FROM_CALLS.fetch_add(1, Ordering::Relaxed);
+        record_from_call();
         if dtype.size() != 2 {
             return Err(invalid(format!("from_bits16 needs a 16-bit dtype, got {dtype:?}")));
         }
@@ -248,7 +260,7 @@ impl Array {
     /// Copy u32 `data` (indices) into a new row-major `U32` array.
     pub fn from_indices(data: &[u32], shape: &[usize], device: Device) -> Result<Array> {
         kernels::metal::check_capture_no_alloc()?;
-        ARRAY_FROM_CALLS.fetch_add(1, Ordering::Relaxed);
+        record_from_call();
         if data.len() != validate_shape(shape)? {
             return Err(invalid(format!("data length {} != element count of {shape:?}", data.len())));
         }
@@ -260,7 +272,7 @@ impl Array {
     /// Zero-copy array over page-aligned host memory (row-major f32).
     pub fn from_host_mem(mem: HostMem, shape: &[usize], device: Device) -> Result<Array> {
         kernels::metal::check_capture_no_alloc()?;
-        ARRAY_FROM_CALLS.fetch_add(1, Ordering::Relaxed);
+        record_from_call();
         if mem.len() / 4 < validate_shape(shape)? {
             return Err(invalid(format!("host memory ({} bytes) too small for {shape:?}", mem.len())));
         }
@@ -271,6 +283,12 @@ impl Array {
     /// Monotonic count of `Array::from_{slice,bits16,indices,host_mem}` invocations.
     pub fn total_from_calls() -> u64 {
         ARRAY_FROM_CALLS.load(Ordering::Relaxed)
+    }
+
+    /// Per-thread twin of [`Self::total_from_calls`] for parallel unit tests.
+    #[cfg(test)]
+    pub(crate) fn local_from_calls() -> u64 {
+        LOCAL_ARRAY_FROM_CALLS.with(std::cell::Cell::get)
     }
 
     /// Row-major array of `dtype` over shared `storage`, starting at element `offset`

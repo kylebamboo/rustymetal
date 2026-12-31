@@ -12,19 +12,19 @@ use reference::linear_attention::{LANES, butterfly_sum};
 use reference::ops::{add, fma, mul};
 use std::sync::Arc;
 
-fn dimensions(node: &Array, a: &Array, b: &Array) -> (usize, usize, usize, usize) {
+pub(super) fn dimensions(node: &Array, a: &Array, b: &Array) -> (usize, usize, usize, usize) {
     let input = a.shape()[2];
     let output = b.shape()[2];
     (node.size() / output, input, output, a.shape()[1])
 }
 
-struct Extents {
-    shrink_width: usize,
-    route_offset: usize,
-    scratch_bytes: usize,
+pub(super) struct Extents {
+    pub(super) shrink_width: usize,
+    pub(super) route_offset: usize,
+    pub(super) scratch_bytes: usize,
 }
 
-fn checked_extents(rows: usize, input: usize, output: usize, rank: usize) -> Result<Extents> {
+pub(super) fn checked_extents(rows: usize, input: usize, output: usize, rank: usize) -> Result<Extents> {
     if !(1..=MAX_GRAPH_SLOTS).contains(&rows) {
         return Err(Error::InvalidArgument("step control: batch size must be in 1..=16".into()));
     }

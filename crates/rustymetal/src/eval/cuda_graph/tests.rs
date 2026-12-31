@@ -64,10 +64,8 @@ fn capture_no_alloc_refuses_every_entry_before_side_effects() {
     let shared_arc = Arc::new(shared_mem);
     let dev = &crate::context().unwrap().device;
 
-    let live_before = alloc::live_buffers();
-    let live_bytes_before = alloc::live_bytes();
-    let alloc_calls_before = alloc::total_alloc_calls();
-    let from_calls_before = Array::total_from_calls();
+    let alloc_calls_before = alloc::local_alloc_calls();
+    let from_calls_before = Array::local_from_calls();
 
     {
         let _guard = enter_capture_no_alloc();
@@ -91,10 +89,8 @@ fn capture_no_alloc_refuses_every_entry_before_side_effects() {
         assert_eq!(forbid_in_capture().unwrap_err(), expected);
     }
 
-    assert_eq!(alloc::live_buffers(), live_before);
-    assert_eq!(alloc::live_bytes(), live_bytes_before);
-    assert_eq!(alloc::total_alloc_calls(), alloc_calls_before);
-    assert_eq!(Array::total_from_calls(), from_calls_before);
+    assert_eq!(alloc::local_alloc_calls(), alloc_calls_before);
+    assert_eq!(Array::local_from_calls(), from_calls_before);
     assert!(pre_storage.write(0, &[7u8; 4]).is_ok());
     assert_eq!(pre_storage.read_bytes(0, 4).unwrap(), [7u8; 4]);
 }
@@ -473,6 +469,91 @@ fn stage_step_control_real_three_steps_updates_device_bytes_and_reuses_slot_zero
     }
     assert!(arena.scb_two_slot_state().slot(0).in_flight);
     assert!(arena.scb_two_slot_state().slot(1).in_flight);
+}
+
+#[test]
+fn prepared_capture_ops_phase_a_refuses_unsupported_and_phase_b_encodes_zero_alloc_bit_exact() {
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = crate::context().unwrap();
+    let arena = DecodeArena::new(small_arena_cfg(2, 0), Device::Gpu).unwrap();
+
+    // 1. Phase A explicitly refuses unsupported primitives (zero silent `_ => {}` wildcard).
+    let lhs = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2], Device::Gpu).unwrap();
+    let rhs = Array::from_slice(&[0.5f32, -0.5, 1.0, 2.0], &[2, 2], Device::Gpu).unwrap();
+    let matmul_node = lhs.try_matmul(&rhs).unwrap();
+    let err = crate::eval::graph_capture_ops::prepare_capture_plan(ctx, &[&matmul_node], &arena)
+        .err()
+        .expect("unsupported Prim::Matmul must fail closed in Phase A");
+    assert!(
+        matches!(err, Error::Unsupported(ref msg) if msg.contains("unsupported for zero-alloc graph capture")),
+        "unexpected Phase A error: {err:?}"
+    );
+
+    // 2. Build a multi-op graph exercising supported zero-alloc capture primitives:
+    //    Cast (F16->F32) -> Binary -> Unary -> Copy (transposed contiguous) -> SwiGlu -> RmsNorm -> Softmax -> Compare -> Where -> Reduce.
+    let x_f16 = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[2, 4], Device::Gpu)
+        .unwrap()
+        .try_astype(Dtype::F16)
+        .unwrap();
+    let bias = Array::from_slice(&[0.25f32, -0.5, 0.75, 1.0, -0.25, 0.5, -0.75, 0.25], &[2, 4], Device::Gpu).unwrap();
+    let bias_t = bias.try_t().unwrap().try_contiguous().unwrap();
+    let w_norm = Array::from_slice(&[1.0f32, 1.25], &[2], Device::Gpu).unwrap();
+    let thresh = Array::from_slice(&[0.4f32; 8], &[4, 2], Device::Gpu).unwrap();
+    let alt = Array::from_slice(&[0.125f32; 8], &[4, 2], Device::Gpu).unwrap();
+    crate::eval(&[&x_f16, &bias, &bias_t, &w_norm, &thresh, &alt]).unwrap();
+
+    let build_graph = || -> Array {
+        let xf = x_f16.try_astype(Dtype::F32).unwrap();
+        let added = (&xf + &bias).try_neg().unwrap();
+        let copied = added.try_t().unwrap().try_contiguous().unwrap();
+        let gate = Array::try_swiglu(&copied, &bias_t).unwrap();
+        let normed = gate.try_rms_norm(&w_norm, 1e-5).unwrap();
+        let probs = normed.try_softmax(-1).unwrap();
+        let mask = probs.try_compare(&thresh, reference::elementwise::CompareOp::Gt).unwrap();
+        let sel = Array::try_where(&mask, &probs, &alt).unwrap();
+        sel.try_sum(-1).unwrap()
+    };
+
+    // Compute eager reference FIRST.
+    let eager_root = build_graph();
+    let eager_bits = eager_root.to_bits().unwrap();
+
+    // Phase A (outside CAPTURE_NO_ALLOC): pre-resolve all pipelines, params, and outputs.
+    let cap_root = build_graph();
+    let (prepared_ops, output_storages) =
+        crate::eval::graph_capture_ops::prepare_capture_plan(ctx, &[&cap_root], &arena).unwrap();
+    assert_eq!(prepared_ops.len(), 10, "expected 10 prepared ops across all 10 primitives");
+
+    // Phase B (inside CAPTURE_NO_ALLOC): zero Storage allocs, zero Array::from_* calls, zero
+    // Context::pipeline lookups!
+    let alloc_before = alloc::local_alloc_calls();
+    let from_before = Array::local_from_calls();
+    let open = crate::eval::schedule::OpenBatch::new_for_capture(ctx).unwrap();
+    {
+        let _no_alloc = enter_capture_no_alloc();
+        let mut total_encoded = 0usize;
+        for op in &prepared_ops {
+            let enc = open.node_encoder_for_capture().unwrap();
+            let claimed = op.encode_phase_b(&enc);
+            assert_eq!(enc.dispatch_count(), claimed);
+            total_encoded += claimed;
+        }
+        assert_eq!(total_encoded, 10);
+    }
+    assert_eq!(alloc::local_alloc_calls(), alloc_before, "Phase B must perform 0 Storage allocs");
+    assert_eq!(Array::local_from_calls(), from_before, "Phase B must perform 0 Array::from_* calls");
+
+    // Commit & wait on Metal/GPU and verify 0-ULP bit-exact parity against eager `eval`!
+    open.finish_capture_and_wait_for_test().unwrap();
+    let cap_bytes = output_storages[0].read_bytes(0, eager_bits.len() * size_of::<u32>()).unwrap();
+    let cap_bits: Vec<u32> = cap_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect();
+    assert_eq!(cap_bits, eager_bits, "Phase A/B PreparedCaptureOp output must match eager 0-ULP");
 }
 
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]

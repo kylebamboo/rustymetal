@@ -13,7 +13,7 @@ mod request;
 pub use capture::MAX_CAPTURE_FORCED_CLOSE_LEN;
 pub(super) use capture::graph_capture_decode_active;
 #[cfg(test)]
-pub(in crate::serve) use capture::ForceGraphCaptureDecodeGuard;
+pub(in crate::serve) use capture::{ForceGraphCaptureDecodeGuard, graph_capture_decode_ready};
 pub use request::GuardRequest;
 pub(super) use request::Wire;
 

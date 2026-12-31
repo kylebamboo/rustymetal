@@ -393,6 +393,22 @@ pub fn cuda_graph_decode_enabled() -> bool {
     kernels::CUDA_BACKEND && cuda_fast_graph_kernels_available()
 }
 
+/// Whether the full-model static SCB-indexed CUDA decode encoder (`cuda-s5a`) is landed and active.
+#[inline]
+pub const fn cuda_static_scb_decode_encoder_available() -> bool {
+    false
+}
+
+/// Fail closed with [`ERR_STATIC_SCB_DECODE_ENCODER_UNAVAILABLE`] until `cuda-s5a` lands its
+/// static SCB-indexed decode encoder.
+pub fn require_cuda_static_scb_decode_encoder() -> Result<()> {
+    if cuda_static_scb_decode_encoder_available() {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(ERR_STATIC_SCB_DECODE_ENCODER_UNAVAILABLE.into()))
+    }
+}
+
 /// Fail closed with the pinned `CAPTURE_NO_ALLOC` diagnostic if called during capture.
 pub fn forbid_in_capture() -> Result<()> {
     if kernels::metal::capture_no_alloc_active() {

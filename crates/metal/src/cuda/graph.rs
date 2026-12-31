@@ -149,56 +149,25 @@ impl CaptureGuard {
         })?;
         let capture_failed = self.stream.is_capture_failed();
         let retained = self.stream.take_capture_retained();
-        let res = self.stream.end_capture_raw();
-        match res {
-            Ok((graph, verified_clean)) => {
-                if capture_failed {
-                    if !graph.is_null() && self.stream.device.make_current().is_ok() {
-                        // SAFETY: `graph` was just returned by `cuStreamEndCapture` and must be
-                        // destroyed because a capture-mode encoder/retention error was latched.
-                        let _ = unsafe { (self.stream.device.api.cu_graph_destroy)(graph) };
-                    }
-                    if verified_clean {
-                        reservation.release_verified();
-                    } else {
-                        reservation.mark_unusable();
-                        core::mem::forget(retained);
-                    }
-                    return Err(Error::Internal(
-                        "cuda_graph: stream capture failed due to a latched encoder or retention error"
-                            .into(),
-                    ));
+        let stream = &self.stream;
+        let (graph, retained) = super::slot::finish_capture_reservation(
+            reservation,
+            capture_failed,
+            retained,
+            || stream.end_capture_raw(),
+            |graph| {
+                if !graph.is_null() && stream.device.make_current().is_ok() {
+                    // SAFETY: `graph` was just returned by `cuStreamEndCapture` and must be
+                    // destroyed because capture failed or teardown state is unconfirmed.
+                    let _ = unsafe { (stream.device.api.cu_graph_destroy)(graph) };
                 }
-                if verified_clean {
-                    reservation.release_verified();
-                    Ok(CudaGraph::from_raw_with_retained(
-                        graph,
-                        Arc::clone(&self.stream.device),
-                        retained.seal(),
-                    ))
-                } else {
-                    // Destroy graph, poison stream, and leak retained owners if state unconfirmed.
-                    if !graph.is_null() && self.stream.device.make_current().is_ok() {
-                        // SAFETY: `graph` was just returned by `cuStreamEndCapture`.
-                        let _ = unsafe { (self.stream.device.api.cu_graph_destroy)(graph) };
-                    }
-                    reservation.mark_unusable();
-                    core::mem::forget(retained);
-                    Err(Error::Internal(
-                        "CUDA stream capture teardown left unconfirmed stream state".into(),
-                    ))
-                }
-            }
-            Err((err, verified_clean)) => {
-                if verified_clean {
-                    reservation.release_verified();
-                } else {
-                    reservation.mark_unusable();
-                    core::mem::forget(retained);
-                }
-                Err(err)
-            }
-        }
+            },
+        )?;
+        Ok(CudaGraph::from_raw_with_retained(
+            graph,
+            Arc::clone(&self.stream.device),
+            retained.seal(),
+        ))
     }
 }
 

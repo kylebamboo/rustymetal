@@ -11,13 +11,26 @@ thread_local! {
     static TEST_GRAPH_CAPTURE_DECODE: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Pure readiness predicate tying `LoopGuard` capture close policy strictly to BOTH landed
+/// Fast/SCB CUDA kernels AND the static SCB decode encoder (`cuda-s5a`).
+#[inline]
+pub(in crate::serve) const fn graph_capture_decode_ready(
+    kernels_available: bool,
+    static_encoder_available: bool,
+) -> bool {
+    kernels_available && static_encoder_available
+}
+
 /// Returns `true` when homogeneous `[B, 1]` graph-capture decode mode is active.
 pub(in crate::serve) fn graph_capture_decode_active() -> bool {
     #[cfg(test)]
     if TEST_GRAPH_CAPTURE_DECODE.with(Cell::get) {
         return true;
     }
-    crate::eval::cuda_graph::cuda_graph_decode_enabled()
+    graph_capture_decode_ready(
+        crate::eval::cuda_graph::cuda_graph_decode_enabled(),
+        crate::eval::cuda_graph::cuda_static_scb_decode_encoder_available(),
+    )
 }
 
 /// Test-only RAII scope forcing homogeneous `[B, 1]` graph-capture decode policy on CPU/Metal
@@ -43,6 +56,11 @@ impl Drop for ForceGraphCaptureDecodeGuard {
 }
 
 impl LoopGuardState {
+    #[cfg(test)]
+    pub(in crate::serve) fn set_protocol_tokens_for_test(&mut self, tokens: super::ProtocolCloseTokens) {
+        self.protocol_tokens = tokens;
+    }
+
     /// Current queued forced-close token count without mutating guard state.
     pub fn pending_forced_close_len(&self) -> usize {
         match &self.phase {

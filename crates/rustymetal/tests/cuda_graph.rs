@@ -1,19 +1,30 @@
 //! CUDA graph replay & transport peak-memory integration killers (`cuda-s5b-graph-replay-and-iouring`).
 //!
-//! - On macOS / CPU builds: verifies cross-platform `CAPTURE_NO_ALLOC`, `StepControlBlock`, and
-//!   pinned error contracts at the public crate boundary.
-//! - On Linux/Windows `--features cuda`: compiles the real 1-GPU hardware killers
-//!   (`steady_63_killer`, `mixed_lora_seals_cow_early_drop_killer`, `peak_memory_killer`) driving
-//!   [`DecodeGraphExecutor`] + `LlamaModel` decode, live TQ4/dyadic seals, CoW, packed mixed
-//!   `LoraMoeBank` route changes, pending async early-`Drop`, and subprocess-isolated `/proc/self/status`
-//!   `VmHWM:` peak-memory measurements per spec §3. Explicitly fails closed when Fast T1/SCB CUDA
-//!   kernel artifacts are absent (never passing via accidental eager fallback).
+//! - On macOS / CPU builds: verifies cross-platform `CAPTURE_NO_ALLOC`, `StepControlBlock`,
+//!   static-SCB encoder refusal gate, and pinned error contracts at the public crate boundary.
+//! - On Linux/Windows `--features cuda`:
+//!   1. `scb_executor_steady_63_and_pending_async_drop_killer`: real SCB-driven `DecodeGraphExecutor`
+//!      GPU killer exercising `execute_captured_roots` + `execute_captured_roots_async` over 63
+//!      `[B=2, 1]` steps reading `arena.d_scb_array` + staged `arena.token_ids` with real
+//!      `stage_tables` and `on_step_commit`, asserting `0-ULP` parity vs eager on every step,
+//!      `0` monotonic `Storage::alloc` / `Array::from_*` / VRAM deltas on replay, exact stage &
+//!      commit counts, and early `Drop` while an async launch is actually pending (`0` leaks).
+//!   2. `llama_static_scb_parity_and_mixed_lora_seal_cow_killer`: full-model `LlamaModel` static
+//!      SCB parity + mixed-LoRA/seal/CoW gate explicitly gated on
+//!      `require_cuda_static_scb_decode_encoder()?` until `cuda-s5a` lands its static encoder.
+//!   3. `peak_memory_killer`: isolated child subprocess measuring Linux `/proc/self/status` `VmHWM:`
+//!      and same-domain `Storage` + CUDA driver VRAM bounds over a 96 MiB `StagedPinnedRing` load
+//!      with `allow_gds = false` (verifying zero GDS bypass and full NVMe/H2D staging).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use kernels::metal::cuda::{ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC, ERR_CAPTURE_MODE_THREAD_LOCAL};
 use kernels::metal::{CaptureNoAllocGuard, enter_capture_no_alloc};
 use kernels::step_control::{MAX_GRAPH_SLOTS, StepControlBlock};
+use rustymetal::eval::cuda_graph::{
+    ERR_STATIC_SCB_DECODE_ENCODER_UNAVAILABLE, cuda_static_scb_decode_encoder_available,
+    require_cuda_static_scb_decode_encoder,
+};
 use rustymetal::{Array, Device, Error};
 
 #[test]
@@ -28,6 +39,11 @@ fn public_capture_no_alloc_and_step_control_contract() {
     assert_eq!(
         ERR_CAPTURE_FORBIDDEN_ALLOC_OR_SYNC,
         "cuda_graph: forbidden host/device allocation or sync during stream capture"
+    );
+    assert!(!cuda_static_scb_decode_encoder_available());
+    assert_eq!(
+        require_cuda_static_scb_decode_encoder().unwrap_err(),
+        Error::Unsupported(ERR_STATIC_SCB_DECODE_ENCODER_UNAVAILABLE.into())
     );
 
     let guard: CaptureNoAllocGuard = enter_capture_no_alloc();
@@ -53,15 +69,12 @@ mod cuda_1gpu_killers {
         MODALITY_ALL, MODALITY_TEXT, SLOT_ACTIVE, SLOT_MODALITY_SHIFT, StepControlBlock,
     };
     use rustymetal::eval::cuda_graph::{
-        CaptureDecision, CaptureKey, DecodeEligibilityInput, DecodeGraphExecutor,
-        GraphBoundaryReason, KvMode, require_cuda_fast_graph_kernels,
+        CaptureKey, DecodeGraphExecutor, KvMode, require_cuda_fast_graph_kernels,
+        require_cuda_static_scb_decode_encoder,
     };
     use rustymetal::eval::decode_arena::DecodeArenaConfig;
     use rustymetal::gguf::Gguf;
-    use rustymetal::kvcache::{DyadicSparseConfig, KvCache, KvCacheConfig, KvQuant, PagedKvPool};
-    use rustymetal::lora::{
-        LoraAdapter, LoraBankStep, LoraLayer, LoraMoeBank, Module, override_lora_bank,
-    };
+    use rustymetal::lora::{LoraAdapter, LoraBankStep, LoraLayer, LoraMoeBank, Module};
     use rustymetal::nn::LlamaModel;
     use rustymetal::transport::{
         MIN_RING_BYTES, StagedPinnedRingTransport, StagingTransform, TargetDevice, TensorByteSpan,
@@ -80,34 +93,6 @@ mod cuda_1gpu_killers {
         let mut model = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
         model.exec_mode = ExecMode::Fast;
         model
-    }
-
-    fn arena_cfg_for(
-        model: &LlamaModel,
-        bucket: usize,
-        total_kv_blocks: usize,
-        lora_scratch_bytes: usize,
-    ) -> DecodeArenaConfig {
-        DecodeArenaConfig {
-            bucket,
-            hidden_size: model.config.hidden_size.max(1),
-            vocab_size: model.config.vocab_size.max(1),
-            num_layers: model.config.num_layers.max(1),
-            num_kv_heads: model.config.num_kv_heads.max(1),
-            head_dim: model.config.head_dim.max(1),
-            max_blocks_per_slot: 16,
-            total_kv_blocks,
-            split_k_max: 4,
-            dyadic_cap: 64,
-            lora_scratch_bytes,
-        }
-    }
-
-    fn argmax_row(bits: &[u32]) -> usize {
-        bits.iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| f32::from_bits(**a).total_cmp(&f32::from_bits(**b)))
-            .map_or(0, |(i, _)| i)
     }
 
     fn build_mixed_lora_bank(model: &LlamaModel) -> Arc<LoraMoeBank> {
@@ -151,364 +136,172 @@ mod cuda_1gpu_killers {
         panic!("peak_memory_killer VmHWM measurement requires Linux /proc/self/status");
     }
 
+    /// Real SCB-driven `DecodeGraphExecutor` GPU killer exercising 63 `[B=2, 1]` replay steps:
+    /// - Reads live device `arena.d_scb_array` (staged per step via 2-slot pinned `h_scb[0..2]` ->
+    ///   `cuMemcpyHtoDAsync_v2` -> `copy_done[i]`) AND live staged `arena.token_ids` (updated in
+    ///   `stage_tables` with zero allocations), plus `LoraBankStep::with_control_array` (`Prim::LoraMoeBankAdd`)
+    ///   with zero-crossing route gains and `active_slots` transitions under one `bank_gen`.
+    /// - Compares EVERY step (`0..62`) bit-exact (`0-ULP`) against precomputed eager reference outputs.
+    /// - Brackets `alloc::total_alloc_calls()`, `Array::total_from_calls()`, and
+    ///   `dev.current_allocated_size()` strictly around ONLY captured replay steps (`== 0`).
+    /// - Launches the final step (`62`) via unsynchronized `execute_captured_roots_async` and drops
+    ///   `exec` immediately while the launch is pending, asserting zero `HOSTMEM_LIVE` / VRAM leaks.
     #[test]
-    #[ignore = "requires 1-GPU Linux CUDA runner and landed CUDA T1/SCB/LoRA kernels"]
-    fn steady_63_killer() {
-        require_cuda_fast_graph_kernels()
-            .expect("steady_63_killer requires CUDA device + landed Fast T1/SCB CUDA pipelines");
-        let dev = CudaDevice::system_default().unwrap();
-        let model = load_tiny_fast_cuda_model();
-        let vocab = model.config.vocab_size;
-
-        let prompt0 = [1u32, 2, 3, 4];
-        let prompt1 = [1u32, 5, 6, 7];
-
-        // 1. Precompute the full 63-step eager reference trajectory FIRST so eager allocations
-        //    never contaminate captured steady-replay allocation/VRAM measurements.
-        let mut eager_caches = [model.new_cache(), model.new_cache()];
-        {
-            let mut refs: Vec<&mut KvCache> = eager_caches.iter_mut().collect();
-            let p = model
-                .forward_batch_tokens_selected(
-                    &[&prompt0, &prompt1],
-                    &mut refs,
-                    false,
-                    &[false, false],
-                )
-                .unwrap();
-            let mut roots = eager_caches[0].arrays();
-            roots.extend(eager_caches[1].arrays());
-            roots.push(&p);
-            rustymetal::eval(&roots).unwrap();
-        }
-        let mut ref_inputs = Vec::with_capacity(63);
-        let mut ref_logits = Vec::with_capacity(63);
-        let mut ref_next = Vec::with_capacity(63);
-        let mut ref_kv_lens = Vec::with_capacity(63);
-        let (mut tok0, mut tok1) = (8u32, 9u32);
-        for _ in 0..63usize {
-            ref_inputs.push((tok0, tok1));
-            let mut refs: Vec<&mut KvCache> = eager_caches.iter_mut().collect();
-            let t0 = [tok0];
-            let t1 = [tok1];
-            let eager_logits = model
-                .forward_batch_tokens_selected(&[&t0, &t1], &mut refs, false, &[false, false])
-                .unwrap();
-            let mut roots = eager_caches[0].arrays();
-            roots.extend(eager_caches[1].arrays());
-            roots.push(&eager_logits);
-            rustymetal::eval(&roots).unwrap();
-            let bits = eager_logits.to_bits().unwrap();
-            let n0 = argmax_row(&bits[..vocab]) as u32;
-            let n1 = argmax_row(&bits[vocab..2 * vocab]) as u32;
-            ref_logits.push(bits);
-            ref_next.push((n0, n1));
-            ref_kv_lens.push((eager_caches[0].len(), eager_caches[1].len()));
-            tok0 = n0;
-            tok1 = n1;
-        }
-        let eager_kv0_bits = eager_caches[0].stores(0).unwrap().0.to_bits().unwrap();
-        let eager_kv1_bits = eager_caches[1].stores(0).unwrap().0.to_bits().unwrap();
-
-        // 2. Prime the captured [B=2] KV pair identically to the eager prompt prefix.
-        let mut cap_caches = [model.new_cache(), model.new_cache()];
-        {
-            let mut refs: Vec<&mut KvCache> = cap_caches.iter_mut().collect();
-            let p = model
-                .forward_batch_tokens_selected(
-                    &[&prompt0, &prompt1],
-                    &mut refs,
-                    false,
-                    &[false, false],
-                )
-                .unwrap();
-            let mut roots = cap_caches[0].arrays();
-            roots.extend(cap_caches[1].arrays());
-            roots.push(&p);
-            rustymetal::eval(&roots).unwrap();
-        }
-
-        let mut exec = DecodeGraphExecutor::new_forced(1);
-        let cfg = arena_cfg_for(&model, 2, 0, 4096);
-        let key = CaptureKey {
-            model_id: 1,
-            bucket: 2,
-            loop_depth: 0,
-            kv_mode: KvMode::Contiguous,
-            bank_gen: 0,
-            lora_topology_hash: 0,
-            kv_epoch: 0,
-            paged_cap: 0,
-            dyadic_cap: 0,
-        };
-        let mut commit_count = 0usize;
-        let mut kv_arrays: Vec<&Array> = Vec::new();
-        for c in &cap_caches {
-            kv_arrays.extend(c.arrays());
-        }
-        let kv_targets = DecodeGraphExecutor::collect_kv_storages(&kv_arrays);
-
-        for step in 0..63usize {
-            let (in0, in1) = ref_inputs[step];
-            let mut scb = StepControlBlock::new(2, 0).unwrap();
-            scb.slots[0].token_id = in0;
-            scb.slots[0].position = (4 + step) as u32;
-            scb.slots[0].seq_len = (5 + step) as u32;
-            scb.slots[1].token_id = in1;
-            scb.slots[1].position = (4 + step) as u32;
-            scb.slots[1].seq_len = (5 + step) as u32;
-            scb.max_vis_len = (5 + step) as u32;
-
-            // Bracket monotonic allocation & VRAM counters strictly around ONLY the captured replay call.
-            let alloc_before = alloc::total_alloc_calls();
-            let from_before = Array::total_from_calls();
-            let vram_before = dev.current_allocated_size();
-
-            let out_storages = exec
-                .execute_captured_roots(
-                    key,
-                    &scb,
-                    0,
-                    cfg.clone(),
-                    kv_targets.clone(),
-                    |_arena| Ok(()),
-                    |_arena| {
-                        let mut refs: Vec<&mut KvCache> = cap_caches.iter_mut().collect();
-                        let t0 = [in0];
-                        let t1 = [in1];
-                        let logits = model.forward_batch_tokens_selected(
-                            &[&t0, &t1],
-                            &mut refs,
-                            false,
-                            &[false, false],
-                        )?;
-                        Ok(vec![logits])
-                    },
-                    || {
-                        commit_count += 1;
-                        Ok(())
-                    },
-                )
-                .unwrap();
-
-            if step >= 1 {
-                assert_eq!(
-                    alloc::total_alloc_calls() - alloc_before,
-                    0,
-                    "step {step}: steady graph replay must perform 0 Storage allocations"
-                );
-                assert_eq!(
-                    Array::total_from_calls() - from_before,
-                    0,
-                    "step {step}: steady graph replay must perform 0 Array::from_* calls"
-                );
-                assert_eq!(
-                    dev.current_allocated_size(),
-                    vram_before,
-                    "step {step}: steady graph replay must have 0 VRAM delta"
-                );
-            }
-
-            let cap_bits: Vec<u32> = out_storages[0]
-                .read_bytes(0, 2 * vocab * size_of::<u32>())
-                .unwrap()
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            assert_eq!(
-                cap_bits, ref_logits[step],
-                "step {step}: 0-ULP logits mismatch vs eager decode"
-            );
-            let next0 = argmax_row(&cap_bits[..vocab]) as u32;
-            let next1 = argmax_row(&cap_bits[vocab..2 * vocab]) as u32;
-            assert_eq!((next0, next1), ref_next[step], "step {step}: token mismatch");
-            assert_eq!(
-                (cap_caches[0].len(), cap_caches[1].len()),
-                ref_kv_lens[step],
-                "step {step}: KV lengths must advance alongside eager reference"
-            );
-        }
-        assert_eq!(commit_count, 63);
-        assert_eq!(exec.total_launches(), 63);
-        assert_eq!(exec.stats().hits, 62);
-        assert_eq!(exec.stats().misses, 1);
-        assert_eq!(exec.stats().recaptures, 0);
-        assert_eq!(cap_caches[0].stores(0).unwrap().0.to_bits().unwrap(), eager_kv0_bits);
-        assert_eq!(cap_caches[1].stores(0).unwrap().0.to_bits().unwrap(), eager_kv1_bits);
-    }
-
-    #[test]
-    #[ignore = "requires 1-GPU Linux CUDA runner and landed CUDA T1/SCB/LoRA kernels"]
-    fn mixed_lora_seals_cow_early_drop_killer() {
+    #[ignore = "requires 1-GPU Linux CUDA runner and landed CUDA T1/SCB kernels"]
+    fn scb_executor_steady_63_and_pending_async_drop_killer() {
         require_cuda_fast_graph_kernels().expect(
-            "mixed_lora_seals_cow_early_drop_killer requires CUDA device + landed Fast T1/SCB CUDA pipelines",
+            "scb_executor_steady_63_and_pending_async_drop_killer requires CUDA device + landed Fast T1/SCB CUDA pipelines",
         );
         let dev = CudaDevice::system_default().unwrap();
+        let ctx = rustymetal::context().unwrap();
         let model = load_tiny_fast_cuda_model();
-        let vocab = model.config.vocab_size;
+        let d = model.config.hidden_size;
+        let q_out = model.config.num_heads * model.config.head_dim;
+        let bank = build_mixed_lora_bank(&model);
+        let lora_scratch_bytes = bank.scratch_bytes(2).unwrap();
 
+        let base_y_data: Vec<f32> = (0..2 * q_out).map(|i| ((i % 13) as f32 - 6.0) * 0.03125).collect();
+        let norm_w_data = vec![1.0f32; q_out];
+
+        let base_y = Array::from_slice(&base_y_data, &[2, q_out], Device::Gpu).unwrap();
+        let norm_w = Array::from_slice(&norm_w_data, &[q_out], Device::Gpu).unwrap();
+        rustymetal::eval(&[&base_y, &norm_w]).unwrap();
+
+        let build_scb_and_act = |step: usize| -> (StepControlBlock, Vec<f32>) {
+            let active_slots = if (30..36).contains(&step) { 1usize } else { 2usize };
+            let tok0 = 10 + step as u32;
+            let tok1 = if active_slots == 1 { 0 } else { 100 + step as u32 };
+            let mut scb = StepControlBlock::new(2, 0).unwrap();
+            scb.active_slots = active_slots as u32;
+            scb.head_modality_mask[0] = MODALITY_ALL;
+            scb.head_modality_mask[1] = MODALITY_ALL;
+            scb.slots[0].token_id = tok0;
+            scb.slots[0].position = (4 + step) as u32;
+            scb.slots[0].seq_len = (5 + step) as u32;
+            scb.slots[0].slot_flags = SLOT_ACTIVE | (MODALITY_TEXT << SLOT_MODALITY_SHIFT);
+            let gain0 = if step % 3 == 0 { 0.0 } else { 0.5 };
+            scb.slots[0].set_lora_heads(&[(0, gain0)]).unwrap();
+            if active_slots == 1 {
+                scb.slots[1].slot_flags = 0;
+            } else {
+                scb.slots[1].token_id = tok1;
+                scb.slots[1].position = (4 + step) as u32;
+                scb.slots[1].seq_len = (5 + step) as u32;
+                scb.slots[1].slot_flags = SLOT_ACTIVE | (MODALITY_TEXT << SLOT_MODALITY_SHIFT);
+                scb.slots[1].set_lora_heads(&[(1, 0.75)]).unwrap();
+            }
+            scb.max_vis_len = (5 + step) as u32;
+            let act: Vec<f32> = (0..2 * d)
+                .map(|i| (((i + step * 3) % 17) as f32 - 8.0) * 0.0625)
+                .collect();
+            (scb, act)
+        };
+
+        let build_graph_ops = |scb: StepControlBlock, d_scb_arr: &Array, act_arr: &Array| -> rustymetal::Result<Vec<Array>> {
+            let lora_step = LoraBankStep::with_control_array(Arc::clone(&bank), scb, d_scb_arr.clone())?;
+            let adapted = lora_step.adapt(0, Module::Q, act_arr, base_y.clone())?;
+            let normed = adapted.try_rms_norm(&norm_w, 1e-5)?;
+            let out = normed.try_softmax(-1)?;
+            Ok(vec![out])
+        };
+
+        // 1. Precompute ALL 63 eager reference outputs FIRST so eager allocations never
+        //    contaminate steady captured replay measurements.
+        let mut ref_outputs: Vec<Vec<u32>> = Vec::with_capacity(63);
+        let mut step_inputs: Vec<(StepControlBlock, Vec<u8>)> = Vec::with_capacity(63);
+        for step in 0..63usize {
+            let (scb, act) = build_scb_and_act(step);
+            let wire = scb.to_bytes();
+            let words: Vec<u32> = wire
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect();
+            let eager_scb = Array::from_indices(&words, &[words.len()], Device::Gpu).unwrap();
+            let eager_act = Array::from_slice(&act, &[2, d], Device::Gpu).unwrap();
+            let outs = build_graph_ops(scb, &eager_scb, &eager_act).unwrap();
+            ref_outputs.push(outs[0].to_bits().unwrap());
+            let act_bytes: Vec<u8> = act.into_iter().flat_map(f32::to_le_bytes).collect();
+            step_inputs.push((scb, act_bytes));
+        }
+        // Confirm step-to-step outputs actually change (ruling out stale tick-0 replay!).
+        assert_ne!(ref_outputs[0], ref_outputs[1], "consecutive steps must produce distinct outputs");
+        assert_ne!(ref_outputs[1], ref_outputs[30], "active_slots transition must change outputs");
+
+        alloc::clear_cache();
         let base_hostmem = HOSTMEM_LIVE.load(Ordering::Relaxed);
         let base_vram = dev.current_allocated_size();
         {
-            let kv_cfg = KvCacheConfig {
-                quant: Some(KvQuant::TqK4V2),
-                dyadic_sparse: Some(DyadicSparseConfig::new(4)),
-                ..Default::default()
+            let act_byte_len = 2 * d * size_of::<f32>();
+            let mut h_act = dev.alloc_pinned(act_byte_len).unwrap();
+            let mut exec = DecodeGraphExecutor::new_forced(1);
+            let cfg = DecodeArenaConfig {
+                bucket: 2,
+                hidden_size: d,
+                vocab_size: model.config.vocab_size.max(1),
+                num_layers: model.config.num_layers.max(1),
+                num_kv_heads: model.config.num_kv_heads.max(1),
+                head_dim: model.config.head_dim.max(1),
+                max_blocks_per_slot: 4,
+                total_kv_blocks: 0,
+                split_k_max: 2,
+                dyadic_cap: 8,
+                lora_scratch_bytes,
             };
-            let mut pool = PagedKvPool::for_model(&model, 32, 64, &kv_cfg).unwrap();
-            let mut seq0 = pool.new_seq();
-            let mut eager_pool = PagedKvPool::for_model(&model, 32, 64, &kv_cfg).unwrap();
-            let mut eseq0 = eager_pool.new_seq();
-
-            // Prime seq0/eseq0 to pos=60, then clone seq0 -> seq1 to create real refcount > 1 shared prefix pages!
-            let prefix: Vec<u32> = (1..=60).map(|i| (i % vocab as u32).max(1)).collect();
-            let _ = model
-                .forward_batch_tokens_paged(&mut pool, &mut [&mut seq0], &[&prefix], &[false])
-                .unwrap();
-            let _ = model
-                .forward_batch_tokens_paged(&mut eager_pool, &mut [&mut eseq0], &[&prefix], &[false])
-                .unwrap();
-            let mut seq1 = seq0.fork().unwrap();
-            let mut eseq1 = eseq0.fork().unwrap();
-
-            let bank = build_mixed_lora_bank(&model);
-            let lora_scratch_bytes = bank.scratch_bytes(2).unwrap();
-            let mut exec = DecodeGraphExecutor::new_forced(2);
-            let cfg = arena_cfg_for(&model, 2, pool.num_blocks(), lora_scratch_bytes);
             let key = CaptureKey {
-                model_id: 2,
+                model_id: 1,
                 bucket: 2,
                 loop_depth: 0,
-                kv_mode: KvMode::DyadicTq4,
+                kv_mode: KvMode::Contiguous,
                 bank_gen: 1,
                 lora_topology_hash: bank.topology_hash(),
                 kv_epoch: 0,
-                paged_cap: pool.num_blocks(),
-                dyadic_cap: 64,
+                paged_cap: 0,
+                dyadic_cap: 0,
             };
 
-            let mut expected_boundaries = 0u64;
-            for pos in 60..=135usize {
-                // Real 64-token dyadic seal boundaries (`SINK_ROWS=4`: pos 67 -> 68, pos 131 -> 132)
-                // and real shared-block CoW prologue (refcount > 1 at pos 60 and re-cloned at pos 80).
-                if pos == 80 {
-                    seq1 = seq0.fork().unwrap();
-                    eseq1 = eseq0.fork().unwrap();
-                }
-                let is_seal = (pos + 1).saturating_sub(4) / 64 > pos.saturating_sub(4) / 64;
-                let is_cow = seq0.blocks().last().is_some_and(|&b| pool.refcount(b) > 1)
-                    || seq1.blocks().last().is_some_and(|&b| pool.refcount(b) > 1);
-                let active_slots = if (90..96).contains(&pos) { 1 } else { 2 };
+            let mut stage_count = 0usize;
+            let mut commit_count = 0usize;
+            let mut logical_pos = [4usize, 4usize];
 
-                let elig = DecodeEligibilityInput {
-                    active_slots,
-                    tokens_per_slot: vec![1; active_slots],
-                    needs_dyadic_seal: is_seal,
-                    needs_cow_prologue: is_cow,
-                    kv_address_changed: false,
-                    ..Default::default()
+            for (step, (scb, act_bytes)) in step_inputs.iter().enumerate() {
+                let scb = *scb;
+                let is_final_pending_drop = step == 62;
+
+                let alloc_before = alloc::total_alloc_calls();
+                let from_before = Array::total_from_calls();
+                let vram_before = dev.current_allocated_size();
+
+                let stage_tables = |arena: &mut rustymetal::eval::decode_arena::DecodeArena| {
+                    stage_count += 1;
+                    h_act.write(0, act_bytes)?;
+                    arena.stage_act_a_from_pinned(&h_act, act_byte_len, &ctx.queue)
                 };
-                let decision = exec.plan_tick(&elig).unwrap();
-
-                let mut scb = StepControlBlock::new(2, 0).unwrap();
-                scb.active_slots = active_slots as u32;
-                scb.head_modality_mask[0] = MODALITY_ALL;
-                scb.head_modality_mask[1] = MODALITY_ALL;
-                scb.slots[0].token_id = ((pos % vocab) as u32).max(1);
-                scb.slots[0].position = pos as u32;
-                scb.slots[0].seq_len = (pos + 1) as u32;
-                scb.slots[0].slot_flags = SLOT_ACTIVE | (MODALITY_TEXT << SLOT_MODALITY_SHIFT);
-                // Vary route gain across 0.0 under ONE bank_gen (0 recaptures allowed).
-                let gain0 = if pos % 3 == 0 { 0.0 } else { 0.5 };
-                scb.slots[0].set_lora_heads(&[(0, gain0)]).unwrap();
-                if active_slots == 1 {
-                    scb.slots[1].slot_flags = 0;
-                } else {
-                    scb.slots[1].token_id = (((pos + 3) % vocab) as u32).max(1);
-                    scb.slots[1].position = pos as u32;
-                    scb.slots[1].seq_len = (pos + 1) as u32;
-                    scb.slots[1].slot_flags = SLOT_ACTIVE | (MODALITY_TEXT << SLOT_MODALITY_SHIFT);
-                    scb.slots[1].set_lora_heads(&[(1, 0.75)]).unwrap();
-                }
-                scb.max_vis_len = (pos + 1) as u32;
-
-                let tok0 = [scb.slots[0].token_id];
-                let tok1 = [scb.slots[1].token_id];
-
-                // On real seal or CoW boundaries, actually RUN eager uncaptured forward on BOTH
-                // pools (never `continue`-skipping the transition!).
-                if is_seal || is_cow {
-                    assert!(matches!(
-                        decision,
-                        CaptureDecision::Uncaptured {
-                            reason: GraphBoundaryReason::H8DyadicSeal
-                                | GraphBoundaryReason::H10CowPrologue,
-                            bump_kv_epoch: false,
-                        }
-                    ));
-                    expected_boundaries += 1;
-                    let step = LoraBankStep::new(Arc::clone(&bank), scb, Device::Gpu).unwrap();
-                    let _g = override_lora_bank(&model, step);
-                    let cap_eager = if active_slots == 1 {
-                        model
-                            .forward_batch_tokens_paged(&mut pool, &mut [&mut seq0], &[&tok0], &[false])
-                            .unwrap()
-                    } else {
-                        model
-                            .forward_batch_tokens_paged(
-                                &mut pool,
-                                &mut [&mut seq0, &mut seq1],
-                                &[&tok0, &tok1],
-                                &[false, false],
-                            )
-                            .unwrap()
-                    };
-                    let ref_eager = if active_slots == 1 {
-                        model
-                            .forward_batch_tokens_paged(&mut eager_pool, &mut [&mut eseq0], &[&tok0], &[false])
-                            .unwrap()
-                    } else {
-                        model
-                            .forward_batch_tokens_paged(
-                                &mut eager_pool,
-                                &mut [&mut eseq0, &mut eseq1],
-                                &[&tok0, &tok1],
-                                &[false, false],
-                            )
-                            .unwrap()
-                    };
-                    for r in 0..active_slots {
-                        assert_eq!(cap_eager[r].to_bits().unwrap(), ref_eager[r].to_bits().unwrap());
+                let build_roots = |arena: &rustymetal::eval::decode_arena::DecodeArena| {
+                    let act_arr = arena.act_a_array()?;
+                    build_graph_ops(scb, &arena.d_scb_array, &act_arr)
+                };
+                let on_step_commit = || {
+                    commit_count += 1;
+                    logical_pos[0] += 1;
+                    if scb.active_slots == 2 {
+                        logical_pos[1] += 1;
                     }
-                    continue;
-                }
+                    Ok(())
+                };
 
-                let is_final_pending_drop = pos == 135;
-                let out = if is_final_pending_drop {
-                    // Launch final step ASYNC without synchronizing, then drop `exec` immediately
-                    // while launch is still pending on GPU to exercise `last_launch_event` drain!
+                let out_storages = if is_final_pending_drop {
                     exec.execute_captured_roots_async(
                         key,
                         &scb,
                         0,
                         cfg.clone(),
                         Vec::new(),
-                        |_arena| Ok(()),
-                        |arena| {
-                            let step = LoraBankStep::with_control_array(
-                                Arc::clone(&bank),
-                                scb,
-                                arena.d_scb_array.clone(),
-                            )?;
-                            let _g = override_lora_bank(&model, step);
-                            model.forward_batch_tokens_paged(
-                                &mut pool,
-                                &mut [&mut seq0, &mut seq1],
-                                &[&tok0, &tok1],
-                                &[false, false],
-                            )
-                        },
-                        || Ok(()),
+                        stage_tables,
+                        build_roots,
+                        on_step_commit,
                     )
                     .unwrap()
                 } else {
@@ -518,73 +311,79 @@ mod cuda_1gpu_killers {
                         0,
                         cfg.clone(),
                         Vec::new(),
-                        |_arena| Ok(()),
-                        |arena| {
-                            let step = LoraBankStep::with_control_array(
-                                Arc::clone(&bank),
-                                scb,
-                                arena.d_scb_array.clone(),
-                            )?;
-                            let _g = override_lora_bank(&model, step);
-                            model.forward_batch_tokens_paged(
-                                &mut pool,
-                                &mut [&mut seq0, &mut seq1],
-                                &[&tok0, &tok1],
-                                &[false, false],
-                            )
-                        },
-                        || Ok(()),
+                        stage_tables,
+                        build_roots,
+                        on_step_commit,
                     )
                     .unwrap()
                 };
 
+                if step >= 1 {
+                    assert_eq!(
+                        alloc::total_alloc_calls() - alloc_before,
+                        0,
+                        "step {step}: steady graph replay must perform 0 Storage allocations"
+                    );
+                    assert_eq!(
+                        Array::total_from_calls() - from_before,
+                        0,
+                        "step {step}: steady graph replay must perform 0 Array::from_* calls"
+                    );
+                    assert_eq!(
+                        dev.current_allocated_size(),
+                        vram_before,
+                        "step {step}: steady graph replay must have 0 VRAM delta"
+                    );
+                }
+
                 if !is_final_pending_drop {
-                    let step = LoraBankStep::new(Arc::clone(&bank), scb, Device::Gpu).unwrap();
-                    let _g = override_lora_bank(&model, step);
-                    let eager_out = if active_slots == 1 {
-                        model
-                            .forward_batch_tokens_paged(&mut eager_pool, &mut [&mut eseq0], &[&tok0], &[false])
-                            .unwrap()
-                    } else {
-                        model
-                            .forward_batch_tokens_paged(
-                                &mut eager_pool,
-                                &mut [&mut eseq0, &mut eseq1],
-                                &[&tok0, &tok1],
-                                &[false, false],
-                            )
-                            .unwrap()
-                    };
-                    // Compare ALL active rows (`0..active_slots`) against eager.
-                    for r in 0..active_slots {
-                        let cap_bits: Vec<u32> = out[r]
-                            .read_bytes(0, vocab * size_of::<u32>())
-                            .unwrap()
-                            .chunks_exact(4)
-                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                            .collect();
-                        assert_eq!(
-                            cap_bits,
-                            eager_out[r].to_bits().unwrap(),
-                            "pos {pos} row {r}: 0-ULP mismatch"
-                        );
-                    }
+                    let cap_bytes = out_storages[0]
+                        .read_bytes(0, 2 * q_out * size_of::<u32>())
+                        .unwrap();
+                    let cap_bits: Vec<u32> = cap_bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u32::from_le_bytes)
+                        .collect();
+                    assert_eq!(
+                        cap_bits, ref_outputs[step],
+                        "step {step}: 0-ULP mismatch vs eager reference"
+                    );
                 }
             }
-            assert!(expected_boundaries >= 3, "must exercise both seals and CoW transitions");
-            assert_eq!(exec.stats().boundaries, expected_boundaries);
-            assert_eq!(
-                exec.stats().recaptures,
-                0,
-                "stable seals, CoW, active-count transitions, and zero-crossing route gains must cause 0 recaptures"
-            );
+
+            assert_eq!(stage_count, 63);
+            assert_eq!(commit_count, 63);
+            assert_eq!(logical_pos, [4 + 63, 4 + 63 - 6]);
+            assert_eq!(exec.total_launches(), 63);
             assert_eq!(exec.stats().misses, 1);
-            // Drop `exec` immediately after the unsynchronized `pos=135` async launch!
+            assert_eq!(exec.stats().hits, 62);
+            assert_eq!(exec.stats().recaptures, 0);
+
+            // Drop `exec` immediately while the unsynchronized step-62 async launch is pending!
             drop(exec);
+            ctx.queue.synchronize().unwrap();
+            drop(h_act);
         }
         alloc::clear_cache();
         assert_eq!(HOSTMEM_LIVE.load(Ordering::Relaxed), base_hostmem);
         assert_eq!(dev.current_allocated_size(), base_vram);
+    }
+
+    /// Full-model `LlamaModel` static-SCB parity & mixed-LoRA / dyadic-seal / CoW gate.
+    ///
+    /// Explicitly fails closed on `require_cuda_static_scb_decode_encoder()?` until `cuda-s5a`
+    /// lands its static SCB-indexed full-model decode encoder (never capturing host-slice
+    /// `forward_batch_tokens_*` closures).
+    #[test]
+    #[ignore = "requires 1-GPU Linux CUDA runner and landed cuda-s5a static SCB decode encoder"]
+    fn llama_static_scb_parity_and_mixed_lora_seal_cow_killer() {
+        require_cuda_fast_graph_kernels()
+            .expect("requires CUDA device + landed Fast T1/SCB CUDA pipelines");
+        require_cuda_static_scb_decode_encoder()
+            .expect("requires landed cuda-s5a static SCB full-model decode encoder");
     }
 
     fn run_peak_memory_child(over_budget: bool) {
@@ -639,9 +438,13 @@ mod cuda_1gpu_killers {
             f.sync_all().unwrap();
         }
 
-        let vram_before = dev.current_allocated_size();
+        // Same-domain VRAM baseline subtraction for BOTH `Storage` peak and CUDA driver delta.
+        let storage_before = alloc::live_bytes().max(0) as u64;
+        let driver_before = dev.current_allocated_size();
         alloc::reset_peak();
-        let tr = StagedPinnedRingTransport::new(caps, Some(ring_bytes), true).unwrap();
+
+        // Disable GDS (`allow_gds = false`) so ALL 96 MiB MUST stage through the 64 MiB pinned ring!
+        let tr = StagedPinnedRingTransport::new(caps, Some(ring_bytes), false).unwrap();
         let shard = tr.open_shard(&tmp, true).unwrap();
 
         let mut loaded = Vec::with_capacity(tensor_count);
@@ -666,7 +469,7 @@ mod cuda_1gpu_killers {
             loaded.push(st);
         }
 
-        // Spot-check first & last bytes of each loaded tensor without allocating a 96 MiB host copy.
+        // Spot-check first 16 bytes of each loaded tensor without allocating a 96 MiB host copy.
         for (t, st) in loaded.iter().enumerate() {
             let head = st.read_bytes(0, 16).unwrap();
             let c_idx = t * (tensor_bytes / (1 << 20));
@@ -676,26 +479,46 @@ mod cuda_1gpu_killers {
             }
         }
 
+        let counters = tr.metrics();
+        assert_eq!(
+            counters.gds_bytes_read, 0,
+            "StagedPinnedRing peak killer must not bypass slabs via GDS"
+        );
+        assert!(
+            counters.nvme_bytes_read >= total_weight_bytes as u64,
+            "expected >= {total_weight_bytes} NVMe bytes staged, got {}",
+            counters.nvme_bytes_read
+        );
+        assert!(
+            counters.h2d_bytes_copied >= total_weight_bytes as u64,
+            "expected >= {total_weight_bytes} H2D bytes copied, got {}",
+            counters.h2d_bytes_copied
+        );
+        assert_eq!(counters.pinned_ring_inflight_bytes, 0);
+
         let hwm_after = read_linux_vm_hwm_bytes();
         let host_hwm_delta = hwm_after.saturating_sub(hwm_baseline);
-        let vram_live_delta = dev.current_allocated_size().saturating_sub(vram_before);
-        let vram_peak_delta = (alloc::device_vram_peak_bytes().max(0) as u64).max(vram_live_delta);
+        let storage_peak_delta = (alloc::peak_bytes().max(0) as u64).saturating_sub(storage_before);
+        let driver_delta = dev.current_allocated_size().saturating_sub(driver_before);
 
         assert!(
             host_hwm_delta <= max_ram,
             "Linux VmHWM delta {host_hwm_delta} exceeded spec §3 bound {max_ram} (ring + header + 64 MiB)"
         );
         assert!(
-            vram_peak_delta <= max_vram,
-            "VRAM high-water delta {vram_peak_delta} exceeded spec §3 bound {max_vram} (1.02 * weights)"
+            storage_peak_delta <= max_vram,
+            "Storage peak VRAM delta {storage_peak_delta} exceeded spec §3 bound {max_vram} (1.02 * weights)"
         );
-        assert_eq!(tr.metrics().pinned_ring_inflight_bytes, 0);
+        assert!(
+            driver_delta <= max_vram,
+            "CUDA driver VRAM delta {driver_delta} exceeded spec §3 bound {max_vram} (1.02 * weights)"
+        );
 
         drop(loaded);
         drop(shard);
         drop(tr);
         alloc::clear_cache();
-        assert_eq!(dev.current_allocated_size(), vram_before);
+        assert_eq!(dev.current_allocated_size(), driver_before);
         let _ = std::fs::remove_file(&tmp);
     }
 

@@ -45,173 +45,40 @@ pub struct CapturedDecodePlan {
     pub captured_dispatches: usize,
 }
 
-/// Pre-warm all pipelines needed by `pending_plan` strictly outside `CaptureGuard` /
-/// `CAPTURE_NO_ALLOC` so Phase B hits `ctx.pipelines` with zero compilation or map allocation.
-#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-fn prewarm_node_pipelines(
-    ctx: &kernels::Context,
-    prim: crate::array::Prim,
-    node: &Array,
-    inputs: &[Array],
-) -> Result<()> {
-    use crate::array::{Prim, ReduceOp};
-    match prim {
-        Prim::LoraMoeBankAdd => {
-            let (s_name, e_name) = match inputs[2].dtype() {
-                crate::Dtype::F32 => ("t1_lora_moe_shrink_f32", "t1_lora_moe_expand_add_f32"),
-                crate::Dtype::F16 => ("t1_lora_moe_shrink_f16", "t1_lora_moe_expand_add_f16"),
-                crate::Dtype::BF16 => ("t1_lora_moe_shrink_bf16", "t1_lora_moe_expand_add_bf16"),
-                other => {
-                    return Err(Error::Internal(format!(
-                        "LoRA bank: unsupported weight dtype {other:?}"
-                    )));
-                }
-            };
-            let _ = ctx.pipeline(s_name)?;
-            let _ = ctx.pipeline(e_name)?;
-        }
-        Prim::Binary(op) => {
-            let _ = ctx.pipeline(&super::params::binary_kernel(op, node.dtype()))?;
-        }
-        Prim::Unary(_) | Prim::Copy | Prim::Cast => {
-            let _ = ctx.pipeline(&super::params::unary_kernel(prim, inputs[0].dtype(), node.dtype())?)?;
-        }
-        Prim::Compare(op) => {
-            let name = format!("{op:?}").to_lowercase();
-            let _ = ctx.pipeline(&format!("{name}_strided_{}", inputs[0].dtype().name()))?;
-        }
-        Prim::Where => {
-            let _ = ctx.pipeline(&format!("where_strided_b{}", node.dtype().size() * 8))?;
-        }
-        Prim::TakeAlongLast => {
-            let _ = ctx.pipeline(&format!("take_along_last_b{}", node.dtype().size() * 8))?;
-        }
-        Prim::ScatterAlongLast { .. } => {
-            let _ = ctx.pipeline(&format!("scatter_along_last_b{}", node.dtype().size() * 8))?;
-        }
-        Prim::Concat { .. } | Prim::WriteSlice { .. } => {
-            let bits = node.dtype().size() * 8;
-            let _ = ctx.pipeline(&format!("copy_into_b{bits}"))?;
-        }
-        Prim::Reduce(_) | Prim::Softmax | Prim::RmsNorm { .. } | Prim::LayerNorm { .. } => {
-            let kernel = match prim {
-                Prim::Reduce(ReduceOp::Sum) => "sum_rows",
-                Prim::Reduce(ReduceOp::Mean) => "mean_rows",
-                Prim::Reduce(ReduceOp::Max) => "max_rows",
-                Prim::Reduce(ReduceOp::Argmax) => "argmax_rows",
-                Prim::Softmax => "softmax_rows",
-                Prim::RmsNorm { .. } => "rms_norm_rows",
-                _ => "layer_norm_rows",
-            };
-            let _ = ctx.pipeline(&format!("{kernel}_{}", inputs[0].dtype().name()))?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 /// Two-phase zero-allocation CUDA stream capture over an evaluated `Array` root slice.
 ///
-/// - Pre-allocates every pending node's output storage (marking each `non_recyclable`) and resolves
-///   all pipelines strictly OUTSIDE `CaptureGuard` / `CAPTURE_NO_ALLOC`.
-/// - Enrolls every arena backing and every indirect KV backing into `GraphRetained` via
-///   `open.pin_capture_resource(...)`.
+/// - **Phase A (outside `CaptureGuard` / `CAPTURE_NO_ALLOC`):** orders pending nodes, pre-allocates
+///   fixed non-recyclable outputs, resolves EVERY `Arc<ComputePipeline>` and inline param block
+///   into `Vec<PreparedCaptureOp>`, and explicitly refuses any unsupported primitive.
+/// - **Phase B (inside `CaptureGuard` + `CAPTURE_NO_ALLOC`):** enrolls every arena & indirect KV
+///   backing into `GraphRetained` via `open.pin_capture_resource(...)`, then iterates
+///   `&prepared_ops` with zero `format!`, zero `String`, zero `ctx.pipeline(...)`, and zero heap
+///   allocations.
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 pub fn eval_capture_graph(roots: &[&Array], arena: &DecodeArena) -> Result<CapturedDecodePlan> {
-    use crate::array::{Prim, State};
     use kernels::metal::cuda::CaptureMode;
-    use std::collections::HashMap;
 
     require_cuda_fast_graph_kernels()?;
     let ctx = crate::context()?;
-    let t1 = super::active_t1_thresholds();
-    let (order, _pos) = super::order::ordered(roots);
-    if order.is_empty() {
-        return Err(Error::InvalidArgument(
-            "cuda_graph: refusing to capture an empty decode graph".into(),
-        ));
-    }
+    let (prepared_ops, output_storages) =
+        super::graph_capture_ops::prepare_capture_plan(ctx, roots, arena)?;
 
-    // Phase A (outside CaptureGuard & CAPTURE_NO_ALLOC): pre-allocate non-recyclable node outputs
-    // and pre-warm ALL required pipelines so zero allocations happen under capture.
-    let mut resolved: super::Resolved = HashMap::default();
-    let mut pending_plan: Vec<(Array, Prim, Vec<Array>, Vec<Arc<Storage>>, Arc<Storage>)> =
-        Vec::with_capacity(order.len());
-    for node in &order {
-        let (prim, inputs) = match &*node.0.state() {
-            State::Pending { prim, inputs } => (*prim, inputs.clone()),
-            State::Ready(st) => {
-                resolved.insert(node.ptr_id(), Arc::clone(st));
-                continue;
-            }
-        };
-        if node.device() != Device::Gpu {
-            return Err(Error::Unsupported(
-                "cuda_graph: CPU node is unsupported during CUDA stream capture".into(),
-            ));
-        }
-        if matches!(prim, Prim::View | Prim::MlaDyadicReady) {
-            let st = super::storage_of(&inputs[0], &resolved)?;
-            st.mark_non_recyclable();
-            resolved.insert(node.ptr_id(), st);
-            continue;
-        }
-        let ins: Vec<Arc<Storage>> =
-            inputs.iter().map(|i| super::storage_of(i, &resolved)).collect::<Result<_>>()?;
-        for s in &ins {
-            s.mark_non_recyclable();
-        }
-        prewarm_node_pipelines(ctx, prim, node, &inputs)?;
-        let out_bytes = node.size().checked_mul(node.dtype().size()).ok_or(Error::Allocation {
-            bytes: usize::MAX,
-        })?;
-        let out = Arc::new(Storage::alloc(out_bytes)?);
-        out.mark_non_recyclable();
-        resolved.insert(node.ptr_id(), Arc::clone(&out));
-        pending_plan.push((node.clone(), prim, inputs, ins, out));
-    }
-
-    if pending_plan.is_empty() {
-        return Err(Error::InvalidArgument(
-            "cuda_graph: refusing to capture graph with zero GPU dispatches".into(),
-        ));
-    }
-    let output_storages: Vec<Arc<Storage>> =
-        roots.iter().map(|r| super::storage_of(r, &resolved)).collect::<Result<_>>()?;
-    arena.seal_non_recyclable();
-    let mut keep_alive: Vec<Arc<Storage>> = Vec::with_capacity(pending_plan.len() * 4);
-
-    // Phase B (inside CaptureGuard + CAPTURE_NO_ALLOC + ArenaLoraScratchGuard):
-    let _lora_scratch = ArenaLoraScratchGuard::enter_opt(arena.lora_scratch.clone());
+    // Phase B (inside CaptureGuard + CAPTURE_NO_ALLOC): zero allocations, zero pipeline lookups!
     let guard = ctx.queue.begin_capture(CaptureMode::ThreadLocal)?;
     let open = super::schedule::OpenBatch::new_for_capture(ctx)?;
-    // Enroll every arena buffer AND every indirect KV backing into `GraphRetained`.
     arena.for_each_retained_storage(|s| open.pin_capture_resource(s.buffer()))?;
-    let mut captured_dispatches = 0usize;
+    let mut expected_dispatches = 0usize;
     let mut actual_dispatches = 0usize;
-    for (node, prim, inputs, ins, out) in &pending_plan {
+    for op in &prepared_ops {
         let enc = open.node_encoder_for_capture()?;
-        let claimed = super::gpu::encode_gpu(
-            (ctx, &enc),
-            *prim,
-            node,
-            inputs,
-            ins,
-            out,
-            None,
-            None,
-            crate::moe::MoeBucket::None,
-            t1,
-            &mut keep_alive,
-        )?;
-        captured_dispatches += claimed;
+        expected_dispatches += op.encode_phase_b(&enc);
         actual_dispatches += enc.dispatch_count();
     }
     open.finish_capture()?;
-    if actual_dispatches == 0 || actual_dispatches != captured_dispatches {
+    if actual_dispatches == 0 || actual_dispatches != expected_dispatches {
         drop(guard);
         return Err(Error::Internal(format!(
-            "cuda_graph: captured {actual_dispatches} dispatches (expected non-zero {captured_dispatches})"
+            "cuda_graph: captured {actual_dispatches} dispatches (expected non-zero {expected_dispatches})"
         )));
     }
     let graph = guard.end_capture()?;

@@ -357,6 +357,12 @@ pub(crate) fn plan_contiguous_graph_step(
             bump_kv_epoch: false,
         }));
     }
+    if mixed_loop_depth {
+        return Ok(LiveGraphPlanOutcome::Eager(CaptureDecision::Uncaptured {
+            reason: crate::eval::cuda_graph::GraphBoundaryReason::H11RaggedOrUnsupported,
+            bump_kv_epoch: false,
+        }));
+    }
     let step_slots: Vec<&EngineSlot> = plan_indices.iter().map(|&i| &slots[i]).collect();
     let use_bank = active_slots >= 2 && sched.lora.can_pack_decode(model, &step_slots, token_slices)?;
     // Bypass non-bank legacy adapters (prevents adapter collision under one CaptureKey) and
@@ -470,7 +476,16 @@ pub(crate) fn plan_paged_graph_step(
     let mut needs_kv_growth = false;
     let mut needs_dyadic_seal = false;
     let mut needs_cow_prologue = false;
+    let mut uniform_loop_depth: Option<u32> = None;
+    let mut mixed_loop_depth = false;
     for (&i, &t) in indices.iter().zip(&tokens_per_slot) {
+        let act = active_job_for(&slots[i], (active_slots == 1).then_some(detached_single_act).flatten());
+        let depth = act.and_then(|a| a.job.cache.loop_depth).unwrap_or(0) as u32;
+        match uniform_loop_depth {
+            None => uniform_loop_depth = Some(depth),
+            Some(prev) if prev != depth => mixed_loop_depth = true,
+            _ => {}
+        }
         if let Some(seq) = slots[i].cache.as_paged() {
             needs_kv_growth |= paged_kv_needs_growth(pool, seq, t);
             needs_dyadic_seal |= paged_kv_needs_dyadic_seal(pool, seq, t);
@@ -527,6 +542,12 @@ pub(crate) fn plan_paged_graph_step(
     let CaptureDecision::Captured { bucket } = decision else {
         return Ok(LiveGraphPlanOutcome::Eager(decision));
     };
+    if mixed_loop_depth {
+        return Ok(LiveGraphPlanOutcome::Eager(CaptureDecision::Uncaptured {
+            reason: crate::eval::cuda_graph::GraphBoundaryReason::H11RaggedOrUnsupported,
+            bump_kv_epoch: false,
+        }));
+    }
     let step_slots: Vec<&EngineSlot> = indices.iter().map(|&i| &slots[i]).collect();
     let has_legacy_adapter = !group_uses_bank && step_slots.iter().any(|s| s.lora.adapter.is_some());
     if has_legacy_adapter || (group_uses_bank && active_slots != bucket) {
@@ -549,7 +570,7 @@ pub(crate) fn plan_paged_graph_step(
     let key = CaptureKey {
         model_id: graph_exec.model_id(),
         bucket,
-        loop_depth: 0,
+        loop_depth: uniform_loop_depth.unwrap_or(0),
         kv_mode,
         bank_gen: graph_exec.bank_gen(),
         lora_topology_hash,

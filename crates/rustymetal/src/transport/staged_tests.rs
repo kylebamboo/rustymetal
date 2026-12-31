@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use super::staged::RingSlotLease;
 use super::*;
 use crate::alloc::{self, Storage};
 use std::fs::File;
@@ -578,4 +579,130 @@ fn verbatim_chunking_uses_full_slab_above_4mib_and_drains_multi_chunk_cleanly() 
     assert_eq!(offs, [0, 4 << 20]);
     assert_eq!(sqes.len(), 2);
     assert!(sqes.iter().all(|r| r.flags_reserved == 0 && r.aligned_len == MAX_REGISTERED_SQE_BYTES as u32));
+}
+
+#[test]
+fn pipelined_slot_acquire_with_single_usable_slab_completes_without_deadlock() {
+    use std::collections::VecDeque;
+
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let tr = StagedPinnedRingTransport::new_for_test_small_ring(discrete_caps(), PAGE_SIZE).unwrap();
+    // Quarantine 2 of the 3 idle slab handles so only 1 usable slab remains (`usable_slots == 1`).
+    tr.ring.quarantine_idle_handle_for_test(0);
+    tr.ring.quarantine_idle_handle_for_test(1);
+
+    let total_bytes = PAGE_SIZE * 4;
+    let payload: Vec<u8> = (0..total_bytes).map(|i| ((i * 41 + 13) & 0xff) as u8).collect();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let shard = CountingMockShard {
+        path: PathBuf::from("single_usable_slab.bin"),
+        data: payload.clone(),
+        declared_len: total_bytes as u64,
+        reads,
+        fail_short_at: None,
+    };
+
+    let mut out = vec![0u8; total_bytes];
+    let mut in_flight: VecDeque<(RingSlotLease, usize, usize)> = VecDeque::new();
+    let mut drained_chunks = 0usize;
+    let mut drain_one = |(lease, dst_off, len): (RingSlotLease, usize, usize)| -> Result<()> {
+        lease.with_bytes(0..len, |b| out[dst_off..dst_off + len].copy_from_slice(b))?;
+        drop(lease);
+        drained_chunks += 1;
+        Ok(())
+    };
+
+    let mut done = 0usize;
+    while done < total_bytes {
+        let chunk = (total_bytes - done).min(PAGE_SIZE);
+        let mut lease = tr.acquire_pipelined_slot(&mut in_flight, RING_SLOTS - 1, &mut drain_one).unwrap();
+        // While holding the sole usable slab, non-blocking `try_acquire` MUST return `Ok(None)`.
+        assert!(tr.ring.try_acquire().unwrap().is_none());
+        lease.read_exact_window_into_slab(&shard, done as u64, chunk, chunk).unwrap();
+        in_flight.push_back((lease, done, chunk));
+        done += chunk;
+    }
+    while let Some(item) = in_flight.pop_front() {
+        drain_one(item).unwrap();
+    }
+
+    assert_eq!(drained_chunks, 4);
+    assert_eq!(out, payload);
+    assert_eq!(tr.metrics().pinned_ring_inflight_bytes, 0);
+}
+
+#[test]
+fn pipelined_slot_acquire_three_concurrent_threads_no_hold_and_wait_deadlock() {
+    use std::collections::VecDeque;
+    use std::sync::{Barrier, mpsc};
+    use std::time::Duration;
+
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let tr = Arc::new(
+        StagedPinnedRingTransport::new_for_test_small_ring(discrete_caps(), PAGE_SIZE).unwrap(),
+    );
+    let barrier = Arc::new(Barrier::new(RING_SLOTS));
+    let (tx, rx) = mpsc::channel();
+    let chunks_per_thread = 4usize;
+    let total_per_thread = PAGE_SIZE * chunks_per_thread;
+
+    let mut handles = Vec::with_capacity(RING_SLOTS);
+    for tid in 0..RING_SLOTS {
+        let tr_c = Arc::clone(&tr);
+        let bar_c = Arc::clone(&barrier);
+        let tx_c = tx.clone();
+        handles.push(std::thread::spawn(move || {
+            let payload: Vec<u8> =
+                (0..total_per_thread).map(|i| (((tid + 1) * 59 + i * 17) & 0xff) as u8).collect();
+            let shard = CountingMockShard {
+                path: PathBuf::from(format!("concurrent_{tid}.bin")),
+                data: payload.clone(),
+                declared_len: total_per_thread as u64,
+                reads: Arc::new(AtomicUsize::new(0)),
+                fail_short_at: None,
+            };
+            let mut out = vec![0u8; total_per_thread];
+            let mut in_flight: VecDeque<(RingSlotLease, usize, usize)> = VecDeque::new();
+            let mut drain_one =
+                |(lease, dst_off, len): (RingSlotLease, usize, usize)| -> Result<()> {
+                    lease.with_bytes(0..len, |b| out[dst_off..dst_off + len].copy_from_slice(b))?;
+                    drop(lease);
+                    Ok(())
+                };
+
+            for c in 0..chunks_per_thread {
+                let off = c * PAGE_SIZE;
+                let mut lease = tr_c
+                    .acquire_pipelined_slot(&mut in_flight, RING_SLOTS - 1, &mut drain_one)
+                    .unwrap();
+                lease.read_exact_window_into_slab(&shard, off as u64, PAGE_SIZE, PAGE_SIZE).unwrap();
+                in_flight.push_back((lease, off, PAGE_SIZE));
+                if c == 0 {
+                    // Synchronize all 3 threads while each holds 1 slab in `in_flight` (ring 100%
+                    // occupied) before every thread attempts chunk 1 concurrently.
+                    bar_c.wait();
+                }
+            }
+            while let Some(item) = in_flight.pop_front() {
+                drain_one(item).unwrap();
+            }
+            assert_eq!(out, payload);
+            tx_c.send(tid).unwrap();
+        }));
+    }
+    drop(tx);
+
+    let mut finished = Vec::with_capacity(RING_SLOTS);
+    for _ in 0..RING_SLOTS {
+        let tid = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("3 concurrent pipelined callers deadlocked on healthy 3-slot ring");
+        finished.push(tid);
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    finished.sort_unstable();
+    assert_eq!(finished, [0, 1, 2]);
+    assert_eq!(tr.metrics().pinned_ring_inflight_bytes, 0);
 }

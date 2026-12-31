@@ -348,9 +348,105 @@ fn paged_live_h5_tail_block_h10_cow_sync_bank_gen_and_adapter_bypasses() {
         pow2,
         LiveGraphPlanOutcome::StaticEncoderReady { key, arena_cfg }
             if key.bucket == 2
+                && key.loop_depth == 0
                 && key.dyadic_cap == 8
                 && key.paged_cap == pool.num_blocks()
                 && arena_cfg.bucket == 2
                 && arena_cfg.total_kv_blocks == pool.num_blocks()
     ));
+}
+
+#[test]
+fn loop_guard_stays_eager_when_kernels_present_without_static_encoder_and_paged_loop_depth() {
+    use crate::eval::cuda_graph::{
+        ERR_STATIC_SCB_DECODE_ENCODER_UNAVAILABLE, cuda_static_scb_decode_encoder_available,
+        require_cuda_static_scb_decode_encoder,
+    };
+    use crate::serve::chat::ThoughtProtocol;
+    use crate::serve::loop_guard::{
+        LoopGuardConfig, LoopGuardState, ProtocolCloseTokens, graph_capture_decode_ready,
+    };
+
+    let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!cuda_static_scb_decode_encoder_available());
+    assert_eq!(
+        require_cuda_static_scb_decode_encoder().unwrap_err(),
+        Error::Unsupported(ERR_STATIC_SCB_DECODE_ENCODER_UNAVAILABLE.into())
+    );
+    // Even if all 7 CUDA kernel symbols are landed (`kernels_available == true`), absence of the
+    // static SCB decode encoder MUST keep `LoopGuard` capture policy disabled (`false`).
+    let capture_active =
+        graph_capture_decode_ready(true, cuda_static_scb_decode_encoder_available());
+    assert!(!capture_active, "LoopGuard must stay eager when static SCB encoder is absent");
+    assert!(graph_capture_decode_ready(true, true));
+
+    let model = tiny_fast_model();
+    let mut c0 = model.new_cache();
+    let p = model.forward(&[1, 2, 3, 4], &mut c0, false).unwrap();
+    let mut roots = c0.arrays();
+    roots.push(&p);
+    crate::eval(&roots).unwrap();
+    let slot_contig = make_slot(0, c0.into(), SlotLora::default());
+    assert!(
+        !contiguous_loop_guard_capture_eligible_with(
+            &model,
+            &slot_contig,
+            false,
+            4,
+            false,
+            false,
+            capture_active,
+        ),
+        "B=1 contiguous LoopGuard must stay eager while static SCB encoder is absent"
+    );
+
+    let mut pool = PagedKvPool::for_model(&model, 8, 4, &KvCacheConfig::default()).unwrap();
+    let mut s0 = pool.new_seq();
+    let _ = model.forward_batch_tokens_paged(&mut pool, &mut [&mut s0], &[&[1, 2]], &[false]).unwrap();
+    let slot_paged = make_slot(0, SlotKv::Paged(s0), SlotLora::default());
+    assert!(
+        !paged_loop_guard_capture_eligible_with(
+            &model,
+            &pool,
+            &slot_paged,
+            false,
+            4,
+            false,
+            capture_active,
+        ),
+        "B=1 paged LoopGuard must stay eager while static SCB encoder is absent"
+    );
+
+    // Exercise a real B=1 4-token LoopGuard forced close under `capture_active == false`:
+    // MUST bulk-drain all 4 tokens eagerly instead of deferring 1-per-step!
+    let tok = crate::serve::loop_guard::tests::build_test_tokenizer(
+        &["<think>", "</think>", "</s>"],
+        &["a", "b", "c", "d", "e", "f", "g", "h"],
+    )
+    .unwrap();
+    let mut guard = LoopGuardState::new(
+        LoopGuardConfig { close_ratio: 0.50, ..Default::default() },
+        ThoughtProtocol::XmlThink { prefilled_open: true },
+        &tok,
+        &[2],
+        64,
+        None,
+        None,
+    )
+    .unwrap();
+    guard.set_protocol_tokens_for_test(ProtocolCloseTokens {
+        close_seq: vec![4, 5, 6, 7],
+        ban_open_ids: vec![3],
+        hard_stop_id: Some(2),
+    });
+    for step in 0..32 {
+        let _ = guard.observe_token(5 + (step % 5) as u32, true, true, false);
+    }
+    assert_eq!(guard.pending_forced_close_len(), 4);
+    let drained = guard.close_run_for_decode(32, 32, capture_active);
+    assert_eq!(drained, vec![4, 5, 6, 7], "short B=1 close must bulk-drain eagerly when static encoder is absent");
+    for &t in &drained {
+        assert!(!guard.accept_close(t));
+    }
+    assert_eq!(guard.pending_forced_close_len(), 0);
 }
