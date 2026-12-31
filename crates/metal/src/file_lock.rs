@@ -17,13 +17,16 @@ const LOCK_EX: c_int = 2;
 const LOCK_NB: c_int = 4;
 const LOCK_UN: c_int = 8;
 
+#[cfg(any(target_os = "macos", test))]
+pub const DARWIN_OPEN_MAX: u64 = 10_240;
+
 #[cfg(target_os = "macos")]
 const RLIMIT_NOFILE: c_int = 8;
 #[cfg(target_os = "linux")]
 const RLIMIT_NOFILE: c_int = 7;
 
 #[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 struct RLimit {
     rlim_cur: u64,
     rlim_max: u64,
@@ -35,6 +38,8 @@ const _: () = assert!(align_of::<RLimit>() == 8);
 unsafe extern "C" {
     fn flock(fd: c_int, operation: c_int) -> c_int;
     fn getrlimit(resource: c_int, rlp: *mut RLimit) -> c_int;
+    #[cfg(target_os = "macos")]
+    fn setrlimit(resource: c_int, rlp: *const RLimit) -> c_int;
 }
 
 /// Lock mode for [`FileLock`].
@@ -151,6 +156,43 @@ pub fn nofile_limit() -> Option<(u64, u64)> {
     (r == 0).then_some((rl.rlim_cur, rl.rlim_max))
 }
 
+#[cfg(any(target_os = "macos", test))]
+const fn plan_darwin_nofile_raise(rl: RLimit, target: u64) -> Option<RLimit> {
+    let capped = if target < DARWIN_OPEN_MAX { target } else { DARWIN_OPEN_MAX };
+    let desired = if capped < rl.rlim_max { capped } else { rl.rlim_max };
+    if desired <= rl.rlim_cur {
+        return None;
+    }
+    Some(RLimit { rlim_cur: desired, rlim_max: rl.rlim_max })
+}
+
+/// Opt-in Darwin `setrlimit(RLIMIT_NOFILE)` soft-limit raise clamped to
+/// `target.min(DARWIN_OPEN_MAX).min(rlim_max)` without ever lowering an existing higher soft limit.
+///
+/// Serialized process-wide and intended ONLY for explicit CLI/`serve` startup — never call from
+/// library `open()` paths.
+#[cfg(target_os = "macos")]
+pub fn raise_nofile_soft_limit(target: u64) -> io::Result<()> {
+    use std::sync::{Mutex, PoisonError};
+    static NOFILE_RAISE_LOCK: Mutex<()> = Mutex::new(());
+
+    let _guard = NOFILE_RAISE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut rl = RLimit::default();
+    // SAFETY: `rl` is a valid writable `struct rlimit`; `RLIMIT_NOFILE` is `8` on Darwin.
+    if unsafe { getrlimit(RLIMIT_NOFILE, &raw mut rl) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let Some(updated) = plan_darwin_nofile_raise(rl, target) else {
+        return Ok(());
+    };
+    // SAFETY: `updated` is a valid `struct rlimit` with `rlim_cur <= DARWIN_OPEN_MAX` and
+    // `rlim_cur <= rlim_max` (handling Darwin `RLIM_INFINITY` safely).
+    if unsafe { setrlimit(RLIMIT_NOFILE, &raw const updated) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -211,5 +253,38 @@ mod tests {
         let (soft, hard) = nofile_limit().expect("getrlimit(RLIMIT_NOFILE) must succeed");
         assert!(soft > 0, "soft RLIMIT_NOFILE must be positive");
         assert!(soft <= hard, "soft ({soft}) must be <= hard ({hard})");
+    }
+
+    #[test]
+    fn darwin_nofile_raise_clamps_to_open_max_and_hard_limit_without_lowering() {
+        // Finite hard limit below target clamps to hard limit, preserving rlim_max.
+        assert_eq!(
+            plan_darwin_nofile_raise(RLimit { rlim_cur: 256, rlim_max: 4096 }, DARWIN_OPEN_MAX),
+            Some(RLimit { rlim_cur: 4096, rlim_max: 4096 })
+        );
+        // Darwin RLIM_INFINITY (u64::MAX) clamps strictly to DARWIN_OPEN_MAX (10_240).
+        assert_eq!(
+            plan_darwin_nofile_raise(RLimit { rlim_cur: 256, rlim_max: u64::MAX }, 65_536),
+            Some(RLimit { rlim_cur: DARWIN_OPEN_MAX, rlim_max: u64::MAX })
+        );
+        // Target below DARWIN_OPEN_MAX and below rlim_max raises to exact target.
+        assert_eq!(
+            plan_darwin_nofile_raise(RLimit { rlim_cur: 256, rlim_max: 16_384 }, 2048),
+            Some(RLimit { rlim_cur: 2048, rlim_max: 16_384 })
+        );
+        // Pre-existing higher soft limit is never lowered.
+        assert_eq!(
+            plan_darwin_nofile_raise(RLimit { rlim_cur: 16_384, rlim_max: u64::MAX }, DARWIN_OPEN_MAX),
+            None
+        );
+        // Target <= current soft limit is a no-op.
+        assert_eq!(
+            plan_darwin_nofile_raise(RLimit { rlim_cur: 4096, rlim_max: 16_384 }, 1024),
+            None
+        );
+        assert_eq!(
+            plan_darwin_nofile_raise(RLimit { rlim_cur: 4096, rlim_max: 16_384 }, 4096),
+            None
+        );
     }
 }

@@ -11,12 +11,13 @@ use rustymetal::preflight::{
     is_supported_vm_page_size, multiplier_for,
 };
 use rustymetal::transport::{
-    BatchReadOp, DEFAULT_RING_BYTES, DIRECT_IO_BLOCK_ALIGN, LOW_RAM_RING_BYTES, MAX_RING_BYTES,
-    MIN_RING_BYTES, MULTI_NODE_RDMA_DEFERRED_MSG, RING_SLOTS, StagedPinnedRingTransport,
-    StagingTransform, TargetDevice, TensorByteSpan, TmpfsDirectDmaTransport,
-    TransportCapabilities, TransportPolicy, TransportTier, UmaCoherentTransport, WeightTransport,
-    create_transport, default_ring_bytes_for, outward_align_window, resolve_tier,
-    validate_ring_budget, validate_world_topology,
+    BatchReadOp, DEFAULT_RING_BYTES, DIRECT_IO_BLOCK_ALIGN, DirectReadWindow, LOW_RAM_RING_BYTES,
+    MAX_RING_BYTES, MIN_RING_BYTES, MULTI_NODE_RDMA_DEFERRED_MSG, RING_SLOTS,
+    StagedPinnedRingTransport, StagingTransform, TargetDevice, TensorByteSpan,
+    TmpfsDirectDmaTransport, TransportCapabilities, TransportPolicy, TransportTier,
+    UmaCoherentTransport, WeightTransport, create_transport, default_ring_bytes_for,
+    outward_align_direct_window, outward_align_window, resolve_tier, validate_ring_budget,
+    validate_world_topology,
 };
 use rustymetal::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -618,4 +619,57 @@ fn tmpfs_reg_guard_error_paths_downgrade_non_blocking_and_range_guards() {
     }
     assert!(matches!(small_dst.read_bytes(0, usize::MAX / 2), Err(Error::OutOfBounds { .. })));
     assert!(matches!(small_dst.read_bytes(dst_cap, 1), Err(Error::OutOfBounds { .. })));
+}
+
+#[test]
+fn io_uring_probe_and_outward_align_direct_window_non_4k_eof_regression() {
+    let caps = TransportCapabilities::probe();
+    assert_eq!(caps.io_uring_available, kernels::metal::sys::scatter::io_uring_available());
+
+    // Non-4K EOF straddle read: direct_read_len MUST remain a 4096-byte multiple (8192),
+    // while valid_bytes reflects the exact EOF-clamped readable bytes (4120).
+    let win = outward_align_direct_window(20_248, 256, 20_504, DIRECT_IO_BLOCK_ALIGN).unwrap();
+    assert_eq!(
+        win,
+        DirectReadWindow {
+            aligned_offset: 16_384,
+            direct_read_len: 8_192,
+            valid_bytes: 4_120,
+            head_pad: 3_864,
+        }
+    );
+    assert_eq!(win.direct_read_len % DIRECT_IO_BLOCK_ALIGN, 0);
+    assert!(win.valid_bytes >= win.head_pad + 256);
+
+    // Empty windows match outward_align_window verbatim.
+    assert_eq!(
+        outward_align_direct_window(123, 0, 20_504, DIRECT_IO_BLOCK_ALIGN).unwrap(),
+        DirectReadWindow { aligned_offset: 123, direct_read_len: 0, valid_bytes: 0, head_pad: 0 }
+    );
+    assert_eq!(
+        outward_align_direct_window(20_504, 0, 20_504, DIRECT_IO_BLOCK_ALIGN).unwrap(),
+        DirectReadWindow { aligned_offset: 20_504, direct_read_len: 0, valid_bytes: 0, head_pad: 0 }
+    );
+    assert!(matches!(
+        outward_align_direct_window(20_505, 0, 20_504, DIRECT_IO_BLOCK_ALIGN),
+        Err(Error::Io(ref m)) if m.contains("unexpected EOF")
+    ));
+
+    // Overflow & non-power-of-two refusals.
+    assert!(matches!(
+        outward_align_direct_window(u64::MAX - 16, 64, u64::MAX, DIRECT_IO_BLOCK_ALIGN),
+        Err(Error::Io(_))
+    ));
+    assert!(matches!(
+        outward_align_direct_window(u64::MAX - 10, 10, u64::MAX, DIRECT_IO_BLOCK_ALIGN),
+        Err(Error::Io(_))
+    ));
+    assert!(matches!(
+        outward_align_direct_window(0, 64, 4096, 0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        outward_align_direct_window(0, 64, 4096, 3000),
+        Err(Error::InvalidArgument(_))
+    ));
 }

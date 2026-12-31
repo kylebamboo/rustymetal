@@ -637,6 +637,13 @@ pub(super) fn validate_extent_cli(
     }
 }
 
+pub(super) fn raise_nofile_budget() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = kernels::metal::sys::raise_nofile_soft_limit(10_240);
+    }
+}
+
 pub(super) fn parse_extent_cli(name: &str, val: String, out: &mut rustymetal::extent::ExtentCliArgs) {
     if let Err(msg) = rustymetal::extent::cli::parse_extent_flag(name, val, out) {
         eprintln!("{msg}");

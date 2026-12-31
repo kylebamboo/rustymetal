@@ -35,6 +35,15 @@ fn windows_file_lock_contention_and_drop() {
 }
 
 #[test]
+fn set_file_rdahead_reports_unsupported() {
+    let dir = TmpPath::dir("rustymetal-frdahead-win", "work");
+    let p = dir.join("probe.bin");
+    std::fs::write(&p, b"abc").unwrap();
+    let f = File::open(&p).unwrap();
+    assert_eq!(set_file_rdahead(&f, false), Err(Error::Unsupported("F_RDAHEAD is macOS-only".into())));
+}
+
+#[test]
 fn windows_open_nofollow_refuses_non_disk_device_and_sync_dir_succeeds() {
     use crate::fs_ops::OpenNofollowOptions;
     use std::process::Command;

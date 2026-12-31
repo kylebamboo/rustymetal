@@ -43,6 +43,19 @@ pub const O_CLOEXEC: i32 = 0x0100_0000;
 #[cfg(target_os = "linux")]
 pub const O_CLOEXEC: i32 = 0x80000;
 
+/// `<fcntl.h>` `O_DIRECT` on Linux `x86_64` (`0o40000`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const O_DIRECT: i32 = 0x4000;
+
+/// `<fcntl.h>` `O_DIRECT` on Linux `aarch64` (`0o200000`; `0x4000` is `O_DIRECTORY`).
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub const O_DIRECT: i32 = 0x10000;
+
+#[cfg(target_os = "linux")]
+const _: () = assert!(O_DIRECT != O_NOFOLLOW);
+#[cfg(target_os = "linux")]
+const _: () = assert!(O_DIRECT != O_DIRECTORY);
+
 /// Remove an empty directory with `unlinkat`.
 #[cfg(target_os = "macos")]
 pub const AT_REMOVEDIR: i32 = 0x0080;
@@ -66,6 +79,17 @@ pub const ERRNO_ENOTSUP: i32 = 95;
 pub const ERRNO_ENOSYS: i32 = 78;
 #[cfg(target_os = "linux")]
 pub const ERRNO_ENOSYS: i32 = 38;
+
+/// `EPERM` (operation not permitted; `1` on macOS and Linux).
+pub const ERRNO_EPERM: i32 = 1;
+/// `EINTR` (interrupted system call; `4` on macOS and Linux).
+pub const ERRNO_EINTR: i32 = 4;
+/// `ENOMEM` (out of memory; `12` on macOS and Linux).
+pub const ERRNO_ENOMEM: i32 = 12;
+/// `EACCES` (permission denied; `13` on macOS and Linux).
+pub const ERRNO_EACCES: i32 = 13;
+/// `EINVAL` (invalid argument; `22` on macOS and Linux).
+pub const ERRNO_EINVAL: i32 = 22;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

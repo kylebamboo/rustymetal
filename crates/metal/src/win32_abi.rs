@@ -18,11 +18,16 @@ use std::path::Path;
 pub(crate) const ERROR_ACCESS_DENIED: u32 = 5;
 pub(crate) const ERROR_INVALID_HANDLE: u32 = 6;
 pub(crate) const ERROR_LOCK_VIOLATION: u32 = 33;
+pub(crate) const ERROR_HANDLE_EOF: u32 = 38;
 pub(crate) const ERROR_FILE_EXISTS: u32 = 80;
 pub(crate) const ERROR_INVALID_PARAMETER: u32 = 87;
 pub(crate) const ERROR_ALREADY_EXISTS: u32 = 183;
-pub(crate) const ERROR_USER_MAPPED_FILE_U32: u32 = 1224;
+pub(crate) const WAIT_TIMEOUT: u32 = 258;
 pub(crate) const STILL_ACTIVE: u32 = 259;
+pub(crate) const ERROR_OPERATION_ABORTED: u32 = 995;
+pub(crate) const ERROR_IO_PENDING: u32 = 997;
+pub(crate) const ERROR_USER_MAPPED_FILE_U32: u32 = 1224;
+pub(crate) const INFINITE: u32 = 0xFFFF_FFFF;
 
 pub(crate) const INVALID_HANDLE_VALUE: *mut c_void = !0usize as *mut c_void;
 pub(crate) const FILE_TYPE_DISK: u32 = 1;
@@ -49,6 +54,11 @@ pub(crate) const TRUNCATE_EXISTING: u32 = 5;
 pub(crate) const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 pub(crate) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 pub(crate) const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+pub(crate) const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+pub(crate) const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+pub(crate) const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+pub(crate) const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: u8 = 0x01;
+pub(crate) const FILE_INFO_BY_HANDLE_CLASS_STORAGE: u32 = 16;
 
 pub(crate) const VOLUME_NAME_GUID: u32 = 0x0000_0001;
 
@@ -251,6 +261,50 @@ const _: () = assert!(offset_of!(Overlapped, offset) == 16);
 const _: () = assert!(offset_of!(Overlapped, offset_high) == 20);
 const _: () = assert!(offset_of!(Overlapped, h_event) == 24);
 
+/// `<minwinbase.h>` `OVERLAPPED_ENTRY` on 64-bit Windows (32 bytes, 8-byte aligned).
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub(crate) struct OverlappedEntry {
+    pub lp_completion_key: usize,
+    pub lp_overlapped: *mut Overlapped,
+    pub internal: usize,
+    pub dw_number_of_bytes_transferred: u32,
+}
+impl Default for OverlappedEntry {
+    fn default() -> Self {
+        Self {
+            lp_completion_key: 0,
+            lp_overlapped: core::ptr::null_mut(),
+            internal: 0,
+            dw_number_of_bytes_transferred: 0,
+        }
+    }
+}
+const _: () = assert!(size_of::<OverlappedEntry>() == 32);
+const _: () = assert!(align_of::<OverlappedEntry>() == 8);
+const _: () = assert!(offset_of!(OverlappedEntry, lp_completion_key) == 0);
+const _: () = assert!(offset_of!(OverlappedEntry, lp_overlapped) == 8);
+const _: () = assert!(offset_of!(OverlappedEntry, internal) == 16);
+const _: () = assert!(offset_of!(OverlappedEntry, dw_number_of_bytes_transferred) == 24);
+
+/// `<winbase.h>` `FILE_STORAGE_INFO` (28 bytes, 4-byte aligned).
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub(crate) struct FileStorageInfo {
+    pub logical_bytes_per_sector: u32,
+    pub physical_bytes_per_sector_for_atomicity: u32,
+    pub physical_bytes_per_sector_for_performance: u32,
+    pub file_system_effective_physical_bytes_per_sector_for_atomicity: u32,
+    pub flags: u32,
+    pub byte_offset_for_sector_alignment: u32,
+    pub byte_offset_for_partition_alignment: u32,
+}
+const _: () = assert!(size_of::<FileStorageInfo>() == 28);
+const _: () = assert!(align_of::<FileStorageInfo>() == 4);
+const _: () = assert!(offset_of!(FileStorageInfo, logical_bytes_per_sector) == 0);
+const _: () = assert!(offset_of!(FileStorageInfo, flags) == 16);
+const _: () = assert!(offset_of!(FileStorageInfo, byte_offset_for_partition_alignment) == 24);
+
 /// `<winsock2.h>` `WSAPOLLFD` on 64-bit Windows (16 bytes, 8-byte aligned).
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
@@ -402,6 +456,59 @@ pub(crate) fn format_user_mapped_replace_error(dst: &Path) -> crate::Error {
     ))
 }
 
+/// Compute `CreateFileW` flags for IOCP scatter shard opening (always reparse-refusing + overlapped).
+pub(crate) const fn plan_iocp_open_flags(unbuffered: bool) -> u32 {
+    let base = FILE_FLAG_OPEN_REPARSE_POINT
+        | FILE_FLAG_BACKUP_SEMANTICS
+        | FILE_FLAG_OVERLAPPED
+        | FILE_FLAG_RANDOM_ACCESS;
+    if unbuffered { base | FILE_FLAG_NO_BUFFERING } else { base }
+}
+
+/// Returns `true` iff `logical_sector_bytes` is compatible with `FILE_FLAG_NO_BUFFERING` at `direct_align`.
+pub(crate) const fn should_use_unbuffered_sector_size(
+    logical_sector_bytes: u32,
+    direct_align: usize,
+) -> bool {
+    let sector = logical_sector_bytes as usize;
+    sector > 0 && sector <= direct_align && direct_align.is_multiple_of(sector)
+}
+
+/// Outcome of a single overlapped `ReadFile` call for IOCP accounting.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReadFileOutcome {
+    /// Completed synchronously AND skipped IOCP (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`).
+    SyncComplete,
+    /// Completion packet will arrive on IOCP (`ERROR_IO_PENDING`, or sync without skip mode).
+    Pending,
+    /// Synchronous EOF (`ERROR_HANDLE_EOF`); no IOCP packet queued.
+    Eof,
+    /// Immediate Win32 error (`last_error`); no IOCP packet queued.
+    Failed(u32),
+}
+
+/// Classify a `ReadFile` return value + `GetLastError()` for exact `pending_iocp` accounting.
+pub(crate) const fn classify_readfile_result(
+    ok: i32,
+    last_error: u32,
+    skip_on_success: bool,
+) -> ReadFileOutcome {
+    if ok != 0 {
+        if skip_on_success { ReadFileOutcome::SyncComplete } else { ReadFileOutcome::Pending }
+    } else if last_error == ERROR_IO_PENDING {
+        ReadFileOutcome::Pending
+    } else if last_error == ERROR_HANDLE_EOF {
+        ReadFileOutcome::Eof
+    } else {
+        ReadFileOutcome::Failed(last_error)
+    }
+}
+
+/// Returns `true` when an `OVERLAPPED_ENTRY.Internal` `NTSTATUS` indicates failure (`!NT_SUCCESS`).
+pub(crate) const fn ntstatus_is_error(internal: usize) -> bool {
+    ((internal as u32) as i32) < 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +532,15 @@ mod tests {
         assert_eq!(size_of::<Overlapped>(), 32);
         assert_eq!(align_of::<Overlapped>(), 8);
         assert_eq!(offset_of!(Overlapped, offset), 16);
+        assert_eq!(size_of::<OverlappedEntry>(), 32);
+        assert_eq!(align_of::<OverlappedEntry>(), 8);
+        assert_eq!(offset_of!(OverlappedEntry, lp_overlapped), 8);
+        assert_eq!(offset_of!(OverlappedEntry, internal), 16);
+        assert_eq!(offset_of!(OverlappedEntry, dw_number_of_bytes_transferred), 24);
+        assert_eq!(size_of::<FileStorageInfo>(), 28);
+        assert_eq!(align_of::<FileStorageInfo>(), 4);
+        assert_eq!(offset_of!(FileStorageInfo, logical_bytes_per_sector), 0);
+        assert_eq!(offset_of!(FileStorageInfo, flags), 16);
         assert_eq!(size_of::<WsaPollFd>(), 16);
         assert_eq!(align_of::<WsaPollFd>(), 8);
         assert_eq!(size_of::<FileTime>(), 8);

@@ -51,6 +51,8 @@ mod file_lock;
 mod file_nocache;
 #[doc(hidden)]
 pub mod fs_ops;
+#[doc(hidden)]
+pub mod host_scatter;
 #[cfg(target_os = "macos")]
 pub mod host;
 #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -84,9 +86,11 @@ mod win32_abi;
 pub use neon::xor_popcount;
 pub use sys::{FileLock, FileLockKind, nofile_limit};
 #[cfg(target_os = "macos")]
-pub use file_nocache::set_file_nocache;
+pub use file_nocache::{set_file_nocache, set_file_rdahead};
 #[cfg(not(target_os = "macos"))]
-pub use sys::set_file_nocache;
+pub use sys::{set_file_nocache, set_file_rdahead};
+#[cfg(target_os = "macos")]
+pub use sys::raise_nofile_soft_limit;
 
 #[cfg(target_os = "macos")]
 use objc::{Id, id};

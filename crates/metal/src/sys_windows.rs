@@ -9,6 +9,7 @@
 mod win_fs;
 
 pub use crate::fs_ops as fs;
+pub use crate::host_scatter as scatter;
 pub use crate::fs_ops::{is_nofollow_err, sync_dir, system_directory};
 pub use win_fs::{
     FileLock, FileLockKind, create_dir_at_private, nofile_limit, open_dir_at_nofollow,
@@ -123,6 +124,10 @@ pub fn clone_file_exclusive(_src: &File, _dst_dir: &File, _dst_name: &CStr) -> i
 
 pub fn set_file_nocache(_file: &File, _enable: bool) -> Result<()> {
     Err(Error::Unsupported("F_NOCACHE is macOS-only".into()))
+}
+
+pub fn set_file_rdahead(_file: &File, _enable: bool) -> Result<()> {
+    Err(Error::Unsupported("F_RDAHEAD is macOS-only".into()))
 }
 
 fn system_info() -> SystemInfo {

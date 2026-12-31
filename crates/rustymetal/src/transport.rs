@@ -17,6 +17,7 @@ mod backends;
 pub use backends::{
     StagedPinnedRingTransport, TmpfsDirectDmaTransport, UmaCoherentTransport, create_transport,
 };
+pub use kernels::metal::sys::scatter::DirectReadWindow;
 
 #[cfg(test)]
 mod tests;
@@ -143,7 +144,7 @@ impl TransportCapabilities {
             device_vram_bytes,
             host_ram_bytes,
             rlimit_memlock_bytes: sys::rlimit_memlock_bytes(),
-            io_uring_available: false,
+            io_uring_available: sys::scatter::io_uring_available(),
             cufile_gds_available: false,
             local_world_size: 1,
         }
@@ -397,6 +398,17 @@ pub fn outward_align_window(
     let read_len = usize::try_from(aligned_end - aligned_off)
         .map_err(|_| Error::Allocation { bytes: chunk_len })?;
     Ok((aligned_off, read_len, head_pad))
+}
+
+/// Outward-aligned `O_DIRECT`-safe window preserving an unclamped block-multiple
+/// `direct_read_len` alongside the EOF-clamped `valid_bytes` count.
+pub fn outward_align_direct_window(
+    file_offset: u64,
+    chunk_len: usize,
+    file_len: u64,
+    block_align: usize,
+) -> Result<DirectReadWindow> {
+    sys::scatter::outward_align_direct_window(file_offset, chunk_len, file_len, block_align)
 }
 
 /// Opened weight shard descriptor supporting positional reads and optional read-only mapping.

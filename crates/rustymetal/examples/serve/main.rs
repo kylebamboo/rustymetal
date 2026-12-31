@@ -395,8 +395,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         usage();
     }
 
-    // Mounted staging still requires an explicit single slot because profiles can tune defaults.
+    // Mounted staging requires an explicit single slot.
     cli::validate_extent_cli(&extent_args, models_config_path.is_some(), !multi_models.is_empty(), &cfg, explicit.slots_auto);
+    cli::raise_nofile_budget();
 
     if models_config_path.is_none() && multi_models.is_empty() && !explicit.slots && !explicit.slots_auto {
         cfg.slots = 1;

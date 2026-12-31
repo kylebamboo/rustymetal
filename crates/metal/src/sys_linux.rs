@@ -10,6 +10,7 @@ pub use crate::dir_ops::{
 };
 pub use crate::file_lock::{FileLock, FileLockKind, nofile_limit};
 pub use crate::fs_ops as fs;
+pub use crate::host_scatter as scatter;
 pub use crate::fs_ops::{is_nofollow_err, sync_dir, system_directory};
 pub use crate::posix_consts::*;
 use core::ffi::{CStr, c_int, c_long, c_void};
@@ -49,6 +50,11 @@ pub fn clone_file_exclusive(_src: &File, _dst_dir: &File, _dst_name: &CStr) -> s
 /// Darwin `F_NOCACHE` is unsupported on Linux.
 pub fn set_file_nocache(_file: &File, _enable: bool) -> Result<()> {
     Err(Error::Unsupported("F_NOCACHE is macOS-only".into()))
+}
+
+/// Darwin `F_RDAHEAD` is unsupported on Linux.
+pub fn set_file_rdahead(_file: &File, _enable: bool) -> Result<()> {
+    Err(Error::Unsupported("F_RDAHEAD is macOS-only".into()))
 }
 
 /// Current process resident set size in bytes from `/proc/self/statm`. `None` if unavailable.
@@ -721,5 +727,14 @@ mod tests {
         let magic = fs_magic(&f).expect("fstatfs on regular file");
         assert_ne!(magic, 0);
         assert_eq!(is_tmpfs_or_ramfs(&f).unwrap(), is_ram_backed_magic(magic));
+    }
+
+    #[test]
+    fn set_file_rdahead_reports_unsupported() {
+        let dir = crate::tmp_path::TmpPath::dir("rustymetal-frdahead-linux", "work");
+        let p = dir.join("probe.bin");
+        std::fs::write(&p, b"abc").unwrap();
+        let f = File::open(&p).unwrap();
+        assert_eq!(set_file_rdahead(&f, false), Err(Error::Unsupported("F_RDAHEAD is macOS-only".into())));
     }
 }
