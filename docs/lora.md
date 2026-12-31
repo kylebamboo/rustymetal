@@ -19,6 +19,7 @@ Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 | **LoRA+** ($\eta_B = R\,\eta_A$) | Dense, MLX 4/8-bit, or GGUF | `rustymetal lora-train --loraplus-lr-ratio 16 --lr 5e-5 --lr-schedule cosine --warmup-steps 10 --rank 16 --alpha 32 --steps 100 --data train.jsonl --out adapter <model>` |
 | **DoRA / QDoRA** (`use_dora`) | Dense (`DoRA`) or quantised (`QDoRA`) | `rustymetal lora-train --dora --loraplus-lr-ratio 8 --rank 16 --alpha 32 --lr 2e-4 --steps 100 --data train.jsonl --out dora-adapter <model>` |
 | **IA³** (`peft_type = "IA3"`) | Dense, MLX 4/8-bit, or GGUF | `rustymetal lora-train --ia3 --lr 1e-3 --lr-schedule cosine --warmup-steps 10 --steps 100 --data train.jsonl --out ia3-adapter <model>` |
+| **NB-LoRA** (null-basis) | Dense, MLX 4/8-bit, or GGUF (`rmx-subspace-bank-v1`, residual-input trunk projections) | `rustymetal lora-train --null-basis bank.safetensors --targets q_proj,k_proj,v_proj,gate_proj,up_proj --rank 16 --alpha 32 --lr 2e-4 --steps 100 --data train.jsonl --out nb-adapter <model>` |
 | **DPO** (`--loss dpo`, 1-model $\pi_{\text{ref}}$) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss dpo --beta 0.1 [--dora] [--loraplus-lr-ratio 8] --lr 5e-5 --steps 100 --data prefs.jsonl --out dpo-adapter [--init-adapter sft-adapter --ref-from-init-adapter] <model>` |
 | **APO-Down** (`--loss apo-down`, anchored $\pi_{\text{ref}}$) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss apo-down --beta 0.1 --init-adapter sft-adapter --ref-from-init-adapter --lr 5e-5 --steps 100 --data prefs.jsonl --out apo-adapter <model>` |
 | **SimPO** (`--loss simpo`, ref-free) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss simpo --beta 2.0 --gamma 0.5 --lr 5e-5 --steps 100 --data prefs.jsonl --out simpo-adapter <model>` |
@@ -119,6 +120,8 @@ step-boundary GPU yield flushing the checkpoint and exiting `75`; auto-implies
 `loop_depth_history.jsonl`, and `loop_depth_abort.json`), `--loop-aux-exit-weight W` (`0.0..=0.5`, stochastic early-pass auxiliary
 CE loss on single-span `P >= 2` Inkling-2 / Nanbeige models), `--low-mem` (caps the idle Metal buffer pool at 256 MiB and requests `--checkpoint-every 1` unless overridden),
 `--grad-checkpoint`, `--checkpoint-every N`, `--checkpoint-layers N` (selective per-layer activation checkpointing on admitted Slice-1 stacks: HF/GGUF `llama`/`qwen2`/`qwen3` dense and resident Gemma 4 text without PLE/shared KV; deterministic `(is_swa, Reverse(head_dim), physical_idx)` ordering; `0-ULP` Exact parity),
+`--sac` (op-level selective activation checkpointing on resident `ExecMode::Exact` dense Llama/Qwen2/Qwen3 models: retains base linear projection outputs for `1x` base forward GEMMs per traced side with `0-ULP` parity, persisted as `SavedTrainPlan::Sac`),
+`--null-basis BANK` / `--null-basis-id ID` / `--null-basis-mode complement|direct` (NB-LoRA residual-input null-basis reparameterization from an `rmx-subspace-bank-v1` `trunk_layers` bank; exports standard folded PEFT weights plus `nb_lora_state.safetensors`, supports `--sac`, and refuses `--dora`/`--ia3`/`--init-adapter`/`--wsp-patch`/`--ema-*` and DPO; [CLI reference](CLI_REFERENCE.md#nb-lora-residual-input-constraints)),
 `--autotune` / `--recalibrate` / `--mem-budget BYTES` / `--no-autotune` / `--no-tune-profile` (swap-safe Mode-A Metal GPU startup calibration with atomic `$XDG_CACHE_HOME/rustymetal/profiles/train-<sha256>.json` cache),
 `--skip-preflight`, `--preflight-only`, `--trace-peak-mem` (training memory preflight, [below](#training-memory-preflight)),
 `--telemetry-jsonl PATH` / `--trace-kernels PATH` / `--trace-kernels-steps SPEC` (zero-extra-`eval`
@@ -399,10 +402,11 @@ save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtyp
   `4 KiB`, `16 KiB`, or `64 KiB`; else `2`)
   + `alloc::max_cached_bytes()`. With `--preflight-only` on a fresh non-EMA run, the report prints
   and the run exits without loading the model (`--out` may be omitted); with `--preflight-only` and
-  `--ema-decay` (or `--preflight-only --resume DIR`), both trainers compute detached mask-aware
-  Phase B memory need strictly from bounded headers (and `trainer_state.json` + verified
-  `ema_state.safetensors` on `--resume`, `MAX_TRAIN_HEADER_LAYERS = 4096`) without mapping weights
-  or opening `optimizer_state.safetensors` / `dpo_ref_meta.json`.
+  `--ema-decay`, `--sac`, `--null-basis`, or `--resume DIR`, the trainers compute detached Phase B
+  memory need strictly from bounded headers (and `trainer_state.json` plus verified sidecars on
+  `--resume`, `MAX_TRAIN_HEADER_LAYERS = 4096`; NB-LoRA checks host, steady-state, and install peaks
+  without deriving a complement) without mapping weights or opening `optimizer_state.safetensors` /
+  `dpo_ref_meta.json`.
 - **Phase B** (after the model loads, `lora::estimate_memory_for_schedule_with_ema` /
   `lora::estimate_memory_for_schedule` / `lora::estimate_memory_for`):
   resident base weights × multiplier, trainable state (`master_and_optim_bytes` 12 B/elem +
@@ -504,8 +508,9 @@ rustymetal generate my-model "<prompt>"
 
 - Training computes in f32 (adapters, master weights, gradients, optimizer); QLoRA backward reads packed MLX affine and GGUF weights directly ([FP_CONTRACT_QMATMUL_T.md](FP_CONTRACT_QMATMUL_T.md)) without materialising dequantised weights.
 - Dropout (`lora_dropout`) is bit-exact during training ([FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md)) and never applied at inference.
-- **Supported post-training surface:** LoRA, QLoRA, LoRA+ (`--loraplus-lr-ratio`), DoRA & QDoRA
+- **Supported post-training surface:** LoRA, QLoRA, NB-LoRA (`--null-basis`), LoRA+ (`--loraplus-lr-ratio`), DoRA & QDoRA
   (`--dora`, row-chunked `||W + s BA||_2` with zero persistent dequant cache), IA³ (`--ia3`),
+  op-level SAC (`--sac`) and selective per-layer activation checkpointing (`--checkpoint-layers`),
   preference optimization (`rustymetal dpo-train`: `DPO` and `APO-Down` with zero-extra-RAM
   `DetachedRefGuard` / v1 ref cache, `SimPO`, `ORPO`, and `token-weighted`), MoE `attn` / `shared-expert` / `experts` (`3-D switch_mlp` & `2-D PEFT`),
   Philox dropout, `modules_to_save` (`RMSNorm` + untied dense `lm_head`), deterministic dense

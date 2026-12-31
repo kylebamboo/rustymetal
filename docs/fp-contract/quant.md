@@ -738,8 +738,10 @@ arithmetic routes through `reference::ops` (no raw float math methods even on `f
     passes `LosslessRepack`.
   - Dense `F32`/`F16`/`BF16` casts require finite source and exact `dst_dt.load(dst_dt.store(x)).to_bits() == x.to_bits()`.
 - **`ExactNibblesFp16Offset` (per-used-code RN16 `<= 2` monotonic F16 steps, `UlpDomain::F16`):**
-  - Admitted **only** when integer codes and scale are bit-exact unchanged and the sole
-    approximation is a rounded finite `F16` affine offset (`dst_bias_dt == Dtype::F16`).
+  - Admitted **only** for `Centered -> MlxFma` when integer codes and scale are bit-exact unchanged
+    and **both** `dst_scale_dt == Dtype::F16` and `dst_bias_dt == Dtype::F16` (the F16 scale/bias
+    pair, never a mixed scale dtype with an F16 bias) and the sole approximation is a rounded finite
+    `F16` affine offset (`crates/reference/src/transcode/affine.rs`).
   - A blanket `<= 2 FP16 ULP` claim on centered-to-affine F16 offset rounding is false near
     cancellation: `s = half(0x3c01) = 1 + 2^-10` with `q = z = 3` yields `+0.0` under centered
     decode vs `half(0x9400) = -2^-10` under rounded affine bias (`5,120` monotonic F16 steps).
@@ -751,7 +753,12 @@ arithmetic routes through `reference::ops` (no raw float math methods even on `f
   - F16 offset ceilings for centered power-of-two shifts: `|d| <= 8188.0` (`0x6fff`) for `Q4_0`
     (`z = 8`; next F16 `8192.0 = 0x7000` overflows `-65536 -> -Inf`) and `|d| <= 511.75`
     (`0x5fff`) for `Q8_0` (`z = 128`; next F16 `512.0 = 0x6000` overflows `-Inf`).
-- **`RequiresRequant`:** failed metadata/code certificates, asymmetric affine-8 -> `Q8_0`,
+- **`RequiresRequant`:** failed metadata/code certificates, centered destination offset mismatches
+  (`Q41AddMul | MlxFma -> Centered` where `f64(src_b) != -f64(z) * f64(d)` or `Centered -> Centered`
+  where `-f64(src_z) * f64(src_d) != -f64(dst_z) * f64(dst_d)`, using direct IEEE-754 `f64`
+  equality — including signed-zero equality — at the metadata stage while retaining the subsequent
+  per-used-code decoded-bit and signed-zero checks in `certify_affine_group`; specifying
+  `dst_bias_dt` for a `Centered` destination fails closed with `UnsupportedLayout`), asymmetric affine-8 -> `Q8_0`,
   MLX group coalescing when `K % G_dst != 0` or sub-group `(s, b)` headers are not bit-identical,
   non-identity `g_idx` (`g_idx[k] != (k / G) as i32`, regardless of `desc_act`), Marlin
   `has_g_idx_sort`, `FP8 -> low-bit`, and `K/IQ/TQ -> other low-bit` families.
@@ -806,7 +813,10 @@ arithmetic routes through `reference::ops` (no raw float math methods even on `f
   `d == 0x00` or all used nibbles in the 16-weight block have zero magnitude (`(q & 0x07) == 0`);
   in every case post-fold decoded `f32` bits (including E2M1 code `8` signed-zero policy) must
   match on every used nibble.
-- **`MXFP4 <-> NVFP4`:** rejects `E8M0 0xff` in both directions. For live `p_min..=p_max`
+- **`MXFP4 <-> NVFP4`:** rejects `E8M0 0xff` in both directions. In `transcode_mxfp4_to_nvfp4_rows`,
+  Pass 1 validates every `E8M0` scale byte across all rows (including all-zero blocks) in `O(1)`
+  stack scratch **before** surfacing any per-row or global exponent-span `RequiresRequant` error
+  (so `InvalidScale` on `0xff` takes precedence over `RequiresRequant`). For live `p_min..=p_max`
   (`p = e - 127`), selects the highest admissible `k` in `[p_max - 8, p_min + 9]` intersected
   with `[-126, 127]` (or `[-126, 126]` when reciprocal must be normal), sets `k' = p - k`,
   repeats each MX32 scale across both NV16 halves, and requires post-placement decoded-bit

@@ -7,6 +7,75 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- NB-LoRA residual-input null-basis reparameterization, exact `nb_lora_state.safetensors` resume,
+  pre-mapping admission & export guards, and op-level SAC integration
+  (`crates/reference/src/procrustes{,/householder}.rs`,
+  `crates/rustymetal/src/lora/null_basis{,/basis,/headers,/targets}.rs`,
+  `crates/rustymetal/src/lora/checkpoint/{nb_state,schema,schema/codec,identity,load,mod}.rs`,
+  `crates/rustymetal/src/lora/{adapter,adapter/layer,adapter/install,merge,merge/patch,train_probe/detached}.rs`,
+  `crates/rustymetal/src/steer/bank/snapshot.rs`,
+  `crates/rustymetal/src/finetune/export{,/patched,/patched/staging}.rs`,
+  `crates/rustymetal/examples/lora_train_support/{nb_args,nb_startup,nb_outputs,args,mod,ckpt,probe_runner}.rs`):
+  - Adds `lora-train --null-basis BANK [--null-basis-id ID] [--null-basis-mode complement|direct]`
+    constraining selected 2-D residual-input trunk projections (`q`/`k`/`v`/`gate`/`up`/shared/linear-attn
+    inputs) to a frozen `F32` basis `N_s[D, k]` from an `rmx-subspace-bank-v1` `trunk_layers` bank
+    (Pin-6 `f64` `reference::procrustes::householder_complement` in `complement` mode, or validated
+    orthonormal columns in `direct` mode), folding `A_eff = A_nb @ N_s^T` identically across Exact
+    forward, replay, PEFT export, and dense `merge_into` (`0-ULP` parity across CPU/GPU, interval
+    `0`/`1`, `--sac`, and split resume).
+  - Persists exact `F32` `A_nb` masters in `nb_lora_state.safetensors` plus `trainer_state.json["nb_lora"]`
+    (`basis_sha256`, `state_sha256`, binding `nb_lora_basis_sha256` into v1 `checkpoint_id` after
+    `ema` and `preference_objective` while keeping NB-LoRA mutually exclusive with both in Slice 1),
+    refuses NB-LoRA checkpoints in `dpo-train --resume` (`DPO_NB_RESUME`), and integrates NB-LoRA
+    one-layer fold scratch and `SavedTrainPlan::Sac` inheritance with `--sac`.
+  - Validates headers, packed/fused projection geometry, target coverage, host/steady/install memory
+    peaks (`detached_null_basis_need`), bank-to-output aliasing (`BankOutputs`), and in-place
+    `--save-merged` directory collisions (`check_patched_export_dirs`, including symlink aliases)
+    strictly before model mapping.
+    [NB-LoRA resume & FP contract](docs/FP_CONTRACT_LORA_RESUME.md#nb-lora-null-basis-reparameterization) ·
+    [CLI reference](docs/CLI_REFERENCE.md#nb-lora-residual-input-constraints) ·
+    [LoRA merge contract](docs/FP_CONTRACT_LORA_MERGE.md)
+- Op-level selective activation checkpointing (`--sac` / `LlamaModel::sac_enabled`,
+  `SavedTrainPlan::Sac`) for `rustymetal lora-train` and `rustymetal dpo-train`
+  (`crates/rustymetal/src/checkpoint/sac.rs`, `crates/rustymetal/src/grad/matmul_input.rs`,
+  `crates/rustymetal/src/nn/training_checkpoint.rs`,
+  `crates/rustymetal/src/lora/merge/{sac_memory,training_memory,inspect}.rs`,
+  `crates/rustymetal/src/lora/train_probe/{cli,detached,headers,sac_roots,mod}.rs`,
+  `crates/rustymetal/src/lora/checkpoint/{train_plan,load,mod}.rs`,
+  `crates/rustymetal/src/dpo/{loss,trainer/mod}.rs`,
+  `crates/rustymetal/src/extent/trainer.rs`,
+  `crates/rustymetal/examples/{lora_train,dpo_train}.rs`,
+  `crates/rustymetal/examples/{lora_train_support,dpo_train_support}/*`):
+  - Captures native frozen base-projection outputs (`x_in`, `QKV`, `O`, `gate_up`, `down`) once in
+    forward on admitted resident `ExecMode::Exact` dense Llama, Qwen2, and Qwen3 models and replays
+    cheap layer ops via `sac_linear_base` primal-override custom VJPs over tensor-only
+    `grad::matmul_input` helpers (`1×` base forward GEMM per traced side, `0-ULP` Exact parity with
+    `dropout > 0` across dense/MLX-quantized/GGUF bases and LoRA/DoRA/IA³, full post-step allocator
+    release).
+  - Persists `SavedTrainPlan::Sac` (`ckpt_mode: "sac"`, `checkpoint_id` tag `2u8`, zero extra bytes
+    when unset), preserves `sac_enabled` guard symmetry across `AttachedRefGuard`,
+    `DetachedRefGuard`, `replay_snapshot`, `ExtentTrainGuard`, and `ProbeGuard`, routes DPO under
+    SAC through sequential backward, and bills SAC saved-primal floor/excess + 1 replay workspace +
+    256-row attention VJP scratch in loaded and detached `--preflight-only` Phase B (`SacLayerRootWidths`).
+    [Grad checkpoint contract](docs/FP_CONTRACT_GRAD_CHECKPOINT.md#16-op-level-selective-activation-checkpointing---sac--llamamodelsac_enabled) ·
+    [LoRA resume contract](docs/FP_CONTRACT_LORA_RESUME.md) ·
+    [CLI reference](docs/CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags)
+- Pure-Rust `C0 reference::transcode` quantisation bit-layout codecs, bounded-scratch CUDA
+  un-shufflers, microscaling transcoders, and machine-checked fidelity proofs (`convert-s2`;
+  `crates/reference/src/transcode.rs`,
+  `crates/reference/src/transcode/{affine,affine/rows,cuda_pack,cuda_pack/marlin,microscale,microscale/inkling2,swizzle}.rs`):
+  - Adds `#![deny(unsafe_code)]`, zero-dependency affine/centered fidelity certificates
+    (`LosslessRepack` 0-ULP with independent metadata widen-back and centered destination offset
+    checks; `ExactNibblesFp16Offset` `<= 2` monotonic F16 steps strictly for `Centered -> MlxFma`
+    with `F16` scale+bias pair), non-involutive split-half-32/16 and adjacent-pair nibble swizzles,
+    and `Q8_0 <-> MLX 8b <-> compressed-tensors` XOR-`0x80` codecs.
+  - Adds strip-streamed `<= 1 MiB` CUDA un-shufflers for AutoAWQ `gemm`, GPTQ `V1`/`V2`, and Marlin
+    `16 × 64` (`MARLIN_TILE_SCRATCH_BYTES = 3,072 B`), plus `NVFP4`/`MXFP4` microscaling codecs
+    (with Pass-1 `O(1)`-scratch `E8M0 0xff` `InvalidScale` precedence before exponent-span
+    `RequiresRequant`), MLX `nvfp4` folding, Inkling-2 `is_w13` remaps/2-D `MXFP8` scale expansion,
+    and `FP8 E4M3` validation.
+    [Quantisation transcode contract](docs/fp-contract/quant.md#quantisation-transcode-codecs-and-fidelity-proofs-referencetranscode) ·
+    [FP contract](docs/FP_CONTRACT.md)
 - Exact APO-Down (`--loss apo-down`), token-weighted preferences (`--loss token-weighted`),
   shifted-partition packed head scoring, and v1 `preference_objective` checkpoint binding for
   `rustymetal dpo-train`

@@ -210,6 +210,7 @@ the acceptance floor and shortlist mode.
 | **rsLoRA + Norms / Head** | High-rank `alpha / sqrt(r)` + full-rank `f32` `modules_to_save` | `rustymetal lora-train --rank 32 --alpha 64 --rslora --train-norms --train-lm-head --lr 1e-4 --steps 100 --data train.jsonl --out ad <bf16-dir>` |
 | **MoE Expert LoRA / DoRA** | `attn` (default), `attn+shared-expert`, or `attn+experts` (`--peft-experts` for 2-D HF keys) | `rustymetal lora-train --targets attn+experts --peft-experts [--dora] --rank 16 --alpha 32 --lr 2e-4 --steps 100 --data train.jsonl --out moe-ad <moe-model>` |
 | **IA³** (`ia3_l` vectors) | Any base; ultra-light multiplicative vectors (`peft_type = "IA3"`) | `rustymetal lora-train --ia3 --lr 1e-3 --lr-schedule cosine --warmup-steps 10 --steps 100 --data train.jsonl --out ia3-ad <model>` |
+| **NB-LoRA** (null-basis) | Residual-input trunk LoRA in a frozen subspace (`rmx-subspace-bank-v1`, `complement` or `direct`); exports standard folded PEFT + `nb_lora_state.safetensors` | `rustymetal lora-train --null-basis bank.safetensors --targets q_proj,k_proj,v_proj,gate_proj,up_proj --rank 16 --alpha 32 --lr 2e-4 --steps 100 --data train.jsonl --out nb-ad <model>` |
 | **DPO** (1-model $\pi_{\text{ref}}$) | Any base; zero duplicate base RAM (`DetachedRefGuard`), auto content-addressed ref-cache (`--no-ref-cache` opts out), optional `--init-adapter` (`--ref-from-init-adapter` or `--allow-base-ref`), 4-file `--resume` | `rustymetal dpo-train --loss dpo --beta 0.1 [--dora] [--loraplus-lr-ratio 8] --lr 5e-5 --lr-schedule cosine --warmup-steps 10 --steps 100 --data prefs.jsonl --out dpo-ad <model>` |
 | **APO-Down** (anchored 1-model $\pi_{\text{ref}}$) | Any base; Exact zero-offset anchored objective over v1 ref-cache or `--no-ref-cache` live base, optional `--init-adapter` (`--ref-from-init-adapter` or `--allow-base-ref`), bound into `trainer_state.json["preference_objective"]` | `rustymetal dpo-train --loss apo-down --beta 0.1 --init-adapter sft-ad --ref-from-init-adapter --lr 5e-5 --steps 100 --data prefs.jsonl --out apo-ad <model>` |
 | **SimPO** (reference-free) | Any base; length-normalised margin objective (`1` forward+backward/step) | `rustymetal dpo-train --loss simpo --beta 2.0 --gamma 0.5 --lr 5e-5 --steps 100 --data prefs.jsonl --out simpo-ad <model>` |
@@ -358,7 +359,10 @@ Each checkpoint saves conventional folded PEFT weights and exact masters in
 `nb_lora_state.safetensors`. Supply the matching bank and selector to resume
 the constrained trainer. The folded PEFT files also work with `--init-adapter`
 for ordinary LoRA and DPO. Preference training refuses NB flags and NB resume
-checkpoints. `--save-merged` accepts a dense safetensors model directory.
+checkpoints. `--save-merged` accepts a dense safetensors model directory and
+refuses in-place export into the base model directory (including symlink
+aliases) before model mapping; `--null-basis` also refuses a bank file aliasing
+any training, merged, profile, or telemetry output path.
 [NB-LoRA floating-point and resume contract](FP_CONTRACT_LORA_RESUME.md#nb-lora-null-basis-reparameterization)
 
 ### 2.3 `rustymetal lora-merge` & Rust API

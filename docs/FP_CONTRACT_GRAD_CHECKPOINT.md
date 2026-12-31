@@ -7,7 +7,7 @@ Companion to [FP_CONTRACT.md](FP_CONTRACT.md) ("Autodiff", "LoRA"),
 This file pins five reverse-mode schedules that bound training peak memory without adding any new
 elementwise arithmetic:
 
-1. Activation checkpointing (`LlamaModel::checkpoint_every`), with layer groups or Inkling 2 sub-layers.
+1. Activation checkpointing (`LlamaModel::checkpoint_every`, selective per-layer `LlamaModel::checkpoint_mask`, op-level SAC `LlamaModel::sac_enabled`, and Inkling 2 sub-layers).
 2. Query-row chunked exact `Prim::Attention` VJP (`ATTN_BWD_CHUNK_ROWS = 256`).
 3. Explicit `geglu` custom VJP (`gemma4::geglu`).
 4. Sequential DPO pair backward (`dpo::loss::pair_nll_sums`).
@@ -357,7 +357,16 @@ projection runs **1×** base forward GEMM per traced forward+backward pass (vs *
   elements per token at uniform dtype, adding only positive excess `max(D - D_q, 0) * B * S * act_dt`
   (or positive per-layer distinct-backing byte excess under mixed dtypes) to the locked floor, plus
   `1 * max_l(layer_live_tape_bytes(l))` singleton replay workspace and `max_l(attn_vjp_scratch_bytes(l))`
-  (`ATTN_BWD_CHUNK_ROWS = 256`).
+  (`ATTN_BWD_CHUNK_ROWS = 256`). For detached `--preflight-only`, HF reads SafeTensors shard headers
+  (`resolve_hf_sac_root_widths`, `src/lora/train_probe/sac_roots.rs:39-110`, preserving
+  per-projection dtypes and falling back conservatively to `act_dt.max(4)` when headers are missing),
+  while GGUF merges the split tensor directory (`read_split_tensor_header`,
+  `src/lora/train_probe/headers.rs:323-347`) to check SAC eligibility and resolve `act_dt` from
+  `token_embd.weight` (`gguf_activation_dtype_bytes`, `headers.rs:103-111`), then calls
+  `resolve_gguf_sac_root_widths` (`sac_roots.rs:115-120`) to bill `SacLayerRootWidths::uniform(act_dt)`
+  byte-for-byte with default `Gguf::load_model()` (`f32_residual: false`, which casts dense
+  projections to `act` at `src/gguf/model.rs:297,432`, while LoRA training rejects `--f32-residual`
+  at `src/lora/train.rs:93-95`).
 - **0-ULP Exact parity & allocator release:** At fixed batch, width, padding, accumulation, refs,
   and Philox seed/step with `dropout > 0`, SAC matches uncheckpointed `checkpoint_every = 0` at
   **0-ULP** (`to_bits()`) on CPU and Metal GPU across dense BF16/F32, biased, MLX-quantized, GGUF,
@@ -487,10 +496,10 @@ be live while the other's runs). The preference-loss scalars (`r_w`, `r_l`, the 
 
 **Sequential trainer backward.** `DpoTrainer::eval_batch_grad` selects `eval_sequential`
 (`crates/rustymetal/src/dpo/trainer/sequential.rs`) via
-`requires_sequential_backward(model)` when the checkpoint schedule is active (any `true` bit in
-`checkpoint_mask`, or legacy `checkpoint_every > 0`), `nanbeige.loops > 1`, or
-`inkling2.config.loop_cfg.num_passes > 1`. Partial masks always select sequential backward; an
-all-false mask matches interval `0`. Selective activation checkpointing with a positive mask or
+`requires_sequential_backward(model)` when the checkpoint schedule is active (`sac_enabled`, any
+`true` bit in `checkpoint_mask`, or legacy `checkpoint_every > 0`), `nanbeige.loops > 1`, or
+`inkling2.config.loop_cfg.num_passes > 1`. Partial masks and `--sac` always select sequential
+backward; an all-false mask matches interval `0`. Selective activation checkpointing with a positive mask or
 `--autotune` (including restored plans) requires a frozen `lm_head`; trainable `lm_head` is
 refused with `dpo-train: selective activation checkpointing requires a frozen lm_head` (`exit 2`).
 Sequential backward keeps only **one** sequence's `L` checkpoint boundaries live at a time:

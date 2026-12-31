@@ -161,7 +161,7 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
      - `token-weighted`: `{"beta_bits": u32, "gamma_bits": u32, "kind": "token-weighted", "weights_sha256": "<64-hex>"}`,
        requiring normal positive `beta`, `gamma_bits == 0` (`+0.0`) or normal positive `gamma`,
        and 64-lowercase-hex `weights_sha256`.
-     - `checkpoint_id` framing (`src/lora/checkpoint/schema.rs:196-201`, `identity.rs:12-101`,
+     - `checkpoint_id` framing (`src/lora/checkpoint/identity.rs:12-113`,
        `preference_objective.rs:199-229`): hashed **after** `train_plan` and optional `ema` via
        `update_len_prefixed(b"preference_objective")`, `update_len_prefixed(kind)`,
        `update_u32_le(beta_bits)`, followed by `update_len_prefixed(ref.kind)` +
@@ -482,7 +482,7 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
 
 ## 4. Test Obligations
 
-- `crates/rustymetal/tests/lora_resume/` (T1–T11):
+- `crates/rustymetal/tests/lora_resume/` (T1–T13):
   - T1: `1x6 == 3x2` (`DIR == --out`, GPU & CPU, `checkpoint_every in {0, 1}`) across LoRA, DoRA
     (`loraplus = 8`), IA³, `modules_to_save`, `rslora`, `--peft-experts`, and non-restarting cursor
     wrap (`len = 7, 3x3 = 9` across epoch boundary).
@@ -531,12 +531,6 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     `checkpoint_id mismatch` before opening `optimizer_state.safetensors`), byte-identical legacy
     `None` `save -> load -> save`, `0-ULP` `--autotune` vs static plan parity, and T1 periodic /
     yield `exit 75` fork-resume with persisted selective masks across both trainers.
-  - T12 (`sac.rs`, `sac_profile.rs`, `cli_matrix::train_p2_4c_sac_contract`): `0-ULP` Exact parity
-    with `dropout > 0` across dense BF16/F32, biased, MLX-quantized, GGUF, LoRA/DoRA/IA³, `1×` base
-    forward GEMM per traced side via `alloc::kernel_profile()` + trace reconciliation, post-step
-    `live_bytes == m_static`, `SavedTrainPlan::Sac` fork-resume & tamper refusal before optimizer
-    load, DPO sequential & `AttachedRefGuard`/`DetachedRefGuard` ref isolation, and pre-mapping
-    `exit 2` CLI contract.
   - T11 (`ema.rs`, `ema_security.rs`, `ema_yield_cli.rs`): In-RAM FP32 Tail-EMA `0-ULP` live
     invariance (EMA-ON vs EMA-OFF), production `EmaState::prepare_update` bit-exact edge oracle on
     CPU + GPU (FMA-distinguishing values, `-0.0` and finite subnormal seed/DAZ/FTZ preservation +
@@ -548,6 +542,22 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     preservation & collision refusal, pre-commit child/retirement pre-validation, two-generation
     resume pinning, PEFT-only output reuse cleanup, tamper/security refusal matrix, byte-identical
     EMA-off legacy round-trip, and atomic failed-step rollback.
+  - T12 (`sac.rs`, `sac_profile.rs`, `cli_matrix::train_p2_4c_sac_contract`): `0-ULP` Exact parity
+    with `dropout > 0` across dense BF16/F32, biased, MLX-quantized, GGUF, LoRA/DoRA/IA³, `1×` base
+    forward GEMM per traced side via `alloc::kernel_profile()` + trace reconciliation, post-step
+    `live_bytes == m_static`, `SavedTrainPlan::Sac` fork-resume & tamper refusal before optimizer
+    load, DPO sequential & `AttachedRefGuard`/`DetachedRefGuard` ref isolation, and pre-mapping
+    `exit 2` CLI contract.
+  - T13 (`nb_lora/{mod,admission,oracle,parity,persistence}.rs`, `cli_matrix/nb_lora.rs`,
+    `cli_matrix/nb_lora/projection_headers.rs`): NB-LoRA `0-ULP` parity pairs — live adapter vs
+    folded-PEFT logits and direct merge vs folded-PEFT merge weights and logits
+    (`nb_lora/mod.rs:134-167`), CPU `Interval(1)`/`Mask`/`Sac` replay and CPU/GPU `Interval(1)`
+    split-resume vs uninterrupted `Interval(0)` baseline (`nb_lora/parity.rs:78-108,130-158`), and
+    weight-fold forward + basis pullback (`dA_nb = dA_eff @ N_s`) at `0-ULP` plus nontrivial
+    finite-difference directional-derivative slope (`nb_lora/oracle.rs:93-130`); Pin-6 `f64`
+    Householder complement oracle & leakage bound, `nb_lora_state.safetensors` tamper/refusal
+    matrix, pre-mapping header & in-place `--save-merged` / bank-output alias checks, and DPO
+    NB-LoRA resume refusal.
 - `crates/rustymetal/tests/train_suite/checkpoint_and_optim_boundaries/preference_objective.rs` &
   `crates/rustymetal/tests/cli_suite/cli_matrix/train_p2.rs`: `preference_objective` v1 schema,
   `checkpoint_id` binding (including combined Tail-EMA + `preference_objective` single-record
@@ -606,7 +616,8 @@ bits as little-endian u32 values.
 An NB checkpoint adds `nb_lora_state.safetensors` and an optional v1
 `nb_lora` manifest member containing `basis_sha256` and `state_sha256`.
 Only the length-prefixed tag `nb_lora_basis_sha256` and basis digest bytes
-are appended to the checkpoint identity after the optional EMA and preference objective. Omission
+are appended to the checkpoint identity after the optional `ema` and
+`preference_objective` bindings (`src/lora/checkpoint/identity.rs:107-119`). Omission
 preserves the legacy manifest and identity bytes. The state digest verifies
 the entire sidecar, whose five metadata keys are `format`
 (`rustymetal.nb-lora-state`), `version` (`1`), `checkpoint_id`,

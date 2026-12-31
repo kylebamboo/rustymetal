@@ -86,7 +86,8 @@ and incompatible options.
 ### Checkpoint export preflight
 
 The patched export checks the resolved destination against the source directory and refuses an alias,
-including a symlink to the source, with `Error::InvalidArgument`. Both patched and full-rewrite exports
+including a symlink to the source, with `Error::InvalidArgument` (`check_patched_export_dirs`; also
+invoked pre-mapping by `lora-train --null-basis --save-merged` before model weights are mapped). Both patched and full-rewrite exports
 return `Error::Io` if the destination is an existing regular file. A source shard whose tensor offsets
 exceed the data section returns `Error::Format` when its header is validated. These preflight failures
 preserve the destination. `save_merged_checkpoint_with_opts` runs the selected preflight before applying
@@ -100,15 +101,22 @@ Let `R_dt(v)` denote IEEE-754 round-to-nearest-even to floating-point dtype `dt`
 
 ### 2.1 Dense 2-D linear projection (`Linear::Dense { w, bias }`)
 Given frozen dense weight `W` (`[out, in]` of dtype `dt_w`), optional dense `bias` (`[out]` of dtype `dt_b`),
-`LoraLayer { a: A, b: B, scale: s }` (`A: [r, in]` in `f32`, `B: [out, r]` in `f32`, `s: f32`), and output
-dtype `dt_out = target_dtype.unwrap_or(dt_w)`:
+`LoraLayer { a, b: B, scale: s, null_basis }` (`B: [out, r]` in `f32`, `s: f32`; ordinary LoRA stores
+`a = A: [r, in]` in `f32` with `null_basis = None`, whereas live NB-LoRA on a residual-input projection
+stores `a = A_nb: [r, k]` in `f32` alongside frozen `null_basis = Some(N_s)` with `N_s: [in, k]` in `f32`
+and `1 <= k <= in`), and output dtype `dt_out = target_dtype.unwrap_or(dt_w)`:
 
-1. `ba = matmul(B, A)` (`[out, in]` in `f32`, computed by the contract's T2 dense `try_matmul`: one
-   `f32` FMA chain over inner dimension `r` from `+0.0`, matching §2.3).
-2. `delta = mul(ba, s)` (`[out, in]` in `f32`, `BinaryOp::Mul` by `f32` scalar `s`).
-3. `w32 = add(f32(W), delta)` (`[out, in]` in `f32`, exact widening `f32(W)` followed by `BinaryOp::Add`).
-4. `W_merged = R_{dt_out}(w32)` (`try_astype(dt_out)?.try_contiguous()`).
-5. `bias_merged`: unchanged when `target_dtype.is_none()`, else `R_{dt_out}(bias)`.
+1. `A_eff` (`[r, in]` in `f32`, via `LoraLayer::folded_a`):
+   - Ordinary LoRA (`null_basis = None`): `A_eff = A` (`[r, in]`, no matmul).
+   - Live NB-LoRA (`null_basis = Some(N_s)`): `A_eff = matmul(A_nb, N_s^T)` (`[r, in]` in `f32`),
+     computed by the contract's Exact T2 dense `try_matmul`: `k` `f32` FMAs from `+0.0` in increasing
+     basis-index order `0..k`.
+2. `ba = matmul(B, A_eff)` (`[out, in]` in `f32`), computed by the contract's Exact T2 dense
+   `try_matmul`: `r` `f32` FMAs from `+0.0` in increasing rank-index order `0..r` (matching §2.3).
+3. `delta = mul(ba, s)` (`[out, in]` in `f32`, `BinaryOp::Mul` by `f32` scalar `s`).
+4. `w32 = add(f32(W), delta)` (`[out, in]` in `f32`, exact widening `f32(W)` followed by `BinaryOp::Add`).
+5. `W_merged = R_{dt_out}(w32)` (`try_astype(dt_out)?.try_contiguous()`).
+6. `bias_merged`: unchanged when `target_dtype.is_none()`, else `R_{dt_out}(bias)`.
 
 For an **untargeted** dense projection: when `target_dtype.is_none()`, `W` and `bias` are untouched (zero
 buffer copy); when `target_dtype == Some(dt_out)`, `W` and `bias` are cast via `R_{dt_out}(...)` if their
@@ -119,7 +127,7 @@ For fused QKV (`[q, k, v]`) or MLP (`[gate, up]`) projections of row sizes `[s_0
 - Slice `W` along axis `0` into `[start_j .. start_j + s_j]`.
 - For each slice `j`: if slice `j` carries a `LoraLayer`, compute `W_j'` by §2.1; otherwise keep `W_j`
   (or `R_{dt_out}(W_j)` when `target_dtype == Some(dt_out)`).
-- Concatenate `[W_0', W_1', ...]` along axis `0` into a contiguous `[sum s_j, in]` array. Because `B @ A`,
+- Concatenate `[W_0', W_1', ...]` along axis `0` into a contiguous `[sum s_j, in]` array. Because `B @ A_eff`,
   `mul`, `add`, and `R_{dt_out}` act row-by-row on the leading axis, each merged slice row is **bit-identical**
   to merging an unfused `Projections::Separate` layer.
 
@@ -148,13 +156,13 @@ Given dense 3-D expert weight `W` (`[E, out, in]` of dtype `dt_w`) and 3-D `Lora
 - **At `B == 0` and `target_dtype == None`:** `ba = +0.0`, `delta = +0.0`, and `R_{dt_w}(f32(W) + 0.0)`
   preserves every finite value of `W` (turning `-0.0` weight entries, if any, into `+0.0`), leaving model
   logits bit-identical for all non-`-0` weights.
-- **In `F32` (`dt_w = dt_out = F32`):** Unmerged `(x @ W^T) - ((x @ A^T) @ (-B)^T) * s` and merged
-  `x @ (W + (B @ A) * s)^T` evaluate mathematically equal bilinear forms in different parenthesisations,
+- **In `F32` (`dt_w = dt_out = F32`):** Unmerged `(x @ W^T) - ((x @ A_eff^T) @ (-B)^T) * s` and merged
+  `x @ (W + (B @ A_eff) * s)^T` evaluate mathematically equal bilinear forms in different parenthesisations,
   agreeing within `LOGIT_TOL = 1e-5` row-normalised (`~2e-7` measured on the PEFT Qwen3 fixtures;
   [LORA_INTEROP.md](LORA_INTEROP.md) §3).
-- **In `BF16` / `F16` (`dt_w = dt_out = BF16 | F16`):** Merging rounds `f32(W) + (B @ A) * s` once onto the
+- **In `BF16` / `F16` (`dt_w = dt_out = BF16 | F16`):** Merging rounds `f32(W) + (B @ A_eff) * s` once onto the
   16-bit weight grid (just as PyTorch/PEFT's `PeftModel.merge_and_unload()` does on a `bf16` model), whereas
-  the unmerged forward adds the `f32` LoRA branch `(x @ A^T) @ B^T * s` in activation space before rounding
+  the unmerged forward adds the `f32` LoRA branch `(x @ A_eff^T) @ B^T * s` in activation space before rounding
   to `dt`. Consequently, `rustymetal` merged `bf16` logits agree closely with PyTorch/PEFT's `bf16`
   `merge_and_unload()`, while running at full unadapted base-model speed with zero LoRA dispatches.
   - **Documented BF16 merge tolerance:** merged-vs-unmerged logits are compared row-normalised
@@ -163,7 +171,7 @@ Given dense 3-D expert weight `W` (`[E, out, in]` of dtype `dt_w`) and 3-D `Lora
     fixture `tests/gemma4/safetensors.rs::bf16_gemma4_lora_merge_round_trip_matches_documented_tolerance`,
     where top-$K$ MoE routing amplifies single-rounding weight perturbations). This is **not** a 0-ULP
     guarantee; the 0-ULP assertions on that path are the single-rounding oracle
-    `BF16(f32(W) + (B @ A) * s)` on each merged weight, `merge_attached` == `merge_into` logits bits,
+    `BF16(f32(W) + (B @ A_eff) * s)` on each merged weight, `merge_attached` == `merge_into` logits bits,
     and `Device::Gpu == Device::Cpu` merged logits bits.
 
 ---

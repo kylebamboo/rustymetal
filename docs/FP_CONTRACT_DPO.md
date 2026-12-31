@@ -19,7 +19,7 @@ optimizer state, or `dropout_step`, aborting on a non-finite Frobenius maximum
 or uncertified clamp; see
 [low-rank delta norm and symmetric clamp](FP_CONTRACT_DORA.md#4-low-rank-delta-norm-and-symmetric-clamp)
 and [trainer commit checks](FP_CONTRACT_GRAD_CHECKPOINT.md#trainer-commit-checks).
-With activation checkpointing enabled (`checkpoint_every > 0` or any `true` bit in
+With activation checkpointing enabled (`sac_enabled`, `checkpoint_every > 0`, or any `true` bit in
 `checkpoint_mask`), on Nanbeige with `loops > 1`, or on looped Inkling 2
 with `loop_cfg.num_passes > 1` (`requires_sequential_backward` / `requires_sequential_backward_for_active`),
 `DpoTrainer::eval_batch_grad` runs the chosen and rejected backwards separately and adds the
@@ -112,7 +112,7 @@ base model before adapter training:
 1. Only **one** `LlamaModel` resides in memory (dense safetensors, MLX 4/8-bit, or GGUF).
 2. Before evaluating $\pi_{\text{ref}}$ on a preference batch, `DetachedRefGuard` (`src/dpo/loss.rs`) atomically:
    - removes `ad = model.adapter.take()`,
-   - clears both `model.checkpoint_every` and `model.checkpoint_mask`, and
+   - clears `model.checkpoint_every`, `model.checkpoint_mask`, and `model.sac_enabled`, and
    - for every `SavedModule` in `ad.saved` (`--train-norms` / `--train-lm-head`) currently installed in
      `model`, swaps `s.original.clone()` (`Arc` handle copy, **0 buffer bytes allocated**) into the
      corresponding model slot.
@@ -120,7 +120,7 @@ base model before adapter training:
    evaluated **outside** `value_and_grad` (`no_grad`, retaining zero backward tape or activations, and
    with Philox LoRA dropout inactive).
 4. Before returning (and on `Drop` if an error occurs), `DetachedRefGuard` restores
-   `checkpoint_every` and `checkpoint_mask`, swaps each `s.installed`
+   `checkpoint_every`, `checkpoint_mask`, and `sac_enabled`, swaps each `s.installed`
    weight back into `model`, and restores `model.adapter = Some(ad)`.
 5. **SimPO**, **ORPO**, and **token-weighted** are reference-free and execute only the policy forward+backward pass.
 
@@ -276,7 +276,7 @@ init adapter and its saved modules. Both modes include any edits already applied
 3. **Compute and atomic write.** `compute_ref_nlls` runs `ref_pair_nll_sums` per pair (`DetachedRefGuard`,
    `no_grad`, §1). `compute_ref_nlls_with_mode` also supports `AttachedInitAdapter`. It requires
    an installed adapter and temporarily disables activation checkpointing via `AttachedRefGuard`,
-   which clears and restores both `checkpoint_every` and `checkpoint_mask` on exit. Both modes clear any thread-local adapter override
+   which clears and restores `checkpoint_every`, `checkpoint_mask`, and `sac_enabled` on exit. Both modes clear any thread-local adapter override
    until the NLLs are materialized, then restore it on success or error. Both run the same NLL
    operations with no dropout context and materialize each pair before moving to the next. A non-finite sum
    returns `Error::Format`. `save_ref_cache_atomic` validates
@@ -356,6 +356,8 @@ init adapter and its saved modules. Both modes include any edits already applied
    `--rewrite-ref-logprobs`, selects the auto cache using item 6's priority (`<out>`, then
    `resume_dir`, then periodic snapshot parent `<root>`) when `--cache-ref-logprobs` is omitted, and
    fails closed (`exit 2`, never recomputing from mid-training step-`k` weights) on a cache miss.
+   `dpo-train --resume` also refuses NB-LoRA checkpoints (`trainer_state.json["nb_lora"]`) pre-mapping
+   (`DPO_NB_RESUME`, directing callers to `--init-adapter` with the folded PEFT adapter).
    Whenever `save_trainer_state` is true, a validated `RefPolicyMode::AttachedInitAdapter` cache is
    loaded from a path different from `<out>`'s canonical auto-cache (`cache_path != out_auto_cache`,
    via inherited auto-cache or explicit `--cache-ref-logprobs`), AND no entry already exists at
