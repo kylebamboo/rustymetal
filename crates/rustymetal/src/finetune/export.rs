@@ -53,6 +53,23 @@ const METADATA_FILES: [&str; 14] = [
     "video_preprocessor_config.json",
 ];
 
+/// Check the fixed destinations used by both Hugging Face checkpoint writers.
+#[doc(hidden)]
+pub fn check_checkpoint_export_paths(
+    out_dir: &Path,
+    check: &dyn Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    for name in METADATA_FILES.into_iter().chain(["model.safetensors", INDEX_FILE]) {
+        check(&out_dir.join(name))?;
+        check(&export_tmp_path(out_dir, name))?;
+    }
+    Ok(())
+}
+
+fn export_tmp_path(out_dir: &Path, name: &str) -> PathBuf {
+    out_dir.join(format!(".{name}.tmp-{}", std::process::id()))
+}
+
 /// Whether a filename can be written or retired by a Hugging Face checkpoint export.
 #[doc(hidden)]
 pub fn is_checkpoint_export_filename(name: &str) -> bool {
@@ -60,6 +77,7 @@ pub fn is_checkpoint_export_filename(name: &str) -> bool {
         METADATA_FILES.contains(&name) || name == INDEX_FILE || writer::is_weight_file(name)
     };
     exported(name)
+        || (name.starts_with(".rxst-") && name.ends_with(".tmp"))
         || name.strip_prefix('.')
             .and_then(|name| name.rsplit_once(".tmp-"))
             .is_some_and(|(target, _)| exported(target))
@@ -112,11 +130,17 @@ fn save_safetensors_inner(model: &LlamaModel, out_dir: &Path, max_shard_bytes: u
         return Err(Error::InvalidArgument("max_shard_bytes must be > 0".into()));
     }
     let (tensors, state) = preflight(model, None, out_dir, allow_moe)?;
-    save_prepared(out_dir, max_shard_bytes, &tensors, &state)
+    save_prepared(out_dir, max_shard_bytes, &tensors, &state, &|_| Ok(()))
 }
 
 /// [`save_safetensors_sharded`] after [`preflight`] has validated the model and `out_dir`.
-fn save_prepared(out_dir: &Path, max_shard_bytes: usize, tensors: &[ExportTensor], state: &DirState) -> Result<Vec<PathBuf>> {
+fn save_prepared(
+    out_dir: &Path,
+    max_shard_bytes: usize,
+    tensors: &[ExportTensor],
+    state: &DirState,
+    check_path: &dyn Fn(&Path) -> Result<()>,
+) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(out_dir).map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))?;
     let mut shards: Vec<Vec<usize>> = vec![];
     let mut cur: Vec<usize> = vec![];
@@ -136,7 +160,6 @@ fn save_prepared(out_dir: &Path, max_shard_bytes: usize, tensors: &[ExportTensor
     if !cur.is_empty() {
         shards.push(cur);
     }
-    let pid = std::process::id();
     let mut staged: Vec<(PathBuf, PathBuf)> = vec![];
     let cleanup_staged = |staged: &[(PathBuf, PathBuf)]| {
         for (tmp, _) in staged {
@@ -146,7 +169,12 @@ fn save_prepared(out_dir: &Path, max_shard_bytes: usize, tensors: &[ExportTensor
     let mut written = Vec::with_capacity(shards.len());
     if shards.len() == 1 {
         let final_path = out_dir.join("model.safetensors");
-        let tmp_path = out_dir.join(format!(".model.safetensors.tmp-{pid}"));
+        let tmp_path = export_tmp_path(out_dir, "model.safetensors");
+        check_path(&final_path)?;
+        check_path(&tmp_path)?;
+        if *state == DirState::Indexed {
+            check_path(&out_dir.join(INDEX_FILE))?;
+        }
         let refs: Vec<&ExportTensor> = tensors.iter().collect();
         if let Err(e) = write_safetensors_stream(&tmp_path, &refs, &[("format", "pt")]) {
             let _ = std::fs::remove_file(&tmp_path);
@@ -171,11 +199,23 @@ fn save_prepared(out_dir: &Path, max_shard_bytes: usize, tensors: &[ExportTensor
     }
     let n_shards = shards.len();
     let fnames = shard_file_names(out_dir, n_shards)?;
+    let idx_path = out_dir.join(INDEX_FILE);
+    let idx_tmp = export_tmp_path(out_dir, INDEX_FILE);
+    check_path(&idx_path)?;
+    check_path(&idx_tmp)?;
+    for name in &fnames {
+        check_path(&out_dir.join(name))?;
+        check_path(&export_tmp_path(out_dir, name))?;
+    }
     let mut weight_map: Vec<(String, String)> = Vec::with_capacity(tensors.len());
     for (si, idxs) in shards.iter().enumerate() {
         let fname = fnames[si].clone();
         let final_path = out_dir.join(&fname);
-        let tmp_path = out_dir.join(format!(".{fname}.tmp-{pid}"));
+        let tmp_path = export_tmp_path(out_dir, &fname);
+        if let Err(e) = check_path(&tmp_path) {
+            cleanup_staged(&staged);
+            return Err(e);
+        }
         let refs: Vec<&ExportTensor> = idxs.iter().map(|&i| &tensors[i]).collect();
         if let Err(e) = write_safetensors_stream(&tmp_path, &refs, &[("format", "pt")]) {
             let _ = std::fs::remove_file(&tmp_path);
@@ -190,8 +230,10 @@ fn save_prepared(out_dir: &Path, max_shard_bytes: usize, tensors: &[ExportTensor
     }
     weight_map.sort_by(|a, b| a.0.cmp(&b.0));
     let idx_text = index_text(&weight_map, total_size);
-    let idx_path = out_dir.join(INDEX_FILE);
-    let idx_tmp = out_dir.join(format!(".model.safetensors.index.json.tmp-{pid}"));
+    if let Err(e) = check_path(&idx_tmp) {
+        cleanup_staged(&staged);
+        return Err(e);
+    }
     if let Err(e) = std::fs::write(&idx_tmp, idx_text) {
         let _ = std::fs::remove_file(&idx_tmp);
         cleanup_staged(&staged);
@@ -264,14 +306,19 @@ fn preflight_inner(
 /// crash between the weight commit and those renames) leaves the new weights beside some previous
 /// metadata files; any other `Err` means the previous checkpoint is unchanged.
 pub fn save_checkpoint(model: &LlamaModel, src_dir: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
-    save_checkpoint_inner(model, src_dir.as_ref(), out_dir.as_ref(), false)
+    save_checkpoint_inner(model, src_dir.as_ref(), out_dir.as_ref(), false, &|_| Ok(()))
 }
 
-pub(crate) fn save_checkpoint_merged(model: &LlamaModel, src_dir: &Path, out_dir: &Path) -> Result<Vec<PathBuf>> {
-    save_checkpoint_inner(model, src_dir, out_dir, true)
+pub(crate) fn save_checkpoint_merged(
+    model: &LlamaModel, src_dir: &Path, out_dir: &Path, check_path: &dyn Fn(&Path) -> Result<()>,
+) -> Result<Vec<PathBuf>> {
+    save_checkpoint_inner(model, src_dir, out_dir, true, check_path)
 }
 
-fn save_checkpoint_inner(model: &LlamaModel, src_dir: &Path, out_dir: &Path, allow_moe: bool) -> Result<Vec<PathBuf>> {
+fn save_checkpoint_inner(
+    model: &LlamaModel, src_dir: &Path, out_dir: &Path, allow_moe: bool,
+    check_path: &dyn Fn(&Path) -> Result<()>,
+) -> Result<Vec<PathBuf>> {
     if !src_dir.is_dir() {
         return Err(Error::InvalidArgument(format!("{} is not a model directory", src_dir.display())));
     }
@@ -300,19 +347,23 @@ fn save_checkpoint_inner(model: &LlamaModel, src_dir: &Path, out_dir: &Path, all
             }
         }
         std::fs::create_dir_all(out_dir).map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))?;
-        let pid = std::process::id();
         for name in sources {
             let src = src_dir.join(name);
-            let tmp = out_dir.join(format!(".{name}.tmp-{pid}"));
+            let tmp = export_tmp_path(out_dir, name);
+            let dst = out_dir.join(name);
+            if let Err(e) = check_path(&dst).and_then(|()| check_path(&tmp)) {
+                drop_staged(&staged);
+                return Err(e);
+            }
             if let Err(e) = std::fs::copy(&src, &tmp) {
                 let _ = std::fs::remove_file(&tmp);
                 drop_staged(&staged);
                 return Err(Error::Io(format!("{} -> {}: {e}", src.display(), tmp.display())));
             }
-            staged.push((tmp, out_dir.join(name)));
+            staged.push((tmp, dst));
         }
     }
-    let written = match save_prepared(out_dir, DEFAULT_SHARD_BYTES, &tensors, &state) {
+    let written = match save_prepared(out_dir, DEFAULT_SHARD_BYTES, &tensors, &state, check_path) {
         Ok(w) => w,
         Err(e) => {
             drop_staged(&staged);

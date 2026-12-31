@@ -37,7 +37,7 @@ fn hf_bundle_filenames_match_sharded_export_and_discovery() -> std::result::Resu
         ExportTensor::Computed { name: "a".into(), array: arr(1.0) },
         ExportTensor::Computed { name: "b".into(), array: arr(2.0) },
     ];
-    let written = save_prepared(&d, 8, &tensors, &DirState::Empty)?;
+    let written = save_prepared(&d, 8, &tensors, &DirState::Empty, &|_| Ok(()))?;
     assert_eq!(written.len(), 2);
     assert!(d.join("model.safetensors.index.json").is_file());
 
@@ -135,7 +135,7 @@ fn staged_guard_cleans_tmp_files_and_symlinks_on_error_and_panic_and_midwrite_eo
     // 0. `stage_cow_clone` stages a CoW clone registered in `StagedGuard`, and `stage_cow_clone_with`
     //    maps `EXDEV` (18) to `CowStageOutcome::FallbackToStream`.
     {
-        let mut g = StagedGuard::new();
+        let mut g = StagedGuard::new(&|_| Ok(()));
         if let CowStageOutcome::Cloned(c_tmp) =
             stage_cow_clone(&d, "cow.safetensors", "0123456789abcdef", &target_file, &mut g).unwrap()
         {
@@ -163,7 +163,7 @@ fn staged_guard_cleans_tmp_files_and_symlinks_on_error_and_panic_and_midwrite_eo
 
     // 1. Early Err unwinds staged `.rxst-*.tmp` regular file and symlink.
     let res: Result<()> = (|| {
-        let mut g = StagedGuard::new();
+        let mut g = StagedGuard::new(&|_| Ok(()));
         let (f_tmp, _) = open_staged_file(&d, "s1.safetensors", "0123456789abcdef", &mut g)?;
         let l_tmp = stage_symlink_with(
             &d,
@@ -188,7 +188,7 @@ fn staged_guard_cleans_tmp_files_and_symlinks_on_error_and_panic_and_midwrite_eo
 
     // 2. Panic unwind cleans all staged `.rxst-*.tmp` entries.
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut g = StagedGuard::new();
+        let mut g = StagedGuard::new(&|_| Ok(()));
         let (f_tmp, _) = open_staged_file(&d, "p1.safetensors", "fedcba9876543210", &mut g).unwrap();
         assert!(f_tmp.exists());
         panic!("simulated mid-write panic");
@@ -220,7 +220,7 @@ fn staged_guard_cleans_tmp_files_and_symlinks_on_error_and_panic_and_midwrite_eo
     );
 
     // 4. Symlink EPERM fails closed with exact pinned `--copy-shards` hint.
-    let mut g = StagedGuard::new();
+    let mut g = StagedGuard::new(&|_| Ok(()));
     let dst_shard = d.join("model-00002-of-00002.safetensors");
     let sym_err = stage_symlink_with(
         &d,

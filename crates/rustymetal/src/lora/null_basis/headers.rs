@@ -91,7 +91,7 @@ impl NullBasisHeaders {
                 .shapes
                 .get(&format!("model.layers.{layer}.{name}.weight"))
         {
-            return self.fused_geometry(layer, m, modules, fused);
+            return self.fused_geometry(layer, m, name, modules, fused);
         }
         let path = format!("{}.weight", m.path_at(&self.config, layer));
         if let Some(shape) = self.shapes.get(&path) {
@@ -114,23 +114,47 @@ impl NullBasisHeaders {
         &self,
         layer: usize,
         module: Module,
+        name: &str,
         modules: &[Module],
         shape: &[usize],
     ) -> Option<(usize, usize, bool)> {
         let config = &self.config;
         let d = config.hidden_size;
         let [rows, fin] = shape else { return None };
-        if *fin != d
-            || (module == Module::Q || module == Module::K || module == Module::V)
-                && config
-                    .hybrid
-                    .as_ref()
-                    .is_some_and(|h| h.layer_output_gate(layer))
+        if matches!(module, Module::Q | Module::K | Module::V)
+            && config
+                .hybrid
+                .as_ref()
+                .is_some_and(|h| h.layer_output_gate(layer))
             || modules.iter().any(|m| {
                 self.shapes
                     .contains_key(&format!("{}.weight", m.path_at(config, layer)))
             })
         {
+            return None;
+        }
+        let canonical = format!("model.layers.{layer}.{name}");
+        if let Some(scales) = self.shapes.get(&format!("{canonical}.scales")) {
+            let [scale_rows, groups] = scales.as_slice() else {
+                return None;
+            };
+            let module_path = if config.language_model_prefix {
+                format!("model.language_model.layers.{layer}.{name}")
+            } else {
+                canonical
+            };
+            let (group, bits) = config.quantization.as_ref()?.for_module(&module_path)?;
+            if scale_rows != rows
+                || groups.checked_mul(group) != Some(d)
+                || reference::quant::check(d, group, bits).is_err()
+            {
+                return None;
+            }
+            d.checked_mul(bits as usize)?;
+            if *fin != reference::quant::words_per_row(d, bits) {
+                return None;
+            }
+        } else if *fin != d {
             return None;
         }
         let q = || config.num_heads.checked_mul(config.head_dim);

@@ -433,8 +433,35 @@ pub fn save_merged_checkpoint_with_opts(
     target_dtype: Option<Dtype>,
     opts: &PatchOpts,
 ) -> Result<Vec<PathBuf>> {
-    let src_dir = src_dir.as_ref();
-    let out_dir = out_dir.as_ref();
+    save_merged_checkpoint_inner(
+        model, adapter, src_dir.as_ref(), out_dir.as_ref(), target_dtype, opts, &|_| Ok(()),
+    )
+}
+
+/// Merge with a check of each concrete output path before staging.
+#[doc(hidden)]
+pub fn save_merged_checkpoint_with_path_check(
+    model: &mut LlamaModel,
+    adapter: &LoraAdapter,
+    src_dir: &Path,
+    out_dir: &Path,
+    target_dtype: Option<Dtype>,
+    check_path: &dyn Fn(&Path) -> Result<()>,
+) -> Result<Vec<PathBuf>> {
+    save_merged_checkpoint_inner(
+        model, adapter, src_dir, out_dir, target_dtype, &PatchOpts::default(), check_path,
+    )
+}
+
+fn save_merged_checkpoint_inner(
+    model: &mut LlamaModel,
+    adapter: &LoraAdapter,
+    src_dir: &Path,
+    out_dir: &Path,
+    target_dtype: Option<Dtype>,
+    opts: &PatchOpts,
+    check_path: &dyn Fn(&Path) -> Result<()>,
+) -> Result<Vec<PathBuf>> {
     if !src_dir.is_dir() {
         return Err(Error::InvalidArgument(format!("{} is not a model directory", src_dir.display())));
     }
@@ -469,13 +496,13 @@ pub fn save_merged_checkpoint_with_opts(
                 Error::Internal("patched merge layout changed after merge_into".into())
             })?;
             let (_, paths) =
-                crate::finetune::save_patched_safetensors_with_paths(src_dir, out_dir, &patches, opts)?;
+                crate::finetune::save_patched_safetensors_with_paths(src_dir, out_dir, &patches, opts, check_path)?;
             return Ok(paths);
         }
     }
     crate::finetune::precheck_merged_export(model, Some(src_dir), out_dir)?;
     adapter.merge_into(model, target_dtype)?;
-    crate::finetune::save_checkpoint_merged(model, src_dir, out_dir)
+    crate::finetune::save_checkpoint_merged(model, src_dir, out_dir, check_path)
 }
 
 /// Merge `adapter` into dense `model` and write only `.safetensors` weight file(s) (and

@@ -9,6 +9,62 @@ use rustymetal::{Array, sha256};
 use std::fs;
 
 #[test]
+fn merge_checks_actual_staging_paths() {
+    use kernels::metal::sys::fs::path_file_id;
+    use rustymetal::lora::save_merged_checkpoint_with_path_check;
+    use std::cell::Cell;
+
+    let _lock = crate::alloc_guard();
+    let case = Case::new(NullBasisMode::Complement);
+    let schedule = TrainingCheckpointSchedule::Interval(0);
+    let (model, _) = case.setup(Device::Cpu, schedule.clone());
+    let ad = model.adapter.as_ref().unwrap();
+    let bank_id = path_file_id(&case.bank).unwrap();
+    let bank_bytes = fs::read(&case.bank).unwrap();
+    for (label, dtype) in [("patched", None), ("rewritten", Some(Dtype::F16))] {
+        let mut target = case.model(Device::Cpu, schedule.clone());
+        let out = case.root.join(label);
+        let refused_path = Cell::new(None);
+        let check = |path: &Path| -> rustymetal::Result<()> {
+            let name = path.file_name().unwrap().to_string_lossy();
+            let stage = if dtype.is_none() {
+                name.starts_with(".rxst-")
+            } else {
+                name.starts_with(".model.safetensors.tmp-")
+            };
+            if stage {
+                fs::hard_link(&case.bank, path).unwrap();
+                assert_eq!(path_file_id(path).unwrap(), bank_id);
+                refused_path.set(Some(path.to_owned()));
+                return Err(rustymetal::Error::InvalidArgument(
+                    "bank hardlink at planned staging path".into(),
+                ));
+            }
+            Ok(())
+        };
+        let err = save_merged_checkpoint_with_path_check(
+            &mut target,
+            ad,
+            &case.model,
+            &out,
+            dtype,
+            &check,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("bank hardlink at planned staging path"),
+            "{err}"
+        );
+        let alias = refused_path.into_inner().unwrap();
+        assert_eq!(path_file_id(&alias).unwrap(), bank_id);
+        assert_eq!(fs::read(&case.bank).unwrap(), bank_bytes);
+        assert!(!out.join("model.safetensors").exists());
+        assert!(!out.join("config.json").exists());
+    }
+}
+
+#[test]
 fn tail_ema_refused_at_enable_save_and_restore() {
     use rustymetal::lora::EmaConfig;
     use rustymetal::lora::checkpoint::EmaCheckpointState;

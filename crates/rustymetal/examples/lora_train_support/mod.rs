@@ -38,6 +38,7 @@ use rustymetal::lora::{
     DEFAULT_TRAIN_STEPS, DpoMemoryMode, EmaMemoryFootprint,
     Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, ScheduleTrainShape,
     estimate_memory_for_schedule_with_ema, save_merged_checkpoint,
+    save_merged_checkpoint_with_path_check,
     validate_save_merged_ema_overlap,
 };
 use train_loop::{TrainLoopCtx, run_train_loop};
@@ -720,7 +721,14 @@ pub(super) fn run(args: Args) -> Result<()> {
             return Err(Error::Internal("missing trained adapter before --save-merged".into()));
         };
         ckpt.check_bank_outputs()?;
-        let shards = save_merged_checkpoint(&mut model, &ad, path, merged_dir, merged_dtype)?;
+        let shards = if let Some(outputs) = &nb_outputs {
+            save_merged_checkpoint_with_path_check(
+                &mut model, &ad, path, Path::new(merged_dir), merged_dtype,
+                &|path| outputs.check_file(path),
+            )?
+        } else {
+            save_merged_checkpoint(&mut model, &ad, path, merged_dir, merged_dtype)?
+        };
         eprintln!("merged checkpoint saved to {merged_dir} ({} shard(s))", shards.len());
     }
     memory.finish();

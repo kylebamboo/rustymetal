@@ -300,6 +300,7 @@ where
     if !md.file_type().is_file() || md.file_type().is_symlink() {
         return Err(Error::Io(format!("{}: cloned temporary path is not a regular file", tmp.display())));
     }
+    guard.check_path(&tmp)?;
     ensure_writable(&tmp).map_err(io_dst)?;
     let file = OpenNofollowOptions::new().write(true).open(&tmp).map_err(io_dst)?;
     let cloned_len = file.metadata().map_err(io_dst)?.len();
@@ -510,7 +511,7 @@ pub fn save_patched_safetensors(
     patches: &[PatchTensor],
     opts: &PatchOpts,
 ) -> Result<PatchedReport> {
-    save_patched_safetensors_with_paths(src_dir.as_ref(), out_dir.as_ref(), patches, opts)
+    save_patched_safetensors_with_paths(src_dir.as_ref(), out_dir.as_ref(), patches, opts, &|_| Ok(()))
         .map(|(rep, _)| rep)
 }
 
@@ -520,16 +521,17 @@ pub fn save_patched_safetensors_with_metadata(
     extra_metadata: &[(&str, &str)],
 ) -> Result<PatchedReport> {
     save_patched_safetensors_inner(
-        src_dir.as_ref(), out_dir.as_ref(), patches, opts, extra_metadata,
+        src_dir.as_ref(), out_dir.as_ref(), patches, opts, extra_metadata, &|_| Ok(()),
         kernels::metal::sys::clone_file_exclusive, write_all_at,
     ).map(|(rep, _)| rep)
 }
 
 pub(crate) fn save_patched_safetensors_with_paths(
     src_dir: &Path, out_dir: &Path, patches: &[PatchTensor], opts: &PatchOpts,
+    check_path: &dyn Fn(&Path) -> Result<()>,
 ) -> Result<(PatchedReport, Vec<PathBuf>)> {
     save_patched_safetensors_inner(
-        src_dir, out_dir, patches, opts, &[],
+        src_dir, out_dir, patches, opts, &[], check_path,
         kernels::metal::sys::clone_file_exclusive, write_all_at,
     )
 }
@@ -547,16 +549,18 @@ where
     C: FnMut(&File, &File, &CStr) -> std::io::Result<()>,
     W: FnMut(&File, &[u8], u64) -> std::io::Result<()>,
 {
-    save_patched_safetensors_inner(src_dir, out_dir, patches, opts, &[], clone_fn, write_at_fn)
+    save_patched_safetensors_inner(src_dir, out_dir, patches, opts, &[], &|_| Ok(()), clone_fn, write_at_fn)
         .map(|(rep, _)| rep)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save_patched_safetensors_inner<C, W>(
     src_dir: &Path,
     out_dir: &Path,
     patches: &[PatchTensor],
     opts: &PatchOpts,
     extra_metadata: &[(&str, &str)],
+    check_path: &dyn Fn(&Path) -> Result<()>,
     mut clone_fn: C,
     mut write_at_fn: W,
 ) -> Result<(PatchedReport, Vec<PathBuf>)>
@@ -575,7 +579,7 @@ where
     std::fs::create_dir_all(out_dir)
         .map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))?;
     let rand = random_hex();
-    let mut guard = StagedGuard::new();
+    let mut guard = StagedGuard::new(check_path);
     let mut byte_buf: Vec<u8> = Vec::new();
 
     let dst_shard_names = if plan.indexed {
@@ -593,6 +597,7 @@ where
     for (src_fname, dst_fname) in plan.shards.iter().zip(&dst_shard_names) {
         src_to_dst_name.insert(src_fname.as_str(), dst_fname.clone());
         let dst_path = out_dir.join(dst_fname);
+        guard.check_path(&dst_path)?;
         let canon_src_shard = &canon_shards[src_fname];
         if let Some(validated) = per_shard_validated.get(src_fname) {
             if byte_buf.is_empty() {
@@ -654,6 +659,7 @@ where
             .collect();
         new_map.sort_by(|a, b| a.0.cmp(&b.0));
         let idx_txt = patched_index_text(&new_map, plan.total_size, plan.total_parameters);
+        guard.check_path(&out_dir.join(INDEX_FILE))?;
         let (idx_tmp, mut idx_file) = open_staged_file(out_dir, INDEX_FILE, &rand, &mut guard)?;
         let io_idx = |e: std::io::Error| Error::Io(format!("{}: {e}", idx_tmp.display()));
         idx_file.write_all(idx_txt.as_bytes()).map_err(io_idx)?;
@@ -669,6 +675,7 @@ where
     let mut staged_meta: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(meta_sources.len());
     for (name, canon_meta) in &meta_sources {
         let dst = out_dir.join(name);
+        guard.check_path(&dst)?;
         if opts.copy_shards {
             if byte_buf.is_empty() {
                 byte_buf.resize(CHUNK_BYTES, 0);

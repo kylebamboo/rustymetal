@@ -48,6 +48,7 @@ training, resume & optimiser options:
                                    (off by default on single-shot runs; auto-implied by --resume, --max-steps-this-run, --save-every, --yield-on-file, and --ema-decay)
   --ema-decay D                    Enable detached FP32 Tail-EMA with finite decay D in (0, 1) (exports PEFT shadows to <dir>/ema/ once step >= --ema-start-step; auto-implies --save-trainer-state; --save-merged exports live weights only)
   --ema-start-step N               Global 1-based step in 1..=--steps to seed Tail-EMA (default: 1; requires --ema-decay or saved EMA on --resume)
+                                   Tail-EMA flags are incompatible with --null-basis.
   --save-every N                   Save crash-safe periodic checkpoints into <out>/checkpoints/step-DDDDDD/ every N steps (N >= 1; auto-implies --save-trainer-state)
   --keep-last-checkpoints K        Retain K periodic step-DDDDDD dirs after each commit, protecting the newly committed step and pruning lowest step numbers first (K >= 1; requires --save-every; default: keep all)
   --yield-on-file PATH             Poll PATH (existing file or non-empty dir) at completed step boundaries; flush checkpoint and exit 75

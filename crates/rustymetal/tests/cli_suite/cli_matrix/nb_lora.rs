@@ -244,14 +244,22 @@ pub(super) fn headers_and_preflight() {
     fs::remove_file(out.join(NB_LORA_STATE_FILE)).unwrap();
     let merged = root.join("merged");
     fs::create_dir(&merged).unwrap();
-    fs::hard_link(&bank, merged.join("processor_config.json")).unwrap();
     let mut merged_args = admit("q_proj").to_vec();
     merged_args.extend(["--save-merged", s(&merged)]);
-    refused(
-        &merged_args,
-        "lora-train",
-        "--null-basis bank aliases a training or merged output file",
-    );
+    for name in [
+        "processor_config.json",
+        "Processor_Config.JSON",
+        ".MODEL.SAFETENSORS.TMP-1234",
+    ] {
+        let alias = merged.join(name);
+        fs::hard_link(&bank, &alias).unwrap();
+        refused(
+            &merged_args,
+            "lora-train",
+            "--null-basis bank aliases a training or merged output file",
+        );
+        fs::remove_file(alias).unwrap();
+    }
 
     #[cfg(unix)]
     {

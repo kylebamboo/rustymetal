@@ -1,5 +1,6 @@
 use super::*;
 use crate::Dtype;
+use crate::sha256::sha256;
 
 const W0: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -9,7 +10,10 @@ fn subspace_bank_refuses_oversized_snapshot() -> Result<()> {
     std::fs::File::create(&path)
         .and_then(|file| file.set_len(256 * 1024 * 1024 + 1))
         .map_err(|err| Error::Io(err.to_string()))?;
-    assert!(matches!(read_snapshot(&path), Err(Error::Format(message)) if message == "subspace bank: file exceeds 256 MiB"));
+    assert!(matches!(
+        BankSnapshot::open(&path, None, 2, 1),
+        Err(Error::Format(message)) if message == "subspace bank: file exceeds 256 MiB"
+    ));
     Ok(())
 }
 

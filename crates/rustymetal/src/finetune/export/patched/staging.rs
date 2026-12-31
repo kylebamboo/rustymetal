@@ -18,14 +18,19 @@ const MAX_LINKS: usize = 32;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// RAII cleanup guard for staged `.rxst-*.tmp` files/symlinks and pre-commit renamed shards.
-pub(in crate::finetune::export) struct StagedGuard {
+pub(in crate::finetune::export) struct StagedGuard<'a> {
+    check_path: &'a dyn Fn(&Path) -> Result<()>,
     tmp_paths: Vec<PathBuf>,
     pre_commit_dsts: Vec<PathBuf>,
 }
 
-impl StagedGuard {
-    pub(in crate::finetune::export) fn new() -> Self {
-        Self { tmp_paths: Vec::new(), pre_commit_dsts: Vec::new() }
+impl<'a> StagedGuard<'a> {
+    pub(in crate::finetune::export) fn new(check_path: &'a dyn Fn(&Path) -> Result<()>) -> Self {
+        Self { check_path, tmp_paths: Vec::new(), pre_commit_dsts: Vec::new() }
+    }
+
+    pub(super) fn check_path(&self, path: &Path) -> Result<()> {
+        (self.check_path)(path)
     }
 
     pub(super) fn push_tmp(&mut self, p: PathBuf) {
@@ -45,7 +50,7 @@ impl StagedGuard {
     }
 }
 
-impl Drop for StagedGuard {
+impl Drop for StagedGuard<'_> {
     fn drop(&mut self) {
         for p in self.tmp_paths.drain(..).rev() {
             let _ = std::fs::remove_file(&p);
@@ -85,6 +90,7 @@ pub(in crate::finetune::export) fn open_staged_file(
     for _ in 0..64 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = out_dir.join(format!(".rxst-{tag}-{rand}-{pid}-{seq}.tmp"));
+        guard.check_path(&tmp)?;
         match OpenNofollowOptions::new()
             .write(true)
             .create_new(true)
@@ -144,6 +150,7 @@ where
             Error::InvalidArgument(format!("invalid temporary file name {fname:?}: {e}"))
         })?;
         let tmp = out_dir.join(&fname);
+        guard.check_path(&tmp)?;
         match clone_fn(&src_file, &out_dir_fd, &c_fname) {
             Ok(()) => {
                 guard.push_tmp(tmp.clone());
@@ -204,6 +211,7 @@ where
     for _ in 0..64 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = out_dir.join(format!(".rxst-{tag}-{rand}-{pid}-{seq}.tmp"));
+        guard.check_path(&tmp)?;
         match symlink_fn(canon_src, &tmp) {
             Ok(()) => {
                 guard.push_tmp(tmp.clone());

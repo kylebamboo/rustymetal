@@ -2,7 +2,7 @@
 
 use super::{Args, nb_args::cli};
 use kernels::metal::sys::fs::{FileId, path_file_id};
-use rustymetal::finetune::export::is_checkpoint_export_filename;
+use rustymetal::finetune::export::{check_checkpoint_export_paths, is_checkpoint_export_filename};
 use rustymetal::lora::checkpoint::{CHECKPOINTS_DIR, LATEST_CHECKPOINT_FILE};
 use rustymetal::lora::telemetry::paths_overlap;
 use rustymetal::lora::{
@@ -20,7 +20,6 @@ const CHECKPOINT_FILES: &[&str] = &[
     TRAINER_STATE_FILE,
     EMA_STATE_FILE,
     NB_LORA_STATE_FILE,
-    LATEST_CHECKPOINT_FILE,
     super::loop_guard::LOOP_DEPTH_REF_FILE,
     super::loop_guard::LOOP_DEPTH_HISTORY_FILE,
     super::loop_guard::LOOP_DEPTH_ABORT_FILE,
@@ -85,6 +84,7 @@ impl BankOutputs {
             self.scan(out, Directory::Training)?;
         }
         if let Some(merged) = &self.merged {
+            check_checkpoint_export_paths(merged, &|path| self.check_file(path))?;
             self.scan(merged, Directory::Merged)?;
         }
         if let Some(profiles) = &self.profiles {
@@ -93,7 +93,7 @@ impl BankOutputs {
         Ok(())
     }
 
-    fn check_file(&self, path: &Path) -> Result<()> {
+    pub(super) fn check_file(&self, path: &Path) -> Result<()> {
         match path_file_id(path) {
             Ok(id) if id == self.id => Err(alias()),
             Ok(_) => Ok(()),
@@ -103,6 +103,24 @@ impl BankOutputs {
     }
 
     fn scan(&self, path: &Path, directory: Directory) -> Result<()> {
+        let fixed: &[&str] = match directory {
+            Directory::Training | Directory::Step => CHECKPOINT_FILES,
+            Directory::Steps => &[LATEST_CHECKPOINT_FILE],
+            Directory::Ema => &[CONFIG_FILE, WEIGHTS_FILE],
+            Directory::Merged | Directory::Profiles => &[],
+        };
+        for name in fixed {
+            self.check_file(&path.join(name))?;
+        }
+        if matches!(directory, Directory::Training | Directory::Step) {
+            self.scan(&path.join(EMA_EXPORT_DIR), Directory::Ema)?;
+            let name = super::loop_guard::LOOP_DEPTH_ABORT_FILE;
+            self.check_file(&path.join(format!("{name}.tmp.{}", std::process::id())))?;
+        }
+        if matches!(directory, Directory::Training) {
+            self.scan(&path.join(CHECKPOINTS_DIR), Directory::Steps)?;
+        }
+
         let entries = match std::fs::read_dir(path) {
             Ok(entries) => entries,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -110,17 +128,10 @@ impl BankOutputs {
         };
         for entry in entries {
             let entry = entry.map_err(|_| alias())?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             let path = entry.path();
             match directory {
-                Directory::Training if name == CHECKPOINTS_DIR => {
-                    self.scan(&path, Directory::Steps)?;
-                }
-                Directory::Training | Directory::Step if name == EMA_EXPORT_DIR => {
-                    self.scan(&path, Directory::Ema)?;
-                }
-                Directory::Steps if name.starts_with("step-") => {
+                Directory::Steps if name.starts_with("step-") || name.starts_with(".tmp-step-") => {
                     self.scan(&path, Directory::Step)?;
                 }
                 Directory::Merged if is_checkpoint_export_filename(&name) => {
@@ -130,8 +141,8 @@ impl BankOutputs {
                     self.check_file(&path)?;
                 }
                 Directory::Training | Directory::Step | Directory::Steps | Directory::Ema
-                    if CHECKPOINT_FILES.contains(&name.as_ref())
-                        || name.starts_with("loop_depth_abort.json.tmp.") =>
+                    if name.starts_with("loop_depth_abort.json.tmp.")
+                        || (name.starts_with(".rmx-ckpt-") && name.ends_with(".partial")) =>
                 {
                     self.check_file(&path)?;
                 }

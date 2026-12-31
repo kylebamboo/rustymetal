@@ -72,19 +72,21 @@ pub fn write_model(dir: &Path, full: bool) {
 }
 
 pub fn columns(rank: usize, replacement: bool) -> Vec<f32> {
+    // Use two columns from each four-row Hadamard block before filling in the
+    // other two. The protected span at rank four then occupies eight rows.
+    // All entries are also exact BF16 values for the CLI bank fixture.
+    let blocks = D / 4;
     (0..D)
-        .flat_map(|i| {
-            let row = (5 * i) % D;
-            (0..rank).map(move |j| {
-                let col = (j + usize::from(replacement) * 4) % D;
-                if row / 4 == col / 4 {
-                    if ((row % 4) & (col % 4)).count_ones().is_multiple_of(2) {
-                        0.5
-                    } else {
-                        -0.5
-                    }
-                } else {
+        .flat_map(|row| {
+            (0..rank).map(move |col| {
+                let block = (col / 2 + usize::from(replacement)) % blocks;
+                let code = col % 2 + 2 * (col / (2 * blocks));
+                if row / 4 != block {
                     0.0
+                } else if ((row % 4) & code).count_ones().is_multiple_of(2) {
+                    0.5
+                } else {
+                    -0.5
                 }
             })
         })

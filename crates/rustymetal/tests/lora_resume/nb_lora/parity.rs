@@ -166,6 +166,17 @@ fn check_leakage(adapter: &LoraAdapter, p: usize) {
             let l = adapter.get(layer, module).unwrap();
             let ns = l.null_basis().unwrap();
             let k = ns.shape()[1];
+            let basis = ns.to_vec().unwrap();
+            for a in 0..p {
+                assert!(
+                    (0..k).any(|col| {
+                        let terms = || (0..D).map(|row| u[row * p + a] * basis[row * k + col]);
+                        terms().any(|v| v > 0.05) && terms().any(|v| v < -0.05)
+                    }),
+                    "layer {layer} {module:?}: missing protected/complement cancellation in column {a}"
+                );
+            }
+
             let fold =
                 l.a.try_matmul(&ns.try_t().unwrap())
                     .unwrap()

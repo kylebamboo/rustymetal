@@ -58,7 +58,7 @@ fn weight_fold_order_and_a_vjp() {
     let basis = layer.null_basis().unwrap();
     let k = basis.shape()[1];
     let ns = basis.to_vec().unwrap();
-    let mut rng = reference::rng::Rng::new(603);
+    let mut rng = reference::rng::Rng::new(612);
     let a: Vec<_> = (0..k).map(|_| rng.uniform(-1.0, 1.0)).collect();
     let x: Vec<_> = (0..D)
         .map(|i| if i % 2 == 0 { 32.0 } else { -32.0 } + rng.uniform(-2.0, 2.0))
