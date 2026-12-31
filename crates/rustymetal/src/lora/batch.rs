@@ -1,5 +1,8 @@
 //! Masked next-token losses and right-padded training batches.
 
+mod head_route;
+
+use crate::array::train_trace::{self, Head, HeadOp, Phase, Role};
 use crate::grad::{register_custom_vjp, vjp};
 use crate::nn::{Linear, LlamaModel};
 use crate::{Array, BinaryOp, Dtype, Error, Result};
@@ -50,27 +53,41 @@ fn clone_linear(l: &Linear) -> Linear {
     }
 }
 
-fn head_nll_chunk(head: &Linear, hc: &Array, ids_slice: &[u32], post: crate::muse::HeadPost) -> Result<Array> {
+fn head_nll_chunk(head: &Linear, hc: &Array, ids_slice: &[u32], post: crate::muse::HeadPost, route: Head) -> Result<Array> {
     let idx = Array::from_indices(ids_slice, &[ids_slice.len()], hc.device())?;
-    post.apply(&head.forward(hc)?)?.try_astype(Dtype::F32)?.try_log_softmax(-1)?.try_take_along_last(&idx)?.try_neg()
+    let raw = {
+        let _projection = train_trace::role(Role::Head(route, HeadOp::Projection));
+        head.forward(hc)?
+    };
+    let logits = {
+        let _post = train_trace::role(Role::Head(route, HeadOp::Post));
+        post.apply(&raw)?.try_astype(Dtype::F32)?
+    };
+    let _tail = train_trace::role(Role::Head(route, HeadOp::Tail));
+    logits.try_log_softmax(-1)?.try_take_along_last(&idx)?.try_neg()
 }
 
 /// Per-target negative log-likelihoods `[n]` (`F32`) from gathered hidden rows `x_tgt` (`[n, D]`),
 /// evaluated in checkpointed target-row chunks when `n > chunk` (`docs/FP_CONTRACT_CHUNKED_LOSS.md`).
 pub(crate) fn target_nlls(model: &LlamaModel, x_tgt: &Array, ids: &[u32]) -> Result<Array> {
+    let _forward = train_trace::phase(Phase::Forward);
     let n = ids.len();
     let h = model.norm_hidden_for_logits(x_tgt)?;
     let head = model.try_head_linear()?;
     let post = model.head_post();
+    let tied = model.lm_head.is_none();
+    let vocab = head.out_features();
     let forced = LOSS_CHUNK_ROWS_FORCE.load(Ordering::Relaxed);
     let chunk = if forced > 0 { forced } else { LOSS_CHUNK_ROWS };
     if n <= chunk {
-        return head_nll_chunk(head, &h, ids, post);
+        return head_nll_chunk(head, &h, ids, post, head_route::geometry(&h, vocab, tied, (0, n)));
     }
     let mut parts = Vec::with_capacity(n.div_ceil(chunk));
     for lo in (0..n).step_by(chunk) {
         let hi = (lo + chunk).min(n);
-        parts.push(head_nll_chunk(head, &h.try_slice(0, lo, hi)?, &ids[lo..hi], post)?);
+        let hc = h.try_slice(0, lo, hi)?;
+        let route = head_route::geometry(&hc, vocab, tied, (lo, hi));
+        parts.push(head_nll_chunk(head, &hc, &ids[lo..hi], post, route)?);
     }
     let refs: Vec<&Array> = parts.iter().collect();
     let out = Array::try_concatenate(&refs, 0)?;
@@ -98,21 +115,25 @@ pub(crate) fn target_nlls(model: &LlamaModel, x_tgt: &Array, ids: &[u32]) -> Res
                     let hc = h_cap.try_slice(0, lo, hi)?;
                     let gc = g_nll.try_slice(0, lo, hi)?;
                     let idx = Array::from_indices(&ids_owned[lo..hi], &[hi - lo], hc.device())?;
-                    let raw_c = hc.try_matmul(&w_cap.try_t()?)?;
-                    let b_ref = b_cap.clone();
+                    let mut route = head_route::geometry(&hc, vocab, tied, (lo, hi));
+                    if train_trace::owner().is_some() {
+                        route = head_route::classify_dense(
+                            route, &hc, &w_cap, b_cap.is_some(), need_w || need_b,
+                            post.vocab_slice.is_none_or(|v| v == vocab),
+                        );
+                    }
+                    let raw_c = {
+                        let _projection = head_route::replay(route, HeadOp::Projection);
+                        hc.try_matmul(&w_cap.try_t()?)?
+                    };
                     let (_, g_tail) = vjp(
-                        move |p| {
-                            let y = match &b_ref {
-                                Some(b) => p[0].try_binary(b, BinaryOp::Add)?,
-                                None => p[0].clone(),
-                            };
-                            Ok(vec![post.apply(&y)?.try_astype(Dtype::F32)?.try_log_softmax(-1)?.try_take_along_last(&idx)?.try_neg()?])
-                        },
+                        |p| Ok(vec![head_route::replay_tail(route, &p[0], b_cap.as_ref(), &idx, post)?]),
                         std::slice::from_ref(&raw_c),
                         std::slice::from_ref(&gc),
                     )?;
                     let g_raw = &g_tail[0];
                     if need_h {
+                        let _dh = head_route::hidden_gradient(route);
                         gh_parts.push(g_raw.try_matmul(&w_cap)?);
                     }
                     if need_w {
@@ -170,25 +191,23 @@ pub(crate) fn target_nlls(model: &LlamaModel, x_tgt: &Array, ids: &[u32]) -> Res
                     let hc = h_cap.try_slice(0, lo, hi)?;
                     let gc = g_nll.try_slice(0, lo, hi)?;
                     let idx = Array::from_indices(&ids_owned[lo..hi], &[hi - lo], hc.device())?;
-                    let raw_c = match &head_cap {
-                        Linear::Quantized { wq, scales, biases, group, bits, .. } => hc.try_quantized_matmul(wq, scales, biases, *group, *bits)?,
-                        Linear::Gguf { w, .. } => hc.try_gguf_matmul(w)?,
-                        Linear::Dense { .. } => return Err(Error::Internal("expected quantised head".into())),
+                    let route = head_route::geometry(&hc, vocab, tied, (lo, hi));
+                    let raw_c = {
+                        let _projection = head_route::replay(route, HeadOp::Projection);
+                        match &head_cap {
+                            Linear::Quantized { wq, scales, biases, group, bits, .. } => hc.try_quantized_matmul(wq, scales, biases, *group, *bits)?,
+                            Linear::Gguf { w, .. } => hc.try_gguf_matmul(w)?,
+                            Linear::Dense { .. } => return Err(Error::Internal("expected quantised head".into())),
+                        }
                     };
-                    let b_ref = b_cap.clone();
                     let (_, g_tail) = vjp(
-                        move |p| {
-                            let y = match &b_ref {
-                                Some(b) => p[0].try_binary(b, BinaryOp::Add)?,
-                                None => p[0].clone(),
-                            };
-                            Ok(vec![post.apply(&y)?.try_astype(Dtype::F32)?.try_log_softmax(-1)?.try_take_along_last(&idx)?.try_neg()?])
-                        },
+                        |p| Ok(vec![head_route::replay_tail(route, &p[0], b_cap.as_ref(), &idx, post)?]),
                         std::slice::from_ref(&raw_c),
                         std::slice::from_ref(&gc),
                     )?;
                     let g_raw = &g_tail[0];
                     if need_h {
+                        let _dh = head_route::hidden_gradient(route);
                         let head_c = clone_linear(&head_cap);
                         let (_, cg) = vjp(
                             move |p| match &head_c {

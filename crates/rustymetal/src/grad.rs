@@ -219,6 +219,7 @@ pub(crate) fn zeros(shape: &[usize], dtype: Dtype, device: crate::Device) -> Res
 }
 
 fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array], custom: &TraceFrame) -> Result<Vec<Array>> {
+    let _backward = crate::array::train_trace::phase(crate::array::train_trace::Phase::Backward);
     let primal_ids: HashSet<Id> = primals.iter().map(Array::ptr_id).collect();
     // deterministic post-order DFS from the outputs; stops at primals and evaluated leaves
     let mut order: Vec<Array> = vec![];
@@ -314,7 +315,10 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array], custom: &Tr
         }
         let Some(g) = grads.get(&node.ptr_id()).cloned() else { continue };
         let Some((prim, inputs)) = node.pending() else { continue }; // a leaf (evaluated)
-        let contribs = rule(prim, node, &inputs, &g, &active)?;
+        let contribs = {
+            let _producer = crate::array::train_trace::derivative(node, prim, &inputs);
+            rule(prim, node, &inputs, &g, &active)?
+        };
         for (inp, c) in inputs.iter().zip(contribs) {
             if let Some(c) = c
                 && inp.dtype().is_float()

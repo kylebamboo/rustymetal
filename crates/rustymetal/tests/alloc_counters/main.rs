@@ -20,6 +20,8 @@ mod paged_batch_zero_leak;
 mod timeline;
 mod tq4_kv_zero_leak;
 mod train_s3_selective_and_probe;
+#[cfg(target_os = "macos")]
+mod train_s4_attribution;
 mod train_telemetry_trace;
 
 #[path = "../multimodal/llama4_fixture.rs"]

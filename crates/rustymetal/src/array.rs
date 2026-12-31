@@ -49,6 +49,7 @@ pub(crate) struct Node {
     state: Mutex<State>,
     /// For `Prim::View` nodes: which view op made it (what autodiff needs to invert it).
     view_kind: Option<ViewKind>,
+    pub(crate) train_trace: Option<Arc<train_trace::Tag>>,
 }
 
 /// The view op behind a `Prim::View` node.
@@ -61,6 +62,8 @@ pub(crate) enum ViewKind {
     Device,
     FastBytes,
 }
+
+pub(crate) mod train_trace;
 
 impl Node {
     /// State transitions are single assignments, so a poisoned lock (a panic elsewhere
@@ -148,7 +151,8 @@ impl Array {
             return Err(Error::Internal(format!("strides {strides:?} for shape {shape:?}: negative or mismatched")));
         }
         LIVE_NODES.fetch_add(1, Ordering::Relaxed);
-        Ok(Array(Arc::new(Node { dtype, shape, strides, offset, device, state: Mutex::new(state), view_kind: None })))
+        let train_trace = matches!(state, State::Pending { .. }).then(train_trace::current).flatten();
+        Ok(Array(Arc::new(Node { dtype, shape, strides, offset, device, state: Mutex::new(state), view_kind: None, train_trace })))
     }
 
     /// Contiguous pending result of `prim` with `dtype`, on `device`.

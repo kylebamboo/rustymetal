@@ -47,7 +47,10 @@ pub(super) fn facts_with_wired(wired_bytes: u64) -> Facts {
 }
 
 pub(super) fn tiny_qwen3_model(layers: usize, with_lm_head: bool) -> LlamaModel {
-    let dev = Device::Cpu;
+    tiny_qwen3_model_on(layers, with_lm_head, Device::Cpu)
+}
+
+pub(crate) fn tiny_qwen3_model_on(layers: usize, with_lm_head: bool, dev: Device) -> LlamaModel {
     let (v, d, inter) = (32usize, 16usize, 32usize);
     let cfg_json = format!(
         r#"{{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":{layers},"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,"intermediate_size":{inter},"vocab_size":{v},"rms_norm_eps":1e-6,"tie_word_embeddings":false,"rope_theta":10000.0}}"#

@@ -2,6 +2,7 @@
 //! `KernelTraceFile` (`rmx-train-kernel-trace-v1`, `crate::json` only).
 
 use super::paths::{has_trailing_separator, normalize_lexical_path};
+use crate::alloc::{TrainAttributionReport, TrainAttributionWindow};
 use crate::json::{self, Json};
 use crate::{Error, Result};
 use kernels::metal::sys::fs::{
@@ -45,6 +46,8 @@ pub struct StepKernelTrace {
     pub opt_step: u64,
     pub kernel_profile: Vec<KernelProfileEntry>,
     pub kernel_trace: Vec<KernelTraceEntry>,
+    /// Buffer-level LoRA attribution for this selected Metal step.
+    pub stage0_attribution: Option<TrainAttributionReport>,
 }
 
 impl StepKernelTrace {
@@ -70,11 +73,15 @@ impl StepKernelTrace {
                 ])
             })
             .collect();
-        Json::Object(vec![
+        let mut fields = vec![
             ("opt_step".into(), Json::from_u64(self.opt_step)),
             ("kernel_profile".into(), Json::Array(profile)),
             ("kernel_trace".into(), Json::Array(trace)),
-        ])
+        ];
+        if let Some(report) = &self.stage0_attribution {
+            fields.push(("stage0_attribution".into(), report.to_json()));
+        }
+        Json::Object(fields)
     }
 }
 
@@ -83,27 +90,59 @@ impl StepKernelTrace {
 /// completion (`finish`), error return (`?`), early exit, or panic unwind (`Drop`).
 pub struct KernelTraceGuard {
     opt_step: usize,
-    active: bool,
+    flags: Option<(bool, bool)>,
+    window: Option<std::result::Result<TrainAttributionWindow, &'static str>>,
 }
 
 impl KernelTraceGuard {
-    /// Drain any stale profile/trace state, then arm both global flags for `opt_step`.
+    /// Drain stale profile/trace state, then arm both global flags for `opt_step`.
     pub fn enter(opt_step: usize) -> Self {
-        let _ = crate::alloc::kernel_profile();
-        let _ = crate::alloc::kernel_trace();
-        crate::alloc::set_kernel_profile(true);
-        crate::alloc::set_kernel_trace(true);
-        Self { opt_step, active: true }
+        Self { opt_step, flags: Some(Self::arm()), window: None }
     }
 
-    /// Disarm profiling, drain both tables (draining `kernel_trace()` BEFORE `set_kernel_trace(false)`
-    /// because toggling `set_kernel_trace` clears `PROFILE_TRACE`), and return the step trace.
+    /// Arm tracing and the exclusive attribution window together. A refused window never
+    /// changes evaluator flags or drains another step's trace.
+    #[doc(hidden)]
+    pub fn enter_attributed(opt_step: usize) -> Self {
+        let mut flags = None;
+        let window = TrainAttributionWindow::enter(|| flags = Some(Self::arm()));
+        Self { opt_step, flags, window: Some(window) }
+    }
+
+    fn arm() -> (bool, bool) {
+        let flags = (crate::alloc::kernel_profile_active(), crate::alloc::kernel_trace_active());
+        let _ = crate::alloc::kernel_profile();
+        crate::alloc::set_kernel_trace(true);
+        crate::alloc::set_kernel_profile(true);
+        flags
+    }
+
+    fn restore(flags: (bool, bool)) {
+        crate::alloc::set_kernel_profile(flags.0);
+        crate::alloc::set_kernel_trace(flags.1);
+    }
+
+    /// Drain both tables before restoring flags (toggling the trace clears its table).
     pub fn finish(mut self) -> StepKernelTrace {
-        self.active = false;
-        crate::alloc::set_kernel_profile(false);
-        let raw_profile = crate::alloc::kernel_profile();
-        let raw_trace = crate::alloc::kernel_trace();
-        crate::alloc::set_kernel_trace(false);
+        let mut raw_profile = Vec::new();
+        let mut raw_trace = Vec::new();
+        let window = self.window.take();
+        let drain = || {
+            if let Some(flags) = self.flags.take() {
+                raw_profile = crate::alloc::kernel_profile();
+                raw_trace = crate::alloc::kernel_trace();
+                Self::restore(flags);
+            }
+        };
+        let stage0_attribution = match window {
+            Some(Ok(window)) => Some(window.finish(drain)),
+            Some(Err(reason)) => Some(TrainAttributionWindow::refused(reason)),
+            None => {
+                let mut drain = drain;
+                drain();
+                None
+            }
+        };
         let kernel_profile = raw_profile
             .into_iter()
             .map(|(kernel_class, dispatches, secs)| KernelProfileEntry {
@@ -116,18 +155,22 @@ impl KernelTraceGuard {
             .into_iter()
             .map(|(detail, secs)| KernelTraceEntry { detail, gpu_ms: secs * 1e3 })
             .collect();
-        StepKernelTrace { opt_step: self.opt_step as u64, kernel_profile, kernel_trace }
+        StepKernelTrace { opt_step: self.opt_step as u64, kernel_profile, kernel_trace, stage0_attribution }
     }
 }
 
 impl Drop for KernelTraceGuard {
     fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            crate::alloc::set_kernel_profile(false);
-            let _ = crate::alloc::kernel_profile();
-            crate::alloc::set_kernel_trace(false);
-            let _ = crate::alloc::kernel_trace();
+        if let Some(flags) = self.flags.take() {
+            let restore = || {
+                let _ = crate::alloc::kernel_profile();
+                Self::restore(flags);
+            };
+            if let Some(Ok(window)) = self.window.take() {
+                window.cancel(restore);
+            } else {
+                restore();
+            }
         }
     }
 }

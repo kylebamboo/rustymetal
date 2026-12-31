@@ -9,6 +9,7 @@ mod kv;
 mod kv_estimate;
 mod paged_forward;
 mod probes;
+mod train_trace;
 pub(crate) mod safetensors;
 pub(crate) use batch_decode::forward_batch_tokens_selected;
 pub(crate) use batch_decode::{
@@ -489,7 +490,10 @@ fn gemma4_layer(
     let is_shared = i >= g4.topology.cache_layers;
 
     let o = if is_shared {
-        let q_only = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q)])?;
+        let q_only = {
+            let _projection = train_trace::projections(i);
+            crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q)])?
+        };
         let [yq] = q_only.as_slice() else { return Err(Error::Internal("shared-KV q yields one output".into())) };
         let pre = sparse.then(|| yq.try_gemma4_pre_rope(&q_norm.weight, q_norm.eps, [b,t,c.num_heads,hd])).transpose()?;
         let q = match &pre {
@@ -511,21 +515,24 @@ fn gemma4_layer(
             }
         }
     } else {
-        let (yq, yk, yv) = if gl.has_v_proj {
-            let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K), lora(M::V)])?;
-            let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("SWA qkv yields three outputs".into())) };
-            (yq.clone(), yk.clone(), yv.clone())
-        } else {
-            let qk = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K)])?;
-            let [yq, yk] = qk.as_slice() else { return Err(Error::Internal("k_eq_v qk yields two outputs".into())) };
-            (yq.clone(), yk.clone(), yk.clone())
+        let (yq, yk, yv) = {
+            let _projection = train_trace::projections(i);
+            if gl.has_v_proj {
+                let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+                let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("SWA qkv yields three outputs".into())) };
+                (yq.clone(), yk.clone(), yv.clone())
+            } else {
+                let qk = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K)])?;
+                let [yq, yk] = qk.as_slice() else { return Err(Error::Internal("k_eq_v qk yields two outputs".into())) };
+                (yq.clone(), yk.clone(), yk.clone())
+            }
         };
         let k_norm = a.k_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing k_norm".into()))?;
         let unit_v = if is_swa { &env.unit_v_swa } else { &env.unit_v_glo };
         let (q, k, v, pre) = yq.try_gemma4_qkv_norm_rope_pre((fast, sparse), &yk, &yv, &q_norm.weight, &k_norm.weight, unit_v, cos, sin, (b, t, c.num_heads, hkv, hd), (q_norm.eps, k_norm.eps, c.rms_norm_eps))?;
         match cache {
             None => {
-                let o = image_rows_noncausal(AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: env.off32, window })?, &q, &k, &v, &env.img_spans, offset, window)?;
+                let o = train_trace::attend(model, g4, env, i, window, (&q, &k, &v))?;
                 if g4.config.num_kv_shared_layers > 0 { new_kv.push(Some((crate::kvcache::KvPlane::Single(k), crate::kvcache::KvPlane::Single(v)))); }
                 o
             }
@@ -554,7 +561,10 @@ fn gemma4_layer(
         }
     };
     let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * hd])?;
-    let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
+    let yo = {
+        let _projection = train_trace::projections(i);
+        crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?
+    };
     let (u, h_mlp, moe_norms) = post_attn_norms(
         model,
         gl,
@@ -575,6 +585,7 @@ fn gemma4_layer(
     let FeedForward::Dense(mlp) = &layer.mlp else {
         return Err(Error::Internal("Gemma 4 Block.mlp must be Dense".into()));
     };
+    let projection = train_trace::projections(i);
     let act_mlp = if lora(M::Gate).is_none()
         && lora(M::Up).is_none()
         && let Some(fused) = mlp.gate_up.try_fast_gguf_act(&h_mlp, true, mm)?
@@ -588,9 +599,11 @@ fn gemma4_layer(
         geglu(yg, yu)?
     };
     let yd_mlp = crate::lora::linear_adapted(&mlp.down, &act_mlp, lora(M::Down), mm)?;
+    drop(projection);
 
     let z = match (&gl.moe, &gl.ple) {
         (Some(moe), None) => {
+            let _experts = train_trace::experts(i);
             let _reap_blk = crate::prune::reap_collect::enter_block(i);
             let next_norm = (fast && i + 1 < chain_end && model.steer.is_none()).then(|| &model.layers[i + 1].input_norm);
             let (z, h_nxt) = run_gemma4_moe_and_post_ffn_norms(
@@ -604,6 +617,7 @@ fn gemma4_layer(
             let y_ffn = match &gl.moe {
                 None => gl.post_ffn_norm.forward(&yd_mlp)?,
                 Some(moe) => {
+                    let _experts = train_trace::experts(i);
                     let _reap_blk = crate::prune::reap_collect::enter_block(i);
                     let y1 = moe.post_ffw_norm_1.forward(&yd_mlp)?;
                     let y2 = run_gemma4_moe_mode(

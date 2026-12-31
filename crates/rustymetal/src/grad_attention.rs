@@ -6,6 +6,9 @@
 //! cotangents come from `grad::vjp` over the sliced forward. `dQ` chunks are concatenated;
 //! `dK` / `dV` chunks are folded in `F32` and rounded once to the activation dtype.
 
+mod trace;
+
+use crate::array::train_trace::{self, Attention, Role};
 use crate::grad::constant;
 use crate::{Array, AttnMask, BinaryOp, CompareOp, Device, Dtype, Result};
 
@@ -15,7 +18,7 @@ pub(crate) const ATTN_BWD_CHUNK_ROWS: usize = 256;
 /// Forward graph for a sliced attention chunk: the `unfused_attention` graph
 /// (`reshape -> matmul -> scale -> (+mask) -> softmax(-1) -> matmul(v) -> reshape`) with an
 /// optional lazy mask bias added to the scaled scores.
-fn chunk_forward(q: &Array, k: &Array, v: &Array, scale: f32, bias: Option<&Array>) -> Result<Array> {
+fn chunk_forward(q: &Array, k: &Array, v: &Array, scale: f32, bias: Option<&Array>, route: Option<Attention>) -> Result<Array> {
     let (b, h, tq, d) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);
     let (hkv, tk) = (k.shape()[1], k.shape()[2]);
     let gq = h / hkv;
@@ -23,11 +26,20 @@ fn chunk_forward(q: &Array, k: &Array, v: &Array, scale: f32, bias: Option<&Arra
     let q5 = q.try_reshape(&[b, hkv, gq, tq, d])?;
     let k5 = k.try_reshape(&[b, hkv, 1, tk, d])?;
     let v5 = v.try_reshape(&[b, hkv, 1, tk, d])?;
-    let mut s = q5.try_matmul(&k5.try_transpose(&[0, 1, 2, 4, 3])?)?.try_binary(&crate::grad::constant(scale, dt, dev)?, BinaryOp::Mul)?;
-    if let Some(m) = bias {
-        s = s.try_binary(m, BinaryOp::Add)?;
-    }
-    s.try_softmax(-1)?.try_matmul(&v5)?.try_reshape(&[b, h, tq, d])
+    let scores = {
+        let _scores = trace::score_scope(route);
+        let mut s = q5.try_matmul(&k5.try_transpose(&[0, 1, 2, 4, 3])?)?.try_binary(&crate::grad::constant(scale, dt, dev)?, BinaryOp::Mul)?;
+        if let Some(m) = bias {
+            s = s.try_binary(m, BinaryOp::Add)?;
+        }
+        s.try_softmax(-1)?
+    };
+    let out = {
+        let _scores = trace::score_scope(route);
+        let _value = trace::value_scope();
+        scores.try_matmul(&v5)?
+    };
+    out.try_reshape(&[b, h, tq, d])
 }
 
 fn zeros(shape: &[usize], dtype: Dtype, device: Device) -> Result<Array> {
@@ -105,11 +117,12 @@ struct KeyFold {
     ahi: usize,
     acc: Option<Array>,
     pieces: Vec<Array>,
+    trace: trace::Contributors,
 }
 
 impl KeyFold {
     fn new(b: usize, hkv: usize, d: usize, dt: Dtype, dev: Device) -> Self {
-        Self { b, hkv, d, dt, dev, alo: 0, ahi: 0, acc: None, pieces: vec![] }
+        Self { b, hkv, d, dt, dev, alo: 0, ahi: 0, acc: None, pieces: vec![], trace: trace::Contributors::default() }
     }
 
     /// Finalize `[alo, target)` (rounding to `dt`, zero-filling untouched gaps).
@@ -121,6 +134,7 @@ impl KeyFold {
             let covered_end = self.ahi.min(target);
             let drop_n = covered_end - self.alo;
             if drop_n > 0 {
+                let _fold = self.trace.overlap((self.alo, covered_end));
                 self.pieces.push(a.try_slice(2, 0, drop_n)?.try_astype(self.dt)?);
             }
             if covered_end < self.ahi {
@@ -135,12 +149,15 @@ impl KeyFold {
             self.alo = target;
             self.ahi = target;
         }
+        self.trace.advance(self.alo);
         Ok(())
     }
 
     /// Fold a chunk covering keys `[klo, khi)`, cotangent `c` (in `dt`).
-    fn fold(&mut self, klo: usize, khi: usize, c: &Array) -> Result<()> {
+    fn fold(&mut self, klo: usize, khi: usize, c: &Array, route: Option<Attention>) -> Result<()> {
         self.advance(klo)?;
+        self.trace.push(route);
+        let _fold = self.trace.overlap((klo, khi.max(self.ahi)));
         let kc = khi - klo;
         let cf = c.try_astype(Dtype::F32)?;
         self.acc = Some(match self.acc.take() {
@@ -173,6 +190,7 @@ impl KeyFold {
         if self.pieces.is_empty() {
             return zeros(&[self.b, self.hkv, tk, self.d], self.dt, self.dev);
         }
+        let _fold = self.trace.finish((0, tk));
         let refs: Vec<&Array> = self.pieces.iter().collect();
         Array::try_concatenate(&refs, 2)
     }
@@ -183,10 +201,15 @@ pub(crate) fn attention_vjp(q: &Array, k: &Array, v: &Array, g: &Array, scale: f
     let (b, h, tq, d) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);
     let (hkv, tk) = (k.shape()[1], k.shape()[2]);
     let (dt, dev) = (q.dtype(), q.device());
+    let route = trace::backward_route(q, k, v, g);
+    let _bookkeeping = train_trace::role(Role::Other);
     // Single full-range chunk: literally the unchunked graph (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §2).
     if tq <= ATTN_BWD_CHUNK_ROWS && key_range(mask, 0, tq, tk) == (0, tk) {
         let (_, gs) = crate::grad::vjp(
-            |p| Ok(vec![unfused_attention(&p[0], &p[1], &p[2], scale, mask)?]),
+            |p| {
+                let _scores = trace::score_scope(trace::chunk(route, (0, tq), (0, tk)));
+                Ok(vec![unfused_attention(&p[0], &p[1], &p[2], scale, mask)?])
+            },
             &[q.clone(), k.clone(), v.clone()],
             std::slice::from_ref(g),
         )?;
@@ -221,14 +244,15 @@ pub(crate) fn attention_vjp(q: &Array, k: &Array, v: &Array, g: &Array, scale: f
             if let Some(m) = &bias {
                 primals.push(m.clone());
             }
+            let chunk = trace::chunk(route, (lo, hi), (klo, khi));
             let (_, gs) = crate::grad::vjp(
-                |p| Ok(vec![chunk_forward(&p[0], &p[1], &p[2], scale, p.get(3))?]),
+                |p| Ok(vec![chunk_forward(&p[0], &p[1], &p[2], scale, p.get(3), chunk)?]),
                 &primals,
                 std::slice::from_ref(&g_c),
             )?;
             dq_parts.push(gs[0].clone());
-            fold_k.fold(klo, khi, &gs[1])?;
-            fold_v.fold(klo, khi, &gs[2])?;
+            fold_k.fold(klo, khi, &gs[1], chunk)?;
+            fold_v.fold(klo, khi, &gs[2], chunk)?;
         }
         lo = hi;
     }
@@ -280,15 +304,30 @@ pub(crate) fn unfused_attention(q: &Array, k: &Array, v: &Array, scale: f32, mas
     let (hkv, tk) = (k.shape()[1], k.shape()[2]);
     let gq = h / hkv;
     let (dt, dev) = (q.dtype(), q.device());
-    let q5 = q.try_reshape(&[b, hkv, gq, tq, d])?;
-    let k5 = k.try_reshape(&[b, hkv, 1, tk, d])?;
-    let v5 = v.try_reshape(&[b, hkv, 1, tk, d])?;
+    let (q5, k5, v5) = {
+        let _layout = train_trace::role(Role::Other);
+        (
+            q.try_reshape(&[b, hkv, gq, tq, d])?,
+            k.try_reshape(&[b, hkv, 1, tk, d])?,
+            v.try_reshape(&[b, hkv, 1, tk, d])?,
+        )
+    };
     let mut s = q5.try_matmul(&k5.try_transpose(&[0, 1, 2, 4, 3])?)?.try_binary(&constant(scale, dt, dev)?, BinaryOp::Mul)?;
     if !matches!(mask, AttnMask::None) {
-        let m: Vec<f32> = (0..tq * tk).map(|e| if mask.visible(e / tk, e % tk).unwrap_or(false) { 0.0 } else { f32::NEG_INFINITY }).collect();
-        s = s.try_binary(&Array::from_slice(&m, &[tq, tk], dev)?.try_astype(dt)?, BinaryOp::Add)?;
+        let bias = {
+            let _mask = train_trace::role(Role::Other);
+            let m: Vec<f32> = (0..tq * tk).map(|e| if mask.visible(e / tk, e % tk).unwrap_or(false) { 0.0 } else { f32::NEG_INFINITY }).collect();
+            Array::from_slice(&m, &[tq, tk], dev)?.try_astype(dt)?
+        };
+        s = s.try_binary(&bias, BinaryOp::Add)?;
     }
-    s.try_softmax(-1)?.try_matmul(&v5)?.try_reshape(&[b, h, tq, d])
+    let probs = s.try_softmax(-1)?;
+    let out = {
+        let _value = trace::value_scope();
+        probs.try_matmul(&v5)?
+    };
+    let _layout = train_trace::role(Role::Other);
+    out.try_reshape(&[b, h, tq, d])
 }
 
 /// SwiGLU's derivative in f32, rounded once to each input's dtype (docs/FP_CONTRACT.md, autodiff).

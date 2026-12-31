@@ -56,6 +56,10 @@ fn synth_vals(n: usize, seed: u64, scale: f32) -> Vec<f32> {
 }
 
 fn write_tiny_gemma4_gguf(path: &Path, has_moe: bool) {
+    write_tiny_gemma4_gguf_with_context(path, has_moe, 128);
+}
+
+pub(super) fn write_tiny_gemma4_gguf_with_context(path: &Path, has_moe: bool, context: u32) {
     let arch = "gemma4";
     let (n_layers, d, im, h, hd_glo, hd_swa, swa_w, vocab) = (3usize, 16usize, 32usize, 2usize, 16usize, 8usize, 4usize, 32usize);
     // Layer 0: SWA (hd=8), Layer 1: Global (hd=16), Layer 2: SWA (hd=8) -> deterministic order: [1, 0, 2]!
@@ -69,7 +73,7 @@ fn write_tiny_gemma4_gguf(path: &Path, has_moe: bool) {
         ("general.architecture".into(), Value::String(arch.into())),
         ("general.name".into(), Value::String("synth-g4-t3".into())),
         (k("block_count"), Value::U32(n_layers as u32)),
-        (k("context_length"), Value::U32(128)),
+        (k("context_length"), Value::U32(context)),
         (k("embedding_length"), Value::U32(d as u32)),
         (k("feed_forward_length"), Value::U32(im as u32)),
         (k("attention.head_count"), Value::U32(h as u32)),

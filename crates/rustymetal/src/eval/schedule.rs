@@ -1,6 +1,7 @@
 //! GPU command-buffer batching, concurrent hazard barriers, and node dispatch encoding.
 
 use super::order::PtrHash;
+use super::profile::train_attribution::{Timing, window::Registration};
 use super::timeline;
 use crate::alloc::Storage;
 use crate::array::Array;
@@ -49,6 +50,7 @@ pub(super) const SUBMIT_DISPATCHES: usize = 64;
 pub(super) struct OpenBatch {
     enc: Option<ComputeEncoder>,
     cb: Option<CommandBuffer>,
+    pub(super) registration: Option<Registration>,
     /// Storages read / written by the dispatches since the last barrier.
     read: HashSet<usize, PtrHash>,
     written: HashSet<usize, PtrHash>,
@@ -56,9 +58,10 @@ pub(super) struct OpenBatch {
 
 impl OpenBatch {
     pub(super) fn new(ctx: &kernels::Context) -> Result<OpenBatch> {
+        let registration = Some(Registration::open());
         let cb = ctx.queue.command_buffer()?;
         let enc = cb.compute_encoder_concurrent()?;
-        Ok(OpenBatch { enc: Some(enc), cb: Some(cb), read: HashSet::default(), written: HashSet::default() })
+        Ok(OpenBatch { enc: Some(enc), cb: Some(cb), registration, read: HashSet::default(), written: HashSet::default() })
     }
 
     fn encoder(&self) -> Result<&ComputeEncoder> {
@@ -98,16 +101,18 @@ impl OpenBatch {
     }
 
     /// End encoding and commit without waiting.
-    pub(super) fn submit(mut self) -> Option<CommandBuffer> {
+    fn submit(mut self) -> Option<(CommandBuffer, Registration)> {
         if let Some(enc) = self.enc.take() {
             enc.end_encoding();
         }
         let cb = self.cb.take()?;
+        let mut registration = self.registration.take()?;
+        registration.submit();
         cb.commit();
         COMMAND_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
         LOCAL_COMMAND_BUFFERS.with(|c| c.set(c.get() + 1));
-        Some(cb)
+        Some((cb, registration))
     }
 }
 
@@ -235,6 +240,7 @@ pub(super) struct InFlight {
     pub(super) bytes: usize,
     pub(super) dispatches: usize,
     rec: Option<timeline::CbRecord>,
+    registration: Option<Registration>,
 }
 
 impl InFlight {
@@ -244,7 +250,18 @@ impl InFlight {
             Some(cb) => {
                 let r = timeline::waited(self.rec.take(), &cb, || cb.wait());
                 let seconds = cb.gpu_time();
-                GPU_NANOS.fetch_add((seconds * 1e9).round() as u64, std::sync::atomic::Ordering::Relaxed);
+                let ns = (seconds * 1e9).round() as u64;
+                GPU_NANOS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                if let Some(registration) = self.registration.take() {
+                    let timing = if r.is_err() {
+                        Timing::WaitFailed
+                    } else if seconds.is_finite() && ns > 0 {
+                        Timing::Measured(ns)
+                    } else {
+                        Timing::TimestampUnavailable
+                    };
+                    registration.retire(self.dispatches, timing);
+                }
                 r.map(|()| seconds)
             }
             None => Ok(0.0),
@@ -256,6 +273,9 @@ impl Drop for InFlight {
     fn drop(&mut self) {
         if let Some(cb) = self.cb.take() {
             timeline::waited(self.rec.take(), &cb, || cb.wait_until_completed()); // recorded when unwinding too
+            if let Some(registration) = self.registration.take() {
+                registration.retire(self.dispatches, Timing::Dropped);
+            }
         }
     }
 }
@@ -406,7 +426,7 @@ impl GpuBatch {
 
     /// Commit the open command buffer (if any) without waiting.
     pub(super) fn submit(&mut self) {
-        if let Some(cb) = self.open.take().and_then(OpenBatch::submit) {
+        if let Some((cb, registration)) = self.open.take().and_then(OpenBatch::submit) {
             let (nodes, keep_alive) = (std::mem::take(&mut self.nodes), std::mem::take(&mut self.keep_alive));
             let (bytes, dispatches) = (self.open_bytes, self.open_dispatches);
             self.inflight.push(InFlight {
@@ -416,6 +436,7 @@ impl GpuBatch {
                 bytes,
                 dispatches,
                 rec: timeline::committed(dispatches),
+                registration: Some(registration),
             });
         }
         self.open_dispatches = 0;
@@ -428,6 +449,41 @@ mod tests {
     use super::super::{EvalOptions, eval, eval_single_cb, eval_with};
     use super::*;
     use crate::alloc::fault::GPU_COUNTERS as SERIAL;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stage0_refuses_ticket_submitted_before_window_and_dropped_during_attempt() {
+        use crate::lora::telemetry::KernelTraceGuard;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (ready, submitted) = std::sync::mpsc::sync_channel(0);
+        let (release, drop_ticket) = std::sync::mpsc::sync_channel(0);
+        let worker = std::thread::spawn(move || {
+            let x = Array::from_slice(&[1.0f32; 4], &[4], crate::Device::Gpu).unwrap();
+            let y = x.try_exp().unwrap();
+            let ticket = super::super::eval_submit(&[&y]).unwrap();
+            ready.send(()).unwrap();
+            drop_ticket.recv().unwrap();
+            drop(ticket);
+        });
+        submitted.recv().unwrap();
+        let counters = || (COMMAND_BUFFERS.load(std::sync::atomic::Ordering::Relaxed),
+            GPU_NANOS.load(std::sync::atomic::Ordering::Relaxed));
+        let before = counters();
+        let trace = KernelTraceGuard::enter_attributed(1);
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(counters(), before);
+        assert_eq!(trace.finish().stage0_attribution.unwrap().diagnostic(),
+            Some("train-s4: Stage 0 GPU time attribution incomplete"));
+        assert!(!crate::alloc::kernel_profile_active());
+        assert!(!crate::alloc::kernel_trace_active());
+
+        let trace = KernelTraceGuard::enter_attributed(2);
+        let x = Array::from_slice(&[1.0f32; 4], &[4], crate::Device::Gpu).unwrap();
+        x.try_exp().unwrap().eval().unwrap();
+        let report = trace.finish().stage0_attribution.unwrap();
+        assert_eq!(report.diagnostic(), Some("train-s4: Stage 0 did not qualify a backward kernel"));
+    }
 
     /// Multi-dispatch nodes: encoding two dispatches through a node's encoder (the only way the
     /// runtime can encode; the raw encoder is unreachable, see the policy test

@@ -258,6 +258,7 @@ impl LoraTrainer {
         grads: &[Array],
         targets: usize,
     ) -> Result<StepStats> {
+        let _optimizer = crate::array::train_trace::phase(crate::array::train_trace::Phase::Optimizer);
         let next_step = self.dropout_step.checked_add(1).ok_or_else(|| Error::Unsupported("more than 2^32 optimizer steps".into()))?;
         let mask = if let Some(ad) = &model.adapter {
             super::routed::validate_and_mask(model, &ad.config)?

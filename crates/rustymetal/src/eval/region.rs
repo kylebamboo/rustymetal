@@ -90,6 +90,9 @@ pub(super) fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved:
             return Err(Error::Internal("a fused region must be exactly one dispatch".into()));
         }
         enc.check_bindings(&declared, &[])?;
+        if let Some(registration) = &mut open.registration {
+            registration.record(members.iter().zip(prims.iter().copied()));
+        }
     }
     batch.dispatches += 1;
     batch.open_dispatches += 1;

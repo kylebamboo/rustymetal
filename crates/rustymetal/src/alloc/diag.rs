@@ -4,6 +4,9 @@
 //! touch the buffer pool; they read or set statics in `crate::eval`.
 
 use super::CbRecord;
+#[doc(hidden)]
+pub use crate::eval::profile::train_attribution::Report as TrainAttributionReport;
+pub(crate) use crate::eval::profile::train_attribution::window::Window as TrainAttributionWindow;
 use std::sync::atomic::Ordering;
 
 /// GPU dispatches `eval` has encoded so far (process-wide diagnostics).

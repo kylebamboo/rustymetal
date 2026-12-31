@@ -2,6 +2,7 @@
 //! per-step kernel tracing (`--trace-kernels`, `--trace-kernels-steps`) for `lora-train` and
 //! `dpo-train`. Zero extra `crate::eval` sync barriers; pure `crate::json` serialization.
 
+mod attribution;
 pub mod jsonl;
 pub mod paths;
 pub mod trace;

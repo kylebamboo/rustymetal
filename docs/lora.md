@@ -453,6 +453,11 @@ invariance; `--telemetry-jsonl` leaves dispatch and command-buffer counts unchan
   logging), restoring global profiler flags via RAII `KernelTraceGuard` (draining on normal
   `finish()`, discarding partial traces on error/unwind `Drop`) and unlinking unfinalized partial
   files iff `(dev, ino)` still matches.
+  Selected LoRA steps also include `stage0_attribution`. It records each submitted buffer's
+  producer members, dispatch count, and GPU nanoseconds. The report reconciles the ledger
+  against the full optimizer step, including forward, backward, and AdamW. It reports an
+  incomplete decision when another eval overlaps the window, timing is missing, or ambiguity
+  could change which candidate clears the inclusive 20% threshold or ranks first.
 - **Pre-load fail-closed validation (`exit 2`):** rejects missing/empty values (including
   space-form tokens starting with `-`), `--preflight-only` combinations, `--trace-kernels` on
   `--cpu` or non-macOS hosts, out-of-window `--trace-kernels-steps`, identical/aliased telemetry

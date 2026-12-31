@@ -618,6 +618,7 @@ fn streaming_trace_file_cleans_up_partial_on_mid_write_failure() {
     };
     let step = StepKernelTrace {
         opt_step: 1,
+        stage0_attribution: None,
         kernel_profile: vec![KernelProfileEntry {
             kernel_class: "matmul".into(),
             dispatches: 3,
@@ -667,6 +668,7 @@ fn streaming_trace_file_cleans_up_on_clone_failure_and_allows_retry() {
     retry
         .write_step(&StepKernelTrace {
             opt_step: 1,
+            stage0_attribution: None,
             kernel_profile: vec![KernelProfileEntry {
                 kernel_class: "matmul".into(),
                 dispatches: 1,

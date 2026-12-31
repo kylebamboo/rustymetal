@@ -583,6 +583,9 @@ fn run_submit(
                     batch.dispatches += k;
                     batch.open_dispatches += k;
                     count(k, 0);
+                    if k != 0 && let Some(registration) = &mut open.registration {
+                        registration.record([(&node, prim)]);
+                    }
                 }
                 // memory this node added to the batch: its output unless donated (no new
                 // buffer), plus any non-resident scratch the encoder allocated

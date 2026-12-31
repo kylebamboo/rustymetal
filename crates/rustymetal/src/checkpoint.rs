@@ -118,6 +118,7 @@ where
         let _restore = ctx.restore();
         let (_, grads) = crate::grad::vjp(
             |p| {
+                let _replay = crate::array::train_trace::phase(crate::array::train_trace::Phase::Replay);
                 let all = replay(&snap, &p[0])?;
                 active_idx
                     .iter()
@@ -223,7 +224,10 @@ where
         }
         let _restore = ctx.restore();
         let (_, grads) = crate::grad::vjp(
-            |p| Ok(vec![replay(&snap, p)?]),
+            |p| {
+                let _replay = crate::array::train_trace::phase(crate::array::train_trace::Phase::Replay);
+                Ok(vec![replay(&snap, p)?])
+            },
             &primals,
             std::slice::from_ref(g),
         )?;

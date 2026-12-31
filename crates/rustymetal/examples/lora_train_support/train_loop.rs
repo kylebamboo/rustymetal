@@ -100,7 +100,13 @@ pub(super) fn run_train_loop(ctx: TrainLoopCtx<'_>) -> Result<TrainLoopOut> {
             .then(|| StepTelemetryBuffer::new(opt_step, mb_specs));
         let step_gpu0 = rustymetal::alloc::gpu_seconds();
         let ts = Instant::now();
-        let trace_guard = telemetry.begin_step_trace(opt_step);
+        let trace_guard = telemetry.should_trace_step(opt_step).then(|| {
+            if cfg!(target_os = "macos") && model.device == rustymetal::Device::Gpu {
+                KernelTraceGuard::enter_attributed(opt_step)
+            } else {
+                KernelTraceGuard::enter(opt_step)
+            }
+        });
         let step_trace_active = trace_guard.is_some();
 
         let st = if accum == 1 {
@@ -143,6 +149,12 @@ pub(super) fn run_train_loop(ctx: TrainLoopCtx<'_>) -> Result<TrainLoopOut> {
         // Tear down kernel trace guard BEFORE any disk I/O, probe evals, or logging.
         let step_trace = trace_guard.map(KernelTraceGuard::finish);
         let dt = ts.elapsed().as_secs_f64();
+        if let Some(diagnostic) = step_trace.as_ref()
+            .and_then(|trace| trace.stage0_attribution.as_ref())
+            .and_then(rustymetal::alloc::TrainAttributionReport::diagnostic)
+        {
+            eprintln!("{diagnostic}");
+        }
         let step_gpu_ms = (rustymetal::alloc::gpu_seconds() - step_gpu0).max(0.0) * 1e3;
         let opt_ev = OptStepEvent {
             opt_step: opt_step as u64,

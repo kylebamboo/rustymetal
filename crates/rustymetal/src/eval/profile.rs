@@ -3,6 +3,8 @@
 //! label (`alloc::kernel_profile`); with tracing also on (`alloc::set_kernel_trace`), it is
 //! recorded in dispatch order with a detailed label (`alloc::kernel_trace`).
 
+pub(crate) mod train_attribution;
+
 use super::{ATTN_DECODE_MAX_TQ, GpuBatch, Resolved, flush, is_qmm_t_small};
 use crate::array::{Array, Prim};
 use kernels::metal::Result;
