@@ -8,6 +8,9 @@ use std::fmt::{self, Write as _};
 
 pub const MAX_REWARD_REQ_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_REWARD_RESP_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_REWARD_COMPONENTS: usize = 64;
+pub(super) const MAX_REWARD_COMPONENT_KEY_BYTES: usize = 128;
+const MAX_REWARD_SPANS_PER_ROLLOUT: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FinishReason {
@@ -208,14 +211,14 @@ fn parse_result(value: &Json) -> Option<RewardResult> {
     let components = match value.get("components") {
         Some(value) => {
             let items = value.as_object()?;
-            if items.len() > 64 {
+            if items.len() > MAX_REWARD_COMPONENTS {
                 return None;
             }
             Some(
                 items
                     .iter()
                     .map(|(key, value)| {
-                        if key.is_empty() || key.len() > 128 {
+                        if key.is_empty() || key.len() > MAX_REWARD_COMPONENT_KEY_BYTES {
                             return None;
                         }
                         Some((key.clone(), reward_float(value)?))
@@ -228,7 +231,7 @@ fn parse_result(value: &Json) -> Option<RewardResult> {
     let token_spans = match value.get("token_spans") {
         Some(value) => {
             let items = value.as_array()?;
-            if items.len() > 1024 {
+            if items.len() > MAX_REWARD_SPANS_PER_ROLLOUT {
                 return None;
             }
             items.iter().map(parse_span).collect::<Option<_>>()?
@@ -266,7 +269,7 @@ impl RewardResponse {
         }
         self.results.sort_unstable_by_key(|item| item.idx);
         for (idx, (item, rollout)) in self.results.iter_mut().zip(&request.group).enumerate() {
-            if item.idx != idx || item.token_spans.len() > 1024 {
+            if item.idx != idx || item.token_spans.len() > MAX_REWARD_SPANS_PER_ROLLOUT {
                 return Err(invalid_payload());
             }
             match (&mut item.scalar, &mut item.components) {

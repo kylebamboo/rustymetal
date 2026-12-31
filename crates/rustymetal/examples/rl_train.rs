@@ -54,12 +54,12 @@ LoRA and learning rate:
   --alpha N                   LoRA alpha (default 16)
   --seed N                    Adapter initialization seed (default 0)
   --targets SPEC              Comma-separated LoRA targets or all-linear
-  --layers SPEC               Selected layers and inclusive ranges
+  --layers SPEC               Selected layers and half-open ranges (0..2 selects 0 and 1)
   --rslora                    Scale LoRA with rank stabilization
   --lr N                      Maximum learning rate (default 5e-5)
   --lr-schedule KIND          constant, linear, or cosine (default constant)
   --warmup-steps N            Linear warm-up steps (default 0)
-  --min-lr N                  Minimum learning rate (default 0)
+  --min-lr N                  Minimum learning rate for linear or cosine (default 0)
   --loraplus-lr-ratio N       LoRA B-to-A learning rate ratio (default 1)";
 
 #[allow(dead_code)]

@@ -91,9 +91,7 @@ pub(super) fn admit(
             check_vfdpo_adapter_config(adapter).map_err(|_| unsupported())?;
         }
     }
-    if args.flag("--preflight-only") || !args.flag("--skip-preflight") {
-        preflight(args, model, &header, &prompts, config, lora, state, device)?;
-    }
+    preflight(args, model, &header, &prompts, config, lora, state, device)?;
     Ok(Data {
         tokenizer,
         delimiters,

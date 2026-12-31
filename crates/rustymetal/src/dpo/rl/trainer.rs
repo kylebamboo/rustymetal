@@ -139,8 +139,20 @@ impl RlTrainer {
                 break;
             }
         }
-        let (emitted, advantage, attempts) =
+        let admitted =
             admitted.ok_or_else(|| invalid("insufficient nonconstant rollout groups"))?;
+        self.commit_cohort(model, admitted, cursor, completed_steps, schedule)
+    }
+
+    pub(super) fn commit_cohort(
+        &mut self,
+        model: &mut LlamaModel,
+        admitted: (EmittedGroup, Vec<f32>, u32),
+        cursor: usize,
+        completed_steps: u32,
+        schedule: &LrSchedule,
+    ) -> Result<RlStepStats> {
+        let (emitted, advantage, attempts) = admitted;
         let mut update = self.prepare(model, emitted, advantage, schedule)?;
         check_interrupt()?;
         model

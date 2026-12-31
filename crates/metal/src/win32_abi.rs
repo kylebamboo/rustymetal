@@ -22,7 +22,6 @@ pub(crate) const ERROR_HANDLE_EOF: u32 = 38;
 pub(crate) const ERROR_FILE_EXISTS: u32 = 80;
 pub(crate) const ERROR_INVALID_PARAMETER: u32 = 87;
 pub(crate) const ERROR_ALREADY_EXISTS: u32 = 183;
-pub(crate) const WAIT_TIMEOUT: u32 = 258;
 pub(crate) const STILL_ACTIVE: u32 = 259;
 pub(crate) const ERROR_OPERATION_ABORTED: u32 = 995;
 pub(crate) const ERROR_IO_PENDING: u32 = 997;
@@ -233,7 +232,7 @@ const _: () = assert!(offset_of!(ByHandleFileInformation, n_file_index_high) == 
 const _: () = assert!(offset_of!(ByHandleFileInformation, n_file_index_low) == 48);
 
 mod overlapped;
-pub(crate) use overlapped::Overlapped;
+pub(crate) use overlapped::{Overlapped, WAIT_TIMEOUT};
 
 /// `<minwinbase.h>` `OVERLAPPED_ENTRY` on 64-bit Windows (32 bytes, 8-byte aligned).
 #[repr(C)]

@@ -1,6 +1,7 @@
 use core::ffi::c_void;
 use core::mem::offset_of;
 
+pub(crate) const WAIT_TIMEOUT: u32 = 258;
 
 /// `<minwinbase.h>` `OVERLAPPED` on 64-bit Windows (32 bytes, 8-byte aligned).
 #[repr(C)]

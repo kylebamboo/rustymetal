@@ -1,3 +1,5 @@
+mod flags;
+
 use crate::{MISSING, TmpPath, run_code, write_tiny_model};
 use rustymetal::json::{self, Json};
 use rustymetal::lora::checkpoint::{peek_trainer_state_metadata, read_latest_checkpoint};
@@ -118,6 +120,29 @@ pub(super) fn rl_train_flags() {
             &["--reward-timeout-ms=100"][..],
             "--reward-timeout-ms requires --reward-cmd",
         ),
+        (
+            &["--reward-cmd=test", "--preflight-only", "--out="][..],
+            "--out requires a nonempty path",
+        ),
+        (
+            &["--reward-cmd=test", "--preflight-only", "--yield-on-file="][..],
+            "--yield-on-file requires a nonempty path",
+        ),
+        (&["--data", "--cpu"][..], "--data requires a value"),
+        (&["--data", "--out=out"][..], "--data requires a value"),
+        (
+            &["--reward-cmd=test", "--min-lr=0.00001"][..],
+            "nonzero --min-lr requires --lr-schedule linear or cosine",
+        ),
+        (
+            &[
+                "--reward-cmd=test",
+                "--lr-schedule=constant",
+                "--min-lr",
+                "0.00001",
+            ][..],
+            "nonzero --min-lr requires --lr-schedule linear or cosine",
+        ),
         (&[][..], "--reward-cmd is required"),
         (
             &["--reward-cmd=test", "--reward-timeout-ms=99"][..],
@@ -171,6 +196,18 @@ pub(super) fn rl_train_flags() {
         assert_eq!(code, Some(2));
         assert_eq!(stderr, "rl-train: unknown flag --reward-url\n");
     }
+    flags::check_header_and_path_flags();
+}
+
+fn missing_projection(original: &[u8]) -> Vec<u8> {
+    let mut bytes = original.to_vec();
+    let name = b"model.layers.0.self_attn.q_proj.weight";
+    let offset = original
+        .windows(name.len())
+        .position(|key| key == name)
+        .unwrap();
+    bytes[offset] = b'x';
+    bytes
 }
 
 fn refusal(args: &[&str], suffix: &str) {
@@ -557,25 +594,82 @@ pub(super) fn rl_train_resume() {
     .unwrap();
     let weights = f.model.join("model.safetensors");
     let original = fs::read(&weights).unwrap();
-    let mut missing_projection = original.clone();
-    let name = b"model.layers.0.self_attn.q_proj.weight";
-    let offset = original
-        .windows(name.len())
-        .position(|key| key == name)
-        .unwrap();
-    missing_projection[offset] = b'x';
-    fs::write(&weights, missing_projection).unwrap();
+    fs::write(&weights, missing_projection(&original)).unwrap();
     let (code, _, err) = f.run(&next, &command, &["--resume", resume]);
     assert_eq!(code, Some(2));
     assert_eq!(err, "rl-train: dataset_sha256 mismatch\n");
     assert_eq!(f.logs().len(), logs);
     assert!(!next.exists());
-    fs::write(&weights, original).unwrap();
     fs::write(
         &f.data,
         "{\"prompt\":\"abc\",\"prompt_id\":\"row_1\"}\n{\"prompt\":\"xyz\"}\n",
     )
     .unwrap();
+
+    // Same encoded prompts with a missing projection prove these refusals come before mapping.
+    let expect_base = rustymetal::dpo::rl::rl_model_and_tokenizer_sha256(&f.model)
+        .unwrap()
+        .0;
+    let (code, _, err) = f.run(&next, &command, &["--resume", resume]);
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(
+        err,
+        format!(
+            "rl-train: lora resume: base model mismatch ({}!={}); use --init-adapter\n",
+            &meta.base_model_sha256[..16],
+            &expect_base[..16]
+        )
+    );
+
+    let tokenizer = f.model.join("tokenizer.json");
+    let original_tokenizer = fs::read_to_string(&tokenizer).unwrap();
+    fs::write(&tokenizer, format!("{original_tokenizer}\n")).unwrap();
+    let expect_tokenizer = rustymetal::dpo::rl::rl_model_and_tokenizer_sha256(&f.model)
+        .unwrap()
+        .1;
+    let (code, _, err) = f.run(&next, &command, &["--resume", resume]);
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(
+        err,
+        format!(
+            "rl-train: lora resume: tokenizer_sha256 mismatch (ckpt {}, cur {})\n",
+            &meta.tokenizer_sha256[..16],
+            &expect_tokenizer[..16]
+        )
+    );
+    let (code, _, err) = f.run(&next, &command, &["--resume", resume, "--preflight-only"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(f.logs().len(), logs);
+    assert!(!next.exists());
+    fs::write(&tokenizer, original_tokenizer).unwrap();
+    fs::write(&weights, original).unwrap();
+
+    let alias_out = f.root.join("resume-alias");
+    let alias_resume = alias_out.join(rustymetal::lora::WEIGHTS_FILE);
+    fs::create_dir_all(&alias_resume).unwrap();
+    for name in [
+        rustymetal::lora::CONFIG_FILE,
+        rustymetal::lora::WEIGHTS_FILE,
+        rustymetal::lora::TRAINER_STATE_FILE,
+        rustymetal::lora::OPTIMIZER_STATE_FILE,
+    ] {
+        fs::copy(first.join(name), alias_resume.join(name)).unwrap();
+    }
+    let (code, _, err) = f.run(
+        &alias_out,
+        &command,
+        &[
+            "--resume",
+            alias_resume.to_str().unwrap(),
+            "--preflight-only",
+        ],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(
+        err,
+        "rl-train: --resume path overlaps a managed --out artifact\n"
+    );
+    assert_eq!(f.logs().len(), logs);
 
     let (code, _, err) = f.run(&next, &f.command("equal"), &["--resume", resume]);
     assert_eq!(code, Some(2));
@@ -632,6 +726,15 @@ pub(super) fn rl_train_resume() {
     assert_eq!(read_latest_checkpoint(&next).unwrap().path, ".");
     assert!(next.join("checkpoints/step-000006").is_dir());
     assert!(!next.join("checkpoints/step-000004").exists());
+    let (code, _, err) = f.run(
+        &first,
+        &command,
+        &["--resume", resume, "--max-steps-this-run=2"],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    let in_place = peek_trainer_state_metadata(&first).unwrap();
+    assert_eq!(in_place.completed_steps, 4);
+
     for trainer in ["lora-train", "dpo-train"] {
         let (code, _, err) = run_code(&[
             trainer,

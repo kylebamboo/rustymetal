@@ -1,5 +1,7 @@
 use super::error;
-use rustymetal::dpo::rl::{RewardCommand, RlConfig};
+use rustymetal::dpo::rl::{
+    DEFAULT_REWARD_TIMEOUT_MS, RewardCommand, RlConfig, validate_reward_timeout_ms,
+};
 use rustymetal::lora::LoraConfig;
 use rustymetal::lora::checkpoint::{
     ERR_RL_COHORT, ERR_RL_OBJECTIVE_MISMATCH, PeriodicCheckpointConfig, TrainerState,
@@ -25,66 +27,17 @@ impl Args {
             let (flag, inline) = arg
                 .split_once('=')
                 .map_or((arg.as_str(), None), |(key, value)| (key, Some(value)));
-            let takes_value = match flag {
-                "--loss"
-                | "--gspo-eps-low"
-                | "--gspo-eps-high"
-                | "--kl-coef"
-                | "--group-size"
-                | "--updates-per-cohort"
-                | "--max-group-attempts"
-                | "--rollout-max-tokens"
-                | "--rollout-temp"
-                | "--rollout-seed"
-                | "--overlong-buffer"
-                | "--overlong-penalty"
-                | "--component-weight"
-                | "--reward-cmd"
-                | "--reward-arg"
-                | "--reward-timeout-ms"
-                | "--data"
-                | "--out"
-                | "--resume"
-                | "--init-adapter"
-                | "--steps"
-                | "--save-every"
-                | "--max-steps-this-run"
-                | "--keep-last-checkpoints"
-                | "--yield-on-file"
-                | "--min-hold-secs"
-                | "--telemetry-jsonl"
-                | "--lr"
-                | "--lr-schedule"
-                | "--warmup-steps"
-                | "--min-lr"
-                | "--loraplus-lr-ratio"
-                | "--rank"
-                | "--alpha"
-                | "--seed"
-                | "--targets"
-                | "--layers" => true,
-                "--allow-base-ref"
-                | "--exact-rollouts"
-                | "--save-trainer-state"
-                | "--preflight-only"
-                | "--skip-preflight"
-                | "--cpu"
-                | "--raw"
-                | "--rslora"
-                | "--help"
-                | "-h" => false,
-                "--cispo-eps-high" => {
-                    return Err(error("--cispo-eps-high is not valid with --loss gs-cispo"));
-                }
-                flag if flag.starts_with('-') => {
+            if flag == "--cispo-eps-high" {
+                return Err(error("--cispo-eps-high is not valid with --loss gs-cispo"));
+            }
+            let Some(takes_value) = takes_value(flag) else {
+                if flag.starts_with('-') {
                     return Err(error(format_args!("unknown flag {flag}")));
                 }
-                _ => {
-                    if args.model.replace(arg).is_some() {
-                        return Err(error("expected one model path"));
-                    }
-                    continue;
+                if args.model.replace(arg).is_some() {
+                    return Err(error("expected one model path"));
                 }
+                continue;
             };
             let flag = if flag == "-h" { "--help" } else { flag };
             let values = args.values.entry(flag.to_owned()).or_default();
@@ -95,7 +48,7 @@ impl Args {
                 match inline {
                     Some(value) => value.to_owned(),
                     None if flag == "--reward-arg"
-                        || raw.peek().is_some_and(|item| !item.starts_with("--")) =>
+                        || raw.peek().is_some_and(|item| !is_switch(item)) =>
                     {
                         raw.next().ok_or_else(|| missing(flag))?
                     }
@@ -107,6 +60,9 @@ impl Args {
                 }
                 String::new()
             };
+            if value.is_empty() && matches!(flag, "--out" | "--yield-on-file") {
+                return Err(error(format_args!("{flag} requires a nonempty path")));
+            }
             values.push(value);
         }
         Ok(args)
@@ -184,15 +140,9 @@ impl Args {
         };
         let timeout = self
             .value("--reward-timeout-ms")
-            .map(|value| {
-                value
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|n| (100..=600000).contains(n))
-                    .ok_or_else(|| error("--reward-timeout-ms must be in [100, 600000]"))
-            })
+            .map(|value| validate_reward_timeout_ms(value.parse().unwrap_or(0)))
             .transpose()?
-            .unwrap_or(30000);
+            .unwrap_or(DEFAULT_REWARD_TIMEOUT_MS);
         let argv = RewardCommand::parse(
             command,
             self.values.get("--reward-arg").cloned().unwrap_or_default(),
@@ -304,14 +254,18 @@ impl Args {
         let lr = self
             .float("--lr")?
             .unwrap_or_else(|| saved.map_or(5e-5, |s| s.max_lr));
-        let min_lr = self
-            .float("--min-lr")?
-            .unwrap_or_else(|| saved.map_or(0.0, |s| s.min_lr));
+        let explicit_min_lr = self.float("--min-lr")?;
+        let min_lr = explicit_min_lr.unwrap_or_else(|| saved.map_or(0.0, |s| s.min_lr));
         let schedule = self
             .value("--lr-schedule")
             .map(str::parse::<LrScheduleKind>)
             .transpose()?
             .unwrap_or_else(|| saved.map_or(LrScheduleKind::Constant, |s| s.kind));
+        if schedule == LrScheduleKind::Constant && explicit_min_lr.is_some_and(|lr| lr > 0.0) {
+            return Err(error(
+                "nonzero --min-lr requires --lr-schedule linear or cosine",
+            ));
+        }
         let warmup = self
             .u32("--warmup-steps", 0)?
             .map_or_else(|| saved.map_or(0, |s| s.warmup_steps), |n| n as usize);
@@ -394,6 +348,64 @@ impl Args {
             }
         }
         Ok(())
+    }
+}
+
+fn is_switch(item: &str) -> bool {
+    let flag = item.split_once('=').map_or(item, |(key, _)| key);
+    takes_value(flag).is_some() || flag == "--cispo-eps-high"
+}
+
+fn takes_value(flag: &str) -> Option<bool> {
+    match flag {
+        "--loss"
+        | "--gspo-eps-low"
+        | "--gspo-eps-high"
+        | "--kl-coef"
+        | "--group-size"
+        | "--updates-per-cohort"
+        | "--max-group-attempts"
+        | "--rollout-max-tokens"
+        | "--rollout-temp"
+        | "--rollout-seed"
+        | "--overlong-buffer"
+        | "--overlong-penalty"
+        | "--component-weight"
+        | "--reward-cmd"
+        | "--reward-arg"
+        | "--reward-timeout-ms"
+        | "--data"
+        | "--out"
+        | "--resume"
+        | "--init-adapter"
+        | "--steps"
+        | "--save-every"
+        | "--max-steps-this-run"
+        | "--keep-last-checkpoints"
+        | "--yield-on-file"
+        | "--min-hold-secs"
+        | "--telemetry-jsonl"
+        | "--lr"
+        | "--lr-schedule"
+        | "--warmup-steps"
+        | "--min-lr"
+        | "--loraplus-lr-ratio"
+        | "--rank"
+        | "--alpha"
+        | "--seed"
+        | "--targets"
+        | "--layers" => Some(true),
+        "--allow-base-ref"
+        | "--exact-rollouts"
+        | "--save-trainer-state"
+        | "--preflight-only"
+        | "--skip-preflight"
+        | "--cpu"
+        | "--raw"
+        | "--rslora"
+        | "--help"
+        | "-h" => Some(false),
+        _ => None,
     }
 }
 

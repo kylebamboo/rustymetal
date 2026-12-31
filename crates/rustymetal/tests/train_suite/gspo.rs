@@ -1,4 +1,5 @@
 use super::{dpo::build_pref_model, tmp_path};
+use reference::{ops, reduce::sum_row_f32};
 use rustymetal::dpo::rl::{
     FinishReason, RewardProvider, RewardRequest, RewardResponse, RewardResult, RlConfig, RlPrompt,
     RlStepStats, RlTrainer, RolloutObserver, RolloutObservers, TokenSpan, test_support,
@@ -22,40 +23,159 @@ impl RewardProvider for ScriptedJudge {
     fn score(&mut self, request: &RewardRequest, _: &RlConfig) -> Result<RewardResponse> {
         let discard = self.calls.is_empty();
         self.calls.push(request.clone());
-        let results = request
-            .group
-            .iter()
-            .enumerate()
-            .rev()
-            .map(|(idx, rollout)| {
-                let len = rollout.token_ids.len();
-                let a = if discard {
-                    f32::from_bits(0x3fc00002)
-                } else {
-                    idx as f32
-                };
-                let z = if discard { 1.0 } else { (idx * idx) as f32 };
-                RewardResult {
-                    idx,
-                    scalar: None,
-                    components: Some(BTreeMap::from([("a".into(), a), ("z".into(), z)])),
-                    token_spans: vec![
-                        TokenSpan {
-                            start: 0,
-                            end: len,
-                            delta: 0.125,
-                        },
-                        TokenSpan {
-                            start: len - 1,
-                            end: len,
-                            delta: -0.25,
-                        },
-                    ],
-                }
-            })
-            .collect();
-        Ok(RewardResponse { results })
+        Ok(rewards(request, discard))
     }
+}
+
+const LARGE_WEIGHT: f32 = 16_777_216.0;
+const LARGE_SPAN: f32 = 33_554_432.0;
+
+fn rewards(request: &RewardRequest, discard: bool) -> RewardResponse {
+    let results = request
+        .group
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(idx, rollout)| {
+            let len = rollout.token_ids.len();
+            let (a, z, multibyte) = if discard {
+                (f32::from_bits(0x3fc00002), 1.0, 2.0)
+            } else {
+                (idx as f32, (2 - idx) as f32, [1.0, 0.0, 2.0][idx])
+            };
+            let token_spans = if len == 4 {
+                vec![
+                    TokenSpan {
+                        start: 3,
+                        end: 4,
+                        delta: LARGE_SPAN,
+                    },
+                    TokenSpan {
+                        start: 3,
+                        end: 4,
+                        delta: -LARGE_SPAN,
+                    },
+                    TokenSpan {
+                        start: 2,
+                        end: 4,
+                        delta: 0.125,
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
+            RewardResult {
+                idx,
+                scalar: None,
+                components: Some(BTreeMap::from([
+                    ("a".into(), a),
+                    ("z".into(), z),
+                    ("é".into(), multibyte),
+                    ("zero".into(), idx as f32),
+                ])),
+                token_spans,
+            }
+        })
+        .collect();
+    RewardResponse { results }
+}
+
+fn standardized(xs: [f32; 3]) -> [f32; 3] {
+    let mean = ops::div(sum_row_f32(&xs), 3.0);
+    let centered = xs.map(|x| ops::sub(x, mean));
+    let squared = centered.map(|c| ops::mul(c, c));
+    let sigma = ops::sqrt(ops::div(sum_row_f32(&squared), 3.0));
+    centered.map(|c| ops::div(c, sigma))
+}
+
+fn pack_oracle(base: [f32; 3], ramp: [f32; 3], reverse_spans: bool) -> [f32; 7] {
+    let one = ops::add(base[0], ramp[0]);
+    let two = ops::add(base[1], ramp[1]);
+    let four = ops::add(base[2], ramp[2]);
+    let last = if reverse_spans {
+        ops::add(ops::sub(ops::add(four, 0.125), LARGE_SPAN), LARGE_SPAN)
+    } else {
+        ops::add(ops::sub(ops::add(four, LARGE_SPAN), LARGE_SPAN), 0.125)
+    };
+    [one, two, two, four, four, ops::add(four, 0.125), last]
+}
+
+fn check_packed_rewards(config: &RlConfig, request: &RewardRequest) -> Result<[f32; 7]> {
+    assert_eq!(
+        test_support::packed_advantages(config, request, rewards(request, true))?,
+        None,
+        "varying zero-weight column must not admit a group even after shaping",
+    );
+    let a = standardized([0.0, 1.0, 2.0]).map(|x| ops::mul(x, LARGE_WEIGHT));
+    let z = standardized([2.0, 1.0, 0.0]).map(|x| ops::mul(x, LARGE_WEIGHT));
+    let accented = standardized([1.0, 0.0, 2.0]);
+    let forward = standardized(std::array::from_fn(|i| {
+        ops::add(ops::add(a[i], z[i]), accented[i])
+    }));
+    let reverse = standardized(std::array::from_fn(|i| {
+        ops::add(ops::add(accented[i], z[i]), a[i])
+    }));
+    assert_ne!(forward.map(f32::to_bits), reverse.map(f32::to_bits));
+
+    let full_ramp = [-0.25, -0.5, -1.0];
+    let full_expected = pack_oracle(forward, full_ramp, false);
+    assert_ne!(
+        full_expected.map(f32::to_bits),
+        pack_oracle(forward, full_ramp, true).map(f32::to_bits),
+    );
+    // The two-token thought-cycle stop is at ramp onset for B=2 and on the ramp for B=3/4.
+    for (buffer, ramp) in [
+        (0, [0.0; 3]),
+        (2, [0.0, 0.0, -1.0]),
+        (3, [0.0, -ops::div(1.0, 3.0), -1.0]),
+        (4, full_ramp),
+    ] {
+        let config = RlConfig {
+            overlong_buffer: buffer,
+            ..config.clone()
+        };
+        let actual = test_support::packed_advantages(&config, request, rewards(request, false))?
+            .expect("varying positive-weight column must admit the group");
+        assert_eq!(
+            actual.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+            pack_oracle(forward, ramp, false).map(f32::to_bits),
+            "packed advantage mismatch for B={buffer}",
+        );
+    }
+    Ok(full_expected)
+}
+
+fn check_frozen_behavior(
+    models: [&LlamaModel; 3],
+    config: &RlConfig,
+    prompt: &RlPrompt,
+    request: &RewardRequest,
+    advantages: &[f32],
+    second_loss: f32,
+) -> Result<()> {
+    let [initial, after_one, base] = models;
+    let score =
+        |model| test_support::score_sampled_actions(model, prompt, request, config.rollout_temp);
+    let behavior = score(initial)?;
+    let policy = score(after_one)?;
+    let reference = score(base)?;
+    let lengths = [1, 2, 4];
+    let (frozen, clipped) =
+        test_support::followup_loss(config, &lengths, &behavior, &policy, advantages, &reference);
+    let (refreshed, _) =
+        test_support::followup_loss(config, &lengths, &policy, &policy, advantages, &reference);
+    assert!(clipped, "update two must visit a clip boundary");
+    assert_ne!(
+        frozen.to_bits(),
+        refreshed.to_bits(),
+        "fixture must distinguish refreshed behavior"
+    );
+    assert_eq!(
+        second_loss.to_bits(),
+        frozen.to_bits(),
+        "update two must use frozen behavior"
+    );
+    Ok(())
 }
 
 struct UnequalLengths(Cell<usize>);
@@ -130,11 +250,16 @@ fn run(device: Device, split: bool) -> Result<Captured> {
         overlong_buffer: 4,
         overlong_penalty: 1.0,
         beta_kl: 0.125,
-        component_weights: BTreeMap::from([("z".into(), 0.5), ("a".into(), 1.0)]),
+        component_weights: BTreeMap::from([
+            ("a".into(), LARGE_WEIGHT),
+            ("z".into(), LARGE_WEIGHT),
+            ("é".into(), 1.0),
+            ("zero".into(), 0.0),
+        ]),
         ..RlConfig::default()
     };
     let objective = RlObjective::new(config.clone(), "a".repeat(64))?;
-    let mut trainer = RlTrainer::new(&live, config, 0.002, 1.0)?;
+    let mut trainer = RlTrainer::new(&live, config.clone(), 0.002, 1.0)?;
     let schedule = LrSchedule::new(LrScheduleKind::Constant, 0.002, 0.0, 0, 4)?;
     let prompts = [
         RlPrompt {
@@ -184,6 +309,15 @@ fn run(device: Device, split: bool) -> Result<Captured> {
             .collect::<Result<Vec<_>>>()?;
         assert_eq!(before, after);
     }
+    if !split {
+        test_support::check_exact_mismatch(
+            &mut trainer,
+            &mut live,
+            &tokenizer,
+            &prompts[0],
+            &schedule,
+        )?;
+    }
     let first = trainer.step_cohort(
         &mut live,
         &tokenizer,
@@ -208,6 +342,37 @@ fn run(device: Device, split: bool) -> Result<Captured> {
     );
     assert_eq!(admitted[1].finish, FinishReason::LoopGuard);
     assert_eq!(admitted[2].finish, FinishReason::Length);
+
+    let packed = check_packed_rewards(&config, &judge.calls[1])?;
+    if !split {
+        let initial = model(device, true)?;
+        let base = model(device, false)?;
+        let mut after_one = model(device, true)?;
+        let single = RlConfig {
+            updates_per_cohort: 1,
+            ..config.clone()
+        };
+        let mut single_trainer = RlTrainer::new(&after_one, single, 0.002, 1.0)?;
+        let mut single_judge = ScriptedJudge { calls: Vec::new() };
+        let one = single_trainer.step_cohort(
+            &mut after_one,
+            &tokenizer,
+            &prompts,
+            &mut single_judge,
+            Some(&UnequalLengths(Cell::new(0))),
+            &schedule,
+        )?;
+        assert_eq!(one.loss[0].to_bits(), first.loss[0].to_bits());
+        assert_eq!(single_judge.calls, judge.calls);
+        check_frozen_behavior(
+            [&initial, &after_one, &base],
+            &config,
+            &prompts[1],
+            &judge.calls[1],
+            &packed,
+            first.loss[1],
+        )?;
+    }
 
     let mut meta = TrainerCheckpointMeta {
         base_model_sha256: "b".repeat(64),
@@ -278,13 +443,18 @@ fn run(device: Device, split: bool) -> Result<Captured> {
 #[test]
 fn exact_killer() -> Result<()> {
     let oracle = test_support::check(Device::Cpu)?;
+    let head = test_support::check_tempered_head(&model(Device::Cpu, false)?)?;
     let cpu = run(Device::Cpu, false)?;
     assert_eq!(cpu, run(Device::Cpu, true)?);
     #[cfg(target_os = "macos")]
     {
         assert_eq!(oracle, test_support::check(Device::Gpu)?);
+        assert_eq!(
+            head,
+            test_support::check_tempered_head(&model(Device::Gpu, false)?)?
+        );
         assert_eq!(cpu, run(Device::Gpu, false)?);
     }
-    let _ = oracle;
+    let _ = (oracle, head);
     Ok(())
 }

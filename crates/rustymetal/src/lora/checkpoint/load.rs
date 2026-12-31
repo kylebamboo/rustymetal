@@ -14,7 +14,7 @@ use super::train_plan::{
     SavedTrainPlan,
 };
 use super::{
-    LoadedTrainerCheckpoint, ResumeExpectations, SaveReason, TrainerCheckpointMeta, drift_err,
+    LoadedTrainerCheckpoint, ResumeExpectations, SaveReason, TrainerCheckpointMeta, TrainerState, drift_err,
     optim_io, param_err, read_trainer_state_for_load, save_trainer_checkpoint,
     save_trainer_checkpoint_with_reason, torn_err,
 };
@@ -32,6 +32,37 @@ fn cli_msg(cmd: Option<&str>, suffix: &str) -> String {
     match cmd {
         Some(c) => format!("{c}: {suffix}"),
         None => suffix.to_string(),
+    }
+}
+
+impl ResumeExpectations {
+    /// Check the current file digests before mapping model weights. Directory model digests also
+    /// bind the tokenizer, so check the tokenizer first to identify tokenizer-only drift.
+    pub fn check_model_digests(&self, state: &TrainerState) -> Result<()> {
+        self.check_tokenizer_digest(state)?;
+        self.check_base_digest(state)
+    }
+
+    fn check_base_digest(&self, state: &TrainerState) -> Result<()> {
+        if state.base_model_sha256 != self.base_model_sha256 {
+            return Err(Error::InvalidArgument(format!(
+                "lora resume: base model mismatch ({}!={}); use --init-adapter",
+                short16(&state.base_model_sha256),
+                short16(&self.base_model_sha256)
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_tokenizer_digest(&self, state: &TrainerState) -> Result<()> {
+        if state.tokenizer_sha256 != self.tokenizer_sha256 {
+            return Err(drift_err(
+                "tokenizer_sha256",
+                short16(&state.tokenizer_sha256),
+                short16(&self.tokenizer_sha256),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -292,18 +323,10 @@ fn load_trainer_checkpoint_inner(
     }
 
     // 1. Validate base model, WSP overlay provenance, tokenizer, architecture, dataset, and cursor invariants.
-    if state.base_model_sha256 != expect.base_model_sha256 {
-        return Err(Error::InvalidArgument(format!(
-            "lora resume: base model mismatch ({}!={}); use --init-adapter",
-            short16(&state.base_model_sha256),
-            short16(&expect.base_model_sha256)
-        )));
-    }
+    expect.check_base_digest(&state)?;
     let warn_legacy_wsp =
         verify_resume_wsp_patch_digest(model, state.wsp_patch_digest.as_deref(), wsp_patch_digest_present)?;
-    if state.tokenizer_sha256 != expect.tokenizer_sha256 {
-        return Err(drift_err("tokenizer_sha256", short16(&state.tokenizer_sha256), short16(&expect.tokenizer_sha256)));
-    }
+    expect.check_tokenizer_digest(&state)?;
     let cur_arch = super::model_arch_fingerprint(model);
     if state.model_arch_fingerprint != cur_arch {
         return Err(drift_err("model_arch_fingerprint", &state.model_arch_fingerprint, &cur_arch));

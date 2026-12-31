@@ -8,6 +8,7 @@ use super::NEVER_CANCEL;
 use super::windows_layout::{
     Accounting, ExtendedLimits, ProcessInformation, StartupInfo, StartupInfoEx,
 };
+use crate::win32_abi::WAIT_TIMEOUT;
 use core::ffi::c_void;
 use pipe::Pipe;
 use std::io::{self, ErrorKind};
@@ -303,7 +304,7 @@ fn wait(handle: Handle, duration: Duration) -> io::Result<bool> {
         )
     } {
         0 => Ok(true),
-        258 => Ok(false),
+        WAIT_TIMEOUT => Ok(false),
         _ => Err(io::Error::last_os_error()),
     }
 }

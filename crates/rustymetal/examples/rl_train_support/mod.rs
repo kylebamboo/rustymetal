@@ -1,5 +1,6 @@
 mod args;
 mod observer;
+mod paths;
 mod preflight;
 mod run;
 
@@ -106,6 +107,17 @@ pub(super) fn run(raw: Vec<String>) -> Result<i32> {
     telemetry.validate_paths(CMD, &reserved)?;
     if let Some(out) = out {
         PeriodicCheckpointConfig::validate_destination_preload(out)?;
+        paths::validate(
+            out,
+            &[
+                ("MODEL", Some(model_path)),
+                ("--data", Some(input_data)),
+                ("--init-adapter", args.path("--init-adapter")),
+                ("--resume", args.path("--resume")),
+                ("--yield-on-file", yield_cfg.yield_on_file.as_deref()),
+            ],
+            periodic.is_enabled(),
+        )?;
     }
 
     let mut lora = args.lora()?;

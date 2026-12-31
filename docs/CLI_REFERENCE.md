@@ -422,9 +422,9 @@ Use `--raw` for unwrapped prompts.
 | `--reward-cmd COMMAND`, `--reward-arg ARG`, `--reward-timeout-ms 30000` | Direct local argv, with optional repeatable literal arguments. The shared read/write deadline per attempt is 100 to 600,000 ms. |
 | `--steps 60`, `--save-every N`, `--max-steps-this-run N`, `--keep-last-checkpoints N` | Steps, save cadence and invocation cap must align with the updates per cohort. Retention requires a periodic save interval. |
 | `--resume DIR`, `--init-adapter DIR`, `--save-trainer-state`, `--yield-on-file PATH`, `--min-hold-secs 300` | Restore a whole cohort checkpoint or start a fresh optimizer from a plain PEFT adapter. Resume, capped runs, periodic saves and cooperative yield enable trainer state. The yield exit code is 75. |
-| `--out DIR`, `--preflight-only`, `--skip-preflight`, `--telemetry-jsonl FILE` | Preflight estimates memory before weights map or the judge starts. Output is optional for preflight-only. Skip overrides memory admission. Telemetry flushes one `opt_step` record per committed cohort, including `N`, `T`, schedule, drift and attempt counts. |
-| `--rank 8`, `--alpha 16`, `--seed 0`, `--targets SPEC`, `--layers SPEC`, `--rslora` | Fresh adapter options. |
-| `--lr 5e-5`, `--lr-schedule constant`, `--warmup-steps 0`, `--min-lr 0`, `--loraplus-lr-ratio 1` | Learning rate, shared schedule and LoRA+ validation. |
+| `--out DIR`, `--preflight-only`, `--skip-preflight`, `--telemetry-jsonl FILE` | Preflight estimates memory before weights map or the judge starts. Output is optional for preflight-only. Managed output files must be disjoint from training inputs except during in-place resume. Skip overrides memory admission while still validating model headers and LoRA targets. Telemetry flushes one `opt_step` record per committed cohort, including `N`, `T`, schedule, drift and attempt counts. |
+| `--rank 8`, `--alpha 16`, `--seed 0`, `--targets SPEC`, `--layers SPEC`, `--rslora` | Fresh adapter options. Layer ranges are half-open (`0..2` selects 0 and 1). |
+| `--lr 5e-5`, `--lr-schedule constant`, `--warmup-steps 0`, `--min-lr 0`, `--loraplus-lr-ratio 1` | Learning rate, shared schedule and LoRA+ validation. A nonzero minimum LR requires the linear or cosine schedule. |
 
 Each request has `req_id`, `prompt_id`, and `group`. Group entries contain
 `idx`, `text`, emitted `token_ids`, `finish` and `thought_tokens`. A thought

@@ -10,6 +10,20 @@ use kernels::metal::sys::{ProcessGroupChild, interrupt_requested};
 use std::io::{self, ErrorKind};
 use std::time::{Duration, Instant};
 
+pub const DEFAULT_REWARD_TIMEOUT_MS: u64 = 30_000;
+const MIN_REWARD_TIMEOUT_MS: u64 = 100;
+const MAX_REWARD_TIMEOUT_MS: u64 = 600_000;
+const REWARD_RETRY_BACKOFF_MS: [u64; 2] = [250, 1_000];
+
+pub fn validate_reward_timeout_ms(timeout_ms: u64) -> Result<u64> {
+    if !(MIN_REWARD_TIMEOUT_MS..=MAX_REWARD_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(invalid(format_args!(
+            "--reward-timeout-ms must be in [{MIN_REWARD_TIMEOUT_MS}, {MAX_REWARD_TIMEOUT_MS}]"
+        )));
+    }
+    Ok(timeout_ms)
+}
+
 /// Supply rewards for one sampled group in its original emitted-token indexing.
 pub trait RewardProvider {
     fn score(&mut self, request: &RewardRequest, config: &RlConfig) -> Result<RewardResponse>;
@@ -101,9 +115,7 @@ pub struct JsonlDaemonRewardProvider {
 
 impl JsonlDaemonRewardProvider {
     pub fn new(command: RewardCommand, timeout_ms: u64) -> Result<Self> {
-        if !(100..=600000).contains(&timeout_ms) {
-            return Err(invalid("--reward-timeout-ms must be in [100, 600000]"));
-        }
+        let timeout_ms = validate_reward_timeout_ms(timeout_ms)?;
         Ok(Self {
             command,
             timeout: Duration::from_millis(timeout_ms),
@@ -231,7 +243,8 @@ impl RewardProvider for JsonlDaemonRewardProvider {
 
 impl JsonlDaemonRewardProvider {
     fn attempts(&mut self, request: &RewardRequest, config: &RlConfig) -> Result<RewardResponse> {
-        for (attempt, backoff_ms) in [(1, 250), (2, 1000), (3, 0)] {
+        let attempts = REWARD_RETRY_BACKOFF_MS.len() + 1;
+        for attempt in 1..=attempts {
             check_interrupt()?;
             let id = self.last_id.checked_add(1).ok_or_else(invalid_payload)?;
             let line = request.encode(id, config.rollout_max_tokens as usize)?;
@@ -248,13 +261,13 @@ impl JsonlDaemonRewardProvider {
             };
             let tail = self.retire()?;
             check_interrupt()?;
-            if attempt == 3 {
+            let Some(&backoff_ms) = REWARD_RETRY_BACKOFF_MS.get(attempt - 1) else {
                 return Err(invalid(format_args!(
-                    "reward daemon failed after 3 attempts ({failure}); aborting without step"
+                    "reward daemon failed after {attempts} attempts ({failure}); aborting without step"
                 )));
-            }
+            };
             eprintln!(
-                "warn: rl-train: reward attempt {attempt}/3 failed ({failure}; stderr_tail={tail}); restarting daemon"
+                "warn: rl-train: reward attempt {attempt}/{attempts} failed ({failure}; stderr_tail={tail}); restarting daemon"
             );
             let wake = Instant::now() + Duration::from_millis(backoff_ms);
             loop {

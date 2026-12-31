@@ -1,4 +1,5 @@
 use super::invalid;
+use super::protocol::{MAX_REWARD_COMPONENT_KEY_BYTES, MAX_REWARD_COMPONENTS};
 use crate::Result;
 use crate::lora::checkpoint::RolloutSchedule;
 use std::collections::BTreeMap;
@@ -113,10 +114,10 @@ pub(super) fn validate_weights(weights: &BTreeMap<String, f32>) -> Result<()> {
     if weights.is_empty() {
         return Ok(());
     }
-    if weights.len() > 64
+    if weights.len() > MAX_REWARD_COMPONENTS
         || weights.iter().any(|(key, &value)| {
             key.is_empty()
-                || key.len() > 128
+                || key.len() > MAX_REWARD_COMPONENT_KEY_BYTES
                 || key.chars().any(|c| c.is_control() || c == '=')
                 || !value.is_finite()
                 || value < 0.0

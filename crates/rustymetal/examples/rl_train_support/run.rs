@@ -43,8 +43,7 @@ pub(super) fn train(mut run: Invocation<'_>) -> Result<i32> {
     let digests = resumable
         .then(|| rl_model_and_tokenizer_sha256(run.model_path))
         .transpose()?;
-    let mut model = load_model(run.model_path, run.device)?;
-    let mut trainer = if let Some(dir) = resume {
+    let expectations = if resume.is_some() {
         let saved = run
             .state
             .as_ref()
@@ -62,6 +61,13 @@ pub(super) fn train(mut run: Invocation<'_>) -> Result<i32> {
         expect.cli_cmd = Some(CMD);
         expect.raw_mode = Some(run.data.raw);
         expect.optimizer_kind = Some(OptimizerKind::AdamW);
+        expect.check_model_digests(saved)?;
+        Some(expect)
+    } else {
+        None
+    };
+    let mut model = load_model(run.model_path, run.device)?;
+    let mut trainer = if let Some((dir, expect)) = resume.zip(expectations) {
         RlTrainer::from_checkpoint(dir, &mut model, &expect, &run.objective)?.trainer
     } else {
         let adapter = match run.args.path("--init-adapter") {

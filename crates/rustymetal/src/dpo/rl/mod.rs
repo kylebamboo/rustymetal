@@ -21,7 +21,10 @@ pub use protocol::{
     RewardResult, Rollout, TokenSpan,
 };
 
-pub use reward::{JsonlDaemonRewardProvider, RewardCommand, RewardProvider};
+pub use reward::{
+    DEFAULT_REWARD_TIMEOUT_MS, JsonlDaemonRewardProvider, RewardCommand, RewardProvider,
+    validate_reward_timeout_ms,
+};
 pub(crate) use rollout::plain_adapter;
 pub use rollout::{RolloutObserver, RolloutObservers, rollout_schedule};
 pub use trainer::{RlStepStats, RlTrainer};

@@ -71,7 +71,7 @@ pub(super) struct EmittedGroup {
 pub(super) struct Slot {
     tokens: Vec<u32>,
     prompt_len: usize,
-    logps: Vec<f32>,
+    pub(super) logps: Vec<f32>,
     finish: FinishReason,
     thought_tokens: usize,
 }
@@ -97,6 +97,8 @@ pub(super) struct RolloutInput<'a> {
     pub(super) attempt: u32,
 }
 
+const GS_CISPO_PHILOX_DOMAIN: u32 = 0x47534349;
+
 pub(super) fn emit(
     model: &mut LlamaModel,
     config: &RlConfig,
@@ -105,7 +107,7 @@ pub(super) fn emit(
     let _dropout = crate::lora::dropout_eval_guard();
     let _adapter = crate::lora::clear_adapter_override();
     let key = Key::new(config.rollout_seed)
-        .fold_in(0x47534349)
+        .fold_in(GS_CISPO_PHILOX_DOMAIN)
         .fold_in(input.step)
         .fold_in(input.attempt);
     let thresholds = spec(config)
